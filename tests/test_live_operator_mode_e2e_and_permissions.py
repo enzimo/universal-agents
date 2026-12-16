@@ -38,7 +38,7 @@ import nats
 import pytest
 
 from assistant_cli import _nats_external_account_setup, build_parser
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from custom_agents.agent_host import AgentProcessHost, LEAD_HOST_RUNTIME, lead_host_profile, startup_agent_host_profile
 from custom_messages.wire.encoding import format_timestamp
@@ -53,11 +53,11 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     Protocol1DurableOutboxRepository,
 )
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DurableConsumerSpec,
     Protocol1DurableReceiver,
 )
@@ -101,7 +101,8 @@ from runtime_settings.transport import QueueSettings
 from storage.config import SqliteStorageSettings, StorageSettings
 from team_services.lock import SingleInstanceLock
 from team_services.partitions import PartitionService
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
@@ -1827,7 +1828,7 @@ async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_perm
 
     from custom_agents.agent_host import definition_sha256, lead_host_profile
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from custom_transport.protocol1.host_partitions import draw_agent_id
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger

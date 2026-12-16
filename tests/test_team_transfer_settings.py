@@ -68,7 +68,7 @@ def _team_choices(config: Any) -> None:
 
 
 def test_import_builds_the_instance_like_onboarding_with_the_team_choices(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     path, _config = _old_instance(tmp_path, _team_choices)
     out = _export(tmp_path, path)
@@ -102,7 +102,7 @@ def test_import_builds_the_instance_like_onboarding_with_the_team_choices(tmp_pa
 
 
 def test_a_setting_this_version_does_not_accept_is_refused_and_the_rest_apply(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class Crafted(SettingsSection):
         def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
@@ -137,7 +137,7 @@ def test_a_setting_this_version_does_not_accept_is_refused_and_the_rest_apply(tm
 def test_api_request_user_agent_moves_with_the_team(tmp_path: Path) -> None:
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     # Default (unset) instances do not write api_request_user_agent or export it as a team choice.
     default_root = tmp_path / "default_inst"
@@ -177,7 +177,7 @@ def test_queue_choices_move_with_the_team_but_the_partition_count_stays(tmp_path
     """The partition count is fixed when an instance is created, so the new instance keeps its own;
     the stream sizes, the warning level and the per-subject cap are the team's choices and travel."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     path, _config = _old_instance(tmp_path, _queue_choices)
     out = _export(tmp_path, path)
@@ -199,7 +199,7 @@ def test_queue_choices_move_with_the_team_but_the_partition_count_stays(tmp_path
 
 
 def test_a_carried_partition_count_is_refused_with_its_reason(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class Crafted(SettingsSection):
         def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
@@ -229,7 +229,7 @@ def test_this_branchs_pre_release_settings_version_9_imports_unchanged(tmp_path:
     version 9 carries, so the one step from 9 reads it without changing a record.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     records = [
         SettingV1(path=("heartbeat", "enabled"), value=False),
@@ -305,7 +305,7 @@ def test_a_0_9_instance_exports_no_retired_setting_and_a_reviewed_import_refuses
     version does, through the upgrade steps.
     """
 
-    from assistant_gateway.config import migrate_instance_config_file
+    from runtime_settings.instance_config import migrate_instance_config_file
     from tests.pinned_memory_support import zero_nine_instance
 
     path = zero_nine_instance(tmp_path, "alpha", "team_a")
@@ -326,7 +326,7 @@ def test_version_12_and_13_exports_import_with_ssh_guardrail_defaults(
 ) -> None:
     """Version 12 and 13 exports have no execution_control.ssh guardrail fields; version 14 fills defaults."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from default_values import DEFAULT_SSH_DENIED_CIDRS
 
     class ExportedAsOlder(SettingsSection):
@@ -353,7 +353,7 @@ def test_version_12_and_13_exports_import_with_ssh_guardrail_defaults(
 def test_version_15_export_upgrades_with_blob_defaults_and_v16_carries_blob_settings(tmp_path: Path) -> None:
     """Settings v16 adds agent.blob_retention_days and transport.queues.max_bytes.blobs with v15 forward conversion."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV15(SettingsSection):
         schema_version = 15
@@ -395,7 +395,7 @@ def test_version_16_export_upgrades_with_wait_limit_defaults_and_v17_carries_the
     so importing proves both settings are applied together before cross-field validation runs.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV16(SettingsSection):
         schema_version = 16
@@ -433,7 +433,7 @@ def test_version_16_export_upgrades_with_wait_limit_defaults_and_v17_carries_the
 def test_an_invalid_wait_limit_pair_refuses_carried_agent_settings(tmp_path: Path) -> None:
     """A wait-limit ordering failure blames ``('agent',)`` and refuses carried ``agent.*`` settings together."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class CraftedConflict(SettingsSection):
         def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
@@ -472,7 +472,7 @@ def test_version_17_export_upgrades_with_capture_notice_default_and_v18_carries_
 ) -> None:
     """Settings v18 adds security_layer.credential_catalog.notify_on_agent_capture with v17 forward conversion."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV17(SettingsSection):
         schema_version = 17
@@ -514,7 +514,7 @@ def test_version_17_export_upgrades_with_capture_notice_default_and_v18_carries_
 def test_version_18_export_upgrades_with_the_default_tool_presentation_and_v19_carries_it(tmp_path: Path) -> None:
     """Settings v19 adds agent.tool_presentation with v18 forward conversion."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV18(SettingsSection):
         schema_version = 18
@@ -546,7 +546,7 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
 
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_settings.interactive_apps import BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID
 
     class ExportedAsV19WithRetiredAttachments(SettingsSection):
@@ -622,7 +622,7 @@ def test_version_19_export_drops_retired_ua_attachments_settings_in_v20(tmp_path
         }
     )
     cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False), encoding="utf-8")
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
 
     migrated = GatewayInstanceConfig.load(cfg_path)
     assert migrated.schema_version == INSTANCE_CONFIG_SCHEMA_VERSION
@@ -641,7 +641,7 @@ def test_version_20_export_upgrades_with_14_day_schedule_receipt_retention_and_v
 ) -> None:
     """Settings v21 lowers agent.schedule_workers.retention_days default from 30 to 14."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV20(SettingsSection):
         schema_version = 20
@@ -677,7 +677,7 @@ def test_version_21_export_upgrades_with_row_retention_defaults_and_v22_carries_
 ) -> None:
     """Settings v22 adds top-level retention.* settings; v21 exports upgrade cleanly to defaults."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV21(SettingsSection):
         schema_version = 21
@@ -728,7 +728,7 @@ def test_version_22_export_upgrades_with_team_step_gb_default_and_v23_carries_ch
 ) -> None:
     """Settings v23 adds gateway.storage_warnings.team_step_gb (default 5 GB, 0 off)."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV22(SettingsSection):
         schema_version = 22
@@ -765,7 +765,7 @@ def test_version_23_export_upgrades_with_fact_summary_defaults_and_v24_carries_c
 ) -> None:
     """Settings v24 adds agent.memory.review.fact_summary_min_chars and fact_summary_max_chars."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_settings.agent_types import AgentTypeRuntimeSettings
 
     class ExportedAsV23(SettingsSection):
@@ -811,7 +811,7 @@ def test_version_24_export_drops_retired_nats_auth_settings_in_v25(
 ) -> None:
     """Settings v25 drops retired transport.nats_user, transport.nats_password, and transport.credentials_file."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV24(SettingsSection):
         schema_version = 24
@@ -842,7 +842,7 @@ def test_version_25_export_upgrades_with_allowed_topologies_default_and_v26_carr
 ) -> None:
     """Settings v26 adds agent.allowed_topologies (default ['hub_and_spoke']); v25 exports take the default."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV25(SettingsSection):
         schema_version = 25
@@ -879,7 +879,7 @@ def test_version_27_export_upgrades_with_cutoff_waiting_defaults_and_v28_carries
 ) -> None:
     """Settings v28 adds cut-off waiting rules (unreachable_overdue_seconds, checkpoint_interval_seconds, cutoff_deadline_action)."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV27(SettingsSection):
         schema_version = 27
@@ -922,7 +922,7 @@ def test_version_27_export_upgrades_with_cutoff_waiting_defaults_and_v28_carries
 def test_version_28_export_takes_the_new_page_limit_default_and_v29_carries_choice(tmp_path: Path) -> None:
     """Settings v29 raises the default of agent.knowledge.limits.new_pages_per_work from 10 to 20."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV28(SettingsSection):
         schema_version = 28
@@ -953,7 +953,7 @@ def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_de
     """A 0.9.15 settings/9 export carrying non-default wait limits and worker-pool backoff keeps all four;
     a settings/29 export without backoff keys takes defaults (10.0 / 600.0); settings/30 carries choices."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.format import SectionDocumentV1
     from team_transfer.sections import ImportContext, upgrade_records
@@ -1046,7 +1046,7 @@ def test_transport_tls_settings_stay_behind_on_export_and_are_refused_on_import(
 ) -> None:
     """C20: transport.tls.* belongs to each host's local deployment and never transfers."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     def set_tls(config: Any) -> None:
         config.transport.tls.ca_cert_path = "/etc/nats/ca.pem"
@@ -1097,7 +1097,7 @@ def test_transport_tls_settings_stay_behind_on_export_and_are_refused_on_import(
 def test_settings_version_30_imports_cleanly_without_transport_tls(tmp_path: Path) -> None:
     """Group 3: a settings/30 export (pre-transport.tls) imports and keeps the destination's TLS defaults."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     class ExportedAsV30(SettingsSection):
         schema_version = 30

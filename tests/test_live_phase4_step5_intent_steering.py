@@ -68,7 +68,7 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.enums import ProgressState
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, Receiver, utc_now

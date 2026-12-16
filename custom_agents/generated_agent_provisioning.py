@@ -887,7 +887,7 @@ class GeneratedAgentProvisioningService:
             raise PermissionError("Only TeamArchitect may provision generated agent definitions.")
 
     def _load_canonical_config(self) -> Any:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured_path = str(
             getattr(self.agent, "instance_config_path", "") or ""

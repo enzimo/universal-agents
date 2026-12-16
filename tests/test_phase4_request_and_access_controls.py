@@ -44,7 +44,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -647,7 +647,7 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
        atomically in the same claim transaction and the pending row is cleared.
     """
 
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from storage.team_custody_repository import STATE_HANDED_BACK
     from team_services.custody import TeamCustodyService

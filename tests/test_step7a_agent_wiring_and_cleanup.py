@@ -91,8 +91,8 @@ from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import (
@@ -2288,7 +2288,7 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         WIND_DOWN_LEASE_LOST,
         WorkerLeaseLossEvidenceV1,
     )
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from team_services.work_inbox import TeamWorkInbox
@@ -2516,7 +2516,7 @@ async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_m
     from custom_messages.wire.encoding import format_timestamp
     from custom_messages.wire.frame import Receiver, verify_frame
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 

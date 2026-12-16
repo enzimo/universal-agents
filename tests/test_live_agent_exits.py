@@ -35,7 +35,8 @@ from custom_agents.agent_host import (
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
 from custom_transport.protocol1.host_runtime import MessageHost
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.test_live_agent_controls import DEFINITION, WORKER_RUNTIME, _until, stand_in
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
 
@@ -201,7 +202,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
     import logging
 
     from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from storage.config import resolve_storage_settings
     from storage.delegated_task_repository import DelegatedTaskRepository

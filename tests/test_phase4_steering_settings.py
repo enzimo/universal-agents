@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import resolve_agent_type_settings
 from custom_agents.runtime_setting_registry import OPERATOR_ONLY_RUNTIME_SETTINGS
 from default_values import (

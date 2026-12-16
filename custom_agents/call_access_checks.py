@@ -686,7 +686,7 @@ def _load_execution_store(
     job_id: str = "",
     revision_id: str = "",
 ) -> tuple[Any, Any] | None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
     if not configured_path:

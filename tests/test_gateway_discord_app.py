@@ -20,7 +20,7 @@ from assistant_gateway.application.runtime_application import (
     GatewayRuntimeApplication,
     GatewayRuntimeApplicationSettings,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.command_composition import build_gateway_command_application
 from tests.application_test_doubles import (
     RecordingLinkResults,

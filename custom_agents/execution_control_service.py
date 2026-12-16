@@ -93,7 +93,7 @@ class ExecutionControlService:
     """Stage, activate, and inspect owner-scoped execution records."""
 
     def __init__(self, agent: Any, *, config: Any = None):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
         if config is None and not configured_path:

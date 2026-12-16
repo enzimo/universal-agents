@@ -103,7 +103,7 @@ from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column, table_column_names
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -2004,7 +2004,7 @@ def _resolve_legacy_global_jetstream_dir(
 ) -> Path | None:
     """Return ``<bundled_nats_store_dir>/jetstream/$G`` if a pre-0.10 bundled global-account store exists (F2)."""
 
-    from assistant_gateway.instance_secrets import uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import uses_local_nats_endpoint
     from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, resolve_nats_service_root
 
     store_dir = bundled_nats_store_dir

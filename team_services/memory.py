@@ -4,7 +4,7 @@
 Until phase 2 the gateway sent these to the team lead's process as a durable
 ``ManagerMemoryCommand``; they now run here, with no model, on the same database and the
 same service (``custom_agents.pinned_memory_runtime.PinnedMemoryService``) with the team
-lead's memory settings (``assistant_gateway.runtime_config.lead_memory_config``), so what
+lead's memory settings (``runtime_settings.runtime_config.lead_memory_config``), so what
 a command does is unchanged (plan 13B.4). What changed:
 
 - **Who acts** comes from the command's authority token only (``team_services.people``),

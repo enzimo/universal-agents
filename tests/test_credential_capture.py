@@ -1725,7 +1725,7 @@ async def test_notify_on_agent_capture_setting_schemas_config_loader_and_launch_
     import yaml
 
     from assistant_cli import _run_secure_tool_broker_service
-    from assistant_gateway.config import _INSTANCE_CONFIG_COMMENTS, GatewayInstanceConfig
+    from runtime_settings.instance_config import _INSTANCE_CONFIG_COMMENTS, GatewayInstanceConfig
     from config_loader import CONFIG_SCHEMA_VERSION, load_config, resolve_agent_type_settings
     from default_values import SECURITY_LAYER_DEFAULTS
     from docker.launch_headless import build_instance_env_defaults
@@ -1841,7 +1841,7 @@ def test_notify_on_agent_capture_env_warns_on_unrecognized_value(
 async def test_onboarding_import_and_assets_preserve_notify_on_agent_capture(tmp_path: Path) -> None:
     """C13: onboarding migration import and form JS preserve notify_on_agent_capture=false."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 
     instance_root = tmp_path / "migrated_instance"

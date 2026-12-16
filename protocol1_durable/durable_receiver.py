@@ -70,7 +70,7 @@ from custom_transport.protocol1.dead_letters import (
     classify_durable_refusal,
     message_stored_timestamp_ns,
 )
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.send_barrier import before_send
 from storage.protocol1_replay_ledger import (

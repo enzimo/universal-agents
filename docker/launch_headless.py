@@ -53,8 +53,8 @@ from access_control.caller_tokens import (
     agent_caller_label,
     derive_caller_token,
 )
-from assistant_gateway.config import GatewayInstanceConfig, StartupAgentSettings
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_config import GatewayInstanceConfig, StartupAgentSettings
+from runtime_settings.instance_secrets import (
     missing_secrets,
     missing_secrets_text,
 )
@@ -62,12 +62,12 @@ from runtime_settings.network import compose_public_base_url
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.approval_cutover import old_approval_message, old_approval_records
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     configured_startup_agent_labels,
     resolve_team_composition_startup_agents as _resolve_team_composition_startup_agents,
     startup_agent_type as startup_agent_type,
 )
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     inspect_instance_config_version,
     migrate_instance_config_file,
 )
@@ -92,7 +92,7 @@ from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
-from assistant_gateway.config import resolve_activity_collector_runtime_base_url
+from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
@@ -135,7 +135,7 @@ from env_secrets import (
     withheld_names,
 )
 from runtime_settings.secret_names import configured_secret_names
-from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from custom_agents.agent_host import (
     LEAD_HOST_RUNTIME,
@@ -145,7 +145,7 @@ from custom_agents.agent_host import (
     startup_agent_host_profile,
 )
 from installation_authority.expected_hosts import ExpectedHost
-from secure_tool_broker.credential_state import resolve_broker_credentials_dir
+from runtime_settings.security import resolve_broker_credentials_dir
 from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
 from secure_tool_broker.sealbox_runtime import (
     SealboxRuntimeConfig,

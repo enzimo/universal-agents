@@ -66,7 +66,7 @@ from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from team_services.lock import SingleInstanceLock
 from team_services.partitions import PartitionService
-from team_services.process import team_services_profile
+from team_services.profile import team_services_profile
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
 from tests.test_team_services_partitions import _ClusterFixture
 

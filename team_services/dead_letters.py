@@ -96,7 +96,7 @@ from custom_transport.protocol1.dead_letters import (
     stream_subject_counts,
     sweep_exhausted_streams,
 )
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.live import LiveHost, answer_headers, utc_now
 from storage.access_repository import AccessRepository

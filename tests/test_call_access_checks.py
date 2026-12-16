@@ -1844,7 +1844,7 @@ def test_e2e_file_and_publishing_tools_and_bidirectional_folder_parity(
     monkeypatch.setattr(folder_access, "decide_folder_use", _spy_decide_folder)
     set_agent_ref(agent)
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     cfg = GatewayInstanceConfig.create(
         instance_name="parity-test",
@@ -2439,7 +2439,7 @@ def test_f1_duplicate_call_tool_shell_and_timed_waits_through_real_strands_agent
 def _configure_routable_notify_agent(env: _HookTestEnv, agent: SimpleNamespace) -> list[Any]:
     """Attach an instance config, interactive gateway context, and capture sink so notify_user runs end-to-end."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 
     cfg = GatewayInstanceConfig.create(

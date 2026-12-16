@@ -112,7 +112,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_tools.runtime_context import task_work
 from custom_tools.tool_stop import ToolStop
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -1438,7 +1438,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
     )
 
     # Team services ingests the verified task.progress copy through TeamCustodyService -> emits ledger.fact(steering_seen)!
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
 
     stack["js"].published.clear()
     await stack["custody"].handle_task_progress_copy(

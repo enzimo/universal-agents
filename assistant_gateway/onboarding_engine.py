@@ -13,13 +13,13 @@ from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import onboarding_choices
 from assistant_gateway.bootstrap import bootstrap_instance, hand_over_onboarding_keys, seed_default_gateway_user
 from assistant_gateway.onboarding_account_keys import keys_from_answers, model_keys_from_answers, sharing_from_answers
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_secrets import (
     SecretRequirement,
     environment_secret_values,
-    ensure_instance_sealbox_material,
     ensure_internal_credential_env_file,
     missing_secrets,
 )
+from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
 from assistant_gateway.onboarding_reconciliation import (
     OnboardingReport,
     diff_config_paths,
@@ -31,7 +31,7 @@ from assistant_gateway.onboarding_reconciliation import (
 from runtime_settings.telemetry import ActivityCollectorSettings
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from assistant_gateway.config import DeliverySettings, GatewayInstanceConfig, GatewayUsersSettings, StartupAgentSettings, ensure_required_startup_agents
+from runtime_settings.instance_config import DeliverySettings, GatewayInstanceConfig, GatewayUsersSettings, StartupAgentSettings, ensure_required_startup_agents
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.governance import ToolPolicySettings
 from runtime_settings.interactive_apps import InteractiveAppsSettings

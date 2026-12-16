@@ -27,7 +27,7 @@ from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, PROTOCOL
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity, HostKeys
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository

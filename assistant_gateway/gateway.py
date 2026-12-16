@@ -177,7 +177,7 @@ from assistant_gateway.application.website_services import (
 )
 from assistant_gateway.application.workspace_browser import WebsiteWorkspaceBrowser
 from assistant_gateway.command_composition import build_gateway_command_application
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     DEFAULT_AVAILABLE_MESSAGE_TEMPLATE,
     DEFAULT_UNAVAILABLE_MESSAGE_TEMPLATE,
     GatewayInstanceConfig,

@@ -332,7 +332,7 @@ def notify_user(
             return {"status": "error", "error": str(exc)}
 
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         config = GatewayInstanceConfig.load_for_process(instance_config_path)
     except Exception as exc:

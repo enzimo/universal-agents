@@ -16,7 +16,7 @@ from aiohttp.test_utils import make_mocked_request
 from nats.js.errors import KeyNotFoundError
 
 import assistant_cli
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.website_handlers.federation import WebsiteFederationHandlers
 from assistant_gateway.interactive_apps.website_handlers.host_joins import WebsiteHostJoinsHandlers
 from custom_messages.wire.frame import Receiver

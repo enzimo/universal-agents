@@ -8,7 +8,7 @@ from runtime_settings.telemetry import (
     ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV,
     ACTIVITY_COLLECTOR_USER_TOKEN_ENV,
 )
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )

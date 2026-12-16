@@ -40,7 +40,7 @@ from custom_messages.contracts.routing_v1 import (
     PERSON_GUIDANCE_SOURCE,
     TIMEOUT_GUIDANCE_SOURCE,
 )
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from default_values import AGENT_DEFAULTS
 from storage.operation_outcomes import CommandOutcome
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry

@@ -140,7 +140,7 @@ def _heartbeat_runtime_state(agent: "UniversalAgent", source_id: str) -> dict[st
         return state
 
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         config = GatewayInstanceConfig.load_for_process(config_path)
     except Exception as exc:

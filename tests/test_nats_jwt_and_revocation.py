@@ -14,7 +14,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
+from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, MAX_PARTITION_COUNT
 from custom_messages.wire.partitions import account_mappings
 from custom_messages.wire.permissions import HostPlacement, roles_permissions

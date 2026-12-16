@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 from aiohttp import BasicAuth, web
 
-from activity_collector.settings import CollectorRuntimeSettings
+from runtime_settings.telemetry import CollectorRuntimeSettings
 from runtime_hosting.aiohttp import start_aiohttp_site
 from runtime_hosting.page_icon import favicon_link_tag
 from default_values import AGENT_DEFAULTS

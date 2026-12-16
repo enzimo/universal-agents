@@ -109,8 +109,8 @@ from custom_transport.protocol1.blobs import (
     BlobNotFound,
     BlobTooLarge,
 )
-from custom_transport.protocol1.durable_outbox import PublishAttemptResult
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_outbox import PublishAttemptResult
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.knowledge_blobs import BlobStore
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.work_blobs import (
@@ -2347,7 +2347,7 @@ class Protocol1ControlCoordinator:
             if task_info is None:
                 if pending_from_holder is not None:
                     # C43: Keep protocol 1 task.steer durable in JetStream until pre-adoption takeover settles!
-                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+                    from protocol1_durable.durable_receiver import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="pending_custody_takeover")
                 archived = await _run_tm_op(
@@ -2365,7 +2365,7 @@ class Protocol1ControlCoordinator:
                     # CON-7: keep person_as_is task.steer durable in JetStream rather than buffering/ACKing
                     # early so refusal propagation (delivery.refused -> person.notify) and subtask-forwarding
                     # DeferDelivery stay on the durable control receiver path.
-                    from custom_transport.protocol1.durable_receiver import DeferDelivery
+                    from protocol1_durable.durable_receiver import DeferDelivery
 
                     raise DeferDelivery(delay_seconds=0.5, reason="person_steer_task_not_admitted")
                 self._buffer_early_steer(decoded)
@@ -2462,7 +2462,7 @@ class Protocol1ControlCoordinator:
                 and pending_from_holder is not None
                 and row.holder_agent_id == pending_from_holder
             ):
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
+                from protocol1_durable.durable_receiver import DeferDelivery
 
                 self._logger.info(
                     "Deferring access.decision while custody takeover against previous holder is in flight. "

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage, row_retention_findings_from_records
 from custom_messages.contracts.status_v1 import StatusSeverity
 from storage.config import SqliteStorageSettings, StorageSettings

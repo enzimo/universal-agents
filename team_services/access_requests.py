@@ -45,8 +45,8 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,

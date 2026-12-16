@@ -3,7 +3,7 @@
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.gateway_state_repository import create_gateway_state_repository
 from team_transfer.container import TransferReader
 from team_transfer.crypto import new_key_derivation

@@ -21,9 +21,9 @@ from assistant_gateway.application.team_commands import TeamServicesUnavailable
 from assistant_gateway.application.web_chat_live_progress import (
     WebChatLiveProgressService,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from assistant_gateway.runtime_config import build_collector_runtime_settings
+from runtime_settings.runtime_config import build_collector_runtime_settings
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     SystemGatewayIdentitySecrets,

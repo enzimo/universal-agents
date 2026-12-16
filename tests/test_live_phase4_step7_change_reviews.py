@@ -102,7 +102,7 @@ from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import get_blob, sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
 from ua_kernel.instance_layout import InstanceLayout

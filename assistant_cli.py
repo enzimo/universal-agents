@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         GatewayApplicationResponse,
         GatewayDeliveryEvent,
     )
-    from assistant_gateway.config import (
+    from runtime_settings.instance_config import (
         GatewayInstanceConfig,
     )
     from assistant_gateway.onboarding_engine import (
@@ -71,7 +71,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "assistant_gateway.adapter_host.composition",
         "GatewayAdapterHostRuntime",
     ),
-    "GatewayInstanceConfig": ("assistant_gateway.config", "GatewayInstanceConfig"),
+    "GatewayInstanceConfig": ("runtime_settings.instance_config", "GatewayInstanceConfig"),
     "HEARTBEAT_DEFAULTS": ("default_values", "HEARTBEAT_DEFAULTS"),
     "INTERACTIVE_APP_DEFAULTS": ("default_values", "INTERACTIVE_APP_DEFAULTS"),
     "InteractiveAppManager": ("assistant_gateway.interactive_apps", "InteractiveAppManager"),
@@ -89,7 +89,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "apply_sealbox_cli_env": ("secure_tool_broker.sealbox_runtime", "apply_sealbox_cli_env"),
     "bootstrap_instance": ("assistant_gateway.bootstrap", "bootstrap_instance"),
     "build_collector_runtime_settings": (
-        "assistant_gateway.runtime_config",
+        "runtime_settings.runtime_config",
         "build_collector_runtime_settings",
     ),
     "build_embedding_profile_spec": (
@@ -126,19 +126,19 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "diff_config_paths": ("assistant_gateway.onboarding_reconciliation", "diff_config_paths"),
     "diff_env_keys": ("assistant_gateway.onboarding_reconciliation", "diff_env_keys"),
     "ensure_instance_sealbox_material": (
-        "assistant_gateway.instance_secrets",
+        "secure_tool_broker.sealbox_runtime",
         "ensure_instance_sealbox_material",
     ),
     "ensure_internal_credential_env_file": (
-        "assistant_gateway.instance_secrets",
+        "runtime_settings.instance_secrets",
         "ensure_internal_credential_env_file",
     ),
     "environment_secret_values": (
-        "assistant_gateway.instance_secrets",
+        "runtime_settings.instance_secrets",
         "environment_secret_values",
     ),
     "inspect_instance_config_version": (
-        "assistant_gateway.config",
+        "runtime_settings.instance_config",
         "inspect_instance_config_version",
     ),
     "inspect_memory_graph_embedding_profile": (
@@ -157,9 +157,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "manager_durable_scope_id": ("custom_agents.durable_owner_scope", "manager_durable_scope_id"),
     "materialize_secret_file_envs": ("env_secrets", "materialize_secret_file_envs"),
     "merge_env_file": ("internal_credentials", "merge_env_file"),
-    "migrate_instance_config_file": ("assistant_gateway.config", "migrate_instance_config_file"),
-    "missing_secrets": ("assistant_gateway.instance_secrets", "missing_secrets"),
-    "missing_secrets_text": ("assistant_gateway.instance_secrets", "missing_secrets_text"),
+    "migrate_instance_config_file": ("runtime_settings.instance_config", "migrate_instance_config_file"),
+    "missing_secrets": ("runtime_settings.instance_secrets", "missing_secrets"),
+    "missing_secrets_text": ("runtime_settings.instance_secrets", "missing_secrets_text"),
     "onboarding_report_detail_path": (
         "assistant_gateway.onboarding_reconciliation",
         "onboarding_report_detail_path",

@@ -64,8 +64,8 @@ from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_repository import (

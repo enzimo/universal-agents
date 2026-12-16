@@ -27,7 +27,7 @@ from strands.interrupt import InterruptException
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
 from access_control.entities import PersonPrincipal, agent_type_id
 from access_control.starter_profiles import apply_starter_profile
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.model_choice import MODEL_CHOICE_CHANGE_KIND, MODEL_CHOICE_TOOL_ID
 from custom_agents.runtime_settings_service import RuntimeSettingsService

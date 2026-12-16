@@ -34,7 +34,7 @@ from custom_transport.protocol1.host_keys import load_authority_keys, load_host_
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import team_services_profile
+from team_services.profile import team_services_profile
 from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 from tests.test_live_message_contract import nats_server

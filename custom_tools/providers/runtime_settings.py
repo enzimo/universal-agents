@@ -33,7 +33,7 @@ from custom_tools.providers._configuration import (
     _resolve_notify_user_instance_config_path,
 )
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_tools.runtime_context import (
     get_agent_ref,
 )
@@ -491,7 +491,7 @@ def _runtime_settings_config(agent: Any):
         raise ValueError(
             "No instance_config.yaml path is available for runtime settings changes."
         )
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_for_process(config_path)
 

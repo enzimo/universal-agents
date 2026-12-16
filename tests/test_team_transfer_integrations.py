@@ -38,7 +38,7 @@ def _transfer(tmp_path: Path, config_path: Path, sections: tuple[Any, ...], impo
 
 
 def test_active_mcp_servers_arrive_and_the_new_instance_does_not_ask_again(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from mcp_control.registry import (
         MCPConnectionLifecycle,
         MCPConnectionStore,

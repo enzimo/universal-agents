@@ -17,6 +17,16 @@ from runtime_settings.memory import (
 from runtime_settings.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE
 from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.schedule_worker_defaults import (
+    SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
+    SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
+    SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS,
+    SCHEDULE_WORKER_RULE_INTERRUPTED_RUN_SKIP_WINDOW_SECONDS,
+    SCHEDULE_WORKER_RULE_LAUNCH_WHEN_BUSY,
+    SCHEDULE_WORKER_RULE_MAX_LAUNCH_ATTEMPTS_PER_OCCURRENCE,
+    SCHEDULE_WORKER_RULE_RETRY_BACKOFF_SECONDS,
+    SCHEDULE_WORKER_RULE_STARTUP_TIMEOUT_SECONDS,
+)
 from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
     TRANSPORT_NATS,
@@ -701,14 +711,14 @@ class AgentDefaultValues:
             "missed_one_time_after_seconds": 3600.0,
             "retention_days": 14,
             "defaults": {
-                "claim_wait_seconds": 30.0,
-                "startup_timeout_seconds": 120.0,
-                "admission_timeout_seconds": 60.0,
-                "max_launch_attempts_per_occurrence": 2,
-                "retry_backoff_seconds": 30.0,
-                "launch_when_busy": False,
-                "idle_ttl_seconds": None,
-                "interrupted_run_skip_window_seconds": 900.0,
+                "claim_wait_seconds": SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
+                "startup_timeout_seconds": SCHEDULE_WORKER_RULE_STARTUP_TIMEOUT_SECONDS,
+                "admission_timeout_seconds": SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
+                "max_launch_attempts_per_occurrence": SCHEDULE_WORKER_RULE_MAX_LAUNCH_ATTEMPTS_PER_OCCURRENCE,
+                "retry_backoff_seconds": SCHEDULE_WORKER_RULE_RETRY_BACKOFF_SECONDS,
+                "launch_when_busy": SCHEDULE_WORKER_RULE_LAUNCH_WHEN_BUSY,
+                "idle_ttl_seconds": SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS,
+                "interrupted_run_skip_window_seconds": SCHEDULE_WORKER_RULE_INTERRUPTED_RUN_SKIP_WINDOW_SECONDS,
             },
         },
         "Bounded automatic startup with TeamLead-managed registered candidates; explicit operator denies and launch limits remain authoritative.",

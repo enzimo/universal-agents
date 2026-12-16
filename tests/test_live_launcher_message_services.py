@@ -20,7 +20,7 @@ import nats
 import pytest
 from nats.js.errors import KeyNotFoundError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
@@ -33,7 +33,7 @@ from docker.launch_headless import terminate_process
 from env_secrets import PROCESS_INSTALLATION_AUTHORITY, PROCESS_TEAM_SERVICES, environment_for
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.lock import LEASE, LOCKS_BUCKET, lock_key
-from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from team_services.serving import serving_process
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
 

@@ -20,7 +20,7 @@ from access_control.authority_verifier import AuthorityTokenVerifier, set_proces
 from access_control.ownership import request_context_id, sent_files_access
 from access_control.people import PERSON_ROLE_ADMIN
 from access_control.task_identity import reported_schedule_run, resolve_task_identity
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     PersonStanding,
@@ -1771,7 +1771,7 @@ def test_runtime_process_and_broker_refuse_removed_signing_keys_directly(
     import asyncio
 
     from assistant_cli import _upgrade_authority_tokens
-    from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
+    from runtime_settings.runtime_config import build_runtime_config_from_instance_config
     from runtime_settings.environment import _apply_env_overrides
     from secure_tool_broker.service import run_secure_tool_broker
     from tests.broker_access_support import BROKER_ROOT, open_gate
@@ -2827,7 +2827,7 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost
     from docker.launch_headless import terminate_process
-    from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+    from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
     from team_services.serving import serving_process
 
     config = _make_config(tmp_path)

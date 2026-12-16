@@ -1729,7 +1729,7 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         task_info: Any = None,
         kept_now: Sequence[UserTaskAttachment] = (),
     ) -> None:
-        from custom_transport.protocol1.durable_receiver import DeliveryRefused
+        from protocol1_durable.durable_receiver import DeliveryRefused
 
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
         agent._logger.warning(
@@ -1768,7 +1768,7 @@ async def apply_person_task_steer(
 
     # Imported here: the gateway's command-line runs import this module and must not load
     # the protocol 1 wire models (tests/test_gateway_message_host.py).
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     task_id = task_info.task.task_id
     text = (decoded.guidance_text or "").strip()

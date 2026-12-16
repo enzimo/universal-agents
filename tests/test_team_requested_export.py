@@ -162,7 +162,7 @@ async def test_an_owners_export_collects_the_passphrase_writes_the_archive_and_e
 
     # Round trip: the archive /upgrade wrote imports into a fresh instance of this version.
     # (Its stored sign-in goes through the running broker; tests/test_team_transfer_broker_credentials.py.)
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     target = tmp_path / "fresh"
     with TransferReader.open(archive, PASSPHRASE) as reader:
@@ -305,7 +305,7 @@ NATS_PASSWORD_VALUE = "external-nats-password-value"
 def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
 
-    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+    from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
     from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
     import team_transfer.registry as registry
     from team_transfer.operator_secrets import OperatorSecretsSection

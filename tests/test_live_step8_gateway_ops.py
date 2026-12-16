@@ -84,7 +84,7 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore

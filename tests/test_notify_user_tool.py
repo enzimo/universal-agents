@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import get_config, set_config
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta

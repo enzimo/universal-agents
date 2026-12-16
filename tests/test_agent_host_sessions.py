@@ -756,7 +756,7 @@ async def test_pending_sign_unrecoverable_respects_stable_identities_and_fails_c
 
     from datetime import timedelta
 
-    from custom_transport.protocol1.durable_outbox import REASON_PENDING_SIGN_UNRECOVERABLE
+    from protocol1_durable.durable_outbox import REASON_PENDING_SIGN_UNRECOVERABLE
     from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PENDING_SIGN
 
     env = _make_pending_sign_host_env(tmp_path)

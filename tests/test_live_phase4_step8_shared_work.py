@@ -86,7 +86,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers.schedules import create_scheduled_job, manage_schedule_kind_defaults
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_messages.wire.frame import Receiver
 from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.change_ledger import (

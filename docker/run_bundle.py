@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from assistant_gateway.config import GatewayInstanceConfig, InstanceConfigFileError
+from runtime_settings.instance_config import GatewayInstanceConfig, InstanceConfigFileError
 from default_values import TRANSPORT_DEFAULTS
 from docker.nats_service import (
     apply_local_nats_env,
@@ -323,7 +323,7 @@ def build_bundle_runtime_env(
     so those stay settings it can recompute on an in-app restart
     (``docker.settings_environment``); copying them here would freeze them.
     Every process applies the bundle's details in memory
-    (``assistant_gateway.deployment_environment``); no file is written.
+    (``runtime_settings.deployment_environment``); no file is written.
     A bundled store folder the container supplied is dropped: only this
     bundle's own start of the server sets it (``start_local_nats``).
     """

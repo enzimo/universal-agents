@@ -37,7 +37,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     handback_identity,
     parse_handback_wire_reason,
 )
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_messages.enums import MessageMetaType, ProgressState
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings

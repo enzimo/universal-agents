@@ -306,7 +306,7 @@ def test_schedules_section_v10_upgrade_and_v11_kind_defaults_roundtrip(tmp_path:
     """Phase S (A4): Previous-release schedules@10 archives upgrade cleanly to v11, and v11
     archives carry schedule_kind_defaults across export/import while refusing unknown agent types."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.schedule_store import ScheduleStore
     from storage.gateway_state_repository import create_gateway_state_repository
     from team_transfer.people import PeopleSection

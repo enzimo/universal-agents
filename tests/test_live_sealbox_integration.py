@@ -308,7 +308,7 @@ def live_sealbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, session_id: str) -> None:
     """A new broker loses the form session while its saved Sealbox credential remains."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
     from assistant_gateway.store import GatewayStateStore

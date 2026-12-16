@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
+from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
 from config_loader import resolve_agent_type_settings
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_setting_registry import OPERATOR_ONLY_RUNTIME_SETTINGS
@@ -51,7 +51,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.encoding import format_timestamp
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from storage import sqlite_connection as sqlite_conn_mod

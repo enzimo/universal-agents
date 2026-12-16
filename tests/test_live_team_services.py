@@ -35,7 +35,8 @@ from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthor
 from ua_kernel.instance_layout import InstanceLayout
 from team_services import process as team_services_process
 from team_services.lock import lock_key
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.own_nats_server import own_nats_server, own_nats_server_process
 from tests.test_live_message_contract import nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS

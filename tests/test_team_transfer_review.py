@@ -8,7 +8,7 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.schedule_store import ScheduleStore
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository

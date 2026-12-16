@@ -15,7 +15,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import docker.run_bundle as run_bundle_module
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.postgres_connection import BUNDLED_POSTGRES_ADDRESS_ENV
 from docker.nats_service import (
     BUNDLED_NATS_STORE_DIR_ENV,
@@ -564,7 +564,7 @@ def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_l
 
     import stat
 
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
     from docker import launch_headless
 
     instance_root = tmp_path / "instance"

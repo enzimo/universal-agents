@@ -61,8 +61,8 @@ from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Re
 from custom_messages.wire.partitions import arrival_subject
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import (
     DurableConsumerSpec,
     DurableDelivery,
     Protocol1DurableReceiver,
@@ -1496,7 +1496,7 @@ def test_c38_deferred_control_frame_releases_barrier_steady_traffic_and_rotation
         NatsTransportConfig,
         _ConnectionLifecycle,
     )
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path, clock)
@@ -1991,8 +1991,8 @@ def test_r1_3_receiver_transient_error_and_nak_delay_do_not_advance_completed_se
     from custom_messages.wire.frame import Receiver
     from custom_messages.wire.refusals import FrameRefused
     from custom_transport.protocol1.dead_letters import DeadLetterSetter
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
-    from custom_transport.protocol1.durable_receiver import (
+    from protocol1_durable.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_receiver import (
         DurableConsumerSpec,
         Protocol1DurableReceiver,
     )
@@ -2101,7 +2101,7 @@ def test_r1_3_receiver_transient_error_and_nak_delay_do_not_advance_completed_se
         assert barrier.is_armed is True
 
         # Attempt 2: NAK_DELAY (peer revocations stale) -> MUST NOT advance or release barrier!
-        from custom_transport.protocol1 import durable_receiver as dr_mod
+        from protocol1_durable import durable_receiver as dr_mod
 
         orig_classify = dr_mod.classify_durable_refusal
         dr_mod.classify_durable_refusal = lambda *_a, **_k: dr_mod.DurableRefusalAction.NAK_DELAY  # type: ignore[assignment]

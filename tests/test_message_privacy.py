@@ -10,7 +10,7 @@ from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from assistant_gateway.runtime_config import build_collector_runtime_settings
+from runtime_settings.runtime_config import build_collector_runtime_settings
 from activity_collector.service import ActivityCollectorService
 from custom_agents.instance_delivery_context import render_delivery_settings_context
 from custom_agents.prompt_context_sanitization import render_incoming_message_summary

@@ -362,7 +362,7 @@ def test_c17_run_installation_authority_bundled_wires_sys_adapter_and_operator_r
 
     from types import SimpleNamespace
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     import installation_authority.process as authority_process
 
     config = GatewayInstanceConfig.create(

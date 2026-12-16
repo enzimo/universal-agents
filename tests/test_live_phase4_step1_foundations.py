@@ -117,7 +117,7 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
@@ -146,7 +146,8 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from custom_agents.runtime_state_store import RuntimeStateStore
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from team_services.team_view import TeamViewWriter
 from tests.test_nats_operator_auth_and_rotation import (
     _start_operator_nats,

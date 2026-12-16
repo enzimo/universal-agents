@@ -18,7 +18,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import endpoint_switch
 from custom_agents.model_choice import MODEL_CHOICE_CHANGE_KIND
 from custom_agents.model_keys import ModelKeys

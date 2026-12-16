@@ -23,7 +23,7 @@ from assistant_cli import (
 from assistant_gateway.onboarding_engine import (
     OnboardingTemplate,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.application.interactive_commands import (
     GatewayCommandRequest,
     GatewayCommandService,

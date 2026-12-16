@@ -41,7 +41,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.durable_owner_scope import manager_durable_scope_id
 from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
 from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
@@ -58,7 +58,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.blobs import BlobOwner
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from storage.access_repository import AccessRepository
@@ -1409,7 +1409,7 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
 
     from custom_agents.protocol1_control_work import DecodedTaskSteer, Protocol1ControlCoordinator
     from custom_agents.task_manager import TaskManager
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
 
     manager = TaskManager(db_path=str(tmp_path / "f15.db"))
     manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
@@ -1470,7 +1470,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_turn_action_outbox import _make_agent as _make_outbox_agent
 

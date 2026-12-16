@@ -13,7 +13,7 @@ from assistant_gateway.application.command_help import (
 from assistant_gateway.application.website_application import (
     WebsiteGatewayApplication,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.host_ports import (
     InternalWebsiteHostEnvironment,
 )

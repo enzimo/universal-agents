@@ -23,7 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import tests.test_onboarding_team_import as onboarding_tests
 import tests.test_team_transfer_schedules as schedules_tests
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.schedule_store import ScheduleStore
 from internal_credentials import parse_env_file
 from ua_kernel.instance_layout import InstanceLayout

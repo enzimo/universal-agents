@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from strands.interrupt import InterruptException
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.generated_agent_provisioning import GeneratedAgentProvisioningService
 from custom_agents.runtime_restart_service import RuntimeRestartService

@@ -42,6 +42,8 @@ _ALLOWED_HELP_PROJECT_MODULES = frozenset(
         "storage.backends",
         "team_transfer",
         "team_transfer.cli_parsers",
+        "ua_kernel",
+        "ua_kernel.schedule_worker_defaults",
     }
 )
 
@@ -62,7 +64,7 @@ def test_interactive_apps_identifiers_does_not_import_registry_or_base() -> None
 
     script = (
         "import json, sys\n"
-        "import assistant_gateway.interactive_apps.identifiers\n"
+        "import runtime_settings.interactive_app_identifiers\n"
         "loaded = {\n"
         "    m: (m in sys.modules)\n"
         "    for m in (\n"

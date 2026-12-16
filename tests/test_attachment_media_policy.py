@@ -29,7 +29,7 @@ from assistant_gateway.attachment_media import (
     resolve_attachment_content_type,
 )
 from assistant_gateway.attachments import validate_user_notification_attachments
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import (
     ConfigGatewayDeliveryAttachmentResolver,
 )

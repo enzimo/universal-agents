@@ -63,7 +63,7 @@ from runtime_settings.transport import (
 )
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 EnvResolver = Callable[["GatewayInstanceConfig", str | None], Path | None]
 EnvLoader = Callable[[Path | None], dict[str, str]]

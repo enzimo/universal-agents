@@ -160,7 +160,7 @@ def _import_credentials(args: argparse.Namespace) -> None:
 
     passphrase = read_passphrase(args.passphrase_file, confirm=False)
     with TransferReader.open(args.input_path, passphrase) as reader:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
         from team_transfer.review import ReviewFiles
         from team_transfer.team_id_choice import recorded_team_ids
 

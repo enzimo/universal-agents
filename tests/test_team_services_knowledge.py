@@ -11,7 +11,7 @@ from typing import Any, Optional
 import pytest
 
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.frame import VerifiedAuthority, VerifiedFrame
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, REPLY_BODY_MAX_BYTES, encoded_size

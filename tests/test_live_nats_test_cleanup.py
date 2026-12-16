@@ -36,7 +36,7 @@ from custom_messages.wire.queues import team_queue_streams
 from custom_transport.nats_adapter import NatsTransportConfig
 from custom_transport.protocol1.contract_files import transport
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import team_services_profile
+from team_services.profile import team_services_profile
 from tests import live_nats_support
 from tests.live_nats_client import nats_connect_options, nats_transport_config_from_env
 from tests.live_nats_support import (

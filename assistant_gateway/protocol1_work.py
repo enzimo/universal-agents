@@ -146,7 +146,7 @@ from custom_transport.protocol1.blobs import (
     sha256_unpadded,
 )
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     ExpiredCallback,
     IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
@@ -155,7 +155,7 @@ from custom_transport.protocol1.durable_outbox import (
     jetstream_for_host,
     sign_durable_frame,
 )
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeliveryRefusalReason,
     DeliveryRefused,
     DurableConsumerSpec,

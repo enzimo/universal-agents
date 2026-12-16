@@ -121,7 +121,6 @@ allowed = {
     "team_transfer.private_files",
     "team_transfer.review_cleanup",
     "team_transfer.sections",
-    "ua_kernel.team_ids",
 }
 loaded = {
     name

@@ -10,7 +10,7 @@ import yaml
 import pytest
 from tests.tool_result_support import tool_json
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 
 # Runtime composition installs the cycle-free catalog lookup used by startup tools.
 from custom_agents import runtime_settings_llm

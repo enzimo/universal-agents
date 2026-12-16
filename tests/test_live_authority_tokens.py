@@ -85,7 +85,8 @@ from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthor
 from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
 from team_services.scheduler import SchedulerOperations
 from team_services.schedules import ScheduleOperations
 from tests.nats_operator_support import OperatorAccount

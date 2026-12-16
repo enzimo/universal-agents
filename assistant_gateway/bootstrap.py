@@ -10,7 +10,7 @@ import json
 from typing import Mapping, Sequence
 
 from access_control.people import PERSON_ROLE_OWNER
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.repositories import IdentityRepository
 from assistant_gateway.store import GatewayStateStore
 from custom_agents.agent_catalog import load_agent_catalog, resolve_agent_definition_paths

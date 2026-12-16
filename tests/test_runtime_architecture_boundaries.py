@@ -601,7 +601,6 @@ _FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS = frozenset(
         ("assistant_gateway/application/broker_sign_in.py", "team_transfer.export_requests"),
         ("assistant_gateway/application/commands/team_export.py", "team_transfer.export_requests"),
         ("assistant_gateway/application/team_exports.py", "team_transfer.export_requests"),
-        ("assistant_gateway/config.py", "team_transfer.runtime_guard"),
     }
 )
 
@@ -840,7 +839,7 @@ def test_website_capabilities_cannot_flatten_into_the_core_application() -> None
 
 def test_gateway_application_layer_is_runtime_neutral() -> None:
     forbidden_prefixes = (
-        "assistant_gateway.config",
+        "runtime_settings.instance_config",
         "assistant_gateway.gateway",
         "assistant_gateway.store",
         "custom_agents",
@@ -1093,8 +1092,6 @@ NATS_CLIENT_MODULES = frozenset(
         "custom_transport/protocol1/blobs.py",
         "custom_transport/protocol1/bucket_reads.py",
         "custom_transport/protocol1/dead_letters.py",
-        "custom_transport/protocol1/durable_outbox.py",
-        "custom_transport/protocol1/durable_receiver.py",
         "custom_transport/protocol1/joining.py",
         "custom_transport/protocol1/live.py",
         "custom_transport/protocol1/mapping_check.py",
@@ -1103,6 +1100,8 @@ NATS_CLIENT_MODULES = frozenset(
         "installation_authority/revocation.py",
         "installation_authority/service.py",
         "instance_upgrades/gateway_work.py",
+        "protocol1_durable/durable_outbox.py",
+        "protocol1_durable/durable_receiver.py",
         "team_services/lock.py",
     }
 )
@@ -1361,10 +1360,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 22
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 25
-MAX_ALL_IMPORT_PKG_SCC = 26
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 33
+MAX_TOP_LEVEL_PKG_SCC = 21
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 20
+MAX_ALL_IMPORT_PKG_SCC = 24
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 30
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -1901,9 +1900,9 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_transport/nats_pull.py": 3,
     "custom_transport/protocol1/bucket_reads.py": 1,
     "custom_transport/protocol1/dead_letters.py": 1,
-    "custom_transport/protocol1/durable_receiver.py": 1,
     "custom_transport/protocol1/host_runtime.py": 1,
     "custom_transport/protocol1/trust_reader.py": 1,
+    "protocol1_durable/durable_receiver.py": 1,
     "runtime_hosting/ssh.py": 4,
     "secure_tool_broker/credential_catalog_store.py": 1,
     "secure_tool_broker/janitor.py": 1,
@@ -2039,28 +2038,78 @@ def test_os_process_execution_module_ratchet() -> None:
     _assert_shrink_only_set(exec_mods, FROZEN_OS_PROCESS_EXEC_MODULES, label="OS process execution module")
 
 
-def test_ua_kernel_has_zero_upward_project_imports() -> None:
-    """DK invariant: ua_kernel/ may import only stdlib, third-party packages, and ua_kernel.*."""
-    graph = _runtime_module_graph()
+def _find_package_edge_violations(
+    graph: dict[str, set[str]],
+    src_prefix: str,
+    *,
+    forbidden_prefix: str | None = None,
+    allowed_prefix: str | None = None,
+) -> list[tuple[str, str]]:
+    """Find edges out of ``src_prefix`` matching ``forbidden_prefix`` or outside ``allowed_prefix``."""
     violations: list[tuple[str, str]] = []
     for mod, targets in sorted(graph.items()):
-        if mod == "ua_kernel" or mod.startswith("ua_kernel."):
-            for dst in sorted(targets):
-                if dst != "ua_kernel" and not dst.startswith("ua_kernel."):
-                    violations.append((mod, dst))
+        if mod != src_prefix and not mod.startswith(src_prefix + "."):
+            continue
+        for dst in sorted(targets):
+            if forbidden_prefix is not None and (
+                dst == forbidden_prefix or dst.startswith(forbidden_prefix + ".")
+            ):
+                violations.append((mod, dst))
+            elif allowed_prefix is not None and (
+                dst != allowed_prefix and not dst.startswith(allowed_prefix + ".")
+            ):
+                violations.append((mod, dst))
+    return violations
+
+
+def _find_non_root_importers(
+    graph: dict[str, set[str]],
+    target_module: str,
+    allowed_roots: frozenset[str],
+) -> list[str]:
+    """Find non-root production modules importing ``target_module``."""
+    return sorted(
+        mod
+        for mod, targets in graph.items()
+        if mod != target_module and mod not in allowed_roots and target_module in targets
+    )
+
+
+def test_ua_kernel_has_zero_upward_project_imports() -> None:
+    """DK invariant: ua_kernel/ may import only stdlib, third-party packages, and ua_kernel.*."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "ua_kernel", allowed_prefix="ua_kernel"
+    )
     assert violations == [], f"ua_kernel has upward project import(s): {violations}"
 
 
 def test_storage_does_not_import_assistant_gateway() -> None:
     """DS < DP1 invariant: storage/ must have zero imports from assistant_gateway."""
-    graph = _runtime_module_graph()
-    violations: list[tuple[str, str]] = []
-    for mod, targets in sorted(graph.items()):
-        if mod == "storage" or mod.startswith("storage."):
-            for dst in sorted(targets):
-                if dst == "assistant_gateway" or dst.startswith("assistant_gateway."):
-                    violations.append((mod, dst))
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="assistant_gateway"
+    )
     assert violations == [], f"storage imports assistant_gateway: {violations}"
+
+
+def test_custom_transport_does_not_import_storage() -> None:
+    """DT < DS invariant: custom_transport/ must have zero imports from storage."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "custom_transport", forbidden_prefix="storage"
+    )
+    assert violations == [], f"custom_transport imports storage: {violations}"
+
+
+_ALLOWED_TEAM_SERVICES_PROCESS_ROOTS = frozenset({"assistant_cli"})
+
+
+def test_team_services_process_has_zero_non_root_importers() -> None:
+    """E1 invariant: team_services.process is a process entry point with zero non-root importers."""
+    offenders = _find_non_root_importers(
+        _runtime_module_graph(),
+        "team_services.process",
+        _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS,
+    )
+    assert offenders == [], f"Non-root module(s) import team_services.process: {offenders}"
 
 
 # Ratchet 11: Planted-violation self-tests proving every new ratchet actually catches regressions.
@@ -2142,3 +2191,24 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     }
     assert _strongly_connected_components(strict_lazy_graph) == []
     assert len(_strongly_connected_components(all_lazy_graph)) == 1
+
+    # 10. Layer-boundary helpers catch planted upward and non-root entry-point imports (C11)
+    planted_layers = {
+        "ua_kernel.x": {"storage.y", "ua_kernel.ok"},
+        "storage.z": {"assistant_gateway.w"},
+        "custom_transport.a": {"storage.b"},
+        "docker.launch_headless": {"team_services.process"},
+        "assistant_cli": {"team_services.process"},
+    }
+    assert _find_package_edge_violations(planted_layers, "ua_kernel", allowed_prefix="ua_kernel") == [
+        ("ua_kernel.x", "storage.y")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="assistant_gateway") == [
+        ("storage.z", "assistant_gateway.w")
+    ]
+    assert _find_package_edge_violations(planted_layers, "custom_transport", forbidden_prefix="storage") == [
+        ("custom_transport.a", "storage.b")
+    ]
+    assert _find_non_root_importers(
+        planted_layers, "team_services.process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS
+    ) == ["docker.launch_headless"]

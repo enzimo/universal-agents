@@ -46,7 +46,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_transport.protocol1.durable_receiver import DeferDelivery
+from protocol1_durable.durable_receiver import DeferDelivery
 from instance_upgrades.gateway_work import (
     GatewayWorkUpgradeIssue,
     _UpgradeContext,

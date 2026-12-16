@@ -892,7 +892,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
     from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
     from custom_transport.protocol1 import host_keys
     from custom_transport.protocol1.blobs import sha256_unpadded
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from custom_transport.protocol1.identity import HostIdentity
     from installation_authority.service import (
         CERTIFICATE_LIFETIME,

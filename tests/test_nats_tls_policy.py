@@ -24,8 +24,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
-from assistant_gateway.deployment_environment import apply_deployment_environment
+from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
+from runtime_settings.deployment_environment import apply_deployment_environment
 from assistant_gateway.nats_manager_runtime import (
     NatsGatewayManagerRuntime,
     NatsGatewayManagerRuntimeSettings,

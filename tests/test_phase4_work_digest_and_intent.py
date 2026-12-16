@@ -1009,7 +1009,7 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
     # 4. C36: Outbound ledger effect failure after publish NEVER raises (prevents duplicate wire sends);
     # it retries once, logs agent_work_ledger_outbound_effect_failed at ERROR, and returns the real PublishAttemptResult.
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import PublishAttemptResult
+    from protocol1_durable.durable_outbox import PublishAttemptResult
 
     ledger.apply_changes(
         build_ledger_effect_changes(
@@ -1357,7 +1357,7 @@ def test_f3_bridge_digest_sources_reads_real_outbox_repository_and_owner_scope(
     real Protocol1DurableOutbox so Your Work shows pending outbound message counts."""
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from tests.test_protocol1_trust_kernel import example_identity

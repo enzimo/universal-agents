@@ -519,14 +519,15 @@ async def test_live_end_to_end_person_departure_blob_deletion_and_startup_recove
     """F15 (A4) & F21/F16: Real UserGateway + GatewayPersonLifecycle + team_services + tokenless lead_host over live NATS."""
 
     from assistant_gateway import team_view
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import gateway_profile
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
     from custom_transport.protocol1.host_runtime import MessageHost
     from custom_transport.protocol1.joining import HostProfile
-    from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_operations, team_services_profile
+    from team_services.process import serve_team, team_operations
+    from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
     from tests.operator_nats_support import operator_nats_installation
     from tests.test_live_team_services import (
         audience as team_services_audience,

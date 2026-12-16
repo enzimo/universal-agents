@@ -60,7 +60,7 @@ from assistant_gateway.application.unsolicited_delivery import (
     GatewayUnsolicitedDeliverySettings,
 )
 from assistant_gateway.attachments import stage_verified_blob_attachment
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
 from ua_kernel.gateway_domain.protocol1_ports import (
@@ -121,7 +121,7 @@ from custom_transport.protocol1.dead_letters import (
     dlq_stream_name,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now

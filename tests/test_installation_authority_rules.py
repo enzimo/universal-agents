@@ -653,7 +653,7 @@ def test_c26_run_installation_authority_starts_on_postgres_without_postgres_dsn(
 ) -> None:
     """C26: run_installation_authority works with a real GatewayInstanceConfig on PostgreSQL without POSTGRES_DSN."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     monkeypatch.delenv("POSTGRES_DSN", raising=False)
     config = GatewayInstanceConfig.create(

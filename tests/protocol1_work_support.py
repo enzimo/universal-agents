@@ -20,7 +20,7 @@ from assistant_gateway.attachments import (
     gateway_staged_attachment_reader,
     read_outgoing_attachment_bytes,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     create_gateway_protocol1_work_bridge,
@@ -438,8 +438,8 @@ async def deliver_gateway_protocol1_edge_frame(
     """Sign, verify, and deliver one protocol 1 frame into ``harness.bridge`` as a real edge message."""
 
     from custom_messages.wire.frame import Receiver, verify_frame
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     now = issued_at or datetime.now(timezone.utc)

@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from access_catalog.catalog import load_catalog
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.providers.mcp_connections import MCPConnectionAdministration
 from custom_messages.contracts.access_v2 import AccessLevel, ClassificationSource
 from mcp_control.operation_levels import (

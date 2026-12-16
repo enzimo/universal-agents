@@ -268,7 +268,7 @@ async def _first_start_with_a_model_key(instance: Path, running, *, roles: tuple
     from types import SimpleNamespace
 
     from assistant_gateway import gateway as gateway_module
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.status_page import StatusPage
     from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
     from custom_messages.endpoints import EndpointKind

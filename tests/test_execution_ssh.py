@@ -4281,7 +4281,7 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
 ) -> None:
     """C83: Edits saved between config load and settings-source creation are detected; shared strings and unused helper cleanup."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     import custom_tools.broker_execution_ssh as broker_client
     from runtime_hosting.authorization import (
         SSH_DISABLED_MESSAGE,
@@ -4702,7 +4702,7 @@ async def test_c85_plan_unusable_config_startup_delete_and_start_disabled_enable
 ) -> None:
     """C85: plan_* classifies unusable config as ssh_settings_unusable, startup deletion fails closed, and starting with enabled=False then enabling live works."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP
@@ -4831,7 +4831,7 @@ async def test_c86_execution_control_enabled_false_disables_broker_ssh_live_and_
     """C86: execution_control.enabled: false disables broker SSH at startup and during live reload, and non-boolean values fail closed."""
 
     import time
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
     from ua_kernel.instance_layout import InstanceLayout
@@ -4978,7 +4978,7 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
     from contextlib import contextmanager
     import subprocess
     import threading
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import ExecutionAuthorizationDenied
     from runtime_hosting.execution_contracts import (
@@ -5660,7 +5660,7 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
         SSHTargetPlatform,
         ssh_public_key_sha256_fingerprint,
     )
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_hosting.ssh import (
         CompositeSSHCredentialMaterialProvider,
         SSHCredentialMaterial,

@@ -31,7 +31,7 @@ from team_transfer.review import ImportReviewV1  # noqa: E402
 
 def section_payload_models() -> dict[str, tuple[type[BaseModel], ...]]:
     """Track persisted contracts inside generic records and their section ownership."""
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_catalog import AgentCatalogDocument
     from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
     from custom_agents.objective_work_config import ObjectiveWorkExecutionConfigLayer

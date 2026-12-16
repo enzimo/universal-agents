@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from access_control.entities import operation_id
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

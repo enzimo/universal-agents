@@ -108,7 +108,7 @@ def test_memory_plugin_manager_prunes_expired_pinned_memory(tmp_path: Path) -> N
 def test_fact_summary_defaults_are_consistent_across_schemas_and_example(tmp_path: Path) -> None:
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig, dump_instance_config_yaml
+    from runtime_settings.instance_config import GatewayInstanceConfig, dump_instance_config_yaml
     from custom_agents.memory_plugins.config import DEFAULT_MEMORY_CONFIG
     from default_values import AGENT_DEFAULTS
     from runtime_settings.memory import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
@@ -180,7 +180,7 @@ def test_fact_summary_settings_accept_minimum_boundary_values() -> None:
 def test_fact_summary_per_type_override_validates_ordering_on_merged_settings(tmp_path: Path) -> None:
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from config_loader import CONFIG_SCHEMA_VERSION, Config, load_config, resolve_agent_type_settings
     from runtime_settings.agents import AgentRuntimeOverrideSettings
 

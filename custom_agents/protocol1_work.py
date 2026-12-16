@@ -170,7 +170,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     ExpiredCallback,
     IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
@@ -180,7 +180,7 @@ from custom_transport.protocol1.durable_outbox import (
     jetstream_for_host,
 )
 from custom_transport.nats_pull import delivery_count
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableConsumerSpec,
@@ -7808,7 +7808,7 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
         cached_route = cache[1]
         return cached_route if isinstance(cached_route, str) else None
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         cfg = GatewayInstanceConfig.load_for_process(config_path)
         route = str(cfg.manager.response_queue_name or "").strip() or None
@@ -9244,7 +9244,7 @@ def build_agent_protocol1_work_bridge(
     except Exception:  # noqa: BLE001
         pass
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
     from custom_agents.protocol1_custody_runtime import (

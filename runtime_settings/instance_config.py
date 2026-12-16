@@ -43,7 +43,7 @@ from id_generation import (
     HEARTBEAT_SOURCE_ID_PREFIX,
     operational_id,
 )
-from assistant_gateway.interactive_apps.identifiers import (
+from runtime_settings.interactive_app_identifiers import (
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
 )
 from storage.config import (
@@ -113,7 +113,7 @@ from runtime_settings.transport import (
 from runtime_settings.values import whole_number
 from runtime_settings.voice import VoiceSettings
 from runtime_settings.workspace import WorkspaceSettings
-from secure_tools.chat_commands import ACCOUNTS_MODEL_SUBJECT, ACCOUNTS_PRIVATE, ACCOUNTS_SHARE, accounts_command
+from ua_kernel.chat_commands import ACCOUNTS_MODEL_SUBJECT, ACCOUNTS_PRIVATE, ACCOUNTS_SHARE, accounts_command
 
 
 logger = logging.getLogger(__name__)
@@ -2459,7 +2459,7 @@ class GatewayInstanceConfig(BaseModel):
 
     @property
     def broker_credentials_path(self) -> Path:
-        from secure_tool_broker.credential_state import resolve_broker_credentials_dir
+        from runtime_settings.security import resolve_broker_credentials_dir
 
         return resolve_broker_credentials_dir(
             self.security_layer.broker_credentials_dir,
@@ -2807,12 +2807,12 @@ class GatewayInstanceConfig(BaseModel):
 
         Every running process and every in-process reader loads its settings
         here: the saved file (``load_saved``) plus what the deployment supplies
-        through the environment (``assistant_gateway.deployment_environment``),
+        through the environment (``runtime_settings.deployment_environment``),
         for example the Docker bundle's own NATS server. Never save the result;
         writers use ``load_saved``.
         """
 
-        from assistant_gateway.deployment_environment import apply_deployment_environment
+        from runtime_settings.deployment_environment import apply_deployment_environment
         from team_transfer.runtime_guard import require_finished_import
 
         saved = cls.load_saved(path)

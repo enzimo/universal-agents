@@ -761,9 +761,6 @@
       nextMomentAt: 3,
       chromeTarget: 0,
       nextId: mesh.points.length,
-      flips: 0,
-      births: 0,
-      deaths: 0,
       bounds: bounds,
     };
     w.points.forEach(function (p, index) {
@@ -948,8 +945,6 @@
     if (!removed.size && !gaps.length) return;
     removed.forEach(function (i) { P[i].dead = true; });
     gaps.forEach(function (gap) { addPoint(w, gap.x, gap.y); });
-    w.births += gaps.length;
-    w.deaths += removed.size;
     retriangulate(w);
   }
 
@@ -985,7 +980,7 @@
     }
     updateHeights(w);
     if (meshDt > 0) {
-      w.flips += flipEdges(w);
+      flipEdges(w);
       repairInvertedFaces(w);
     }
     w.ghosts.forEach(function (g) { g.opacity -= realDt / GHOST_FADE_SECONDS; });

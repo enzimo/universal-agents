@@ -18,6 +18,7 @@ import pytest
 
 from runtime_settings.transport import NatsAccountSettings, TransportSettings
 from team_services import process
+from team_services import profile as ts_profile
 from team_services.lock import LockConnectionClosed, LockLost
 from team_services.memory import SIDE_BY_SIDE_KINDS, MemoryOperations
 from team_services.service import OperationFamily, TeamServices
@@ -92,7 +93,7 @@ async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, ca
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)
-    boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
+    boot_path = host_bootstrap_nats_path(layout, ts_profile.TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
     transport = TransportSettings(
@@ -738,7 +739,7 @@ async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_co
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)
-    boot_path = host_bootstrap_nats_path(layout, process.TEAM_SERVICES_RUNTIME)
+    boot_path = host_bootstrap_nats_path(layout, ts_profile.TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
     transport = TransportSettings(
@@ -883,8 +884,8 @@ async def test_team_services_roles_and_svc_scheduler_address_isolation() -> None
     from custom_transport.protocol1.live import Unsupported
     from team_services.scheduler import SCHEDULER_ADDRESS
 
-    assert process.TEAM_SERVICES_ROLES == ("team_services", "scheduler")
-    assert process.team_services_profile("team_one").roles == ("team_services", "scheduler")
+    assert ts_profile.TEAM_SERVICES_ROLES == ("team_services", "scheduler")
+    assert ts_profile.team_services_profile("team_one").roles == ("team_services", "scheduler")
 
     team_family = OperationFamily({"schedules.list": _answer}, frozenset({"schedules.list"}))
     scheduler_family = OperationFamily(
@@ -971,7 +972,7 @@ def test_team_operations_wires_scheduler_verifier_with_access_repo_and_host_trus
     """team_operations passes host (for locked trust_state) and access_repo (PeopleStore) to SchedulerOperations."""
 
     import threading
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from storage.access_repository import AccessRepository
     from team_services.scheduler import SCHEDULER_ADDRESS
@@ -1032,7 +1033,7 @@ async def test_serve_team_defaults_settle_zero_while_run_team_services_enables_i
 ) -> None:
     """serve_team defaults settle/grace to 0.0 for deterministic tests; run_team_services passes 5s/30s/10s."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_services.partitions import (
         DEFAULT_EMPTY_REBALANCE_GRACE_SECONDS,
         DEFAULT_INITIAL_SPREAD_MAX_WAIT_SECONDS,
@@ -1148,7 +1149,7 @@ def test_team_operations_shares_one_cedar_client_and_closes_it_on_shutdown(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Phase 1.6a: team_operations shares one CedarAccessClient across all services and closes it on shutdown."""
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     created: list[Any] = []
     captured_knowledge_access: list[Any] = []

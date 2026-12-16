@@ -21,7 +21,7 @@ import shlex
 from typing import Iterable, Mapping
 from urllib.parse import urlsplit
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from env_secrets import get_env_with_file_fallback, materialize_secret_file_envs
 from internal_credentials import (
     INTERNAL_ENV_KEYS,
@@ -287,25 +287,12 @@ def ensure_internal_credential_env_file(
     return env_path
 
 
-def ensure_instance_sealbox_material(config: GatewayInstanceConfig, *, rotate_token: bool = False) -> tuple[Path, ...]:
-    """Create the broker's own Sealbox store material when the broker manages and initializes Sealbox."""
-
-    from secure_tool_broker.sealbox_runtime import ensure_managed_sealbox_material, resolve_sealbox_runtime_config
-
-    sealbox = config.security_layer.sealbox
-    if not (sealbox.enabled and sealbox.manage_service and sealbox.auto_initialize):
-        return ()
-    runtime = resolve_sealbox_runtime_config(sealbox, broker_credentials_dir=config.broker_credentials_path)
-    return ensure_managed_sealbox_material(runtime, rotate_token=rotate_token)
-
-
 __all__ = [
     "ENVIRONMENT_SECRETS_DOCS",
     "ENV_NATS_SERVERS",
     "ENV_NATS_URL",
     "NATS_DECISION_ENV_NAMES",
     "SecretRequirement",
-    "ensure_instance_sealbox_material",
     "ensure_internal_credential_env_file",
     "environment_secret_values",
     "generate_credentials_command",

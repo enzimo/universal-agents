@@ -1706,7 +1706,7 @@ async def _verify_task_request_context(
         from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
 
         if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
-            from custom_transport.protocol1.durable_receiver import (
+            from protocol1_durable.durable_receiver import (
                 DEFAULT_REVOCATIONS_PAUSE_SECONDS,
                 DeferDelivery,
             )
@@ -1923,7 +1923,7 @@ async def _handle_task_request(
             isinstance(source_queue_name, str) and source_queue_name.startswith("protocol1:")
         )
         if from_protocol1_receiver:
-            from custom_transport.protocol1.durable_receiver import DeliveryRefused
+            from protocol1_durable.durable_receiver import DeliveryRefused
 
             raise DeliveryRefused(
                 "edge_not_allowed",

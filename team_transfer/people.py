@@ -97,7 +97,7 @@ def _gateway_repository(storage_settings: Any) -> Any:
 
 
 def _gateway_storage(layout: Any) -> Any:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_for_process(
         layout.instance_config_path

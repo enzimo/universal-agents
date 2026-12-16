@@ -748,7 +748,7 @@ def configured_startup_worker_slots(agent: Any) -> Optional[frozenset[str]]:
     if not config_path.exists():
         return None
     try:
-        from assistant_gateway.config import GatewayInstanceConfig, configured_startup_agent_labels
+        from runtime_settings.instance_config import GatewayInstanceConfig, configured_startup_agent_labels
 
         instance_config = GatewayInstanceConfig.load_for_process(config_path)
     except Exception:

@@ -98,7 +98,7 @@ from custom_tools.providers.shared_work import (
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_tools.tool_stop import ToolStop
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DurableDelivery
+from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
 from storage.backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (

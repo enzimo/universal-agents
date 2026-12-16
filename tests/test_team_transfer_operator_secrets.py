@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import pytest
 
-from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
 from internal_credentials import parse_env_file
 from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 from team_transfer.container import TransferReader

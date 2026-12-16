@@ -852,7 +852,7 @@ def test_c15_configured_startup_worker_slots_matches_launcher_including_replace_
 
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig, startup_agent_type
+    from runtime_settings.instance_config import GatewayInstanceConfig, startup_agent_type
     from custom_agents.stable_agent_identity import configured_startup_worker_slots
     from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
     from docker.launch_headless import build_startup_agent_commands

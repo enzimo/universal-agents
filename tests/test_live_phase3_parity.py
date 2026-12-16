@@ -114,7 +114,7 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.attachments import stage_verified_blob_attachment
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
@@ -185,7 +185,7 @@ from custom_transport.nats_adapter import NatsJwtCredentialSource, NatsTransport
 from custom_transport.protocol1.authority_tokens import command_binding_id, command_token, root_task_token
 from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import ensure_authority_keys, load_host_keys
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.identity import HostIdentity
@@ -239,7 +239,8 @@ from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import CLOCK_SKEW_SECONDS, CONNECTED_CUSTODY_WINDOW_SECONDS, TeamCustodyService
 from team_services.custody_operations import CustodyOperations
 from team_services.person_steering import PersonSteeringService
-from team_services.process import serve_team, team_operations, team_services_profile
+from team_services.process import serve_team, team_operations
+from team_services.profile import team_services_profile
 from team_services.sessions import PLACEMENT, placement_key
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.tasks import TaskOperations, TeamTaskStopper

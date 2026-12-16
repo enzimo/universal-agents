@@ -17,8 +17,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_cli import build_parser
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_settings.instance_secrets import (
     NATS_DECISION_ENV_NAMES,
     uses_local_nats_endpoint,
 )
@@ -91,7 +91,7 @@ def test_environment_mode_writes_no_team_env_and_generates_nothing(
     def refuse_generation(*_args: object, **_kwargs: object) -> dict[str, str]:
         raise AssertionError("nothing may be generated when secrets come from the environment")
 
-    monkeypatch.setattr("assistant_gateway.instance_secrets.generate_internal_credentials", refuse_generation)
+    monkeypatch.setattr("runtime_settings.instance_secrets.generate_internal_credentials", refuse_generation)
     seeded_envs: list[dict[str, str]] = []
     monkeypatch.setattr(
         "assistant_gateway.onboarding_engine.seed_default_gateway_user",

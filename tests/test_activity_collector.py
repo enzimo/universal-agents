@@ -1,4 +1,4 @@
-from assistant_gateway.runtime_config import build_collector_runtime_settings
+from runtime_settings.runtime_config import build_collector_runtime_settings
 from datetime import datetime, timedelta, timezone
 import logging
 
@@ -7,7 +7,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from activity_collector.service import ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES
 from activity_collector.service import ActivityCollectorService
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 

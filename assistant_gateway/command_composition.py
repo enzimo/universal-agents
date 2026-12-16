@@ -42,7 +42,7 @@ from assistant_gateway.application.message_submission_command_service import (
     GatewayMessageSubmissionCommandService,
 )
 from assistant_gateway.application.session_command_service import GatewaySessionCommandService
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.network import compose_public_base_url
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.model_key_endpoints import configured_model_endpoints

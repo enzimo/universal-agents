@@ -576,7 +576,7 @@ class AgentProcessHost:
 
         from custom_agents.agent_requests import host_loop_runner
         from custom_agents.tool_setup_run_runtime import register_outbox_expiry_hook
-        from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+        from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
         from custom_transport.protocol1.identity import HostIdentity
         from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 
@@ -847,7 +847,7 @@ class AgentProcessHost:
     async def _run_work_upkeep(self, stop: asyncio.Event) -> None:
         """Drain legacy ephemeral ``agent:<team>:*`` scopes (F7) and prune completed outbox/replay rows (F14)."""
 
-        from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+        from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
         from custom_transport.protocol1.live import utc_now
         from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 

@@ -16,7 +16,7 @@ import pytest
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )

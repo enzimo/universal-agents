@@ -14,7 +14,7 @@ from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import TeamAccountSharing
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
 from access_control.tool_setup_states import STEP_ACCOUNT_LINK, STEP_GATE_LINK, ToolSetupStates, verdict_from_status
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
     REASON_ACCOUNT_LINK_CREDENTIAL_EXPIRED,
     AccessLevel,

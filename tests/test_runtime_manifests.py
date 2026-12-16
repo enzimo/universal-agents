@@ -7,7 +7,7 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES, GatewayRuntimeManifestV1
 from runtime_hosting.manifest_rendering import render_runtime_manifests
 

@@ -60,7 +60,7 @@ from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from instance_upgrades.gateway_work import _UpgradeContext, _convert_worker_task_handbacks
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -2096,7 +2096,7 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
     import logging
     from custom_agents.protocol1_delegation import DecodedTaskHandback
     from custom_agents.worker_handback_runtime import _close_handback_custody, handle_protocol1_task_handback
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c27_misrouted", clock)

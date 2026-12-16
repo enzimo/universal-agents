@@ -84,7 +84,7 @@ def _transfer(tmp_path: Path, config_path: Path, *, dry_run: bool = False):
 
 
 def test_people_arrive_with_their_roles_accounts_and_sign_ins(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     plan, target = _transfer(tmp_path, _old_instance(tmp_path))
 

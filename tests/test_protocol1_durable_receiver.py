@@ -51,12 +51,12 @@ from custom_transport.protocol1.dead_letters import (
     DeadLetterSetter,
     dlq_stream_name,
 )
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     JS_ERR_STREAM_FULL,
     Protocol1DurableOutbox,
     sign_durable_frame,
 )
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableConsumerSpec,
     DurableDelivery,

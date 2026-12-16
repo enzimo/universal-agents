@@ -89,7 +89,7 @@ _DEFAULT_MCP_TRANSPORT = "streamable_http"
 
 
 def _list_connections(agent: Any) -> Dict[str, Any]:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
     from custom_agents.mcp_server_tools import server_status
 
@@ -105,7 +105,7 @@ def _list_connections(agent: Any) -> Dict[str, Any]:
 def _record_connection(agent: Any, fields: Dict[str, Any]) -> Any:
     """Record the inert connection (or find the same pending one); never contacts the endpoint."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
     from mcp_control.registry import MCPConnectionLifecycle
 
@@ -253,7 +253,7 @@ async def mcp_connections(
 
 
 def _hosting_config(agent: Any) -> Any:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_for_process(str(agent.instance_config_path))
 

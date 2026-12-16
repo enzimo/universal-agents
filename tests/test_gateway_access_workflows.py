@@ -246,7 +246,7 @@ async def test_workflow_routes_need_sign_in_and_csrf_and_serve_their_assets(tmp_
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.interactive_apps.manager import InteractiveAppManager
     from assistant_gateway.interactive_apps.website import InternalWebsiteInteractiveApp
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "workflow_test_token")
     config = GatewayInstanceConfig.create(

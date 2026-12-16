@@ -82,7 +82,7 @@ from custom_messages.enums import (
 from custom_tools.providers.diagnostics import get_recovery_context
 from custom_tools.providers.heartbeat import get_task_history_window
 from custom_transport.protocol1.blob_errors import BlobNotFound
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (

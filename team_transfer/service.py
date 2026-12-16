@@ -58,7 +58,7 @@ from team_transfer.sections import (
 )
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
@@ -99,7 +99,7 @@ class ExportReport:
 
 
 def export_source(config_path: str | Path) -> ExportSource:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     # Exporting reads the instance's saved settings without connecting to NATS; leave shell
     # NATS_URL / NATS_SERVERS inspection to team_transfer.operator_secrets so stray or
@@ -340,7 +340,7 @@ def _import_context(reader, target_root, sections, allow_existing):
         # checked is the one the import writes.
         require_protocol1_ids(reader)
         return context, {}
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.batches import previous_records
 
     require_finished_import(layout)

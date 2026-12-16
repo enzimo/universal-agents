@@ -14,7 +14,7 @@ import pytest
 from nats.js.errors import NotFoundError
 
 from access_control.people import PERSON_ROLE_ADMIN
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.conversation_attachments import has_valid_blob_ref
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessNoticeKind

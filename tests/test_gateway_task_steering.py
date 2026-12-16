@@ -8,7 +8,7 @@ import pytest
 from assistant_gateway.bootstrap import bootstrap_instance
 from assistant_gateway.application.thread_guidance import NOT_STARTED_TEXT, UNCONFIRMED_TEXT
 from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import (
     UserGateway,
 )

@@ -37,7 +37,7 @@ from typing import Any, Optional
 import pytest
 
 from access_control.held_person_folders import held_folder_path
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.memory_review_store import MemoryReviewStore

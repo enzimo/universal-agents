@@ -38,7 +38,7 @@ from custom_messages.wire.frame import HEADER_KIND, Receiver, verify_frame
 from custom_messages.wire.partitions import arrival_subject
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
@@ -510,7 +510,7 @@ async def test_agent_bridge_receives_gateway_results_and_refuses_non_gateway_sen
     assert len(env["admitted_setups"]) == 1
     # Defense-in-depth: bridge handler itself also refuses non-gateway verified frames with DeliveryRefused("not_holder").
     from dataclasses import replace
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 
     verified_gw = verify_frame(
         gw_setup.frame_bytes,
@@ -1037,7 +1037,7 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
 
     from unittest.mock import AsyncMock
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 
     clock = _FakeClock()
     trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
@@ -1484,7 +1484,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, RequesterType
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 
     clock = _FakeClock()
     env = _build_agent_bridge(tmp_path, clock)

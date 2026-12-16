@@ -40,7 +40,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.team_agents import TeamAgents
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
@@ -1747,14 +1747,15 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers
     from custom_transport.protocol1.contract_files import transport as contract_transport
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
     from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
-    from team_services.process import serve_team, team_services_profile
+    from team_services.process import serve_team
+    from team_services.profile import team_services_profile
     from team_services.stream_withdrawal import StreamWithdrawalService
     from team_services.team_view import TeamViewTaskWriter
     from team_services.work_inbox import TeamWorkInbox
@@ -2025,13 +2026,13 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
     from custom_transport.protocol1.contract_files import transport as contract_transport
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
     from runtime_settings.agents import ScheduleWorkersConfig
     from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-    from team_services.process import team_services_profile
+    from team_services.profile import team_services_profile
     from tests.operator_nats_support import operator_nats_installation
 
     register_protocol1_stop_executor_hook()

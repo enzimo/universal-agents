@@ -517,8 +517,8 @@ def _review_under_new_id(layout: InstanceLayout, opened: _OpenImport, team_id: s
 def _completion(layout: InstanceLayout, opened: _OpenImport) -> dict[str, Any]:
     """What onboarding records after the import, as ``_handle_complete`` does after its write."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
-    from assistant_gateway.instance_secrets import environment_secret_values, missing_secrets
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from runtime_settings.instance_secrets import environment_secret_values, missing_secrets
 
     config = GatewayInstanceConfig.load_saved(layout.instance_config_path)
     missing: list[dict[str, Any]] = []

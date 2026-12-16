@@ -284,7 +284,7 @@ class AccessSection:
     def apply(
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         accepted = {
             record.key for record in plan if record.outcome is not RecordOutcome.REFUSED

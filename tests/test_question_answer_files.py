@@ -47,7 +47,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.ownership import answer_context_id, request_context_id
 from assistant_gateway.channel_bridge import ChannelBridge
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,

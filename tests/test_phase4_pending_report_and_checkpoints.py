@@ -33,7 +33,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskProgressBody, TaskResultBody
 from custom_tools.runtime_context import task_work
 from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.work_blobs import fetch_checkpoint_blob

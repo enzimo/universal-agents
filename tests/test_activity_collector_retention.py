@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from activity_collector.service import ActivityCollectorService
-from activity_collector.settings import CollectorRuntimeSettings
+from runtime_settings.telemetry import CollectorRuntimeSettings
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from runtime_settings.telemetry import ActivityCollectorSettings
@@ -301,8 +301,8 @@ def test_f13_collector_runtime_settings_uses_instance_layout_retention_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """F13: CollectorRuntimeSettings carries InstanceLayout retention paths without hardcoded names."""
-    from assistant_gateway.config import GatewayInstanceConfig
-    from assistant_gateway.runtime_config import build_collector_runtime_settings
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from runtime_settings.runtime_config import build_collector_runtime_settings
 
     monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-tok-test")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-tok-test")

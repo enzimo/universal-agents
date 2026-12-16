@@ -46,7 +46,7 @@ from custom_agents.thread_records import (
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
 from custom_messages.wire.topology import DOWN, NOT_CHECKED, PERSON, edge_allowed
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 
 _LOGGER = logging.getLogger(__name__)
 _TEAM_TOPOLOGIES_YAML = (

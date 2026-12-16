@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.wire.encoding import body_digest
 from custom_messages.wire.frame import body_model, idempotency_key
 from custom_messages.wire.kinds import KINDS

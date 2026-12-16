@@ -68,8 +68,8 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, VerifiedFrame, verify_frame
 from custom_messages.wire.trust import sign_state
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository

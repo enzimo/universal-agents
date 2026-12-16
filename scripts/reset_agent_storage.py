@@ -22,7 +22,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     load_dotenv = None
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import load_config, resolve_agent_type_settings
 from storage.backends import (
     STORAGE_BACKEND_POSTGRES,

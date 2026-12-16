@@ -591,7 +591,7 @@ def _knowledge_shared_with(tmp_path: Path, other_team: str) -> Path:
 def test_knowledge_imported_under_a_new_id_is_the_new_teams(tmp_path: Path) -> None:
     from dataclasses import replace
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES, create_knowledge_repository
     from tests.test_team_transfer_knowledge import SECTIONS, _actor, _knowledge_service
 
@@ -624,7 +624,7 @@ def test_an_import_under_the_id_of_another_team_in_the_knowledge_is_refused_befo
 
 
 def test_objectives_imported_under_a_new_id_are_the_new_team_leads(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.objective_repository import create_objective_repository
     from team_transfer.objectives import owner_scope
     from tests.test_team_transfer_objectives import SECTIONS, _old_instance
@@ -699,7 +699,7 @@ def _files_naming(root: Path, needles: tuple[str, ...], *, leaving_out: Path) ->
 
 
 def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
     from custom_agents.providers.mcp_hosting import MCPHostingAdministration
@@ -789,7 +789,7 @@ def _stored_naming(root: Path, needles: tuple[str, ...]) -> list[str]:
 def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_finds_them(
     tmp_path: Path,
 ) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.internal_improvement_runtime import (
         internal_improvement_schedule_id,
         internal_improvement_schedule_name,
@@ -982,7 +982,7 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     import asyncio
     import logging
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.endpoints import EndpointKind
     from internal_credentials import parse_env_file
     from ua_kernel.instance_layout import InstanceLayout

@@ -30,7 +30,8 @@ from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_transport.protocol1.host_runtime import MessageHost
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.test_gateway_team_view import _bound_handlers
 from tests.test_live_agent_controls import stand_in
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
@@ -289,7 +290,7 @@ def _gateway_config(tmp_path: Path, nats_url: str, saved: str):
     """A gateway's configuration as the launcher saves it, on this test's NATS server, with the route to the team
     lead its previous run saved."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="live_team_view", instance_root=str(tmp_path / "instance"), team_id=TEAM, timezone="UTC",

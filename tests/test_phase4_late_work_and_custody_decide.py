@@ -29,7 +29,7 @@ from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_tools.providers.custody import decide_late_work, reassign_subtask_custody
 from custom_tools.runtime_context import set_agent_ref
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission

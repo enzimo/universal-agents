@@ -49,7 +49,7 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from ua_kernel.gateway_domain.protocol1_ports import GatewayTaskRequestDispatch
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from assistant_gateway.protocol1_work import (
@@ -112,8 +112,8 @@ from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_partitions import draw_agent_id
 from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
@@ -128,7 +128,8 @@ from storage.objective_repository import create_objective_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
-from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
 from custom_transport.protocol1.team_agents import TeamAgent
 from team_services.team_view import TeamViewWriter
 from tests.nats_operator_support import OperatorAccount

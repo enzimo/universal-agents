@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
@@ -59,7 +59,7 @@ from instance_upgrades.authority_tokens import _acquire_signing_identities_async
 from instance_upgrades.gateway_work import _drain_legacy_work_stream_live
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings, TransportSettings
-from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
 
 TEAM = "team_cp4"
@@ -1122,7 +1122,7 @@ def test_launch_headless_bundled_upgrade_cleans_team_env_config_and_ambient_env(
     import sys
     import yaml
 
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
     from docker import launch_headless
 
     instance_root = tmp_path / "instance"

@@ -104,7 +104,7 @@ from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.table_columns import ensure_column, table_column_names
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -2002,7 +2002,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     )
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
     from custom_transport.protocol1.nats_operator import has_host_nats_credentials
-    from team_services.process import team_services_profile
+    from team_services.profile import team_services_profile
 
     team_id = str(config.manager.team_id)
     transport = config.transport

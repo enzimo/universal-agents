@@ -735,7 +735,7 @@ async def try_forward_relayed_task_answer(
         WorkLedgerLabelStateUpdate,
         WorkLedgerWaitClose,
     )
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
     if ledger is None:

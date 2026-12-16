@@ -49,7 +49,7 @@ from team_transfer.sections import (
 )
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.pinned_memory_transfer import (
         ExportedFactV1,
         PinnedMemoryExportV1,
@@ -73,7 +73,7 @@ def _fact_key(fact: "ExportedFactV1") -> str:
 def memory_config(config: "GatewayInstanceConfig") -> dict[str, Any]:
     """The memory limits of the team lead, which owns the pinned memory store (``lead_memory_config``)."""
 
-    from assistant_gateway.runtime_config import lead_memory_config
+    from runtime_settings.runtime_config import lead_memory_config
 
     return lead_memory_config(config)
 

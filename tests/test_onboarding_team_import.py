@@ -20,8 +20,8 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
+from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
 from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from custom_agents.schedule_store import ScheduleStore

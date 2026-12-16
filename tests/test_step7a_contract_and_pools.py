@@ -34,8 +34,8 @@ from custom_messages.wire.queues import (
 )
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DurableConsumerSpec,
     DurableDelivery,

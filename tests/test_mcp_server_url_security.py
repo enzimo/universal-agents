@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.providers.mcp_connections import MCPConnectionAdministration
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1

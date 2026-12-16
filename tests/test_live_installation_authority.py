@@ -21,7 +21,7 @@ from nats.js.errors import APIError, KeyNotFoundError
 from nats.js.api import StorageType, StreamConfig
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.buckets import TEAM_PLACEHOLDER, bucket_name, bucket_stream
 from custom_messages.wire.frame import Receiver, reply_audience, sign_frame, verify_frame

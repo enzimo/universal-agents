@@ -54,7 +54,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_receiver import DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
@@ -2839,7 +2839,7 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
 
         # C43: Protocol 1 deliveries (task.result, gateway task.answer, task.steer) raise DeferDelivery
         # in the bridge so they remain durable in JetStream while takeover is pending.
-        from custom_transport.protocol1.durable_receiver import DeferDelivery
+        from protocol1_durable.durable_receiver import DeferDelivery
         from tests.test_step7b_protocol1_stops_and_steering import _make_delivery
 
         answer_delivery = _make_delivery(
@@ -3508,7 +3508,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
 
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import ProgressState
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
     from tests.test_step7b_protocol1_stops_and_steering import _make_delivery
 
     clock = _FakeClock(NOW)

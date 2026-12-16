@@ -21,7 +21,7 @@ from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_outbox import sign_durable_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings

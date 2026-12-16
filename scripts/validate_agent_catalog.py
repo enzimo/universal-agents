@@ -37,7 +37,7 @@ def _load_yaml_mapping(path: Path) -> dict[str, Any]:
 
 
 def _load_config_context(config_path: str | None) -> None:
-    from assistant_gateway.runtime_config import is_instance_config_document
+    from runtime_settings.runtime_config import is_instance_config_document
     from config_loader import reload_config, set_config
 
     if not config_path:
@@ -47,8 +47,8 @@ def _load_config_context(config_path: str | None) -> None:
     path = Path(config_path).expanduser().resolve()
     raw = _load_yaml_mapping(path)
     if is_instance_config_document(raw):
-        from assistant_gateway.config import GatewayInstanceConfig
-        from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
+        from runtime_settings.instance_config import GatewayInstanceConfig
+        from runtime_settings.runtime_config import build_runtime_config_from_instance_config
 
         set_config(build_runtime_config_from_instance_config(GatewayInstanceConfig.load_for_process(path)))
         return

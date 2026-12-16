@@ -61,8 +61,8 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -1252,7 +1252,7 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     """Handler-raised FrameRefused dead-letters immediately with exact reason; _task_custody_version_for prefers custody_token."""
 
     from custom_agents.protocol1_work import _task_custody_version_for
-    from custom_transport.protocol1.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)

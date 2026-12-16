@@ -396,7 +396,7 @@ async def _verify_handed_back_parent_context(
         )
     except IdentityRejected as exc:
         if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
-            from custom_transport.protocol1.durable_receiver import (
+            from protocol1_durable.durable_receiver import (
                 DEFAULT_REVOCATIONS_PAUSE_SECONDS,
                 DeferDelivery,
             )

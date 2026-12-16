@@ -62,7 +62,7 @@ from team_transfer.sections import (
 from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -170,7 +170,7 @@ class SettingsSection:
     # -- export ----------------------------------------------------------------
 
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-        from assistant_gateway.config import GatewayInstanceConfig, read_upgraded_instance_config
+        from runtime_settings.instance_config import GatewayInstanceConfig, read_upgraded_instance_config
 
         # As this version reads the file: one the launcher has not rewritten since the
         # code was upgraded still holds settings this version removed.
@@ -196,7 +196,7 @@ class SettingsSection:
     def plan(
         self, records: SectionRecords, context: ImportContext
     ) -> list[PlannedRecord]:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         manifest = context.reader.manifest
         settings = [SettingV1.model_validate(record) for record in records]
@@ -277,10 +277,8 @@ class SettingsSection:
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None:
         from assistant_gateway.bootstrap import bootstrap_instance
-        from assistant_gateway.instance_secrets import (
-            ensure_instance_sealbox_material,
-            ensure_internal_credential_env_file,
-        )
+        from runtime_settings.instance_secrets import ensure_internal_credential_env_file
+        from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
 
         config: GatewayInstanceConfig = context.scratch[_CONFIG_KEY]
         if context.existing:
@@ -593,7 +591,7 @@ def _absolute_paths(value: Any) -> Iterator[str]:
 
 
 def _validated(document: dict[str, Any], config_path: Path) -> "GatewayInstanceConfig":
-    from assistant_gateway.config import (
+    from runtime_settings.instance_config import (
         GatewayInstanceConfig,
         _migrate_instance_config_dict,
     )
@@ -808,7 +806,7 @@ def planned_config(context: ImportContext) -> "GatewayInstanceConfig":
     before ``apply`` has written ``instance_config.yaml``, and while applying.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = context.scratch.get(_CONFIG_KEY)
     if not isinstance(config, GatewayInstanceConfig):

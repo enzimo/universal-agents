@@ -148,7 +148,7 @@ def _old_team(tmp_path: Path, registry: Any, monkeypatch: pytest.MonkeyPatch) ->
     import tests.test_team_transfer_schedules as schedule_tests
     from access_control.entities import agent_type_id
     from assistant_gateway.bootstrap import bootstrap_instance
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.internal_improvement_runtime import (
         internal_improvement_schedule_id,
         internal_improvement_schedule_name,
@@ -313,7 +313,7 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
     caplog: pytest.LogCaptureFixture, every_section: Any
 ) -> None:
     import team_transfer.review_web as review_web
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
@@ -498,7 +498,7 @@ def test_a_postgres_team_moves_under_a_new_id_and_no_table_names_the_old_one(
 
     import team_transfer.review_web as review_web
     import tests.test_team_transfer_schedules as schedule_tests
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from storage.access_repository import AccessRepository
     from storage.gateway_state_repository import create_gateway_state_repository

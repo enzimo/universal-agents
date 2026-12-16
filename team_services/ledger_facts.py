@@ -16,7 +16,7 @@ import re
 from typing import Any, Mapping, Optional, cast
 
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from team_services.wire_helpers import valid_agent_id, valid_record_id
 

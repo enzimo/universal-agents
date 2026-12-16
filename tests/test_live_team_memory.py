@@ -26,7 +26,8 @@ from custom_transport.protocol1.host_runtime import MessageHost
 from storage.config import resolve_storage_settings
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_services.memory import MemoryOperations
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.people_directory_support import access_store_at
 from tests.test_live_team_services import (  # noqa: F401 - broker is a fixture
     TEAM,

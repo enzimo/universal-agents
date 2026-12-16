@@ -715,7 +715,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
         relay_worker_question_to_person,
         try_forward_relayed_task_answer,
     )
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
     from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK
 
     db_path = tmp_path / "lead_relay.db"

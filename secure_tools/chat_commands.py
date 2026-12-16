@@ -9,19 +9,18 @@ still spell commands out in prose.
 
 from __future__ import annotations
 
-from typing import Literal
-
 from custom_messages.contracts.access_v2 import LinkOwnerKind, LinkPurpose
 from custom_messages.contracts.model_keys_v1 import MODEL_KEY_AUTH_PROVIDER
+from ua_kernel.chat_commands import (
+    ACCOUNTS_COMMAND,
+    ACCOUNTS_MODEL_SUBJECT,
+    ACCOUNTS_PRIVATE,
+    ACCOUNTS_SHARE,
+    accounts_command,
+)
 
 # Sign in to a tool, or choose which stored credential it uses (``/link <tool_id> [me|team|gate]``).
 LINK_COMMAND = "/link"
-# Whose account agents use for each service, and the administrators' change (``access_control.account_sharing``).
-ACCOUNTS_COMMAND = "/accounts"
-ACCOUNTS_SHARE = "share"
-ACCOUNTS_PRIVATE = "private"
-# The subject ``/accounts`` takes for the team's model keys.
-ACCOUNTS_MODEL_SUBJECT = "model"
 # What a person still sets up for their own work (``assistant_gateway.personal_setup``).
 SETUP_COMMAND = "/setup"
 # The model key pages: the team's (administrators) and a person's own (``me``).
@@ -42,12 +41,6 @@ def link_command(
     if purpose is LinkPurpose.GATE:
         return f"{LINK_COMMAND} {tool_id} {LinkPurpose.GATE.value}"
     return f"{LINK_COMMAND} {tool_id} {LinkOwnerKind.TEAM.value}" if owner is LinkOwnerKind.TEAM else f"{LINK_COMMAND} {tool_id}"
-
-
-def accounts_command(action: Literal["share", "private"], subject: str) -> str:
-    """``/accounts share|private <tool_id|model>``."""
-
-    return f"{ACCOUNTS_COMMAND} {action} {subject}"
 
 
 __all__ = [

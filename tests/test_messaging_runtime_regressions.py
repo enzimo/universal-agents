@@ -15,7 +15,7 @@ from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_tools.providers import agent_management
 
 

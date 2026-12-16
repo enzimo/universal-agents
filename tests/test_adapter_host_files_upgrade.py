@@ -3996,7 +3996,7 @@ def test_upload_retention_deletes_the_moved_file_by_when_it_was_sent(instance: _
 
 
 def test_the_operator_command_runs_the_step_on_a_saved_instance(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="upgradetest", instance_root=str(tmp_path / "instance"), team_id="team_test", timezone="UTC"

@@ -11,7 +11,7 @@ from strands.sandbox.not_a_sandbox_local_environment import (
     NotASandboxLocalEnvironment,
 )
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import agent_requests
 from custom_agents.live_controls import skills_changed
 from custom_agents.skill_catalog_runtime import (

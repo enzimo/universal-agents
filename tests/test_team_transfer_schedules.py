@@ -202,7 +202,7 @@ def _old_instance(tmp_path: Path) -> tuple[Path, ScheduleStore]:
 
 
 def _transfer(tmp_path: Path, config_path: Path) -> tuple[Any, Any]:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     out = tmp_path / "team.uatransfer"
     export_team(
@@ -337,7 +337,7 @@ def test_c50_v6_schedule_archive_without_scheduled_target_preserves_chat_route_a
     populating both gateway_scheduled_targets and ScheduleStore.delivery_ref_of()."""
 
     import yaml
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -416,7 +416,7 @@ def test_f20_v7_schedule_archive_with_local_attachment_imports_cleanly_to_v8(
 
     import hashlib
     import yaml
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -491,7 +491,7 @@ def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path)
 
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -564,7 +564,7 @@ def test_schedules_v10_export_upgrades_and_imports_to_current_v11(tmp_path: Path
     """A schedules v10 export (before schedule kind defaults existed) imports with no kind defaults."""
     from dataclasses import replace as _replace_export
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_records import ScheduleRecordKind
     from team_transfer.schedules import SchedulesSection
 

@@ -60,7 +60,7 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobNotFound, BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from storage.config import StorageSettings

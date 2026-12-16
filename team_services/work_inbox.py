@@ -40,13 +40,13 @@ from custom_messages.wire.queues import QueueConsumer, team_consumers
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     ExpiredCallback,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     jetstream_for_host,
 )
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableConsumerSpec,
     DurableDelivery,

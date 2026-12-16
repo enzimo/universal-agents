@@ -54,7 +54,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
 from knowledge_base.sensitive_content import SensitiveContentRules
 from storage.change_ledger import CHANGE_REQUESTS_TABLE, RequestState

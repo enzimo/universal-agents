@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from assistant_cli import _nats_external_account_setup, build_parser
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     INSTANCE_CONFIG_SCHEMA_VERSION,
     GatewayInstanceConfig,
     _migrate_instance_config_dict,

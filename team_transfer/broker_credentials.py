@@ -285,7 +285,7 @@ def import_credential_bundle(
     selected_keys: list[str] | None = None,
     dry_run: bool = False,
 ) -> CredentialImportReport:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     manifest = bundle.manifest
     config = GatewayInstanceConfig.load_for_process(config_path)

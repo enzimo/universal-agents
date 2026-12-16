@@ -25,7 +25,7 @@ from assistant_gateway.application.execution_ssh_page import (
     ExecutionSSHNotFound,
     ExecutionSSHRefused,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.execution_ssh import GatewayExecutionSSH
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.store import GatewayStateStore

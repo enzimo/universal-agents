@@ -768,3 +768,19 @@ class SecurityLayerSettings(BaseModel):
                 "security_layer.bitwarden_server_url must be an absolute http(s) URL."
             )
         return normalized.rstrip("/")
+
+
+def resolve_broker_credentials_dir(
+    raw_path: str | None, *, instance_root: str | Path | None = None
+) -> Path:
+    base = (
+        Path(instance_root).expanduser().resolve()
+        if instance_root
+        else Path.cwd().resolve()
+    )
+    default_dir = str(SECURITY_LAYER_DEFAULTS.broker_credentials_dir.value or "broker_credentials")
+    raw = str(raw_path or default_dir).strip()
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        target = base / target
+    return target.resolve()

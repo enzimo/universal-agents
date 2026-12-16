@@ -25,7 +25,7 @@ from custom_agents.protocol1_delegation import (
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_transport.protocol1.durable_outbox import PublishAttemptResult
+from protocol1_durable.durable_outbox import PublishAttemptResult
 from custom_agents.work_ledger import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,

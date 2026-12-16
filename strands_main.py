@@ -35,8 +35,8 @@ try:
 except ImportError:
     load_dotenv = None
 
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.runtime_config import (
+from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_settings.runtime_config import (
     build_runtime_config_from_instance_config as _build_runtime_config_from_instance_config,
     is_instance_config_document,
     non_empty_env as _non_empty_env,

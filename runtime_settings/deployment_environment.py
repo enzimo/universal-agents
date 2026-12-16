@@ -30,7 +30,7 @@ from runtime_settings.transport import (
 )
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 

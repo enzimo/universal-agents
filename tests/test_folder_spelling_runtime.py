@@ -557,7 +557,7 @@ def test_notify_user_runs_agent_file_access_before_gateway_validation(
 
     from unittest.mock import AsyncMock
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.providers.communication import notify_user
 
     finance_dir = layout.team_dir / "finance"
@@ -670,7 +670,7 @@ def test_notify_user_refuses_blocked_path_alongside_outside_path_without_spendin
 
     from unittest.mock import AsyncMock
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents import folder_access
     from custom_tools.providers.communication import notify_user
 

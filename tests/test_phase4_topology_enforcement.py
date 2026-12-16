@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
     DEFAULT_THREAD_TOPOLOGY,
@@ -58,8 +58,8 @@ from custom_messages.wire.trust import sign_state
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import _agent_ctx, set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,

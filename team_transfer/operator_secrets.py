@@ -124,7 +124,7 @@ def _saved_config(source: ExportSource) -> Any:
     the saved addresses.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_saved(source.layout.instance_config_path)
 
@@ -137,7 +137,7 @@ def _nats_notices(
 ) -> list[str]:
     """At most two fixed lines about NATS, each pointing to the guide; names only, as an address may hold a login."""
 
-    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
     from docker.nats_service import LOCAL_NATS_ENABLED_ENV
 
     del values
@@ -166,7 +166,7 @@ def _unused_command_nats(
     environment: Mapping[str, str],
     instance_local: bool,
 ) -> list[str]:
-    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
 
     if source.config.launch.secrets_from_environment:
         return []
@@ -275,7 +275,7 @@ class OperatorSecretsSection:
     def plan(
         self, records: SectionRecords, context: ImportContext
     ) -> list[PlannedRecord]:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         secrets = [OperatorSecretV1.model_validate(record) for record in records]
         environment_mode = False
@@ -408,7 +408,7 @@ def _new_instance_generated(
 ) -> frozenset[str]:
     """The values the new instance generates or refuses, while validating its NATS address."""
 
-    from assistant_gateway.instance_secrets import uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import uses_local_nats_endpoint
 
     if config is not None:
         environment = _process_environment() if environment_mode else env_file_values
@@ -437,7 +437,7 @@ def _new_instance_generated(
 def _unreadable_nats_names(config: Any, environment: Mapping[str, str]) -> list[str]:
     """The NATS variables set in ``environment`` that the decision cannot read, each tried alone through it."""
 
-    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
 
     unreadable = []
     for name in NATS_DECISION_ENV_NAMES:

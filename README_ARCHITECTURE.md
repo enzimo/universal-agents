@@ -567,7 +567,7 @@ command's reply (its own message types), a /link result, the answer to "?",
 and the answer to a message sent while a request runs (source kind
 `gateway_guidance_answer`, because the team's own pause that asks for a reply
 shares its message type). They are listed once in
-`assistant_gateway.domain.sessions` (`SNOOZE_SILENT_SOURCE_KINDS`,
+`ua_kernel.gateway_domain.sessions` (`SNOOZE_SILENT_SOURCE_KINDS`,
 `SNOOZE_SILENT_MESSAGE_TYPES`); anything not listed wakes the thread, the
 safe side when a new kind of message appears. Opening a woke thread sends
 `clear_woke`, not `restore`: the gateway judges the stored placement by the
@@ -638,7 +638,7 @@ live with the request (`gateway_requests.agent_types_json`); the thread keeps a 
 (`gateway_sessions.agent_trail_json`: the last six entries, whether older ones exist, and
 every agent type that worked in it) because the thread list is read every two seconds and
 may only use index lookups. The copy is a pure function of the requests
-(`assistant_gateway.domain.agent_trail`), rebuilt from them in the same transaction
+(`ua_kernel.gateway_domain.agent_trail`), rebuilt from them in the same transaction
 whenever a request's agents change and after history cleanup, under the store's write
 lock (BEGIN IMMEDIATE on SQLite) and with the session row locked `FOR UPDATE` on
 PostgreSQL before the requests are read, so two writers of one thread take turns and
@@ -2290,7 +2290,7 @@ visibility, model prose, task assignment, or a self-reported role does not grant
 authority.
 
 Every file an instance keeps sits under one instance root, split by who may
-touch it (`runtime_settings/instance_layout.py`): `control/` for team control
+touch it (`ua_kernel/instance_layout.py`): `control/` for team control
 files and skills, `dbs/` for databases, `state/` for runtime records, and
 `workspaces/` as the only area agents work in (`users/<person>`, `team`,
 `agents`). Only the root is configurable; every other path is derived, so no
@@ -2305,7 +2305,7 @@ for every signed-in person, with roles from the real session: members see their
 own folder and the shared `team/` folder, administrators also see `agents/`,
 and nobody sees another person's folder. Readable files can be streamed without
 the 5 MB preview cap through `/api/web-chat/workspace/download` (opened through
-`access_control.safe_open` off the event loop), and agents can return
+`ua_kernel.safe_open` off the event loop), and agents can return
 authenticated download and Workspace Files links with `workspace_file_link`
 (`fn:files`, level `read`). Folders outside the instance reach agents only as data
 folders, which administrators register in the access store
@@ -2368,7 +2368,7 @@ another person shared with the task's person, the read-only skill folders,
 never control files, runtime records, another person's unshared folder or a
 sensitive name), asks the access service for a folder
 decision when authorization is on, and then opens that real location through
-`access_control/safe_open.py`. `safe_open` walks from a trusted root one
+`ua_kernel/safe_open.py`. `safe_open` walks from a trusted root one
 component at a time with `O_NOFOLLOW`, refuses multiply linked regular files,
 and creates files with `O_EXCL`, so a link planted beforehand or swapped
 in after the check makes the open fail. A write that replaces a file writes a
@@ -2629,7 +2629,7 @@ three full days elapse. Status displays a grace-period note
   `execution_interactive_sessions`), refreshing artifact mtime before
   verification on dedup reuse in `FilesystemArtifactStore.put_bytes()`, sweeping
   only unreferenced regular files older than `mark_started_at - 24h` via
-  `access_control.safe_open` (no symlinks, TOCTOU identity check, atomic empty
+  `ua_kernel.safe_open` (no symlinks, TOCTOU identity check, atomic empty
   shard cleanup); and prunes internal bookkeeping tables (`delegated_tasks`/waits
   7d, finished/redispatched `worker_task_handbacks` 30d,
   `runtime_task_cancellations` 30d, ended task-bound `access_grants`/uses 90d
@@ -2793,7 +2793,7 @@ blocked folder or file below it (or a file block naming the folder itself) is
 left out entirely and the result says so, rather than exposing the blocked
 part. Before mounting, `custom_agents/code_access.py` walks every granted
 folder from its trusted root (`workspaces/` or the registered data folder)
-with `access_control.safe_open.open_directory`: folders reached through a
+with `ua_kernel.safe_open.open_directory`: folders reached through a
 symbolic link, non-directories (code mounts are folders only), and folders the
 runtime itself cannot open are skipped with a warning and a sandbox note. As
 independent layers, `custom_tools/code_sandbox.py` (`sandbox_policy`) drops
@@ -4803,7 +4803,7 @@ requires keyword-only `verified_approval=True` and rejects caller `path` params
 and built-in `template_id` collisions, `load_credential_templates` ignores any
 override attempting to shadow a built-in template ID, and both template loading
 and team transfer export/import resolve paths without following symlinks on the
-target or below `instance_root` (`access_control.safe_open` and
+target or below `instance_root` (`ua_kernel.safe_open` and
 `secure_tool_broker.private_files.write_private_file`).
 
 Catalog entries saved by older versions with `source: env` are no longer
@@ -4860,7 +4860,7 @@ or clear one, and non-Sealbox write sources refuse an expiry
     never host paths), requires a `BrokerAccessGate` and checks folder write
     access (`access_gate.decide_folder_for_context`, returning
     `capture_folder_check_unavailable` on backend/storage errors), then reads
-    the file once through `access_control.safe_open.opened_file` (no symlinks,
+    the file once through `ua_kernel.safe_open.opened_file` (no symlinks,
     regular UTF-8 files only, non-empty, capped at the broker's 256 KiB
     credential file limit).
   - *Required bounded expiry*: an agent-stored secret must not outlive its
@@ -6362,7 +6362,7 @@ The id must be one the task may use. The record's path is resolved (links in
 it are followed) and must lie inside an upload folder; the file is then opened
 from that folder one path component at a time without following links, so a
 link put in its place after the check is refused (`custom_tools.task_uploads`,
-`access_control.safe_open`). A turn's direct image input reads its images the
+`ua_kernel.safe_open`). A turn's direct image input reads its images the
 same way. A file that cannot be opened says why: `unknown_attachment_id`
 (with the files the task may use), `upload_unavailable` (deleted, or this
 host cannot read it: any error checking it other than "not found", such as
@@ -6977,7 +6977,7 @@ every settings writer uses `<instance_root>/instance_config.yaml`. Running
 processes load it with `GatewayInstanceConfig.load_for_process`, which applies
 what the deployment supplies through the environment (NATS servers and
 credentials, the public origin, the website listener) in memory
-(`assistant_gateway.deployment_environment`); the Docker bundle's own
+(`runtime_settings.deployment_environment`); the Docker bundle's own
 PostgreSQL address is applied by the storage resolvers
 (`TEAM_BUNDLED_POSTGRES_ADDRESS`). Writers load the file as stored
 (`load_saved`), change only their own fields and save, so no deployment detail
@@ -7646,7 +7646,7 @@ the desktop app never offers an older version.
   only while no record exists (the launcher's own upgrade after a check that
   passed on an instance that was not ready yet leaves the same backup).
 - **Configuration files** carry a `schema_version` and are upgraded one version
-  at a time (`assistant_gateway.config.migrate_instance_config_file`,
+  at a time (`runtime_settings.instance_config.migrate_instance_config_file`,
   `config_loader.migrate_config_file`); startup offers the upgrade or names the
   `migrate-config` command.
 - **What cannot carry over**, such as work still running in an old format, is
@@ -7825,7 +7825,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   because section versions alone do not identify a suitable intermediate
   release.
 - **Fresh first batch, same ids.** Import creates the instance (the same first
-  steps as onboarding, `assistant_gateway.instance_secrets`) and keeps team,
+  steps as onboarding, `runtime_settings.instance_secrets`) and keeps team,
   person, schedule and grant ids (a team id that does not fit is the one
   exception, below). Person schedules are signed again with the
   new gateway key. Chat sessions keep their keys, and each chat continues in
@@ -7850,7 +7850,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   batches require a pre-batch backup restore: writers do not share a transaction
   across stores.
 - **A new team id for a team whose id does not fit** (owner's decision 103,
-  `team_transfer.team_ids` for the mapping and its rename rule,
+  `ua_kernel.team_ids` for the mapping and its rename rule,
   `team_transfer.team_id_choice` for choosing it). 0.9 built team ids from the
   assistant's name with no cap, and protocol 1 carries the team id in every message address (at most
   24 characters), while an instance never changes its own id. So a first
@@ -8062,7 +8062,7 @@ custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIE
 | # | 0.9 behavior | Protocol 1 home | Primary verification |
 | ---: | --- | --- | --- |
 | 1 | Pull-only mailboxes & worker pools | `custom_agents.protocol1_work` (`agent~`/`control~` + `pool~` `WHEN_READY` pull consumers) | `tests/test_live_delegation_custody.py`, `tests/test_live_phase3_parity.py` |
-| 2 | Ack timing & `+WPI` keepalive | `custom_transport.protocol1.durable_receiver` (`_dispatch_with_wpi`, post-admission/post-turn ack) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_step7b_stops_handbacks.py` |
+| 2 | Ack timing & `+WPI` keepalive | `protocol1_durable.durable_receiver` (`_dispatch_with_wpi`, post-admission/post-turn ack) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_step7b_stops_handbacks.py` |
 | 3 | Admission classes (slot-exempt, pause-exempt, ungated control) | Separate `control~<agent>` always-ready queue (Decision 54) and `svc.team`/`ctl.agent.*` request/reply | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
 | 4 | Record before publish; withdraw by sequence; stop claimed holder | `team_services.stream_withdrawal` (Decision 53) and `team_services.tasks.TeamTaskStopper` (`task.stop` to holder) | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_step8_gateway_ops.py` |
 | 5 | Team custody & prior-holder redispatch guard | `team_services.custody` + `storage.team_custody_repository` (`custody.confirmed`, `body.reassignment` prior-holder check) | `tests/test_live_delegation_custody.py`, `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
@@ -8639,7 +8639,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   `.undo` (`team_services.memory`), which the gateway sent the team lead's process as a
   durable `ManagerMemoryCommand` until phase 2. They run the same memory service on the
   same database, with the team lead's memory settings (its agent type's overrides
-  included, `assistant_gateway.runtime_config.lead_memory_config`), in a worker thread so
+  included, `runtime_settings.runtime_config.lead_memory_config`), in a worker thread so
   the lock and upkeep keep running. Memory commands run side by side (at most 16 at once,
   `LiveHost.serve`): the store's write lock and the stored outcomes order them, and a slow
   database must not hold up the session renewals queued behind them. The person comes
@@ -8830,9 +8830,9 @@ answer (`task.answer`), notice (`person.notify`), delivery receipt (`delivery.re
 credential and manual-signup forms (`credential.form.request` and `credential.form.result`),
 and tool setup (`tool.setup.request` and `tool.setup.result`) travel as signed protocol 1
 durable frames through persistent SQLite/PostgreSQL outboxes
-(`custom_transport.protocol1.durable_outbox`, sign-once saved bytes, copy-first to
+(`protocol1_durable.durable_outbox`, sign-once saved bytes, copy-first to
 `UA1_TEAM_WORK_<team>`, backoff on JetStream `10077`) and pull receivers
-(`custom_transport.protocol1.durable_receiver` on `PullRunner(bind_only=True)` with
+(`protocol1_durable.durable_receiver` on `PullRunner(bind_only=True)` with
 atomic domain + replay-ledger transactions in `storage.protocol1_replay_ledger`).
 When an agent-signed `pending_sign` outbox row belongs to a retired, unknown, or
 non-local agent ID that will never obtain a signing session on the host (never
@@ -9982,7 +9982,7 @@ frames, and adds zero-turn fixed-message reminders:
   changes) and `custody_window_open` enforcement (overridable only by an authorized gateway
   command carrying `warning_shown="both_holders_may_act"`). TeamLead controls
   `reassign_subtask_custody` and `decide_late_work` live in `fn:custody` using short `S<n>` labels.
-- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `custom_transport.protocol1.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
+- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `protocol1_durable.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
   `ReconnectControlBarrier` observes the existing continuous `control~<agent>`
   `Protocol1DurableReceiver` (no second consumer), reads its arm-time target strictly from
   `CONSUMER.INFO` (`consumer_watermark`, marshaled onto the host JetStream loop when awaited from

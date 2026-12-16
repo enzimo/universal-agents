@@ -63,7 +63,7 @@ from team_transfer.format import (
 from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from ua_kernel.instance_layout import InstanceLayout
 
 SectionRecords = list[dict[str, Any]]

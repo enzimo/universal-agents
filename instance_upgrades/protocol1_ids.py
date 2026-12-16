@@ -98,7 +98,7 @@ from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.worker_handback_repository import HANDBACK_STATUS_RECEIVED
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -225,7 +225,7 @@ def load_saved_for_check(
     for any other settings the configuration refuses.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_saved(
         config_path,
@@ -246,7 +246,7 @@ def startup_types_over_cap(
     configuration that was never saved has no such entries: its own were validated.
     """
 
-    from assistant_gateway.config import read_upgraded_instance_config
+    from runtime_settings.instance_config import read_upgraded_instance_config
 
     if not config.config_path.is_file():
         return []
@@ -371,7 +371,7 @@ def upgraded_file_note(config_path: Path) -> str | None:
     instance this version has started on goes forward, never back to 0.9.x.
     """
 
-    from assistant_gateway.config import inspect_instance_config_version
+    from runtime_settings.instance_config import inspect_instance_config_version
 
     if not config_path.is_file():
         return None
@@ -589,8 +589,8 @@ def _not_ready_to_record(config: GatewayInstanceConfig) -> str | None:
 
 
 def _write_record(path: Path, team_id: str) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
     from release_version import release_version
+    from ua_kernel.atomic_io import atomic_write_bytes
 
     body = {"checked_at": datetime.now(timezone.utc).isoformat(), "version": release_version(), "team_id": team_id}
     atomic_write_bytes(path, (json.dumps(body, indent=2) + "\n").encode("utf-8"))

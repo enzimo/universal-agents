@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from runtime_settings.transport import TransportSettings
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
 )
 from docker import message_hosts
@@ -1077,7 +1077,7 @@ def test_each_agent_process_is_told_its_host(tmp_path: Path, monkeypatch) -> Non
     """The launcher passes each agent process the host id it listed for the authority."""
 
     import docker.launch_headless as lh
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config_path = _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={})
     config = GatewayInstanceConfig.load_for_process(config_path)

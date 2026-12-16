@@ -13,7 +13,7 @@ from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_UPDATE,
     RESOURCE_OBJECTIVE,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest

@@ -722,7 +722,7 @@ def test_incremental_vacuum_consumes_cursor_and_shrinks_file_on_disk(tmp_path, c
 
 
 def test_prepare_instance_databases_deduplicates_and_gates_existing_single_owner_dbs(tmp_path):
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from docker.launch_headless import prepare_instance_databases, resolve_instance_sqlite_database_paths
 
     config = GatewayInstanceConfig.create(
@@ -769,7 +769,7 @@ def test_prepare_instance_databases_deduplicates_and_gates_existing_single_owner
 
 def test_storage_compact_cli_compacts_legacy_db_and_respects_process_run_lock(tmp_path, capsys):
     import assistant_cli
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_hosting.process_run import acquire_process_run
 
     config = GatewayInstanceConfig.create(
@@ -822,7 +822,7 @@ def test_storage_compact_cli_compacts_legacy_db_and_respects_process_run_lock(tm
 
 def test_storage_compact_skips_postgres_stores_without_postgres_dsn_in_env(tmp_path, monkeypatch, capsys):
     import assistant_cli
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     monkeypatch.delenv("POSTGRES_DSN", raising=False)
     monkeypatch.delenv("UA_POSTGRES_DSN", raising=False)
@@ -855,7 +855,7 @@ def test_storage_compact_skips_postgres_stores_without_postgres_dsn_in_env(tmp_p
 
 
 def test_prepare_instance_databases_logs_the_actual_failing_sqlite_path(tmp_path, monkeypatch, caplog):
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from docker import launch_headless
 
     config = GatewayInstanceConfig.create(
@@ -967,7 +967,7 @@ def test_f3_prepare_sqlite_database_warns_and_continues_on_vacuum_error(tmp_path
 def test_f8_storage_compact_fails_closed_when_process_run_lock_is_unproven(tmp_path, monkeypatch, capsys):
     """F8: unproven process_run.lock refuses --full and falls back to PASSIVE / allow_full=False."""
     import assistant_cli
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_hosting.process_run import ProcessRunLock
 
     config = GatewayInstanceConfig.create(

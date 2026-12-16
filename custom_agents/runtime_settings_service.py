@@ -879,7 +879,7 @@ class RuntimeSettingsService:
         )
 
     def _load_canonical_config(self):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured_path = str(
             getattr(self.agent, "instance_config_path", "") or ""
@@ -1485,7 +1485,7 @@ class RuntimeSettingsService:
         expected_revision: str,
         backup_path: Path,
     ) -> str:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         # Build from the same saved file whose approved revision the write
         # checks. The earlier model may predate a concurrent settings writer.
@@ -1505,7 +1505,7 @@ class RuntimeSettingsService:
 
         from runtime_settings.models import AgentTypeLLMOverrideSettings
         from runtime_settings.agent_types import AgentTypeRuntimeSettings
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
         from runtime_settings.schedule_workers import SCHEDULE_WORKER_ELIGIBILITY_PATH
 
         config = config.model_copy(deep=True)

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
@@ -222,12 +222,12 @@ async def test_production_gateway_and_agent_builders_wire_stopped_receiver_and_i
     """TST-5 + F2: Production wiring in gateway.py and agent_host.py wires on_stopped, on_started,
     and is_closing into real Protocol1DurableReceivers; a real PullRunner.start() loop crash
     surfaces on Status and clears when restarted."""
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.store import GatewayStateStore
     from custom_agents import agent_host as agent_host_mod
     from custom_agents.task_manager import TaskManager
-    from custom_transport.protocol1.durable_receiver import Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import Protocol1DurableReceiver
 
     # 1. Production gateway builder path (UserGateway -> _attach_gateway_protocol1_work_bridge)
     config = GatewayInstanceConfig.create(

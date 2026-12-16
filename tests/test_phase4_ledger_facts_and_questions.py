@@ -68,11 +68,11 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType,
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     PublishAttemptResult,
 )
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -1950,7 +1950,7 @@ async def test_f5_stale_question_closed_skips_ledger_mutation_and_closed_wait_no
     close_ledger_wait_on_conn refuses to overwrite an already-closed wait."""
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.work_ledger_sql import WorkLedgerWaitClose, WorkLedgerWaitUpsert
 
     store = RuntimeStateStore(db_path=str(tmp_path / "f5.db"))

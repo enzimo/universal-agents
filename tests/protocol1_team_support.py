@@ -30,7 +30,8 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.protocol1.bucket_reads import list_keys
 from custom_transport.protocol1.host_runtime import MessageHost
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 
 # Through the tests package, as tests/conftest.py imports it: the recorder state lives in that
 # module object, and a path-based import would load a second copy with none.
@@ -106,7 +107,7 @@ async def protocol1_team(tmp_path: Path, team_id: str, agent_types: Iterable[str
 
             from custom_messages.wire.queues import edge_consumer, pool_consumer
             from custom_transport.protocol1.contract_files import transport as contract_transport
-            from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+            from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
             from custom_transport.protocol1.live import utc_now
             from storage import resolve_storage_settings
             from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.storage_usage import (
     GIGABYTE,

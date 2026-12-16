@@ -90,8 +90,8 @@ from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -2985,7 +2985,7 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
 ) -> None:
     """F1: real Protocol1DurableOutbox copy+primary (distinct message_ids) refused by lead closes custody and emits edge task.result."""
     from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
-    from custom_transport.protocol1.durable_receiver import (
+    from protocol1_durable.durable_receiver import (
         _delivery_refused_audience,
         _delivery_refused_body,
     )
@@ -3197,7 +3197,7 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
 ) -> None:
     """F4: agent-sent top-level task.request refusal notifies team_services; converted deferred request is refused with plain reply."""
     from access_control.ownership import _message_context_id
-    from custom_transport.protocol1.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)

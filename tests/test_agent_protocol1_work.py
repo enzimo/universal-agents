@@ -53,7 +53,7 @@ from custom_messages.wire.partitions import arrival_subject
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.joining import HostProfile
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
@@ -2299,8 +2299,8 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     from custom_agents.task_manager import TaskManager
     from custom_messages.wire.frame import ReplayKey, VerifiedAuthority, VerifiedFrame, frame_digest
     from custom_messages.wire.models import AuthorityToken, Frame
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_receiver import DurableDelivery
     from tests.broker_access_support import broker_gateway_identity, signed_task_token
     from tests.change_approval_support import use_signed_contexts
     from tests.test_task_admission_feedback import _protocol1_task_request_delivery
@@ -2801,7 +2801,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_messages.wire.frame import Receiver, verify_frame
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
     from storage.access_repository import AccessRepository
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -3200,7 +3200,7 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.wire.partitions import agent_partition
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from custom_transport.protocol1.live import LiveHost
     from nats.js.errors import APIError
     from ua_kernel.instance_layout import InstanceLayout
@@ -3377,7 +3377,7 @@ async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_
     from unittest.mock import AsyncMock
     from custom_agents.protocol1_work import handle_agent_outbox_expired
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from nats.js.errors import APIError
     from tests.test_turn_action_outbox import _make_agent
 
@@ -3578,7 +3578,7 @@ async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_auth
     """F14 / C76: after lead restart (lead -> lead-2), expired task.result signs follow-up person.notify with live session, omits expired authority, and retries if no session is open yet."""
     from unittest.mock import AsyncMock
     from custom_agents.protocol1_work import handle_agent_outbox_expired
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from nats.js.errors import APIError
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
@@ -3958,7 +3958,7 @@ async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_tak
     on the agent loop, threads taken_over_from_agent_id (C01), and records replay."""
 
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from tests import message_contract_support as contract_fixtures
     from tests.test_protocol1_trust_kernel import example_identity
 

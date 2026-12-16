@@ -27,7 +27,8 @@ from custom_messages.wire.partitions import agent_record_key
 from custom_transport.protocol1.host_runtime import LIVENESS_LIFETIME, MessageHost
 from custom_transport.protocol1.team_agents import TeamAgents
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]

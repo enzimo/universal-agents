@@ -610,7 +610,7 @@ def _saved_p1_pool_agent(
     max_backoff_seconds: float,
 ) -> tuple[SimpleNamespace, AgentLaunchRepository, Any]:
     """Protocol 1 team-lead stub backed by a real saved instance_config.yaml."""
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.worker_pool_repository import WorkerPoolRepository
 
     instance_root = tmp_path / "instance"

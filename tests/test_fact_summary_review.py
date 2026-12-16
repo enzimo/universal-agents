@@ -2422,7 +2422,7 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, RoutingType
     from custom_messages.wire.frame import Receiver
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.protocol1_replay_ledger import ReplayStatus
     from storage.team_custody_repository import (
         NewTaskCustodyRequest,

@@ -14,7 +14,7 @@ from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjectionSettings,
     UnknownDeliveryRefError,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.instance_delivery_context import (
     default_notification_gateway_context,
     render_delivery_settings_context,

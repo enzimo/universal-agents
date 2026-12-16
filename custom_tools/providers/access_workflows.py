@@ -79,7 +79,7 @@ def _service(agent: Any) -> AccessWorkflowService:
 
     service = workflow_service_for(agent)
     if not getattr(agent, "_access_workflow_limits_loaded", False):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         settings = GatewayInstanceConfig.load_for_process(str(agent.instance_config_path)).access_workflows
         service.max_steps = settings.max_steps

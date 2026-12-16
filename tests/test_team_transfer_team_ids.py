@@ -306,7 +306,7 @@ def _export(tmp_path: Path) -> Path:
 
 
 def test_settings_people_and_team_memory_are_imported_under_the_new_id(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from storage.gateway_state_repository import create_gateway_state_repository
 

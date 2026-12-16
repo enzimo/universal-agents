@@ -153,7 +153,7 @@ def _manager_agent(tool_name: str) -> tuple[Any, str | None]:
 def _build_execution_service(agent: Any) -> ExecutionControlService:
     """Build ``ExecutionControlService``, classifying unreadable instance config as unusable SSH settings."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
     if not configured_path:

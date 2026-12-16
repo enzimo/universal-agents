@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from access_control.people import PERSON_ROLE_MEMBER
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import gateway_profile
 from custom_agents import agent_requests
 from custom_agents.agent_host import (
@@ -48,11 +48,10 @@ from storage.protocol1_durable_repository import Protocol1DurableOutboxRepositor
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.process import (
-    TEAM_SERVICES_RUNTIME,
     serve_team,
     team_operations,
-    team_services_profile,
 )
+from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
 from tests.test_live_team_services import (
     DEFAULT_PARTITION_COUNT,
     TEAM,

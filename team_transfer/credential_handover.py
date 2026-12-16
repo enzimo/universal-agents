@@ -146,7 +146,7 @@ def import_handed_over_credentials(
     the file then stays for the next start.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load_for_process(config_path)
     path = config.layout.team_import_credentials_path

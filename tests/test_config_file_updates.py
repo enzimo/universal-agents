@@ -9,9 +9,9 @@ from threading import Barrier
 
 import pytest
 
-import assistant_gateway.config as config_module
+import runtime_settings.instance_config as config_module
 import file_locking
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_file_updates import ConfigFileConflict
 from custom_agents.runtime_settings_service import RuntimeSettingsService
 

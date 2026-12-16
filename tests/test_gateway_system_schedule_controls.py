@@ -31,7 +31,7 @@ from assistant_gateway.application.request_context import (
     GatewayRequestRoute,
 )
 from assistant_gateway.application.session_service import GatewaySessionService
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.runtime_ports import (
     MembershipRoleIdentityAuthorizer,
     OwnershipPrivateResourceAuthorizer,

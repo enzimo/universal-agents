@@ -103,7 +103,7 @@ def _old_instance(tmp_path: Path) -> Path:
 
 
 def test_open_objectives_and_their_work_setup_arrive_for_imported_people(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     out = tmp_path / "team.uatransfer"
     export_team(

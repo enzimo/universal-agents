@@ -8,7 +8,7 @@ from typing import Any, Mapping, Optional
 
 import yaml
 
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )
@@ -191,7 +191,7 @@ def build_runtime_config_from_instance_config(
 
 
 def build_collector_runtime_settings(config: GatewayInstanceConfig):
-    from activity_collector.settings import CollectorRuntimeSettings
+    from runtime_settings.telemetry import CollectorRuntimeSettings
 
     return CollectorRuntimeSettings(
         activity_collector=config.activity_collector,

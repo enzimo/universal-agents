@@ -72,8 +72,8 @@ from custom_messages.wire.frame import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.authority_tokens import access_request_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DurableDelivery,
 )
@@ -1384,7 +1384,7 @@ def test_f3_unclaimed_custody_defers_and_not_holder_refusal_reroutes_across_and_
 
     from custom_messages.wire.partitions import agent_partition
     from custom_messages.wire.trust import sign_state
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from custom_transport.protocol1.identity import HostIdentity, HostKeys
     from storage.operation_outcomes import CommandOutcome
     from storage.team_custody_repository import NewTaskCustodyRequest, STATE_HANDED_BACK, STATE_QUEUED

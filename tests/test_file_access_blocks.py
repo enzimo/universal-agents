@@ -296,7 +296,7 @@ def test_operator_cli_block_folder_on_file_path_refuses_file_read_until_unblocke
 ) -> None:
     import assistant_cli
     from assistant_gateway.bootstrap import seed_default_gateway_user
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.store import GatewayStateStore
 
     forget_task_context_keys()

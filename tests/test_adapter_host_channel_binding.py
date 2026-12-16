@@ -49,7 +49,7 @@ from assistant_gateway.adapter_host.transport import (
     AdapterHostServer,
     AdapterHostTransportError,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.contracts.adapter_host_v1 import (
     ACCESS_REVIEW_DECISION_COMMAND,
     ADAPTER_HOST_PROTOCOL_VERSION,
@@ -75,7 +75,7 @@ from assistant_gateway.interactive_apps.contracts import (
     InteractiveAppPackageProvenance,
     InteractiveAppPluginOrigin,
 )
-from assistant_gateway.interactive_apps.identifiers import INTERACTIVE_APP_ENTRY_POINT_GROUP
+from runtime_settings.interactive_app_identifiers import INTERACTIVE_APP_ENTRY_POINT_GROUP
 from assistant_gateway.interactive_apps.registry import InteractiveAppRegistry
 from id_generation import new_id_suffix
 from runtime_settings.interactive_apps import (

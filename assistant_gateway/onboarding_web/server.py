@@ -23,7 +23,7 @@ import yaml
 from aiohttp import web
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.network import compose_public_base_url
 from assistant_gateway.interactive_apps.builtin_registry import (
     build_interactive_app_registry,

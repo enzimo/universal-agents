@@ -65,7 +65,7 @@ from custom_messages.enums import ProgressState, RequesterType
 from custom_messages.wire.frame import HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
@@ -2324,7 +2324,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
     from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -2695,7 +2695,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         default_target_session_key,
         ensure_delivery_ref_key,
     )
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
     from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -3084,7 +3084,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
 
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -3653,7 +3653,7 @@ def test_f14_gateway_outbox_on_expired_fails_request_notifies_person_and_prunes(
     from datetime import timedelta
     from nats.js.errors import APIError
     from assistant_gateway.protocol1_work import create_gateway_protocol1_work_bridge
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     clock = _FakeClock()

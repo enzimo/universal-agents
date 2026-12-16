@@ -37,10 +37,10 @@ from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Re
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_template_variant_blob
-import custom_transport.protocol1.durable_outbox as durable_outbox_mod
+import protocol1_durable.durable_outbox as durable_outbox_mod
 from tests.test_gateway_protocol1_work import _setup_gateway_stack
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
@@ -956,7 +956,7 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
     # Also verify direct bridge handler raises DeliveryRefused("not_holder") for worker_host (defense in depth).
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     worker_frame = sign_durable_frame(

@@ -32,7 +32,7 @@ from custom_messages.wire.frame import sign_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     sign_durable_frame,
 )
