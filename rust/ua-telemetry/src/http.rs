@@ -8,6 +8,7 @@ use crate::analytics::{
 };
 use crate::auth::CollectorAuth;
 use crate::config::CollectorRuntimeConfig;
+use crate::dashboard::{DashboardMode, render_dashboard_html};
 use crate::doctor::{DoctorOptions, latest_live_retention_cutoff, run_doctor};
 use crate::models::{
     TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent, TelemetryScope,
@@ -69,7 +70,7 @@ const LEAD_STEP_ACTIVITY_TYPES: &[TaskActivityType] = &[
 const FAVICON_ICO_BYTES: &[u8] = include_bytes!("favicon.ico");
 static FAVICON_LINK_TAG: OnceLock<String> = OnceLock::new();
 
-fn favicon_link_tag() -> &'static str {
+pub(crate) fn favicon_link_tag() -> &'static str {
     FAVICON_LINK_TAG
         .get_or_init(|| {
             let encoded = base64::engine::general_purpose::STANDARD.encode(FAVICON_ICO_BYTES);
@@ -2524,209 +2525,41 @@ async fn handle_admin_stream(State(state): State<Arc<AppState>>) -> Response {
     make_sse_response(rx, state.sse_shutdown_tx.subscribe())
 }
 
-async fn handle_user_page() -> Html<String> {
-    Html(render_baseline_html(
+fn html_dashboard_response(html: String) -> Response {
+    let mut resp = Html(html).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn handle_user_page(State(state): State<Arc<AppState>>) -> Response {
+    html_dashboard_response(render_dashboard_html(
         "Team Activity",
         "/api/user/team-summary",
         "/api/stream/user",
-        "user",
+        DashboardMode::User,
+        state.config.manifest.debug_preview_enabled,
     ))
 }
 
-async fn handle_admin_page() -> Html<String> {
-    Html(render_baseline_html(
+async fn handle_admin_page(State(state): State<Arc<AppState>>) -> Response {
+    html_dashboard_response(render_dashboard_html(
         "Team Admin",
         "/api/admin/activity",
         "/api/stream/admin",
-        "admin",
+        DashboardMode::Admin,
+        state.config.manifest.debug_preview_enabled,
     ))
-}
-
-/// Render the baseline `/user` and `/admin` HTML dashboards matching Python `service.py` (upgraded
-/// with analytics/trace views in Phase 4 `dashboard.rs`).
-pub fn render_baseline_html(
-    title: &str,
-    summary_endpoint: &str,
-    stream_endpoint: &str,
-    mode: &str,
-) -> String {
-    let favicon = favicon_link_tag();
-    let mode_js = serde_json::to_string(mode).unwrap_or_else(|_| "\"user\"".into());
-    let summary_js = serde_json::to_string(summary_endpoint).unwrap_or_else(|_| "\"\"".into());
-    let stream_js = serde_json::to_string(stream_endpoint).unwrap_or_else(|_| "\"\"".into());
-    format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>{title}</title>
-  {favicon}
-  <style>
-    :root {{
-      --bg: #f2f5f7;
-      --fg: #17212b;
-      --muted: #637083;
-      --panel: rgba(255,255,255,.88);
-      --line: #d8e0e7;
-      --accent: #176b87;
-      --good: #1f7a55;
-      --warn: #a56012;
-    }}
-    body {{ margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top left, #fff, var(--bg)); color: var(--fg); }}
-    main {{ max-width: 1360px; margin: 0 auto; padding: 24px; }}
-    h1, h2 {{ margin: 0 0 12px; }}
-    .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }}
-    .panel {{ background: var(--panel); backdrop-filter: blur(14px); border: 1px solid var(--line); border-radius: 14px; padding: 16px; box-shadow: 0 10px 30px rgba(18,37,54,.05); }}
-    .wide {{ grid-column: 1 / -1; }}
-    .objective-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 12px; }}
-    .objective {{ border: 1px solid var(--line); border-radius: 12px; padding: 14px; background: rgba(255,255,255,.72); }}
-    .row {{ display: flex; gap: 8px; align-items: center; justify-content: space-between; flex-wrap: wrap; }}
-    .badge {{ display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; font-size: 12px; color: var(--muted); }}
-    .budget {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 10px; }}
-    .metric {{ background: #edf3f6; border-radius: 8px; padding: 7px; font-size: 12px; }}
-    .subgoals {{ list-style: none; padding: 0; }}
-    .subgoals li {{ border-left: 3px solid var(--line); padding-left: 9px; }}
-    .subgoals li[data-status="completed"] {{ border-color: var(--good); }}
-    .subgoals li[data-status="in_progress"] {{ border-color: var(--accent); }}
-    .muted {{ color: var(--muted); }}
-    .mono {{ font-family: 'SFMono-Regular', Consolas, monospace; font-size: 12px; }}
-    ul {{ padding-left: 18px; margin: 8px 0 0; }}
-    li {{ margin: 6px 0; }}
-    a {{ color: var(--accent); }}
-    pre {{ white-space: pre-wrap; word-break: break-word; }}
-  </style>
-</head>
-<body>
-  <main>
-    <h1>{title}</h1>
-    <p class="muted">Live team activity dashboard. Refreshes automatically when new curated events arrive.</p>
-    <div id="content" class="grid"></div>
-  </main>
-  <script>
-    const mode = {mode_js};
-    const summaryEndpoint = {summary_js};
-    const streamEndpoint = {stream_js};
-    function apiUrl(path) {{
-      return new URL(path, window.location.origin).toString();
-    }}
-
-    function escapeHtml(value) {{
-      return String(value ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#39;");
-    }}
-
-    function safeTraceLink(value) {{
-      if (!value) return "";
-      try {{
-        const url = new URL(String(value), window.location.origin);
-        if (url.protocol !== "http:" && url.protocol !== "https:") return "";
-        return `<div><a href="${{escapeHtml(url.toString())}}" target="_blank" rel="noreferrer">trace</a></div>`;
-      }} catch (_error) {{
-        return "";
-      }}
-    }}
-
-    function renderObjectives(objectives) {{
-      return `<section class="panel wide"><div class="row"><h2>Objectives</h2><span class="muted">goals, subgoals, evidence, and bounded runs</span></div>
-        <div class="objective-grid">${{(objectives || []).map(item => {{
-          const policy = item.work_policy || null;
-          const sessions = item.work_sessions || [];
-          const latest = sessions[0] || null;
-          const budget = latest?.budget || policy?.budget || {{}};
-          const checkpointToolReserve = Number(budget.checkpoint_reserve_tool_calls || 0);
-          const materialToolAllowance = Math.max(0, Number(budget.tool_calls || 0) - checkpointToolReserve);
-          const checkpoints = item.checkpoints || [];
-          return `<article class="objective">
-            <div class="row"><strong>${{escapeHtml(item.objective_title || item.objective_id)}}</strong><span class="badge">${{escapeHtml(item.status || "unknown")}}</span></div>
-            <div class="muted mono">${{escapeHtml(item.objective_id)}}</div>
-            <p>${{escapeHtml(item.desired_outcome || item.latest_summary || "No desired outcome snapshot yet.")}}</p>
-            <div><strong>Progress</strong>: ${{escapeHtml(item.progress_summary || "No evidence delta recorded.")}}</div>
-            <div class="muted">Focus: ${{escapeHtml(item.current_focus || "-")}}</div>
-            <ul class="subgoals">${{(item.subgoals || []).map(step => `<li data-status="${{escapeHtml(step.status || "planned")}}"><strong>${{escapeHtml(step.title || step.description || "Subgoal")}}</strong><div class="muted">${{escapeHtml(step.status || "planned")}}${{step.result_summary ? " • " + escapeHtml(step.result_summary) : ""}}</div></li>`).join("") || "<li>No current subgoals.</li>"}}</ul>
-            ${{policy ? `<div class="row"><span class="badge">time-boxed: ${{escapeHtml(policy.profile_name)}} (${{escapeHtml(policy.profile_source || "configured")}})</span><span class="muted">next: ${{escapeHtml(policy.next_run_at || "scheduler pending")}}</span></div>` : `<span class="badge">continuous execution</span>`}}
-            ${{latest ? `<div class="budget"><div class="metric">${{escapeHtml(latest.status)}}<br><span class="muted">session</span></div><div class="metric">${{escapeHtml(latest.total_tokens_used)}} / ${{escapeHtml(budget.total_tokens)}}<br><span class="muted">session tokens</span></div><div class="metric">${{escapeHtml(latest.turns_used)}} / ${{escapeHtml(budget.turns)}}<br><span class="muted">session turns</span></div><div class="metric">${{escapeHtml(latest.tool_calls_used)}} / ${{escapeHtml(budget.tool_calls)}}<br><span class="muted">session tool calls</span><br><span class="muted">${{escapeHtml(materialToolAllowance)}} work + ${{escapeHtml(checkpointToolReserve)}} checkpoint-only</span></div></div>` : ""}}
-            ${{checkpoints[0] ? `<p class="muted"><strong>Latest checkpoint:</strong> ${{escapeHtml(checkpoints[0].health)}} — ${{escapeHtml(checkpoints[0].next_subgoal || checkpoints[0].act)}}</p>` : ""}}
-          </article>`;
-        }}).join("") || "<p>No Objective snapshots have been published.</p>"}}</div></section>`;
-    }}
-
-    function renderUser(payload) {{
-      const team = payload.team || {{}};
-      return `
-        ${{renderObjectives(payload.objectives)}}
-        <section class="panel">
-          <h2>Team</h2>
-          <div class="muted">Team: <span class="mono">${{escapeHtml(team.team_id || "-")}}</span></div>
-          <div>Manager: ${{escapeHtml(team.manager_name || "-")}}</div>
-          <div class="muted mono">${{escapeHtml(team.manager_agent_id || "")}}</div>
-          <ul>${{Object.entries(team.team_composition || {{}}).map(([name,count]) => `<li>${{escapeHtml(name)}}: ${{escapeHtml(count)}}</li>`).join("")}}</ul>
-        </section>
-        <section class="panel">
-          <h2>Tasks In Progress</h2>
-          <ul>${{(payload.tasks_in_progress || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.stage)}} • ${{escapeHtml(task.last_updated_at)}}</div><div>${{escapeHtml(task.current_detail || "")}}</div></li>`).join("") || "<li>No active tasks.</li>"}}</ul>
-        </section>
-        <section class="panel">
-          <h2>Workers</h2>
-          <ul>${{(team.active_workers || []).map(worker => `<li><strong>${{escapeHtml(worker.name || worker.agent_id)}}</strong> (${{escapeHtml(worker.named_agent_type || "unknown")}})<div class="muted">executing=${{escapeHtml(worker.is_executing)}} queue=${{escapeHtml(worker.top_level_queue_depth ?? "-")}} waiting=${{escapeHtml(worker.waiting_top_level_task_count ?? "-")}}</div></li>`).join("") || "<li>No live workers.</li>"}}</ul>
-        </section>
-        <section class="panel">
-          <h2>Recent Activity</h2>
-          <ul>${{(payload.recent_activity || []).map(item => `<li><strong>${{escapeHtml(item.summary)}}</strong><div class="muted">${{escapeHtml(item.created_at)}} • ${{escapeHtml(item.agent_name || "-")}}</div><div>${{escapeHtml(item.detail || "")}}</div></li>`).join("") || "<li>No recent activity.</li>"}}</ul>
-        </section>
-      `;
-    }}
-
-    function renderAdmin(payload) {{
-      return `
-        ${{renderObjectives(payload.objectives)}}
-        <section class="panel">
-          <h2>Recent Admin Activity</h2>
-          <ul>${{(payload.activity || []).map(item => `<li><strong>${{escapeHtml(item.summary)}}</strong><div class="muted">${{escapeHtml(item.created_at)}} • ${{escapeHtml(item.agent_name || "-")}} • ${{escapeHtml(item.stage)}}</div>${{safeTraceLink(item.trace_url)}}<div>${{escapeHtml(item.detail || "")}}</div></li>`).join("") || "<li>No activity.</li>"}}</ul>
-        </section>
-        <section class="panel">
-          <h2>Agents</h2>
-          <ul id="admin-agents"></ul>
-        </section>
-        <section class="panel">
-          <h2>Tasks</h2>
-          <ul id="admin-tasks"></ul>
-        </section>
-        <section class="panel">
-          <h2>Health</h2>
-          <pre id="admin-health"></pre>
-        </section>
-      `;
-    }}
-
-    async function render() {{
-      const content = document.getElementById("content");
-      const response = await fetch(apiUrl(summaryEndpoint));
-      const payload = await response.json();
-      content.innerHTML = mode === "user" ? renderUser(payload) : renderAdmin(payload);
-      if (mode === "admin") {{
-        const [agents, tasks, health] = await Promise.all([
-          fetch(apiUrl("/api/admin/agents")).then(r => r.json()),
-          fetch(apiUrl("/api/admin/tasks")).then(r => r.json()),
-          fetch(apiUrl("/api/admin/health")).then(r => r.json()),
-        ]);
-        document.getElementById("admin-agents").innerHTML = (agents.agents || []).map(agent => `<li><strong>${{escapeHtml(agent.name || agent.agent_id)}}</strong> (${{escapeHtml(agent.named_agent_type || "unknown")}})<div class="muted">${{escapeHtml(agent.agent_id)}} • executing=${{escapeHtml(agent.is_executing)}} • paused=${{escapeHtml(agent.is_paused)}}</div></li>`).join("") || "<li>No agents.</li>";
-        document.getElementById("admin-tasks").innerHTML = (tasks.tasks || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.top_level_task_id)}} • ${{escapeHtml(task.stage)}}</div></li>`).join("") || "<li>No tasks.</li>";
-        document.getElementById("admin-health").textContent = JSON.stringify(health, null, 2);
-      }}
-    }}
-
-    render();
-    const events = new EventSource(apiUrl(streamEndpoint));
-    events.onmessage = () => render();
-  </script>
-</body>
-</html>"#
-    )
 }
 
 #[cfg(test)]

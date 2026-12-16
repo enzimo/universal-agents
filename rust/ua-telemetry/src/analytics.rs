@@ -308,6 +308,7 @@ pub async fn resolve_analytics_window(
     let trace_id = clean_opt(req.trace_id.clone());
 
     let mut resolved_scope: Option<TelemetryScope> = None;
+    let mut scope_saved_since: Option<String> = None;
     if let Some(scope_id) = clean_opt(req.scope_id.clone()) {
         let scope = store.get_scope(scope_id.clone()).await?.ok_or_else(|| {
             AnalyticsError::NotFound(format!("Unknown telemetry scope: {scope_id}"))
@@ -334,10 +335,12 @@ pub async fn resolve_analytics_window(
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
             };
-            if since.is_none()
-                && let Some(raw_since) = take_str("since")
-            {
-                since = Some(parse_time_bound(&raw_since, false)?);
+            if let Some(raw_since) = take_str("since") {
+                let norm = parse_time_bound(&raw_since, false)?;
+                scope_saved_since = Some(norm.clone());
+                if since.is_none() {
+                    since = Some(norm);
+                }
             }
             if until.is_none()
                 && let Some(raw_until) = take_str("until")
@@ -406,12 +409,19 @@ pub async fn resolve_analytics_window(
         since = Some(default_since.to_rfc3339_opts(SecondsFormat::Micros, false));
     }
 
-    // Per-table oldest retained timestamps scoped to this team and effective `since` (C97, C101).
+    // Per-table oldest retained timestamps scoped to this team. For saved scopes, condition on
+    // the scope's OWN saved `filters.since` (NOT a narrower query-time `--since`, C101 & C107)
+    // so narrowing `--since` on an undeleted scope never falsely reports `retention_aged_out`.
+    let oldest_check_since = if resolved_scope.is_some() {
+        scope_saved_since.clone()
+    } else {
+        None
+    };
     let mut current_oldest_by_table: HashMap<&'static str, Option<String>> = HashMap::new();
     let mut oldest_retained: Option<String> = None;
     for table in RetentionTable::ALL {
         let ts_opt = store
-            .oldest_row_timestamp_for_team(table, team_id.clone(), since.clone())
+            .oldest_row_timestamp_for_team(table, team_id.clone(), oldest_check_since.clone())
             .await?;
         if let Some(ref ts) = ts_opt {
             oldest_retained = match oldest_retained {
@@ -423,10 +433,12 @@ pub async fn resolve_analytics_window(
         current_oldest_by_table.insert(table.table_name(), ts_opt);
     }
 
-    // C97 & C101: Accurate retention_aged_out detection.
-    // - Saved scope: compare each table's current oldest row (>= effective `since`) against the
-    //   lower bound recorded at scope creation (`_scope_lower_bounds`). Pruning rows older than
-    //   `since` never triggers `retention_aged_out`; deleting rows inside the scope flips it true.
+    // C97, C101 & C107: Accurate retention_aged_out detection.
+    // - Saved scope: compare each table's current oldest row (>= scope's saved `filters.since`)
+    //   against `_scope_lower_bounds`. If no rows inside the scope were deleted, `cur == recorded`
+    //   and `retention_aged_out` stays `false` even when the caller narrows query-time `--since`.
+    //   If older rows were deleted AND the caller narrowed `--since`, only flag aged-out when
+    //   the remaining oldest row moved past the caller's `--since` (or all rows are gone).
     // - Live window: aged out iff the collector's last live retention cutoff is strictly newer
     //   than `since`. A fresh store where retention never deleted rows always reports `false`.
     let retention_aged_out = if let Some(ref scope) = resolved_scope {
@@ -440,14 +452,20 @@ pub async fn resolve_analytics_window(
                 let Some(recorded) = bounds.get(tbl).and_then(Value::as_str) else {
                     return false;
                 };
-                // If caller narrowed `since` past the recorded bound, ignore pre-since pruning.
-                let effective_recorded = match since.as_deref() {
-                    Some(eff_since) if eff_since > recorded => eff_since,
-                    _ => recorded,
-                };
                 match current_oldest_by_table.get(tbl).and_then(|o| o.as_deref()) {
                     None => true, // Rows that existed inside the scope are now completely gone.
-                    Some(cur) => cur > effective_recorded,
+                    Some(cur) => {
+                        if cur <= recorded {
+                            // Zero rows inside the saved scope have been deleted!
+                            false
+                        } else if let Some(q_since) = since.as_deref() {
+                            // Some early rows in the scope were pruned; flag only if pruning
+                            // actually crossed into the caller's queried window.
+                            cur > q_since
+                        } else {
+                            true
+                        }
+                    }
                 }
             })
         } else {
@@ -2667,6 +2685,32 @@ mod tests {
         .await
         .unwrap();
         assert!(!before_del.scope.retention_aged_out);
+
+        // C107: Narrowing query-time --since on an undeleted saved scope MUST NOT report aged-out
+        // (both when newer rows exist after --since and when zero rows exist after --since).
+        for narrow_since in [
+            (now - ChronoDuration::hours(12)).to_rfc3339_opts(SecondsFormat::Micros, false),
+            (now + ChronoDuration::hours(1)).to_rfc3339_opts(SecondsFormat::Micros, false),
+        ] {
+            let narrowed = query_summary(
+                &store,
+                &AudienceView::Admin {
+                    include_debug: false,
+                },
+                &AnalyticsRequest {
+                    team_id: Some("team_a".into()),
+                    scope_id: Some(scope.scope_id.clone()),
+                    since: Some(narrow_since),
+                    ..AnalyticsRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !narrowed.scope.retention_aged_out,
+                "narrowing --since on an undeleted saved scope must report retention_aged_out=false"
+            );
+        }
 
         // Simulate retention deleting the oldest turn row!
         let deleted = store

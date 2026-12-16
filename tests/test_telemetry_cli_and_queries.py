@@ -748,8 +748,13 @@ def test_cli_security_readonly_refusal_and_postgres_wrapper_no_cli_secrets(
     assert tables == {"activity_events"}, "read-only CLI must never migrate or add tables"
 
     # 3. assistant_cli telemetry with PostgreSQL backend passes DSN ONLY in env, NEVER in argv!
+    # Also verify C105: DSN present ONLY in --env team.env (absent from os.environ) is loaded
+    # into child_env before inject_collector_postgres_dsn and subprocess.run.
     pg_dsn = "postgres://ua_user:TOP_SECRET_PG_PASS@db.internal:5432/ua_telemetry"
-    monkeypatch.setenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", pg_dsn)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("POSTGRES_DSN_FILE", raising=False)
     config = GatewayInstanceConfig.create(
         instance_name="pg-wrapper-test",
         instance_root=str(tmp_path / "pg_inst"),
@@ -763,6 +768,8 @@ def test_cli_security_readonly_refusal_and_postgres_wrapper_no_cli_secrets(
         yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
         encoding="utf-8",
     )
+    team_env = tmp_path / "pg_inst" / "team.env"
+    team_env.write_text(f"ACTIVITY_COLLECTOR_POSTGRES_DSN={pg_dsn}\n", encoding="utf-8")
 
     captured: dict[str, object] = {}
 
@@ -772,9 +779,14 @@ def test_cli_security_readonly_refusal_and_postgres_wrapper_no_cli_secrets(
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    rc = assistant_cli._run_telemetry_cli(
-        str(cfg_path), telemetry_args=["summary", "--json"]
-    )
+    try:
+        rc = assistant_cli._run_telemetry_cli(
+            str(cfg_path),
+            env_path=str(team_env),
+            telemetry_args=["summary", "--json"],
+        )
+    finally:
+        monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", raising=False)
     assert rc == 0
     cmd_args = captured["cmd"]
     assert isinstance(cmd_args, list)

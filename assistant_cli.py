@@ -4626,6 +4626,10 @@ def _run_telemetry_cli(
             _ensure_instance_config_ready(effective_config),
             env_path=effective_env,
         )
+        # C105: Refresh child_env AFTER _load_gateway_instance_config so variables loaded from
+        # --env (including POSTGRES_DSN, ACTIVITY_COLLECTOR_POSTGRES_DSN, and *_FILE secrets)
+        # are visible to inject_collector_postgres_dsn and to ua-telemetry itself.
+        child_env = dict(os.environ)
         inject_collector_postgres_dsn(config, child_env, source_env=child_env)
         if subcmd == "retention":
             if not _has_any_flag(forwarded, ("--manifest",)):

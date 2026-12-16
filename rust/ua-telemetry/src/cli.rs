@@ -28,7 +28,6 @@ use crate::retention::format_utc_iso;
 use crate::storage::TelemetryStore;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -97,6 +96,8 @@ struct CommonCliArgs {
     name: Option<String>,
     description: Option<String>,
     created_by: Option<String>,
+    // Help flag (`-h` / `--help`, C108)
+    help: bool,
     // Positional arguments (e.g. trace_id, scope_id, backup dest)
     positionals: Vec<String>,
 }
@@ -131,18 +132,53 @@ fn validate_no_nul(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_unexpected_positionals(
+    parsed: &CommonCliArgs,
+    max_allowed: usize,
+    cmd_name: &str,
+) -> Result<(), String> {
+    if parsed.positionals.len() > max_allowed {
+        return Err(format!(
+            "Unexpected positional argument(s) for `{cmd_name}`: {:?}. Flags must start with `--`.",
+            &parsed.positionals[max_allowed..]
+        ));
+    }
+    Ok(())
+}
+
 fn parse_common_args(args: &[String]) -> Result<CommonCliArgs, String> {
     validate_no_nul(args)?;
     let mut parsed = CommonCliArgs::default();
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
         let raw = &args[i];
+        if after_double_dash {
+            parsed.positionals.push(raw.clone());
+            i += 1;
+            continue;
+        }
+        if raw == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if matches!(raw.as_str(), "-h" | "--help") {
+            parsed.help = true;
+            i += 1;
+            continue;
+        }
         check_forbidden_secret_flag(raw)?;
         let (flag, inline_val) = if raw.starts_with("--") {
             match raw.split_once('=') {
                 Some((k, v)) => (k, Some(v.to_string())),
                 None => (raw.as_str(), None),
             }
+        } else if raw.starts_with('-') && raw.len() > 1 {
+            // C108: Never treat unknown short flags like `-x` as positional filenames/IDs.
+            return Err(format!(
+                "Unknown option: {raw}. Pass `--` before a positional argument starting with `-`."
+            ));
         } else {
             parsed.positionals.push(raw.clone());
             i += 1;
@@ -401,11 +437,34 @@ fn to_pretty_json<T: serde::Serialize>(val: &T) -> Result<String, String> {
     serde_json::to_string_pretty(val).map_err(|err| format!("Failed to serialize JSON: {err}"))
 }
 
+fn subcommand_usage(name: &str) -> String {
+    match name {
+        "summary" => "Usage: ua-telemetry summary [TARGET] [FILTERS] [--json]".into(),
+        "timeline" => "Usage: ua-telemetry timeline [TARGET] [FILTERS] [--json]".into(),
+        "actions" => "Usage: ua-telemetry actions [ACTION_ID] [TARGET] [FILTERS] [--action-id <ID>] [--include-debug] [--json]".into(),
+        "usage" => "Usage: ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]".into(),
+        "observations" => "Usage: ua-telemetry observations [TARGET] [FILTERS] [--json]".into(),
+        "traces" => "Usage: ua-telemetry traces [TARGET] [FILTERS] [--json]".into(),
+        "trace" => "Usage: ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--json]".into(),
+        "scope" => "Usage: ua-telemetry scope <create|list|show> [options]".into(),
+        "scope create" => "Usage: ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]".into(),
+        "scope list" => "Usage: ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]".into(),
+        "scope show" => "Usage: ua-telemetry scope show <SCOPE_ID> [TARGET] [--json]".into(),
+        "doctor" => "Usage: ua-telemetry doctor [TARGET] [--full] [--fast|--exact] [--json]".into(),
+        "backup" => "Usage: ua-telemetry backup <DEST_PATH> [TARGET] [--json]".into(),
+        _ => format!("Usage: ua-telemetry {name} [options]"),
+    }
+}
+
 async fn cmd_summary<F>(args: &[String], env_lookup: F) -> Result<CliOutput, String>
 where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("summary")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "summary")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -425,6 +484,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("timeline")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "timeline")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -444,13 +507,15 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let mut parsed = parse_common_args(args)?;
-    if parsed.action_id.is_none() && parsed.positionals.len() == 1 {
-        parsed.action_id = Some(parsed.positionals[0].clone());
-    } else if parsed.positionals.len() > 1 {
-        return Err(format!(
-            "Unexpected positional arguments for `actions`: {:?}",
-            parsed.positionals
-        ));
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("actions")));
+    }
+    let max_pos = usize::from(parsed.action_id.is_none());
+    reject_unexpected_positionals(&parsed, max_pos, "actions")?;
+    if parsed.action_id.is_none()
+        && let Some(pos) = parsed.positionals.first()
+    {
+        parsed.action_id = Some(pos.clone());
     }
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
@@ -471,6 +536,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("usage")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "usage")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -490,6 +559,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("observations")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "observations")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -509,6 +582,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("traces")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "traces")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -528,13 +605,18 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("trace")));
+    }
+    let max_pos = usize::from(parsed.trace_id.is_none());
+    reject_unexpected_positionals(&parsed, max_pos, "trace")?;
     let trace_id = parsed
         .trace_id
         .clone()
         .or_else(|| parsed.positionals.first().cloned())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Usage: ua-telemetry trace <TRACE_ID> [options]".to_string())?;
+        .ok_or_else(|| subcommand_usage("trace"))?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let req = build_analytics_request(&parsed, &target);
@@ -563,8 +645,11 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let Some(sub) = args.first().map(String::as_str) else {
-        return Err("Usage: ua-telemetry scope <create|list|show> [options]".to_string());
+        return Err(subcommand_usage("scope"));
     };
+    if matches!(sub, "-h" | "--help" | "help") {
+        return Ok(CliOutput::ok(subcommand_usage("scope")));
+    }
     let sub_args = &args[1..];
     match sub {
         "create" => cmd_scope_create(sub_args, env_lookup).await,
@@ -581,6 +666,11 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("scope create")));
+    }
+    let max_pos = usize::from(parsed.name.is_none());
+    reject_unexpected_positionals(&parsed, max_pos, "scope create")?;
     let name = parsed
         .name
         .clone()
@@ -699,6 +789,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("scope list")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "scope list")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let team_id = parsed
@@ -732,13 +826,18 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("scope show")));
+    }
+    let max_pos = usize::from(parsed.scope_id.is_none());
+    reject_unexpected_positionals(&parsed, max_pos, "scope show")?;
     let scope_id = parsed
         .scope_id
         .clone()
         .or_else(|| parsed.positionals.first().cloned())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Usage: ua-telemetry scope show <SCOPE_ID> [options]".to_string())?;
+        .ok_or_else(|| subcommand_usage("scope show"))?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let Some(scope) = store
@@ -770,6 +869,10 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("doctor")));
+    }
+    reject_unexpected_positionals(&parsed, 0, "doctor")?;
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
     let options = DoctorOptions {
@@ -800,15 +903,16 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let parsed = parse_common_args(args)?;
+    if parsed.help {
+        return Ok(CliOutput::ok(subcommand_usage("backup")));
+    }
+    reject_unexpected_positionals(&parsed, 1, "backup")?;
     let dest_str = parsed
         .positionals
         .first()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Usage: ua-telemetry backup <DEST_PATH> [options]".to_string())?;
-    if parsed.positionals.len() > 1 {
-        return Err("`backup` takes a single destination path.".to_string());
-    }
+        .ok_or_else(|| subcommand_usage("backup"))?;
     let dest = Path::new(&dest_str);
     let target = resolve_target_with_env(&parsed, env_lookup)?;
     let store = open_readonly_target(&target).await?;
@@ -1011,42 +1115,21 @@ fn format_traces_text(r: &TraceListReport) -> String {
 }
 
 fn format_trace_detail_text(r: &TraceDetailReport) -> String {
+    // C106: `r.spans` is already cycle-safe depth-first ordered with precomputed `depth` by
+    // `analytics::order_spans_depth_first`, so never recurse on parent pointers here.
     let error_spans = r.spans.iter().filter(|s| s.status_code == 2).count();
     let mut out = format!(
         "Trace {} (spans={} duration={}ms errors={}):\n",
         r.trace_id, r.span_count, r.total_duration_ms, error_spans
     );
-    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
-    let known_ids: std::collections::HashSet<&str> =
-        r.spans.iter().map(|s| s.span_id.as_str()).collect();
-    for (idx, span) in r.spans.iter().enumerate() {
-        let parent = span
-            .parent_span_id
-            .as_deref()
-            .filter(|pid| known_ids.contains(*pid));
-        children.entry(parent).or_default().push(idx);
+    for s in &r.spans {
+        let indent = "  ".repeat(s.depth.min(32) + 1);
+        let _ = writeln!(
+            out,
+            "{}{} [{}] {}ms status={}",
+            indent, s.name, s.span_id, s.duration_ms, s.status_code
+        );
     }
-    fn render_node(
-        out: &mut String,
-        r: &TraceDetailReport,
-        children: &HashMap<Option<&str>, Vec<usize>>,
-        parent: Option<&str>,
-        depth: usize,
-    ) {
-        if let Some(indices) = children.get(&parent) {
-            for &idx in indices {
-                let s = &r.spans[idx];
-                let indent = "  ".repeat(depth + 1);
-                let _ = writeln!(
-                    out,
-                    "{}{} [{}] {}ms status={}",
-                    indent, s.name, s.span_id, s.duration_ms, s.status_code
-                );
-                render_node(out, r, children, Some(s.span_id.as_str()), depth + 1);
-            }
-        }
-    }
-    render_node(&mut out, r, &children, None, 0);
     out.trim_end().to_string()
 }
 
@@ -1487,6 +1570,103 @@ mod tests {
         assert_eq!(
             snap_store.table_row_counts().await.unwrap().telemetry_turns,
             2
+        );
+    }
+
+    #[test]
+    fn c106_format_trace_detail_text_handles_cycles_without_overflow() {
+        use crate::analytics::ProjectedSpan;
+        let mk_span = |id: &str, parent: Option<&str>, depth: usize| ProjectedSpan {
+            span_row_id: format!("tr_cyc:{id}"),
+            trace_id: "tr_cyc".into(),
+            span_id: id.into(),
+            parent_span_id: parent.map(ToString::to_string),
+            service_name: Some("ua".into()),
+            scope_name: None,
+            name: format!("span_{id}"),
+            kind: 1,
+            start_time_unix_nano: 100,
+            end_time_unix_nano: 200,
+            duration_ms: 10,
+            status_code: 1,
+            status_message: None,
+            created_at: "2026-04-22T12:00:00Z".into(),
+            team_id: Some("team_cli".into()),
+            visibility_scope: VisibilityScope::Team,
+            owner_canonical_user_id: None,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            depth,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        };
+        let detail = TraceDetailReport {
+            trace_id: "tr_cyc".into(),
+            span_count: 3,
+            total_duration_ms: 30,
+            spans: vec![
+                mk_span("a", Some("b"), 0),
+                mk_span("b", Some("a"), 1),
+                mk_span("self_ref", Some("self_ref"), 0),
+            ],
+        };
+        let rendered = format_trace_detail_text(&detail);
+        assert!(rendered.contains("span_a [a]"));
+        assert!(rendered.contains("span_b [b]"));
+        assert!(rendered.contains("span_self_ref [self_ref]"));
+    }
+
+    #[tokio::test]
+    async fn c108_cli_handles_help_and_rejects_short_flags_and_extra_positionals() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("telemetry.db");
+        let _store = SqliteStore::open_rw(&db_path).await.unwrap();
+        let db = db_path.to_str().unwrap();
+
+        // `backup -h` prints usage and MUST NOT create a file named `-h`!
+        let bak_help = run_operator_cli_with_env("backup", &mk_args(&["-h", "--db", db]), |_| None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bak_help.exit_code, 0);
+        assert!(bak_help.stdout.contains("Usage: ua-telemetry backup"));
+        assert!(!Path::new("-h").exists());
+
+        // `summary -h` prints usage instead of running summary
+        let sum_help =
+            run_operator_cli_with_env("summary", &mk_args(&["-h", "--db", db]), |_| None)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sum_help.exit_code, 0);
+        assert!(sum_help.stdout.contains("Usage: ua-telemetry summary"));
+
+        // Unknown short flag `-x` is rejected
+        let bad_short =
+            run_operator_cli_with_env("summary", &mk_args(&["-x", "--db", db]), |_| None)
+                .await
+                .unwrap_err();
+        assert!(bad_short.contains("Unknown option: -x"));
+
+        // `doctor full` (missing `--`) fails instead of silently running quick_check
+        let bad_pos =
+            run_operator_cli_with_env("doctor", &mk_args(&["full", "--db", db]), |_| None)
+                .await
+                .unwrap_err();
+        assert!(bad_pos.contains("Unexpected positional"));
+
+        // Extra positional on `trace` and `scope list` rejected
+        assert!(
+            run_operator_cli_with_env("trace", &mk_args(&["tr1", "extra", "--db", db]), |_| None,)
+                .await
+                .is_err()
+        );
+        assert!(
+            run_operator_cli_with_env("scope", &mk_args(&["list", "extra", "--db", db]), |_| None,)
+                .await
+                .is_err()
         );
     }
 }
