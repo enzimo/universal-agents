@@ -4,7 +4,10 @@ For one operation (a catalog resolution: tool, operation, level) it:
 
 1. collects the grants valid *now* for the agent's subjects (the agent, its
    type, its role, its team): active, unexpired, uses left, bound to this task
-   when task-bound, and every grant up the parent chain valid too;
+   when task-bound, and every grant up the parent chain valid too (ancestors
+   are batch-loaded via ``AccessRepository.get_many`` in at most 8 BFS rounds
+   per ``valid_grants`` or ``plan_grants`` call; grant stores must implement
+   ``get_many``, with intentionally no fallback to per-id ``get``);
 2. links one Cedar template per valid grant and asks for ``use.<level>`` on the
    operation (the agent side);
 3. asks the same for the person the task works for (the person side, decision
@@ -319,7 +322,11 @@ class AccessService:
     # -- validity -----------------------------------------------------------------
 
     def _load_parent_grants(self, seeds: Sequence[GrantV1]) -> dict[str, GrantV1]:
-        """Batch-load ancestor grants up to ``_MAX_PARENT_GRANT_DEPTH`` hops via BFS ``get_many``."""
+        """Batch-load ancestor grants up to ``_MAX_PARENT_GRANT_DEPTH`` hops via BFS ``get_many``.
+
+        Stores passed to ``AccessService`` must implement ``get_many``; there is
+        deliberately no fallback to per-id ``get`` so N+1 parent queries cannot return.
+        """
         cache: dict[str, GrantV1] = {grant.grant_id: grant for grant in seeds}
         frontier: list[str] = [
             grant.parent_grant_id
@@ -346,12 +353,12 @@ class AccessService:
         now: datetime,
         task_id: str | None,
         person_id: str | None,
+        parent_cache: Mapping[str, GrantV1],
         agent_type: str | None = None,
         include_one_time: bool = True,
         depth: int = 0,
         operation_id: str | None = None,
         held_match: HeldUseMatch | None = None,
-        parent_cache: Mapping[str, GrantV1] | None = None,
     ) -> bool:
         if depth > _MAX_PARENT_GRANT_DEPTH or grant.status is not GrantStatus.ACTIVE:
             return False
@@ -383,8 +390,7 @@ class AccessService:
             return True
         if depth >= _MAX_PARENT_GRANT_DEPTH:
             return False
-        resolved_cache = self._load_parent_grants((grant,)) if parent_cache is None else parent_cache
-        parent = resolved_cache.get(grant.parent_grant_id)
+        parent = parent_cache.get(grant.parent_grant_id)
         if parent is None:
             return False
         # A task-bound child of a parent without a task keeps the child's task.
@@ -395,10 +401,10 @@ class AccessService:
             now=now,
             task_id=parent.task_id or task_id,
             person_id=person_id,
+            parent_cache=parent_cache,
             agent_type=agent_type,
             include_one_time=include_one_time,
             depth=depth + 1,
-            parent_cache=resolved_cache,
         )
 
     def _use_held(
@@ -2378,7 +2384,7 @@ class AccessService:
         now: datetime,
         depth: int = 0,
         *,
-        parent_cache: Mapping[str, GrantV1] | None = None,
+        parent_cache: Mapping[str, GrantV1],
     ) -> bool:
         """Active, unexpired, with uses left, and so is every grant up its chain (task and person aside)."""
 
@@ -2392,9 +2398,8 @@ class AccessService:
             return True
         if depth >= _MAX_PARENT_GRANT_DEPTH:
             return False
-        resolved_cache = self._load_parent_grants((grant,)) if parent_cache is None else parent_cache
-        parent = resolved_cache.get(grant.parent_grant_id)
-        return parent is not None and self._in_force(parent, now, depth + 1, parent_cache=resolved_cache)
+        parent = parent_cache.get(grant.parent_grant_id)
+        return parent is not None and self._in_force(parent, now, depth + 1, parent_cache=parent_cache)
 
     def plan_grants(self, grants: list[GrantV1], *, ending: Iterable[str] = ()) -> GrantPlan:
         """How new grants combine with their holders' access in force (``grant_entries.plan_grants``).

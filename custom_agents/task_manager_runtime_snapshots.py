@@ -822,10 +822,11 @@ class RuntimeSnapshotCoordinator:
     def _note_failed_save(self, error: Exception, handoff: Optional[DeferredHandoff]) -> None:
         if handoff is not None:
             handoff.failure = error
+        # Treat every failed save (including DEFERRED_MESSAGES custody refusals)
+        # as leaving arbitrary in-memory task changes unsaved so the next save
+        # takes the full snapshot path (C52, C56).
+        self._clear_persisted_digests()
         if not isinstance(error, RuntimeCustodyLost):
-            # Treat any non-custody save failure as leaving arbitrary in-memory task
-            # changes unsaved so the next save takes the full snapshot path (C52).
-            self._clear_persisted_digests()
             self._logger.error(f"Failed to persist active runtime state: {error}")
         elif error.store is CustodyStore.TASK_RUNTIME:
             self._release_lost_custody(error)

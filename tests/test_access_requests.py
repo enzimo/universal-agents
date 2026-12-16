@@ -1522,3 +1522,34 @@ def test_access_repository_get_many_chunks_large_id_batches(tmp_path: Path) -> N
     assert fetched[inserted_ids[-1]].grant_id == inserted_ids[-1]
 
 
+def test_post_consume_store_view_projects_pending_uses_in_get_many(tmp_path: Path) -> None:
+    """C58: _PostConsumeStoreView.get_many projects uses_remaining for pending grant ids."""
+    from custom_agents.call_access_checks import _PostConsumeStoreView
+
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "proj.db")}})
+    repo = AccessRepository(storage)
+    subj = SubjectRefV1(kind=SubjectKind.AGENT, id=WORKER.agent_id)
+    pending_grant = _make_chain_grant("pending-1", subject=subj).model_copy(
+        update={
+            "lifetime": GrantLifetime.ONE_TIME,
+            "task_id": "task-1",
+            "uses_remaining": 1,
+        }
+    )
+    untouched_grant = _make_chain_grant("untouched-1", subject=subj).model_copy(
+        update={
+            "lifetime": GrantLifetime.ONE_TIME,
+            "task_id": "task-1",
+            "uses_remaining": 2,
+        }
+    )
+    repo.create(pending_grant)
+    repo.create(untouched_grant)
+
+    view = _PostConsumeStoreView(repo, frozenset({"pending-1"}))
+    projected = view.get_many(["pending-1", "untouched-1", "missing"])
+    assert set(projected) == {"pending-1", "untouched-1"}
+    assert projected["pending-1"].uses_remaining == 0
+    assert projected["untouched-1"].uses_remaining == 2
+
+

@@ -450,6 +450,43 @@ def test_failed_save_clears_digests_so_next_single_task_save_writes_other_tasks(
     by_id_after = {item.task_id: item for item in stored_after_history.tasks}
     assert by_id_after["large"].task.execution_history[-1].summary == "survived failed history save"
 
+    # 3. C56: A full save refused with CustodyStore.DEFERRED_MESSAGES also clears digests
+    # so the next single_task=True save takes the full path and flushes "large".
+    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
+
+    fail_next_deferred = {"flag": True}
+
+    def flaky_deferred_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        if fail_next_deferred["flag"]:
+            fail_next_deferred["flag"] = False
+            raise RuntimeCustodyLost(
+                manager.identity.owner_agent_id or "owner",
+                CustodyStore.DEFERRED_MESSAGES,
+            )
+        return orig_full(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "save_task_runtime", flaky_deferred_full)
+    monkeypatch.setattr(repo, "save_task_runtime_task", orig_single)
+    large_info.task.execution_history.append(
+        TaskHistoryEntry(summary="survived deferred custody refusal")
+    )
+    with pytest.raises(RuntimeCustodyLost) as exc_deferred:
+        manager._persist_runtime_state()
+    assert exc_deferred.value.store is CustodyStore.DEFERRED_MESSAGES
+    full_calls_before_deferred = full_calls
+    manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == full_calls_before_deferred + 1
+    stored_after_deferred = decode_runtime_snapshot(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    by_id_deferred = {item.task_id: item for item in stored_after_deferred.tasks}
+    assert (
+        by_id_deferred["large"].task.execution_history[-1].summary
+        == "survived deferred custody refusal"
+    )
+
 
 def test_datetime_in_blocker_serializes_for_digests_without_breaking_saves(tmp_path: Path):
     """C53: Values pydantic_core.to_jsonable_python supports (such as datetime inside a blocker)
@@ -475,12 +512,24 @@ def test_datetime_in_blocker_serializes_for_digests_without_breaking_saves(tmp_p
 
 
 def test_single_task_save_call_sites_match_audited_allow_list():
-    """C55: Pin every function opting into single_task=True so new sites require an explicit audit."""
+    """C55/C57: Pin every production call site opting into single_task=True (directly or via
+    _persist_terminalization_record's default) and reject unlisted non-literal single_task flags."""
     import ast
+    from collections import Counter
 
     repo_root = Path(__file__).resolve().parents[1]
-    found: set[tuple[str, str]] = set()
-    for path in sorted((repo_root / "custom_agents").rglob("*.py")):
+    excluded_top_dirs = {"tests", "scripts", "target", ".venv", ".git", "rust", "docs"}
+    direct_true_sites: set[tuple[str, str]] = set()
+    non_literal_sites: set[tuple[str, str]] = set()
+    term_record_single_task_calls: Counter[tuple[str, str]] = Counter()
+
+    def _is_bool_constant(node: ast.AST | None, expected: bool) -> bool:
+        return isinstance(node, ast.Constant) and node.value is expected
+
+    for path in sorted(repo_root.rglob("*.py")):
+        rel_parts = path.relative_to(repo_root).parts
+        if rel_parts[0] in excluded_top_dirs:
+            continue
         rel = path.relative_to(repo_root).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
 
@@ -488,37 +537,51 @@ def test_single_task_save_call_sites_match_audited_allow_list():
             def __init__(self) -> None:
                 self.stack: list[str] = []
 
+            def _check_func_defaults(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                pos_args = list(node.args.posonlyargs) + list(node.args.args)
+                pos_defaults = list(node.args.defaults)
+                for arg, default in zip(pos_args[len(pos_args) - len(pos_defaults) :], pos_defaults):
+                    if arg.arg == "single_task" and _is_bool_constant(default, True):
+                        direct_true_sites.add((rel, ".".join(self.stack)))
+                for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                    if arg.arg == "single_task" and _is_bool_constant(default, True):
+                        direct_true_sites.add((rel, ".".join(self.stack)))
+
             def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
                 self.stack.append(node.name)
-                # Check keyword-only defaults for single_task=True (e.g. _persist_terminalization_record)
-                for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
-                    if (
-                        arg.arg == "single_task"
-                        and isinstance(default, ast.Constant)
-                        and default.value is True
-                    ):
-                        found.add((rel, ".".join(self.stack)))
+                self._check_func_defaults(node)
                 self.generic_visit(node)
                 self.stack.pop()
 
             def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
                 self.stack.append(node.name)
+                self._check_func_defaults(node)
                 self.generic_visit(node)
                 self.stack.pop()
 
             def visit_Call(self, node: ast.Call) -> None:
-                for kw in node.keywords:
-                    if (
-                        kw.arg == "single_task"
-                        and isinstance(kw.value, ast.Constant)
-                        and kw.value.value is True
-                    ):
-                        found.add((rel, ".".join(self.stack) or "<module>"))
+                loc = (rel, ".".join(self.stack) or "<module>")
+                single_task_kw = next((kw for kw in node.keywords if kw.arg == "single_task"), None)
+                if single_task_kw is not None:
+                    if _is_bool_constant(single_task_kw.value, True):
+                        direct_true_sites.add(loc)
+                    elif not _is_bool_constant(single_task_kw.value, False):
+                        non_literal_sites.add(loc)
+                callee_name = (
+                    node.func.attr
+                    if isinstance(node.func, ast.Attribute)
+                    else node.func.id
+                    if isinstance(node.func, ast.Name)
+                    else None
+                )
+                if callee_name == "_persist_terminalization_record":
+                    if single_task_kw is None or not _is_bool_constant(single_task_kw.value, False):
+                        term_record_single_task_calls[loc] += 1
                 self.generic_visit(node)
 
         _Visitor().visit(tree)
 
-    expected = {
+    expected_direct_true = {
         ("custom_agents/task_manager.py", "set_task_plan"),
         ("custom_agents/task_manager.py", "add_task_query"),
         ("custom_agents/task_manager.py", "confirm_protocol1_custody"),
@@ -527,9 +590,29 @@ def test_single_task_save_call_sites_match_audited_allow_list():
         ("custom_agents/task_manager.py", "mark_protocol1_stale_on_confirm"),
         ("custom_agents/task_manager_terminalization.py", "_save_completed_task"),
         ("custom_agents/task_manager_terminalization.py", "_persist_terminalization_record"),
-        ("custom_agents/task_message_runtime.py", "finalize_confirmed_pool_root_task._apply_admitted_root"),
+        (
+            "custom_agents/task_message_runtime.py",
+            "finalize_confirmed_pool_root_task._apply_admitted_root",
+        ),
     }
-    assert found == expected
+    expected_forwarding_sites = {
+        ("custom_agents/task_manager.py", "_persist_runtime_state"),
+        ("custom_agents/task_manager_runtime_snapshots.py", "_persist_runtime_state"),
+        ("custom_agents/task_manager_terminalization.py", "_persist_terminalization_record"),
+    }
+    expected_term_record_calls = Counter(
+        {
+            ("custom_agents/task_manager_terminalization.py", "_run_pending_non_archive_effects"): 1,
+            ("custom_agents/task_manager_terminalization.py", "_can_archive_while_awaiting_custody"): 2,
+            ("custom_agents/task_manager_terminalization.py", "_can_proceed_to_archive"): 3,
+            ("custom_agents/task_manager_terminalization.py", "_finish_terminal_effects"): 1,
+            ("custom_agents/task_manager_terminalization.py", "mark_terminal_turn_finalized"): 1,
+            ("custom_agents/task_manager_terminalization.py", "mark_terminal_requester_notified"): 1,
+        }
+    )
+    assert direct_true_sites == expected_direct_true
+    assert non_literal_sites == expected_forwarding_sites
+    assert term_record_single_task_calls == expected_term_record_calls
 
 
 def test_single_task_save_partial_takeover_keeps_owned_task_and_rejects_taken_over_task(

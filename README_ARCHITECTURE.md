@@ -2994,7 +2994,15 @@ and, for web requests, a web API tool (`http:*`) that covers the host; other
 hosts are refused. With authorization enabled, the access service
 (`access_control/decisions.py`) then decides with Cedar whether both the agent
 and the person it works for hold that level through grants, which live in the
-manager storage (`storage/access_repository.py`).
+manager storage (`storage/access_repository.py`). Ancestor grants in
+`AccessService.valid_grants` and `AccessService.plan_grants` are batch-loaded
+through `AccessRepository.get_many` in at most 8 breadth-first rounds (with
+chunked SQL `IN (...)` queries and deliberately no fallback to per-id `get`, so
+any grant store passed to `AccessService` must implement `get_many`). Inside
+`team_services/process.py`, all access decision services (`KnowledgeOperations`,
+`TeamAccessRequestService`, `SharedWorkOperations`, and `TaskAccessListBuilder`)
+share one `CedarAccessClient` evaluator process that `serve_team` closes on
+shutdown after in-flight requests drain.
 
 Every function tool call is decided the same way by one Strands
 `BeforeToolCallEvent` hook that runs last (`custom_agents/access_runtime.py`),
