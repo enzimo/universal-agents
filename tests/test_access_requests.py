@@ -1379,3 +1379,146 @@ def test_one_time_retry_under_new_custody_token_does_not_reuse_earlier_token_car
     assert found_t3 is not None and found_t3.request_id == first.request.request_id
     assert found_t4 is not None and found_t4.request_id == second.request.request_id
 
+
+def _make_chain_grant(
+    grant_id: str,
+    *,
+    subject: SubjectRefV1,
+    parent_grant_id: str | None = None,
+    tool_id: str = "fn:schedules",
+) -> GrantV1:
+    from datetime import datetime, timezone
+    from custom_messages.contracts.access_v2 import DelegationMode, GrantKind, GrantStatus
+
+    return GrantV1(
+        grant_id=grant_id,
+        team_id=TEAM,
+        kind=GrantKind.ACCESS,
+        subject=subject,
+        target=TargetRefV1(kind=TargetKind.TOOL, id=tool_id),
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.UNTIL_REVOKED,
+        delegation_mode=DelegationMode.AUTOMATIC,
+        status=GrantStatus.ACTIVE,
+        parent_grant_id=parent_grant_id,
+        granted_by=SubjectRefV1(kind=SubjectKind.USER, id=OWNER.person_id),
+        created_at_utc=datetime(2026, 12, 15, 0, 0, tzinfo=timezone.utc),
+    )
+
+
+def test_batched_parent_grant_walk_depth_missing_cycle_and_query_bound() -> None:
+    """C12: BFS-batched parent-grant walk refuses chains of 9 hops, missing parents, and cycles,
+    uses get_many (never get), and bounds queries to at most 8 waves for N grants."""
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)
+    worker_subject = SubjectRefV1(kind=SubjectKind.AGENT, id=WORKER.agent_id)
+    lead_subject = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=LEAD)
+
+    class _CountingStore:
+        def __init__(self, grants: dict[str, GrantV1]) -> None:
+            self.grants = grants
+            self.get_many_calls: list[list[str]] = []
+
+        def for_subjects(self, team_id: str, subjects) -> list[GrantV1]:
+            wanted = set(subjects)
+            return [g for g in self.grants.values() if g.team_id == team_id and g.subject in wanted]
+
+        def get(self, grant_id: str) -> GrantV1 | None:
+            raise AssertionError(f"valid_grants/plan_grants must use get_many, not get({grant_id!r})")
+
+        def get_many(self, grant_ids) -> dict[str, GrantV1]:
+            batch = list(grant_ids)
+            self.get_many_calls.append(batch)
+            return {gid: self.grants[gid] for gid in batch if gid in self.grants}
+
+    grants: dict[str, GrantV1] = {}
+
+    def _add_chain(prefix: str, hops: int, *, tool_id: str = "fn:schedules") -> str:
+        parent_id: str | None = None
+        for idx in range(hops, -1, -1):
+            gid = f"{prefix}_{idx}"
+            subj = worker_subject if idx == 0 else lead_subject
+            grants[gid] = _make_chain_grant(gid, subject=subj, parent_grant_id=parent_id, tool_id=tool_id)
+            parent_id = gid
+        return f"{prefix}_0"
+
+    # 1. Valid 8-hop chain (9 grants total: depth 0..8)
+    ok_8 = _add_chain("ok8", 8)
+    # 2. Refused 9-hop chain (10 grants total: depth 0..9 > 8)
+    too_deep_9 = _add_chain("deep9", 9)
+    # 3. Refused missing parent
+    missing_leaf = "missing_leaf"
+    grants[missing_leaf] = _make_chain_grant(
+        missing_leaf, subject=worker_subject, parent_grant_id="does_not_exist"
+    )
+    # 4. Refused parent cycle (cycle_a -> cycle_b -> cycle_a)
+    grants["cycle_a"] = _make_chain_grant("cycle_a", subject=worker_subject, parent_grant_id="cycle_b")
+    grants["cycle_b"] = _make_chain_grant("cycle_b", subject=lead_subject, parent_grant_id="cycle_a")
+    # 5. 40 independent 8-hop chains (360 grants total) to verify O(depth <= 8) query bound
+    many_leaves = [_add_chain(f"bulk{i}", 8) for i in range(40)]
+
+    store = _CountingStore(grants)
+    service = AccessService(
+        store=store,  # type: ignore[arg-type]
+        catalog=load_catalog(None),
+        cedar=None,  # type: ignore[arg-type]
+        team_id=TEAM,
+        clock=lambda: now,
+    )
+
+    valid_ids = {
+        grant.grant_id
+        for grant in service.valid_grants([worker_subject], task_id="task-1", now=now)
+    }
+    assert ok_8 in valid_ids
+    assert all(leaf in valid_ids for leaf in many_leaves)
+    assert too_deep_9 not in valid_ids
+    assert missing_leaf not in valid_ids
+    assert "cycle_a" not in valid_ids
+    assert 1 <= len(store.get_many_calls) <= 8
+
+    # Cycle on its own terminates in a single get_many wave and refuses the grant.
+    cycle_store = _CountingStore({"cycle_a": grants["cycle_a"], "cycle_b": grants["cycle_b"]})
+    cycle_service = AccessService(
+        store=cycle_store,  # type: ignore[arg-type]
+        catalog=load_catalog(None),
+        cedar=None,  # type: ignore[arg-type]
+        team_id=TEAM,
+        clock=lambda: now,
+    )
+    cycle_valid = {
+        g.grant_id for g in cycle_service.valid_grants([worker_subject], task_id="task-1", now=now)
+    }
+    assert "cycle_a" not in cycle_valid
+    assert len(cycle_store.get_many_calls) == 1
+
+    # plan_grants also batches parent lookups through get_many in at most 8 waves.
+    store.get_many_calls.clear()
+    probe = _make_chain_grant("probe_new", subject=worker_subject, tool_id="fn:schedules")
+    plan = service.plan_grants([probe])
+    assert probe.grant_id in plan.covered
+    assert 1 <= len(store.get_many_calls) <= 8
+
+
+def test_access_repository_get_many_chunks_large_id_batches(tmp_path: Path) -> None:
+    """C12: AccessRepository.get_many chunks batches larger than _GET_MANY_CHUNK_SIZE on real SQLite."""
+    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "chunk.db")}})
+    repo = AccessRepository(storage)
+    subj = SubjectRefV1(kind=SubjectKind.AGENT, id=WORKER.agent_id)
+
+    total = repo._GET_MANY_CHUNK_SIZE + 25
+    inserted_ids: list[str] = []
+    for idx in range(total):
+        gid = f"chunk-grant-{idx:04d}"
+        repo.create(_make_chain_grant(gid, subject=subj))
+        inserted_ids.append(gid)
+
+    assert repo.get_many([]) == {}
+    query_ids = [*inserted_ids, *inserted_ids[:10], "missing-a", "missing-b"]
+    fetched = repo.get_many(query_ids)
+    assert set(fetched) == set(inserted_ids)
+    assert fetched[inserted_ids[0]].grant_id == inserted_ids[0]
+    assert fetched[inserted_ids[-1]].grant_id == inserted_ids[-1]
+
+

@@ -26,7 +26,7 @@ covering parent.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Literal
@@ -116,6 +116,7 @@ UNCONFINED_EXECUTION_OPERATION = "run"
 # Ids of the per-decision copies of what people shared with the task's person.
 SHARED_GRANT_PREFIX = "shared-"
 _GRANT_POLICY_PREFIXES = ("grant:", "deleg:", "cred:")
+_MAX_PARENT_GRANT_DEPTH = 8
 _FAR_FUTURE = datetime.max.replace(tzinfo=timezone.utc)
 _TARGET_NARROWNESS: dict[TargetKind, int] = {
     TargetKind.OPERATION: 0,
@@ -317,6 +318,27 @@ class AccessService:
 
     # -- validity -----------------------------------------------------------------
 
+    def _load_parent_grants(self, seeds: Sequence[GrantV1]) -> dict[str, GrantV1]:
+        """Batch-load ancestor grants up to ``_MAX_PARENT_GRANT_DEPTH`` hops via BFS ``get_many``."""
+        cache: dict[str, GrantV1] = {grant.grant_id: grant for grant in seeds}
+        frontier: list[str] = [
+            grant.parent_grant_id
+            for grant in seeds
+            if grant.parent_grant_id is not None and grant.parent_grant_id not in cache
+        ]
+        for _ in range(_MAX_PARENT_GRANT_DEPTH):
+            unique_frontier = list(dict.fromkeys(frontier))
+            if not unique_frontier:
+                break
+            fetched = self.store.get_many(unique_frontier)
+            cache.update(fetched)
+            frontier = [
+                parent.parent_grant_id
+                for parent in fetched.values()
+                if parent.parent_grant_id is not None and parent.parent_grant_id not in cache
+            ]
+        return cache
+
     def _valid(
         self,
         grant: GrantV1,
@@ -329,8 +351,9 @@ class AccessService:
         depth: int = 0,
         operation_id: str | None = None,
         held_match: HeldUseMatch | None = None,
+        parent_cache: Mapping[str, GrantV1] | None = None,
     ) -> bool:
-        if depth > 8 or grant.status is not GrantStatus.ACTIVE:
+        if depth > _MAX_PARENT_GRANT_DEPTH or grant.status is not GrantStatus.ACTIVE:
             return False
         # Decision D13: a grant for one person's work is valid only while the
         # task works for that person.
@@ -358,7 +381,10 @@ class AccessService:
             return False
         if grant.parent_grant_id is None:
             return True
-        parent = self.store.get(grant.parent_grant_id)
+        if depth >= _MAX_PARENT_GRANT_DEPTH:
+            return False
+        resolved_cache = self._load_parent_grants((grant,)) if parent_cache is None else parent_cache
+        parent = resolved_cache.get(grant.parent_grant_id)
         if parent is None:
             return False
         # A task-bound child of a parent without a task keeps the child's task.
@@ -372,6 +398,7 @@ class AccessService:
             agent_type=agent_type,
             include_one_time=include_one_time,
             depth=depth + 1,
+            parent_cache=resolved_cache,
         )
 
     def _use_held(
@@ -418,9 +445,11 @@ class AccessService:
         moment = now or self.clock()
         wanted = list(subjects)
         standard = [grant for grant in standard_grants(self.team_id) if grant.subject in wanted]
+        candidates = self.store.for_subjects(self.team_id, wanted)
+        parent_cache = self._load_parent_grants(candidates)
         return standard + [
             grant
-            for grant in self.store.for_subjects(self.team_id, wanted)
+            for grant in candidates
             if self._valid(
                 grant,
                 now=moment,
@@ -430,6 +459,7 @@ class AccessService:
                 include_one_time=include_one_time,
                 operation_id=operation_id,
                 held_match=held_match,
+                parent_cache=parent_cache,
             )
         ]
 
@@ -2342,10 +2372,17 @@ class AccessService:
     def _tools_in_set(self, tool_set_id: str) -> frozenset[str]:
         return frozenset(tool.tool_id for tool in self.catalog.tools_in_set(tool_set_id))
 
-    def _in_force(self, grant: GrantV1, now: datetime, depth: int = 0) -> bool:
+    def _in_force(
+        self,
+        grant: GrantV1,
+        now: datetime,
+        depth: int = 0,
+        *,
+        parent_cache: Mapping[str, GrantV1] | None = None,
+    ) -> bool:
         """Active, unexpired, with uses left, and so is every grant up its chain (task and person aside)."""
 
-        if depth > 8 or grant.status is not GrantStatus.ACTIVE:
+        if depth > _MAX_PARENT_GRANT_DEPTH or grant.status is not GrantStatus.ACTIVE:
             return False
         if grant.expires_at_utc is not None and now >= grant.expires_at_utc:
             return False
@@ -2353,8 +2390,11 @@ class AccessService:
             return False
         if grant.parent_grant_id is None:
             return True
-        parent = self.store.get(grant.parent_grant_id)
-        return parent is not None and self._in_force(parent, now, depth + 1)
+        if depth >= _MAX_PARENT_GRANT_DEPTH:
+            return False
+        resolved_cache = self._load_parent_grants((grant,)) if parent_cache is None else parent_cache
+        parent = resolved_cache.get(grant.parent_grant_id)
+        return parent is not None and self._in_force(parent, now, depth + 1, parent_cache=resolved_cache)
 
     def plan_grants(self, grants: list[GrantV1], *, ending: Iterable[str] = ()) -> GrantPlan:
         """How new grants combine with their holders' access in force (``grant_entries.plan_grants``).
@@ -2367,10 +2407,16 @@ class AccessService:
         now = self.clock()
         gone = set(ending)
         subjects = list(dict.fromkeys(grant.subject for grant in grants))
-        existing = [
+        candidates = [
             grant
             for grant in self.store.for_subjects(self.team_id, subjects)
-            if grant.kind is GrantKind.ACCESS and grant.grant_id not in gone and self._in_force(grant, now)
+            if grant.kind is GrantKind.ACCESS and grant.grant_id not in gone
+        ]
+        parent_cache = self._load_parent_grants(candidates)
+        existing = [
+            grant
+            for grant in candidates
+            if self._in_force(grant, now, parent_cache=parent_cache)
         ]
         return plan_grants(grants, existing, self._tools_in_set)
 

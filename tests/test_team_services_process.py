@@ -1142,3 +1142,73 @@ async def test_serve_team_defaults_settle_zero_while_run_team_services_enables_i
     assert serve_calls[0]["initial_spread_settle_seconds"] == 5.0
     assert serve_calls[0]["initial_spread_max_wait_seconds"] == 30.0
     assert serve_calls[0]["empty_rebalance_grace_seconds"] == 10.0
+
+
+def test_team_operations_shares_one_cedar_client_and_closes_it_on_shutdown(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Phase 1.6a: team_operations shares one CedarAccessClient across all services and closes it on shutdown."""
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    created: list[Any] = []
+    captured_knowledge_access: list[Any] = []
+    captured_requests_fn: list[Any] = []
+
+    class _SpyCedar:
+        def __init__(self, *, binary: str | None = None, **_kwargs: Any) -> None:
+            self.binary = binary
+            self.closed = 0
+            created.append(self)
+
+        def close(self) -> None:
+            self.closed += 1
+
+    orig_knowledge = process.KnowledgeOperations
+    orig_access_requests = process.TeamAccessRequestService
+
+    def _spy_knowledge(*args: Any, **kwargs: Any) -> Any:
+        captured_knowledge_access.append(kwargs.get("access_service"))
+        return orig_knowledge(*args, **kwargs)
+
+    def _spy_access_requests(*args: Any, **kwargs: Any) -> Any:
+        captured_requests_fn.append(kwargs.get("requests_fn"))
+        return orig_access_requests(*args, **kwargs)
+
+    monkeypatch.setattr(process, "CedarAccessClient", _SpyCedar)
+    monkeypatch.setattr(process, "KnowledgeOperations", _spy_knowledge)
+    monkeypatch.setattr(process, "TeamAccessRequestService", _spy_access_requests)
+
+    cfg = GatewayInstanceConfig.create(
+        instance_name="cedar_share_test",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_one",
+        timezone="UTC",
+        display_name="Owner",
+    )
+    cfg.authorization.enabled = True
+    fake_host = SimpleNamespace(
+        live=None,
+        nc=None,
+        records=None,
+        refresh_trust=AsyncMock(),
+        clock=lambda: NOW,
+    )
+    families = process.team_operations(cfg, lambda: NOW, js=None, host=fake_host)  # type: ignore[arg-type]
+
+    assert len(created) == 1
+    assert len(captured_knowledge_access) == 1 and captured_knowledge_access[0] is not None
+    assert len(captured_requests_fn) == 1
+
+    req_service = captured_requests_fn[0]()
+    assert req_service is not None
+    # Both KnowledgeOperations.access_service and AccessRequests.service share the exact same CedarAccessClient.
+    assert len(created) == 1
+    assert captured_knowledge_access[0].cedar is created[0]
+    assert req_service.service.cedar is created[0]
+
+    # Closing family resources (as serve_team does in finally) closes the shared client once.
+    for family in families:
+        if family.close is not None:
+            family.close()
+    assert created[0].closed == 1
+
