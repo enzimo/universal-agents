@@ -88,8 +88,11 @@ from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from tests.test_step7a_gateway_team_view import _WatchableJetStream, _WatchableStateRecords
-from tests.test_step7b_team_services_withdrawal_and_custody_decide import _FakeStreamNats
+from tests.protocol1_custody_support import (
+    FakeStreamNats as _FakeStreamNats,
+    WatchableJetStream as _WatchableJetStream,
+    WatchableStateRecords as _WatchableStateRecords,
+)
 
 NOW = FIXTURE_NOW
 PARTITIONS = 16

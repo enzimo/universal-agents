@@ -1,4 +1,13 @@
-"""Web Chat's agent trail in headless Chromium against the minimal Web Chat fixture."""
+"""Web Chat's agent trail in headless Chromium against the Web Chat test fixture.
+
+``web_chat_agent_trail_probe.cjs`` measures what only a real browser shows: each
+triangle's contrast against the pixels drawn behind it in normal, hovered, active,
+and Needs you rows in both themes (at least 3:1), that those backgrounds stay in
+the range ``agent_trail.mjs`` fits its colours to, that the pulse stops without
+motion or with Interface Animation off, the row's words for who works, and the
+hover card's footer. Served by ``tests/web_chat_browser_fixture.py``; opt-in via
+``RUN_CHROMIUM_TESTS=1`` with screenshots written to the test's temp folder.
+"""
 
 from __future__ import annotations
 

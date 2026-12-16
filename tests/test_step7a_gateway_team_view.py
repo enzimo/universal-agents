@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from tests.protocol1_custody_support import (
+    claim_custody_record,
+    make_new_custody_request,
+    make_root_token,
+)
+
 import asyncio
 import json
 import logging
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, AsyncIterator, Optional
+from typing import Any, Optional
 
 import pytest
-from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
@@ -29,7 +34,6 @@ from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.durable_receiver import (
@@ -38,17 +42,21 @@ from custom_transport.protocol1.durable_receiver import (
     Protocol1DurableReceiver,
     DurableConsumerSpec,
 )
-from custom_transport.protocol1.state_records import StateRecords, rising_sequence
+from custom_transport.protocol1.state_records import rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.team_view import TEAM_VIEW_RECORD, TeamViewTaskWriter, team_view_task_body, team_view_task_key
 from tests.message_contract_support import NOW as FIXTURE_NOW
+from tests.protocol1_custody_support import (
+    WatchableJetStream as _WatchableJetStream,
+    WatchableStateRecords as _WatchableStateRecords,
+)
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
@@ -75,120 +83,6 @@ class _SimpleIdGen:
     def next_id(self, prefix: str = "id") -> str:
         self._n += 1
         return f"{prefix}_{self._n}"
-
-
-class _WatchableKVEntry:
-    def __init__(self, key: str, value: bytes, revision: int) -> None:
-        self.key = key
-        self.value = value
-        self.revision = revision
-
-
-class _WatchableKVBucket:
-    def __init__(self) -> None:
-        self.entries: dict[str, tuple[int, bytes]] = {}
-        self.next_rev = 1
-        self._watchers: list[asyncio.Queue[Optional[tuple[str, Optional[bytes]]]]] = []
-        self.get_calls = 0
-
-    async def put(self, key: str, value: bytes) -> int:
-        rev = self.next_rev
-        self.next_rev += 1
-        self.entries[key] = (rev, value)
-        for q in list(self._watchers):
-            await q.put((key, value))
-        return rev
-
-    async def get(self, key: str) -> _WatchableKVEntry:
-        self.get_calls += 1
-        found = self.entries.get(key)
-        if found is None:
-            raise KeyNotFoundError()
-        return _WatchableKVEntry(key, found[1], found[0])
-
-    async def delete(self, key: str, *, last: Optional[int] = None) -> None:
-        found = self.entries.get(key)
-        if found is None:
-            raise KeyNotFoundError()
-        if last is not None and found[0] != last:
-            raise KeyWrongLastSequenceError()
-        del self.entries[key]
-        for q in list(self._watchers):
-            await q.put((key, None))
-
-    def subscribe(self) -> asyncio.Queue[Optional[tuple[str, Optional[bytes]]]]:
-        q: asyncio.Queue[Optional[tuple[str, Optional[bytes]]]] = asyncio.Queue()
-        self._watchers.append(q)
-        return q
-
-    def unsubscribe(self, q: asyncio.Queue[Optional[tuple[str, Optional[bytes]]]]) -> None:
-        if q in self._watchers:
-            self._watchers.remove(q)
-
-
-class _WatchableJetStream:
-    def __init__(self) -> None:
-        self.buckets: dict[str, _WatchableKVBucket] = {}
-        self.published: list[tuple[str, bytes, dict[str, str]]] = []
-
-    async def key_value(self, name: str) -> _WatchableKVBucket:
-        return self.buckets.setdefault(name, _WatchableKVBucket())
-
-    async def publish(
-        self,
-        subject: str,
-        payload: bytes,
-        *,
-        headers: Optional[dict[str, str]] = None,
-        timeout: float = 5.0,
-    ) -> Any:
-        _ = timeout
-        self.published.append((subject, payload, dict(headers or {})))
-        return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
-
-
-class _WatchableStateRecords(StateRecords):
-    """In-memory ``StateRecords`` supporting ``keys``, ``read_report``, and ``watch``."""
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self.watch_opens = 0
-        self.close_next_watch_after_init = False
-
-    async def keys(self, record: str, prefix: str, *, team: Optional[str] = None) -> list[str]:
-        bucket = await self._js.key_value(self._bucket_name(record, team=team))
-        return sorted(k for k in bucket.entries if k.startswith(prefix))
-
-    async def watch(
-        self,
-        record: str,
-        keys: str = ">",
-        *,
-        team: Optional[str] = None,
-        caught_up: Optional[asyncio.Event] = None,
-    ) -> AsyncIterator[tuple[str, Optional[bytes]]]:
-        self.watch_opens += 1
-        bucket = await self._js.key_value(self._bucket_name(record, team=team))
-        prefix = keys[:-1] if keys.endswith("*") else ("" if keys == ">" else keys)
-        q = bucket.subscribe()
-        try:
-            for key, (_rev, val) in list(bucket.entries.items()):
-                if not prefix or key.startswith(prefix):
-                    yield key, val
-            if caught_up is not None:
-                caught_up.set()
-            if self.close_next_watch_after_init:
-                self.close_next_watch_after_init = False
-                return
-            while True:
-                item = await q.get()
-                if item is None:
-                    return
-                key, val = item
-                if not prefix or key.startswith(prefix):
-                    yield key, val
-        finally:
-            bucket.unsubscribe(q)
 
 
 def _setup_gateway_with_team_view(
@@ -380,6 +274,25 @@ def _verify_edge_delivery(env: dict[str, Any], signed: Any, clock: _FakeClock) -
     )
 
 
+
+def _sign_edge_frame(
+    identity: Any,
+    kind: str,
+    body: dict[str, Any],
+    issued_at: Any,
+    **kwargs: Any,
+) -> Any:
+    return sign_durable_frame(
+        identity=identity,
+        kind=kind,
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        issued_at=issued_at,
+        **kwargs,
+    )
+
+
 def test_gateway_team_view_tasks_watch_verify_refresh_and_reconnect_purge(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
@@ -400,26 +313,7 @@ def test_gateway_team_view_tasks_watch_verify_refresh_and_reconnect_purge(
     async def _run() -> None:
         # 1. Direct read_report fallback before watch starts.
         _, row1, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_tv_1",
-                root_task_id="task_tv_1",
-                parent_task_id=None,
-                request_id="req_tv_1",
-                task_number=1,
-                origin="person_request",
-                requester_id="web",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead",
-                dispatch_message_id="msg_tv_1",
-                authority_token=None,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('task_tv_1', root_task_id='task_tv_1', parent_task_id=None, request_id='req_tv_1', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead', dispatch_message_id='msg_tv_1', person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
         assert row1 is not None
         assert await writer.sync_record(row1, now=clock.now)
@@ -434,18 +328,7 @@ def test_gateway_team_view_tasks_watch_verify_refresh_and_reconnect_purge(
 
         # 2. Claim task -> KV updated; stale cache refreshes when refresh=True is requested.
         clock.advance(2)
-        claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_tv_1",
-            claimant_agent_id="lead",
-            claimant_runtime_id=env["lead_id"].runtime,
-            claimant_agent_type="TeamArchitect",
-            claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset(),
-            claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        claim = claim_custody_record(custody_repo, 'task_tv_1', 'lead', claimant_runtime_id=env['lead_id'].runtime, claimant_agent_type='TeamArchitect', claimant_roles=frozenset({'lead_host'}), claimant_agent_types=frozenset(), claimant_session_role='lead', now=clock.now)
         assert claim.decision == "confirmed" and claim.record is not None
         assert await writer.sync_record(claim.record, now=clock.now)
 
@@ -615,28 +498,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
     async def _run() -> None:
         # 1. Seed queued custody row and mirror not_started into UA1_TEAM_VIEW_<team>.
         _, row_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_alice_root",
-                root_task_id="task_alice_root",
-                parent_task_id=None,
-                request_id="req_alice_1",
-                task_number=1,
-                origin="person_request",
-                requester_id="web",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead",
-                dispatch_message_id="msg_req_1",
-                authority_token=None,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-                delivery_ref=alice_ref,
-                conversation_id=alice_sess.conversation_id,
-            )
+            make_new_custody_request('task_alice_root', root_task_id='task_alice_root', parent_task_id=None, request_id='req_alice_1', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead', dispatch_message_id='msg_req_1', person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now, delivery_ref=alice_ref, conversation_id=alice_sess.conversation_id)
         )
         assert row_q is not None
         assert await writer.sync_record(row_q, now=clock.now)
@@ -646,37 +508,12 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
 
         # Lead claims task -> UA1_TEAM_VIEW_<team> updated to holder='lead', custody_token=1.
         clock.advance(2)
-        claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_alice_root",
-            claimant_agent_id="lead",
-            claimant_runtime_id=env["lead_id"].runtime,
-            claimant_agent_type="TeamArchitect",
-            claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset(),
-            claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        claim = claim_custody_record(custody_repo, 'task_alice_root', 'lead', claimant_runtime_id=env['lead_id'].runtime, claimant_agent_type='TeamArchitect', claimant_roles=frozenset({'lead_host'}), claimant_agent_types=frozenset(), claimant_session_role='lead', now=clock.now)
         assert claim.decision == "confirmed" and claim.record is not None
         assert await writer.sync_record(claim.record, now=clock.now)
 
         # 2. Non-holder (lead_2) task.result refused via real Protocol1DurableReceiver -> emits signed delivery.refused!
-        wrong_lead_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_root",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "spoof"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        wrong_lead_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_alice_root', 'sequence': 1, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'spoof'}}}, clock.now, agent='lead_2')
         rx = Protocol1DurableReceiver(
             spec=DurableConsumerSpec(
                 name="p1:edge:test",
@@ -717,64 +554,19 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         assert "lead_2" in refused_subject or "control" in refused_subject
 
         # 3. Holder (lead) with stale custody_token=2 refused with stale_custody!
-        stale_tok_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_root",
-                "sequence": 2,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 2, "answer": {"form": "text", "text": "stale"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        stale_tok_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_alice_root', 'sequence': 2, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 2, 'answer': {'form': 'text', 'text': 'stale'}}}, clock.now, agent='lead')
         with pytest.raises(DeliveryRefused) as exc_stale:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, stale_tok_res, clock))
         assert exc_stale.value.reason == "stale_custody"
         assert exc_stale.value.current_custody_token == 1
 
         # 4. Non-holder task.question, person.notify, and task.report are all refused with not_holder.
-        wrong_q = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.question",
-            team=TEAM,
-            body={
-                "question_id": "q_wrong_lead_1",
-                "task_id": "task_alice_root",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "text": "Spoofed question",
-                "can_answer": "person",
-                "purpose": {"type": "input", "allow_free_text": True},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        wrong_q = _sign_edge_frame(env['lead_id'], 'task.question', {'question_id': 'q_wrong_lead_1', 'task_id': 'task_alice_root', 'sequence': 1, 'delivery_ref': alice_ref, 'text': 'Spoofed question', 'can_answer': 'person', 'purpose': {'type': 'input', 'allow_free_text': True}}, clock.now, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_q:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, wrong_q, clock))
         assert exc_q.value.reason == "not_holder"
 
-        wrong_notify = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_wrong_lead_1",
-                "task_id": "task_alice_root",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-                "text": "Spoofed notice",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "spoof"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        wrong_notify = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'n_wrong_lead_1', 'task_id': 'task_alice_root', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}, 'text': 'Spoofed notice', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'spoof'}}, clock.now, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_n:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, wrong_notify, clock))
         assert exc_n.value.reason == "not_holder"
@@ -801,23 +593,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         assert exc_rep.value.reason == "not_holder"
 
         # 5. Legitimate holder task.question succeeds (even starting from stale watch cache!).
-        ok_q = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.question",
-            team=TEAM,
-            body={
-                "question_id": "q_legit_lead_1",
-                "task_id": "task_alice_root",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "text": "Confirm?",
-                "can_answer": "person",
-                "purpose": {"type": "input", "allow_free_text": True},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_q = _sign_edge_frame(env['lead_id'], 'task.question', {'question_id': 'q_legit_lead_1', 'task_id': 'task_alice_root', 'sequence': 1, 'delivery_ref': alice_ref, 'text': 'Confirm?', 'can_answer': 'person', 'purpose': {'type': 'input', 'allow_free_text': True}}, clock.now, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_q, clock)) is ReplayStatus.NEW
 
         # 6. Copy-first terminal task.result: team_services transitions to completed keeping holder+token
@@ -835,21 +611,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         assert term_res.applied and term_res.record is not None
         assert await writer.sync_record(term_res.record, now=clock.now)
 
-        ok_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_root",
-                "sequence": 3,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Done!"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_alice_root', 'sequence': 3, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'Done!'}}}, clock.now, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_res, clock)) is ReplayStatus.NEW
 
         # 7. delivery.receipt deletes UA1_TEAM_VIEW_<team> entry; subsequent task.result for this
@@ -858,21 +620,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         await custody_service.handle_delivery_receipt_cleanup("task_alice_root", now=clock.now)
         assert await env["team_view_tasks"].lookup_task("task_alice_root", refresh=True) is None
 
-        post_receipt_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_root",
-                "sequence": 4,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Late dup"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        post_receipt_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_alice_root', 'sequence': 4, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'Late dup'}}}, clock.now, agent='lead')
         with pytest.raises(DeliveryRefused) as exc_post:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, post_receipt_res, clock))
         assert exc_post.value.reason == "not_holder"
@@ -880,24 +628,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         # 8. team_services edge-failure task.result bypasses agent holder check:
         #    (a) For already-completed task_alice_root, it bypasses holder refusal and is
         #        deduplicated cleanly by durable terminal-result tracking without overwriting step 6.
-        ts_fail_res = sign_durable_frame(
-            identity=env["services_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_root",
-                "sequence": 5,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {
-                    "state": "failed",
-                    "custody_token": 1,
-                    "failure": {"category": "error", "message": "custody timeout"},
-                },
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-        )
+        ts_fail_res = _sign_edge_frame(env['services_id'], 'task.result', {'task_id': 'task_alice_root', 'sequence': 5, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'failed', 'custody_token': 1, 'failure': {'category': 'error', 'message': 'custody timeout'}}}, clock.now)
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ts_fail_res, clock)) is ReplayStatus.DUPLICATE
         assert env["request_service"].get_terminal_result_message_id(active_task_id="task_alice_root") == ok_res.message_id
 
@@ -915,43 +646,12 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
             active_task_id="task_alice_timeout",
             run_state="running",
         )
-        lead_unheld_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_timeout",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "conversation_id": "conv_alice_timeout",
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "No holder"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        lead_unheld_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_alice_timeout', 'sequence': 1, 'delivery_ref': alice_ref, 'conversation_id': 'conv_alice_timeout', 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'No holder'}}}, clock.now, agent='lead')
         with pytest.raises(DeliveryRefused) as exc_unheld:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, lead_unheld_res, clock))
         assert exc_unheld.value.reason == "not_holder"
 
-        ts_timeout_res = sign_durable_frame(
-            identity=env["services_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_alice_timeout",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "conversation_id": "conv_alice_timeout",
-                "outcome": {
-                    "state": "failed",
-                    "custody_token": 1,
-                    "failure": {"category": "error", "message": "custody timeout"},
-                },
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-        )
+        ts_timeout_res = _sign_edge_frame(env['services_id'], 'task.result', {'task_id': 'task_alice_timeout', 'sequence': 1, 'delivery_ref': alice_ref, 'conversation_id': 'conv_alice_timeout', 'outcome': {'state': 'failed', 'custody_token': 1, 'failure': {'category': 'error', 'message': 'custody timeout'}}}, clock.now)
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ts_timeout_res, clock)) is ReplayStatus.NEW
         assert (
             env["request_service"].get_terminal_result_message_id(active_task_id="task_alice_timeout")
@@ -960,38 +660,10 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
 
         # 9. Local permit-backed scheduled task (not in UA1_TEAM_VIEW, not in gateway_requests):
         #    permitted ONLY on gateway_scheduled_targets, refused on interactive chat!
-        sched_ok_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_local_sched_1",
-                "sequence": 1,
-                "delivery_ref": sched_ref,
-                "conversation_id": sched_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Cron ok"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        sched_ok_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_local_sched_1', 'sequence': 1, 'delivery_ref': sched_ref, 'conversation_id': sched_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'Cron ok'}}}, clock.now, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, sched_ok_res, clock)) is ReplayStatus.NEW
 
-        unbacked_chat_res = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "task_local_sched_2",
-                "sequence": 1,
-                "delivery_ref": alice_ref,
-                "conversation_id": alice_sess.conversation_id,
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "No custody"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        unbacked_chat_res = _sign_edge_frame(env['lead_id'], 'task.result', {'task_id': 'task_local_sched_2', 'sequence': 1, 'delivery_ref': alice_ref, 'conversation_id': alice_sess.conversation_id, 'outcome': {'state': 'completed', 'custody_token': 1, 'answer': {'form': 'text', 'text': 'No custody'}}}, clock.now, agent='lead')
         with pytest.raises(DeliveryRefused) as exc_unbacked:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, unbacked_chat_res, clock))
         assert exc_unbacked.value.reason == "not_holder"
@@ -1034,14 +706,7 @@ def test_gateway_holder_enforcement_credential_and_tool_setup_requests(tmp_path:
         active_task_id="task_form_root",
         run_state="running",
     )
-    alice_auth = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref="p-alice11111111111111111",
-        root_task_id="task_form_root",
-        request_id="req_form_1",
-        issued=clock.now,
-    )
+    alice_auth = make_root_token(env, 'task_form_root', clock=clock, request_id='req_form_1', person_ref='p-alice11111111111111111')
 
     def _setup_body(setup_id: str, task_id: str) -> dict[str, Any]:
         return {
@@ -1084,149 +749,44 @@ def test_gateway_holder_enforcement_credential_and_tool_setup_requests(tmp_path:
 
     async def _run() -> None:
         # 1. Missing UA1_TEAM_VIEW_<team> entry for known gateway request -> refused with not_holder.
-        setup_frame = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body=_setup_body("setup_req_1", "task_form_root"),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=alice_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        setup_frame = _sign_edge_frame(env['lead_id'], 'tool.setup.request', _setup_body('setup_req_1', 'task_form_root'), clock.now, authority=alice_auth, agent='lead')
         with pytest.raises(DeliveryRefused) as exc_missing:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, setup_frame, clock))
         assert exc_missing.value.reason == "not_holder"
 
         # 2. Seed root task held by 'lead' and delegated subtask held by 'worker_1' in UA1_TEAM_VIEW.
         _, root_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_form_root",
-                root_task_id="task_form_root",
-                parent_task_id=None,
-                request_id="req_form_1",
-                task_number=1,
-                origin="person_request",
-                requester_id="web",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead",
-                dispatch_message_id="msg_form_root",
-                authority_token=alice_auth,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('task_form_root', root_task_id='task_form_root', parent_task_id=None, request_id='req_form_1', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead', dispatch_message_id='msg_form_root', authority_token=alice_auth, person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
         assert root_q is not None
-        root_claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_form_root",
-            claimant_agent_id="lead",
-            claimant_runtime_id=env["lead_id"].runtime,
-            claimant_agent_type="TeamArchitect",
-            claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset(),
-            claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        root_claim = claim_custody_record(custody_repo, 'task_form_root', 'lead', claimant_runtime_id=env['lead_id'].runtime, claimant_agent_type='TeamArchitect', claimant_roles=frozenset({'lead_host'}), claimant_agent_types=frozenset(), claimant_session_role='lead', now=clock.now)
         assert root_claim.record is not None
         assert await writer.sync_record(root_claim.record, now=clock.now)
 
         _, sub_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="subtask_form_1",
-                root_task_id="task_form_root",
-                parent_task_id="task_form_root",
-                request_id="req_form_1",
-                task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="agent",
-                target_id="worker_1",
-                dispatch_message_id="msg_form_sub",
-                authority_token=alice_auth,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('subtask_form_1', root_task_id='task_form_root', parent_task_id='task_form_root', request_id='req_form_1', task_number=2, target_kind='agent', target_id='worker_1', dispatch_message_id='msg_form_sub', authority_token=alice_auth, person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
         assert sub_q is not None
-        sub_claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="subtask_form_1",
-            claimant_agent_id="worker_1",
-            claimant_runtime_id=env["worker_id"].runtime,
-            claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        sub_claim = claim_custody_record(custody_repo, 'subtask_form_1', 'worker_1', claimant_runtime_id=env['worker_id'].runtime, claimant_agent_type='Researcher', now=clock.now)
         assert sub_claim.record is not None
         assert await writer.sync_record(sub_claim.record, now=clock.now)
 
         # 3. Non-holder lead_2 sending tool.setup.request or credential.form.request is refused!
-        wrong_lead_setup = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body=_setup_body("setup_req_wrong", "subtask_form_1"),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=alice_auth,
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        wrong_lead_setup = _sign_edge_frame(env['lead_id'], 'tool.setup.request', _setup_body('setup_req_wrong', 'subtask_form_1'), clock.now, authority=alice_auth, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_wrong_setup:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, wrong_lead_setup, clock))
         assert exc_wrong_setup.value.reason == "not_holder"
 
-        wrong_lead_cred = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="credential.form.request",
-            team=TEAM,
-            body=_cred_body("cred_req_wrong", "task_form_root"),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=alice_auth,
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        wrong_lead_cred = _sign_edge_frame(env['lead_id'], 'credential.form.request', _cred_body('cred_req_wrong', 'task_form_root'), clock.now, authority=alice_auth, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_wrong_cred:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, wrong_lead_cred, clock))
         assert exc_wrong_cred.value.reason == "not_holder"
 
         # 4. Holding lead relaying escalated worker subtask succeeds (root_task_id holder is 'lead'!).
-        ok_sub_setup = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body=_setup_body("setup_req_ok", "subtask_form_1"),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=alice_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_sub_setup = _sign_edge_frame(env['lead_id'], 'tool.setup.request', _setup_body('setup_req_ok', 'subtask_form_1'), clock.now, authority=alice_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_sub_setup, clock)) is ReplayStatus.NEW
 
-        ok_cred = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="credential.form.request",
-            team=TEAM,
-            body=_cred_body("cred_req_ok", "task_form_root"),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=alice_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_cred = _sign_edge_frame(env['lead_id'], 'credential.form.request', _cred_body('cred_req_ok', 'task_form_root'), clock.now, authority=alice_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_cred, clock)) is ReplayStatus.NEW
 
     asyncio.run(_run())
@@ -1310,154 +870,34 @@ def test_c17_lead_relayed_escalated_subtask_and_internal_review_notices_and_loca
             run_state="running",
         )
         _, root_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_c17_root",
-                root_task_id="task_c17_root",
-                parent_task_id=None,
-                request_id="req_c17_root",
-                task_number=1,
-                origin="person_request",
-                requester_id="web",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead",
-                dispatch_message_id="msg_c17_root",
-                authority_token=None,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-                delivery_ref=alice_ref,
-                conversation_id=alice_sess.conversation_id,
-            )
+            make_new_custody_request('task_c17_root', root_task_id='task_c17_root', parent_task_id=None, request_id='req_c17_root', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead', dispatch_message_id='msg_c17_root', person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now, delivery_ref=alice_ref, conversation_id=alice_sess.conversation_id)
         )
         assert root_q is not None
-        root_claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_c17_root",
-            claimant_agent_id="lead",
-            claimant_runtime_id=env["lead_id"].runtime,
-            claimant_agent_type="TeamArchitect",
-            claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset(),
-            claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        root_claim = claim_custody_record(custody_repo, 'task_c17_root', 'lead', claimant_runtime_id=env['lead_id'].runtime, claimant_agent_type='TeamArchitect', claimant_roles=frozenset({'lead_host'}), claimant_agent_types=frozenset(), claimant_session_role='lead', now=clock.now)
         assert root_claim.record is not None
         assert await writer.sync_record(root_claim.record, now=clock.now)
 
         # Escalated worker subtask under task_c17_root: holder is worker_1, requester is lead.
         _, sub_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="subtask_c17_1",
-                root_task_id="task_c17_root",
-                parent_task_id="task_c17_root",
-                request_id="req_c17_root",
-                task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="pool",
-                target_id="Researcher",
-                dispatch_message_id="msg_c17_sub_1",
-                authority_token=None,
-                person_ref="p-alice11111111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('subtask_c17_1', root_task_id='task_c17_root', parent_task_id='task_c17_root', request_id='req_c17_root', task_number=2, dispatch_message_id='msg_c17_sub_1', person_ref='p-alice11111111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
         assert sub_q is not None
-        sub_claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="subtask_c17_1",
-            claimant_agent_id="worker_1",
-            claimant_runtime_id=env["worker_id"].runtime,
-            claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        sub_claim = claim_custody_record(custody_repo, 'subtask_c17_1', 'worker_1', claimant_runtime_id=env['worker_id'].runtime, claimant_agent_type='Researcher', now=clock.now)
         assert sub_claim.record is not None
         assert await writer.sync_record(sub_claim.record, now=clock.now)
 
-        root_auth = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            person_ref="p-alice11111111111111111",
-            root_task_id="task_c17_root",
-            request_id="req_c17_root",
-            issued=clock.now,
-        )
+        root_auth = make_root_token(env, 'task_c17_root', clock=clock, request_id='req_c17_root', person_ref='p-alice11111111111111111')
 
         # 1a. Holding lead sends person.notify naming escalated worker subtask -> ACCEPTED!
-        notify_sub = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_c17_sub",
-                "task_id": "subtask_c17_1",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-                "conversation_id": alice_sess.conversation_id,
-                "text": "Workflow opened for worker setup.",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "setup_workflow"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=root_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        notify_sub = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'n_c17_sub', 'task_id': 'subtask_c17_1', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}, 'conversation_id': alice_sess.conversation_id, 'text': 'Workflow opened for worker setup.', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'setup_workflow'}}, clock.now, authority=root_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, notify_sub, clock)) is ReplayStatus.NEW
 
         # 1b. Holding lead sends person.notify from local internal review task absent from UA1_TEAM_VIEW -> ACCEPTED!
-        notify_review = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_c17_review",
-                "task_id": "interruption_review_abc123",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-                "conversation_id": alice_sess.conversation_id,
-                "text": "Worker interruption review complete.",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "manager_review"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=root_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        notify_review = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'n_c17_review', 'task_id': 'interruption_review_abc123', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}, 'conversation_id': alice_sess.conversation_id, 'text': 'Worker interruption review complete.', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'manager_review'}}, clock.now, authority=root_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, notify_review, clock)) is ReplayStatus.NEW
 
         # 1c. Non-holder lead_2 sending person.notify with same root_task authority -> REFUSED not_holder!
-        notify_wrong_lead = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_c17_wrong",
-                "task_id": "subtask_c17_1",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-                "conversation_id": alice_sess.conversation_id,
-                "text": "Spoofed notice.",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "spoof"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=root_auth,
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        notify_wrong_lead = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'n_c17_wrong', 'task_id': 'subtask_c17_1', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}, 'conversation_id': alice_sess.conversation_id, 'text': 'Spoofed notice.', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'spoof'}}, clock.now, authority=root_auth, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_wrong_n:
             await bridge.handle_edge_delivery(_verify_edge_delivery(env, notify_wrong_lead, clock))
         assert exc_wrong_n.value.reason == "not_holder"
@@ -1471,51 +911,14 @@ def test_c17_lead_relayed_escalated_subtask_and_internal_review_notices_and_loca
             owner_canonical_user_id="usr_alice",
         )
         _, sched_sub_q, _ = custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="subtask_c17_sched",
-                root_task_id="task_c17_local_sched_root",
-                parent_task_id="task_c17_local_sched_root",
-                request_id="schedule_run_c17",
-                task_number=3,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="pool",
-                target_id="Researcher",
-                dispatch_message_id="msg_c17_sched_sub",
-                authority_token=None,
-                person_ref="p-alice11111111111111111",
-                schedule_id="sched_c17_job",
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('subtask_c17_sched', root_task_id='task_c17_local_sched_root', parent_task_id='task_c17_local_sched_root', request_id='schedule_run_c17', task_number=3, dispatch_message_id='msg_c17_sched_sub', person_ref='p-alice11111111111111111', schedule_id='sched_c17_job', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
         assert sched_sub_q is not None
-        sched_sub_claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="subtask_c17_sched",
-            claimant_agent_id="worker_1",
-            claimant_runtime_id=env["worker_id"].runtime,
-            claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        sched_sub_claim = claim_custody_record(custody_repo, 'subtask_c17_sched', 'worker_1', claimant_runtime_id=env['worker_id'].runtime, claimant_agent_type='Researcher', now=clock.now)
         assert sched_sub_claim.record is not None
         assert await writer.sync_record(sched_sub_claim.record, now=clock.now)
 
-        sched_auth = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            person_ref="p-alice11111111111111111",
-            root_task_id="task_c17_local_sched_root",
-            request_id="schedule_run_c17",
-            issued=clock.now,
-        )
+        sched_auth = make_root_token(env, 'task_c17_local_sched_root', clock=clock, request_id='schedule_run_c17', person_ref='p-alice11111111111111111')
         sched_setup_body = {
             "setup_request_id": "setup_c17_sched",
             "task_id": "subtask_c17_sched",
@@ -1553,48 +956,13 @@ def test_c17_lead_relayed_escalated_subtask_and_internal_review_notices_and_loca
         }
 
         # Coordinating lead (requester of subtask_c17_sched) succeeds for setup, credential form, and scheduled notify!
-        ok_sched_setup = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body=sched_setup_body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=sched_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_sched_setup = _sign_edge_frame(env['lead_id'], 'tool.setup.request', sched_setup_body, clock.now, authority=sched_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_sched_setup, clock)) is ReplayStatus.NEW
 
-        ok_sched_cred = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="credential.form.request",
-            team=TEAM,
-            body=sched_cred_body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=sched_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_sched_cred = _sign_edge_frame(env['lead_id'], 'credential.form.request', sched_cred_body, clock.now, authority=sched_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_sched_cred, clock)) is ReplayStatus.NEW
 
-        ok_sched_notify = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_c17_sched_ok",
-                "task_id": "subtask_c17_sched",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-                "conversation_id": alice_sess.conversation_id,
-                "text": "Scheduled worker setup announced.",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "setup_workflow"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            authority=sched_auth,
-            issued_at=clock.now,
-            agent="lead",
-        )
+        ok_sched_notify = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'n_c17_sched_ok', 'task_id': 'subtask_c17_sched', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}, 'conversation_id': alice_sess.conversation_id, 'text': 'Scheduled worker setup announced.', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'setup_workflow'}}, clock.now, authority=sched_auth, agent='lead')
         assert await bridge.handle_edge_delivery(_verify_edge_delivery(env, ok_sched_notify, clock)) is ReplayStatus.NEW
 
         # Another lead (lead_2, neither holder nor requester) is still refused with not_holder!
@@ -1614,16 +982,7 @@ def test_c17_lead_relayed_escalated_subtask_and_internal_review_notices_and_loca
                 },
             ),
         ):
-            bad_frame = sign_durable_frame(
-                identity=env["lead_id"],
-                kind=kind,
-                team=TEAM,
-                body=body,
-                audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-                authority=sched_auth,
-                issued_at=clock.now,
-                agent="lead_2",
-            )
+            bad_frame = _sign_edge_frame(env['lead_id'], kind, body, clock.now, authority=sched_auth, agent='lead_2')
             with pytest.raises(DeliveryRefused) as exc_bad:
                 await bridge.handle_edge_delivery(_verify_edge_delivery(env, bad_frame, clock))
             assert exc_bad.value.reason == "not_holder", f"Expected not_holder for {kind}"
@@ -1923,41 +1282,9 @@ def test_f14_gateway_allows_lead_clarifying_question_during_worker_escalation(tm
         custody_repo = env["custody_repo"]
         writer = env["writer"]
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_alice_root",
-                root_task_id="task_alice_root",
-                parent_task_id=None,
-                request_id="req_alice_f14",
-                task_number=1,
-                origin="person_request",
-                requester_id="web",
-                requester_target="edge",
-                target_kind="agent",
-                target_id="lead",
-                dispatch_message_id="msg_f14_root",
-                authority_token=None,
-                person_ref="p-alicef1411111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-                delivery_ref=alice_ref,
-                conversation_id="conv_alice",
-            )
+            make_new_custody_request('task_alice_root', root_task_id='task_alice_root', parent_task_id=None, request_id='req_alice_f14', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead', dispatch_message_id='msg_f14_root', person_ref='p-alicef1411111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now, delivery_ref=alice_ref, conversation_id='conv_alice')
         )
-        claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_alice_root",
-            claimant_agent_id="lead",
-            claimant_runtime_id=env["lead_id"].runtime,
-            claimant_agent_type="TeamArchitect",
-            claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset({"TeamArchitect"}),
-            claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        claim = claim_custody_record(custody_repo, 'task_alice_root', 'lead', claimant_runtime_id=env['lead_id'].runtime, claimant_agent_type='TeamArchitect', claimant_roles=frozenset({'lead_host'}), claimant_session_role='lead', now=clock.now)
         assert claim.record is not None
         assert await writer.sync_record(claim.record, now=clock.now)
 
@@ -1973,15 +1300,7 @@ def test_f14_gateway_allows_lead_clarifying_question_during_worker_escalation(tm
             task_id="task_esc_1",
             conversation_id="conv_alice",
         )
-        signed_ok = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.question",
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-        )
+        signed_ok = _sign_edge_frame(env['lead_id'], 'task.question', body, clock.now, agent='lead')
         status = await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed_ok, clock))
         assert status is ReplayStatus.NEW
 
@@ -1997,15 +1316,7 @@ def test_f14_gateway_allows_lead_clarifying_question_during_worker_escalation(tm
             task_id="task_esc_1",
             conversation_id="conv_alice",
         )
-        signed_bad = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="task.question",
-            team=TEAM,
-            body=body_bad,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead_2",
-        )
+        signed_bad = _sign_edge_frame(env['lead_id'], 'task.question', body_bad, clock.now, agent='lead_2')
         with pytest.raises(DeliveryRefused) as exc_bad:
             await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed_bad, clock))
         assert exc_bad.value.reason == "not_holder"
@@ -2041,137 +1352,25 @@ def test_f28_gateway_notify_fallback_view_entry_and_form_setup_scheduled_only(tm
         custody_repo = env["custody_repo"]
         writer = env["writer"]
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_sub_gen7",
-                root_task_id="task_root_unlisted",
-                parent_task_id="task_root_unlisted",
-                request_id="req_gen7",
-                task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="agent",
-                target_id="worker_1",
-                dispatch_message_id="msg_gen7",
-                authority_token=None,
-                person_ref="p-alicef2811111111111111",
-                schedule_id=None,
-                objective_id=None,
-                copy_expires_at=NOW + timedelta(hours=1),
-                now=clock.now,
-            )
+            make_new_custody_request('task_sub_gen7', root_task_id='task_root_unlisted', parent_task_id='task_root_unlisted', request_id='req_gen7', task_number=2, target_kind='agent', target_id='worker_1', dispatch_message_id='msg_gen7', person_ref='p-alicef2811111111111111', copy_expires_at=NOW + timedelta(hours=1), now=clock.now)
         )
-        claim = custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_sub_gen7",
-            claimant_agent_id="worker_1",
-            claimant_runtime_id=env["worker_id"].runtime,
-            claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=clock.now,
-        )
+        claim = claim_custody_record(custody_repo, 'task_sub_gen7', 'worker_1', claimant_runtime_id=env['worker_id'].runtime, claimant_agent_type='Researcher', now=clock.now)
         assert claim.record is not None
         assert await writer.sync_record(claim.record, now=clock.now)
 
-        auth_tok = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            root_task_id="task_root_unlisted",
-            request_id="req_gen7",
-            person_ref="p-alicef2811111111111111",
-            issued=clock.now,
-        )
-        signed_notify = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "nt_gen7_1",
-                "task_id": "task_sub_gen7",
-                "conversation_id": "conv_alice",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "progress"},
-                "text": "Subtask progress update",
-                "recipient": {"type": "person", "delivery_ref": alice_ref},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-            authority=auth_tok,
-        )
+        auth_tok = make_root_token(env, 'task_root_unlisted', clock=clock, request_id='req_gen7', person_ref='p-alicef2811111111111111')
+        signed_notify = _sign_edge_frame(env['lead_id'], 'person.notify', {'notice_id': 'nt_gen7_1', 'task_id': 'task_sub_gen7', 'conversation_id': 'conv_alice', 'urgency': 'normal', 'reason': {'source': 'agent', 'note': 'progress'}, 'text': 'Subtask progress update', 'recipient': {'type': 'person', 'delivery_ref': alice_ref}}, clock.now, agent='lead', authority=auth_tok)
         assert await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed_notify, clock)) is ReplayStatus.NEW
 
         # 2. SEC-6: Unlisted credential.form.request and tool.setup.request (no UA1_TEAM_VIEW entry)
         #    refuse interactive chat delivery_ref with DeliveryRefused('not_holder').
-        unlisted_tok = root_task_token(
-            env["gw_id"],
-            team=TEAM,
-            root_task_id="task_unlisted_form",
-            request_id="req_unlisted_form",
-            person_ref="p-alicef2811111111111111",
-            issued=clock.now,
-        )
-        signed_cred = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="credential.form.request",
-            team=TEAM,
-            body={
-                "form_id": "form_sec6_1",
-                "task_id": "task_unlisted_form",
-                "root_task_id": "task_unlisted_form",
-                "delivery_ref": alice_ref,
-                "continue_task": True,
-                "user_approved": True,
-                "flow": {
-                    "type": "collect",
-                    "service_name": "github",
-                    "credential_key": "github_api",
-                    "display_name": "GitHub API Key",
-                    "purpose": "Access GitHub API",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "api_key",
-                            "required": True,
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "user_input",
-                            "label": "API Key",
-                        }
-                    ],
-                },
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-            authority=unlisted_tok,
-        )
+        unlisted_tok = make_root_token(env, 'task_unlisted_form', clock=clock, request_id='req_unlisted_form', person_ref='p-alicef2811111111111111')
+        signed_cred = _sign_edge_frame(env['lead_id'], 'credential.form.request', {'form_id': 'form_sec6_1', 'task_id': 'task_unlisted_form', 'root_task_id': 'task_unlisted_form', 'delivery_ref': alice_ref, 'continue_task': True, 'user_approved': True, 'flow': {'type': 'collect', 'service_name': 'github', 'credential_key': 'github_api', 'display_name': 'GitHub API Key', 'purpose': 'Access GitHub API', 'store_target': 'sealbox', 'fields': [{'name': 'api_key', 'required': True, 'kind': 'token', 'visibility': 'secret', 'value_source': 'user_input', 'label': 'API Key'}]}}, clock.now, agent='lead', authority=unlisted_tok)
         with pytest.raises(DeliveryRefused) as exc_cred:
             await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed_cred, clock))
         assert exc_cred.value.reason == "not_holder"
 
-        signed_setup = sign_durable_frame(
-            identity=env["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body={
-                "setup_request_id": "setup_sec6_1",
-                "task_id": "task_unlisted_form",
-                "root_task_id": "task_unlisted_form",
-                "delivery_ref": alice_ref,
-                "tool_id": "fn:github",
-                "reason": "Connect GitHub",
-                "setup": {"type": "sign_in", "owner": "person"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            issued_at=clock.now,
-            agent="lead",
-            authority=unlisted_tok,
-        )
+        signed_setup = _sign_edge_frame(env['lead_id'], 'tool.setup.request', {'setup_request_id': 'setup_sec6_1', 'task_id': 'task_unlisted_form', 'root_task_id': 'task_unlisted_form', 'delivery_ref': alice_ref, 'tool_id': 'fn:github', 'reason': 'Connect GitHub', 'setup': {'type': 'sign_in', 'owner': 'person'}}, clock.now, agent='lead', authority=unlisted_tok)
         with pytest.raises(DeliveryRefused) as exc_setup:
             await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed_setup, clock))
         assert exc_setup.value.reason == "not_holder"

@@ -53,9 +53,9 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     example_identity,
 )
-from tests.test_step7a_gateway_team_view import (
-    _WatchableJetStream,
-    _WatchableStateRecords,
+from tests.protocol1_custody_support import (
+    WatchableJetStream as _WatchableJetStream,
+    WatchableStateRecords as _WatchableStateRecords,
 )
 
 NOW = FIXTURE_NOW

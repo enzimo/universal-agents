@@ -1,6 +1,6 @@
-// Browser checks for Web Chat's agent trail against the aesthetic preview (A4-A7, plan review C04, C07, C17):
+// Browser checks for Web Chat's agent trail against the Web Chat test fixture:
 //   node web_chat_agent_trail_probe.cjs <base url> [screenshot folder]
-// The preview serves rows with trails, two agents working, a busy row nobody has
+// The Web Chat test fixture serves rows with trails, two agents working, a busy row nobody has
 // reported on, twenty turns, a Needs you row and specialists in blue, violet,
 // yellow and lime (tests/web_chat_browser_fixture.py).
 // - Contrast: every triangle against the pixels drawn behind it (the trail hidden,

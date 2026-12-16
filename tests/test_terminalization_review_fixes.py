@@ -6,6 +6,11 @@ asserts the fixed behavior.
 
 from __future__ import annotations
 
+from tests.protocol1_custody_support import (
+    make_decoded_custody_confirmed,
+    make_decoded_custody_moved,
+)
+
 import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
@@ -27,7 +32,6 @@ from custom_agents import (
 from custom_agents.provider_limits import ProviderLimitExhausted
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_delegation import (
-    DecodedCustodyConfirmed,
     DecodedCustodyMoved,
 )
 from custom_agents.task_manager import TaskManager
@@ -690,18 +694,7 @@ async def test_f5_late_custody_confirmed_after_awaiting_timeout_emits_closing_re
     assert mgr.get_task_from_db("t-late")["status"] == ProgressState.FAILED
 
     # Now a late custody.confirmed arrives with fresh token 9: must NOT buffer forever!
-    decoded = DecodedCustodyConfirmed(
-        task_id="t-late",
-        custody_token=9,
-        sequence=12,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    decoded = make_decoded_custody_confirmed('t-late', custody_token=9, sequence=12, reason='takeover_confirmed')
     outcome = await coord.handle_custody_confirmed(
         decoded,
         verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
@@ -753,18 +746,7 @@ async def test_f5_late_custody_confirmed_after_confirmation_timeout_emits_closin
     assert mgr.get_task_info("t-to") is None
     assert mgr.get_task_from_db("t-to")["status"] == ProgressState.FAILED
 
-    decoded = DecodedCustodyConfirmed(
-        task_id="t-to",
-        custody_token=11,
-        sequence=14,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    decoded = make_decoded_custody_confirmed('t-to', custody_token=11, sequence=14, reason='takeover_confirmed')
     outcome = await coord.handle_custody_confirmed(
         decoded,
         verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
@@ -1450,18 +1432,7 @@ async def test_c17_awaiting_timeout_then_later_archive_still_emits_late_custody_
     assert mgr.get_task_from_db("t-c17-split")["status"] == ProgressState.FAILED
 
     # Late custody.confirmed after pass N+1 must emit one closing result and not buffer.
-    decoded = DecodedCustodyConfirmed(
-        task_id="t-c17-split",
-        custody_token=9,
-        sequence=12,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    decoded = make_decoded_custody_confirmed('t-c17-split', custody_token=9, sequence=12, reason='takeover_confirmed')
     outcome = await coord.handle_custody_confirmed(
         decoded,
         verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
@@ -1545,18 +1516,7 @@ async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_e
     assert mgr.get_task_info("t-c17-mid") is not None
 
     # Late custody.confirmed arrives BEFORE pass N+1 while HISTORY is still failing.
-    decoded = DecodedCustodyConfirmed(
-        task_id="t-c17-mid",
-        custody_token=10,
-        sequence=13,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    decoded = make_decoded_custody_confirmed('t-c17-mid', custody_token=10, sequence=13, reason='takeover_confirmed')
     outcome = await coord.handle_custody_confirmed(
         decoded,
         verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
@@ -1641,18 +1601,7 @@ async def test_c17_direct_finish_task_terminalization_awaiting_timeout_still_emi
     assert res_final.awaiting_custody_timed_out is True
     assert res_final.awaiting_custody_archive_meta is not None
 
-    decoded = DecodedCustodyConfirmed(
-        task_id="t-c17-direct",
-        custody_token=12,
-        sequence=15,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    decoded = make_decoded_custody_confirmed('t-c17-direct', custody_token=12, sequence=15, reason='takeover_confirmed')
     outcome = await coord.handle_custody_confirmed(
         decoded,
         verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
@@ -1732,18 +1681,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
     )
 
     # Confirm the live task: fires #277 confirm callback once.
-    live_confirmed = DecodedCustodyConfirmed(
-        task_id="t-live-277",
-        custody_token=5,
-        sequence=5,
-        reason="claimed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    live_confirmed = make_decoded_custody_confirmed('t-live-277', custody_token=5, sequence=5)
     assert (
         await coord.handle_custody_confirmed(
             live_confirmed,
@@ -1755,12 +1693,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
     assert confirmed_callbacks == ["t-live-277"]
 
     # Move the live confirmed task as reassigned: forwards release_reason="reassigned".
-    live_moved = DecodedCustodyMoved(
-        task_id="t-live-277",
-        custody_token=5,
-        sequence=6,
-        reason=CUSTODY_MOVED_REASSIGNED,
-    )
+    live_moved = make_decoded_custody_moved('t-live-277', custody_token=5, sequence=6, reason=CUSTODY_MOVED_REASSIGNED)
     assert await coord.handle_custody_moved(live_moved) == "dropped"
     assert released_callbacks == [("t-live-277", CUSTODY_MOVED_REASSIGNED)]
 
@@ -1783,18 +1716,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
 
     # Late custody.confirmed for the archived terminal task emits exactly one closing result
     # without firing #277's confirm callback or leaving anything buffered.
-    late_confirmed = DecodedCustodyConfirmed(
-        task_id="t-term-c17",
-        custody_token=9,
-        sequence=10,
-        reason="takeover_confirmed",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        authority_token=None,
-        authority_token_record=None,
-        authority_person_ref=None,
-        authority_root_task_id=None,
-        access_list=None,
-    )
+    late_confirmed = make_decoded_custody_confirmed('t-term-c17', custody_token=9, sequence=10, reason='takeover_confirmed')
     assert (
         await coord.handle_custody_confirmed(
             late_confirmed,
@@ -1809,18 +1731,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
     # A duplicate late confirmation emits nothing more.
     assert (
         await coord.handle_custody_confirmed(
-            DecodedCustodyConfirmed(
-                task_id="t-term-c17",
-                custody_token=10,
-                sequence=11,
-                reason="takeover_confirmed",
-                custody_window={"renewed_by": "host_record", "seconds": 300},
-                authority_token=None,
-                authority_token_record=None,
-                authority_person_ref=None,
-                authority_root_task_id=None,
-                access_list=None,
-            ),
+            make_decoded_custody_confirmed('t-term-c17', custody_token=10, sequence=11, reason='takeover_confirmed'),
             verified=SimpleNamespace(authority=None),  # type: ignore[arg-type]
             host_connection_class="connected",
         )

@@ -1,7 +1,7 @@
 """Broker pages inside the real Web Chat page, in headless Chromium (A2, A6, C02, C23; review fixes F2, F8, A3).
 
 A real broker (in this process) opens credential collection forms, and the
-preview server shows them as broker cards in the real chat page
+Web Chat test fixture shows them as broker cards in the real chat page
 (``tests/web_chat_browser_fixture.py``). The chat is always reached
 through a small proxy that adds the gateway's own Content-Security-Policy
 (``web_chat_csp``) to ``/webchat``, so the cards load under the real policy

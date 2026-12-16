@@ -458,7 +458,7 @@ class WebChatFixtureServer(ThreadingHTTPServer):
         self._unhandled_lock = threading.Lock()
         self.preview_broker_pages: list[dict[str, str]] = []
         self.preview_appearance: dict[str, object] | None = None
-        self.preview_threads: FixtureThreads | None = None
+        self.preview_threads: FixtureThreads = FixtureThreads(datetime.now(timezone.utc))
         self.web_chat_preview_messages: list[dict[str, object]] = []
         super().__init__(server_address, handler_class)
 
@@ -502,8 +502,6 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         return True
 
     def _threads(self) -> FixtureThreads:
-        if self.server.preview_threads is None:
-            self.server.preview_threads = FixtureThreads(datetime.now(timezone.utc))
         return self.server.preview_threads
 
     def _event_cursor(self) -> str:

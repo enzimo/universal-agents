@@ -87,7 +87,11 @@ from team_services.work_inbox import TeamWorkInbox
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from tests.test_step7b_protocol1_stops_and_steering import _InMemoryBlobStore, _make_agent, _MiniTaskManager
+from tests.protocol1_custody_support import (
+    InMemoryBlobStore as _InMemoryBlobStore,
+    MiniTaskManager as _MiniTaskManager,
+    make_agent as _make_agent,
+)
 from tests.test_step8_tasks_inventory_cancel import (
     _access_request,
     _save_held_records,
