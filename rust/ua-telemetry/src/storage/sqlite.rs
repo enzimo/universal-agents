@@ -21,15 +21,16 @@
 //!   (C21).
 
 use crate::models::{
-    Checked, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
-    TelemetryTurnRecord, VisibilityScope,
+    ActionPhase, Checked, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
+    TelemetryTurnRecord, UsageStatus, VisibilityScope,
 };
 use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
-    RootDelegationSummary, SqlDialect, SqliteDiagnostics, StorageError, TraceStamp,
-    TraceStampLookup, aggregate_root_delegations, canonical_schema_sql, decide_span_stamp,
-    parse_span_json_fields, plan_retroactive_update, reconstruct_activity_event,
+    RootDelegationSummary, SqlDialect, SqliteDiagnostics, StorageError, TableRowCounts,
+    TelemetryQueryFilter, TelemetryVisibilityFilter, TraceStamp, TraceStampLookup,
+    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
+    plan_retroactive_update, reconstruct_activity_event,
 };
 use rusqlite::backup::Backup;
 use rusqlite::types::Value as SqlValue;
@@ -787,6 +788,14 @@ impl SqliteStore {
                     sql.push_str(" AND top_level_task_id = ?");
                     params.push(SqlValue::Text(top_id));
                 }
+                if let Some(task_id) = filter.task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND task_id = ?");
+                    params.push(SqlValue::Text(task_id));
+                }
+                if let Some(conv_id) = filter.conversation_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND conversation_id = ?");
+                    params.push(SqlValue::Text(conv_id));
+                }
                 if let Some(obj_id) = filter.objective_id.filter(|s| !s.is_empty()) {
                     sql.push_str(" AND objective_id = ?");
                     params.push(SqlValue::Text(obj_id));
@@ -794,6 +803,14 @@ impl SqliteStore {
                 if let Some(agent_id) = filter.agent_id.filter(|s| !s.is_empty()) {
                     sql.push_str(" AND agent_id = ?");
                     params.push(SqlValue::Text(agent_id));
+                }
+                if let Some(since) = filter.since.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at >= ?");
+                    params.push(SqlValue::Text(since));
+                }
+                if let Some(until) = filter.until.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at <= ?");
+                    params.push(SqlValue::Text(until));
                 }
                 let excluded: Vec<String> = filter
                     .exclude_activity_types
@@ -1405,6 +1422,391 @@ impl SqliteStore {
         .await
     }
 
+    pub async fn list_turns(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryTurnRecord>, StorageError> {
+        self.readers
+            .with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
+                            visibility_scope, conversation_id, top_level_task_id, task_id,
+                            parent_task_id, objective_id, schedule_id, agent_id, agent_name,
+                            named_agent_type, provider, model_id, usage_status, input_tokens,
+                            output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+                            reasoning_tokens, latency_ms, first_token_ms, cycle_count,
+                            tool_call_count, failover_occurred, failover_from_model,
+                            failover_to_model, failover_reason, outcome, error_kind, trace_id,
+                            span_id, metadata_json
+                     FROM telemetry_turns WHERE 1=1",
+                );
+                let mut params: Vec<SqlValue> = Vec::new();
+                apply_sqlite_visibility_filter(&mut sql, &mut params, &filter.visibility);
+                if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND team_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at >= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at <= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(seq) = filter.through_sequence {
+                    sql.push_str(" AND COALESCE(ingest_seq, 0) <= ?");
+                    params.push(SqlValue::Integer(seq));
+                }
+                if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND top_level_task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.conversation_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND conversation_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND agent_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.named_agent_type.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND named_agent_type = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.provider.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND provider = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.model_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND model_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND trace_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                sql.push_str(" ORDER BY created_at DESC, ingest_seq DESC LIMIT ?");
+                params.push(SqlValue::Integer(filter.limit.clamp(1, 10_000) as i64));
+
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(params), |row| {
+                        let vis_raw: String = row.get(5)?;
+                        let usage_raw: String = row.get(17)?;
+                        let failover_int: i64 = row.get(28)?;
+                        let meta_raw: String = row.get(36)?;
+                        let metadata = serde_json::from_str::<Value>(&meta_raw)
+                            .unwrap_or_else(|_| Value::Object(Map::new()));
+                        Ok(TelemetryTurnRecord {
+                            turn_id: row.get(0)?,
+                            ingest_seq: Some(row.get(1)?),
+                            created_at: row.get(2)?,
+                            team_id: row.get(3)?,
+                            owner_canonical_user_id: row.get(4)?,
+                            visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                            conversation_id: row.get(6)?,
+                            top_level_task_id: row.get(7)?,
+                            task_id: row.get(8)?,
+                            parent_task_id: row.get(9)?,
+                            objective_id: row.get(10)?,
+                            schedule_id: row.get(11)?,
+                            agent_id: row.get(12)?,
+                            agent_name: row.get(13)?,
+                            named_agent_type: row.get(14)?,
+                            provider: row.get(15)?,
+                            model_id: row.get(16)?,
+                            usage_status: UsageStatus::from_db_str(&usage_raw),
+                            input_tokens: row.get(18)?,
+                            output_tokens: row.get(19)?,
+                            total_tokens: row.get(20)?,
+                            cache_read_tokens: row.get(21)?,
+                            cache_write_tokens: row.get(22)?,
+                            reasoning_tokens: row.get(23)?,
+                            latency_ms: row.get(24)?,
+                            first_token_ms: row.get(25)?,
+                            cycle_count: row.get(26)?,
+                            tool_call_count: row.get(27)?,
+                            failover_occurred: failover_int != 0,
+                            failover_from_model: row.get(29)?,
+                            failover_to_model: row.get(30)?,
+                            failover_reason: row.get(31)?,
+                            outcome: row.get(32)?,
+                            error_kind: row.get(33)?,
+                            trace_id: row.get(34)?,
+                            span_id: row.get(35)?,
+                            metadata,
+                        })
+                    })
+                    .map_err(map_sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn list_actions(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryActionEvent>, StorageError> {
+        self.readers
+            .with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT action_event_id, action_id, raw_tool_use_id, input_fingerprint,
+                            ingest_seq, created_at, team_id, owner_canonical_user_id,
+                            visibility_scope, conversation_id, top_level_task_id, task_id,
+                            parent_task_id, objective_id, agent_id, agent_name, named_agent_type,
+                            tool_name, catalog_tool_id, operation_name, phase, status,
+                            duration_ms, error_kind, denial_reason, attempt_number,
+                            redacted_input_preview, redacted_output_preview, debug_input_preview,
+                            debug_output_preview, input_bytes, output_bytes, redaction_applied,
+                            trace_id, span_id, metadata_json
+                     FROM telemetry_actions WHERE 1=1",
+                );
+                let mut params: Vec<SqlValue> = Vec::new();
+                apply_sqlite_visibility_filter(&mut sql, &mut params, &filter.visibility);
+                if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND team_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at >= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at <= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(seq) = filter.through_sequence {
+                    sql.push_str(" AND COALESCE(ingest_seq, 0) <= ?");
+                    params.push(SqlValue::Integer(seq));
+                }
+                if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND top_level_task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.conversation_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND conversation_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND agent_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.named_agent_type.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND named_agent_type = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.tool_name.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND tool_name = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND trace_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                sql.push_str(" ORDER BY created_at DESC, ingest_seq DESC LIMIT ?");
+                params.push(SqlValue::Integer(filter.limit.clamp(1, 10_000) as i64));
+
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(params), |row| {
+                        let vis_raw: String = row.get(8)?;
+                        let phase_raw: String = row.get(20)?;
+                        let attempt_raw: i64 = row.get(25)?;
+                        let redaction_raw: i64 = row.get(32)?;
+                        let meta_raw: String = row.get(35)?;
+                        let metadata = serde_json::from_str::<Value>(&meta_raw)
+                            .unwrap_or_else(|_| Value::Object(Map::new()));
+                        Ok(TelemetryActionEvent {
+                            action_event_id: row.get(0)?,
+                            action_id: row.get(1)?,
+                            raw_tool_use_id: row.get(2)?,
+                            input_fingerprint: row.get(3)?,
+                            ingest_seq: Some(row.get(4)?),
+                            created_at: row.get(5)?,
+                            team_id: row.get(6)?,
+                            owner_canonical_user_id: row.get(7)?,
+                            visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                            conversation_id: row.get(9)?,
+                            top_level_task_id: row.get(10)?,
+                            task_id: row.get(11)?,
+                            parent_task_id: row.get(12)?,
+                            objective_id: row.get(13)?,
+                            agent_id: row.get(14)?,
+                            agent_name: row.get(15)?,
+                            named_agent_type: row.get(16)?,
+                            tool_name: row.get(17)?,
+                            catalog_tool_id: row.get(18)?,
+                            operation_name: row.get(19)?,
+                            phase: ActionPhase::from_db_str(&phase_raw)
+                                .unwrap_or(ActionPhase::Proposed),
+                            status: row.get(21)?,
+                            duration_ms: row.get(22)?,
+                            error_kind: row.get(23)?,
+                            denial_reason: row.get(24)?,
+                            attempt_number: attempt_raw.max(1) as u32,
+                            redacted_input_preview: row.get(26)?,
+                            redacted_output_preview: row.get(27)?,
+                            debug_input_preview: row.get(28)?,
+                            debug_output_preview: row.get(29)?,
+                            input_bytes: row.get(30)?,
+                            output_bytes: row.get(31)?,
+                            redaction_applied: redaction_raw != 0,
+                            trace_id: row.get(33)?,
+                            span_id: row.get(34)?,
+                            metadata,
+                        })
+                    })
+                    .map_err(map_sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn list_spans(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        self.readers
+            .with_conn(move |conn| {
+                let mut sql = String::from(
+                    "SELECT span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
+                            service_name, scope_name, name, kind, start_time_unix_nano,
+                            end_time_unix_nano, duration_ms, status_code, status_message,
+                            created_at, team_id, owner_canonical_user_id, visibility_scope,
+                            top_level_task_id, task_id, agent_id, attributes_json, events_json,
+                            resource_json
+                     FROM telemetry_spans WHERE 1=1",
+                );
+                let mut params: Vec<SqlValue> = Vec::new();
+                apply_sqlite_visibility_filter(&mut sql, &mut params, &filter.visibility);
+                if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND team_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at >= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND created_at <= ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(seq) = filter.through_sequence {
+                    sql.push_str(" AND COALESCE(ingest_seq, 0) <= ?");
+                    params.push(SqlValue::Integer(seq));
+                }
+                if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND top_level_task_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND agent_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND trace_id = ?");
+                    params.push(SqlValue::Text(v));
+                }
+                sql.push_str(" ORDER BY created_at DESC, start_time_unix_nano DESC LIMIT ?");
+                params.push(SqlValue::Integer(filter.limit.clamp(1, 10_000) as i64));
+
+                let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params_from_iter(params), |row| {
+                        let span_row_id: String = row.get(0)?;
+                        let vis_raw: String = row.get(17)?;
+                        let attrs_raw: String = row.get(21)?;
+                        let events_raw: String = row.get(22)?;
+                        let res_raw: String = row.get(23)?;
+                        let (attributes, events, resource, _) =
+                            parse_span_json_fields(&span_row_id, &attrs_raw, &events_raw, &res_raw);
+                        Ok(TelemetrySpan {
+                            span_row_id,
+                            ingest_seq: Some(row.get(1)?),
+                            trace_id: row.get(2)?,
+                            span_id: row.get(3)?,
+                            parent_span_id: row.get(4)?,
+                            service_name: row.get(5)?,
+                            scope_name: row.get(6)?,
+                            name: row.get(7)?,
+                            kind: row.get(8)?,
+                            start_time_unix_nano: row.get(9)?,
+                            end_time_unix_nano: row.get(10)?,
+                            duration_ms: row.get(11)?,
+                            status_code: row.get(12)?,
+                            status_message: row.get(13)?,
+                            created_at: row.get(14)?,
+                            team_id: row.get(15)?,
+                            owner_canonical_user_id: row.get(16)?,
+                            visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                            top_level_task_id: row.get(18)?,
+                            task_id: row.get(19)?,
+                            agent_id: row.get(20)?,
+                            attributes,
+                            events,
+                            resource,
+                        })
+                    })
+                    .map_err(map_sql_err)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(map_sql_err)?);
+                }
+                Ok(out)
+            })
+            .await
+    }
+
+    pub async fn table_row_counts(&self) -> Result<TableRowCounts, StorageError> {
+        self.readers
+            .with_conn(|conn| {
+                let count = |table: &str| -> Result<i64, StorageError> {
+                    let sql = format!("SELECT COUNT(*) FROM {table}");
+                    conn.query_row(&sql, [], |r| r.get::<_, i64>(0))
+                        .map_err(map_sql_err)
+                };
+                let current_seq: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(current_seq, 0) FROM telemetry_seq WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql_err)?
+                    .unwrap_or(0);
+                Ok(TableRowCounts {
+                    activity_events: count("activity_events")?,
+                    telemetry_turns: count("telemetry_turns")?,
+                    telemetry_actions: count("telemetry_actions")?,
+                    telemetry_spans: count("telemetry_spans")?,
+                    telemetry_scopes: count("telemetry_scopes")?,
+                    current_seq,
+                })
+            })
+            .await
+    }
+
     pub async fn list_spans_for_trace(
         &self,
         trace_id: String,
@@ -1848,6 +2250,28 @@ impl SqliteStore {
                 })
             })
             .await
+    }
+}
+
+fn apply_sqlite_visibility_filter(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    visibility: &TelemetryVisibilityFilter,
+) {
+    match visibility {
+        TelemetryVisibilityFilter::All => {}
+        TelemetryVisibilityFilter::NoPrivateUnowned => {
+            sql.push_str(" AND visibility_scope != 'private_unowned'");
+        }
+        TelemetryVisibilityFilter::PersonOrShared {
+            owner_canonical_user_id,
+        } => {
+            sql.push_str(
+                " AND ((visibility_scope = 'person' AND owner_canonical_user_id = ?) \
+                 OR visibility_scope IN ('team', 'system'))",
+            );
+            params.push(SqlValue::Text(owner_canonical_user_id.clone()));
+        }
     }
 }
 

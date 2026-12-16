@@ -1,7 +1,9 @@
 //! Universal Agents local-first Rust telemetry collector and analytics library.
 
+pub mod analytics;
 pub mod auth;
 pub mod config;
+pub mod doctor;
 pub mod http;
 pub mod models;
 pub mod otlp;

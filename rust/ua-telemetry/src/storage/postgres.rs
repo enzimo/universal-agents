@@ -22,15 +22,16 @@
 //!   and acquires per-`trace_id` `pg_advisory_xact_lock`s in sorted order.
 
 use crate::models::{
-    Checked, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
-    TelemetryTurnRecord, VisibilityScope,
+    ActionPhase, Checked, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
+    TelemetryTurnRecord, UsageStatus, VisibilityScope,
 };
 use crate::storage::{
     ACTIVITY_EVENT_COLUMNS, ActivityCollectorHealth, DelegationChildRow, LeadProgressQuery,
     REQUIRED_TELEMETRY_TABLES, RawActivityRow, RecentEventsFilter, RetentionTable,
-    RootDelegationSummary, SqlDialect, StorageError, TraceStamp, TraceStampLookup,
-    aggregate_root_delegations, canonical_schema_sql, decide_span_stamp, parse_span_json_fields,
-    plan_retroactive_update, reconstruct_activity_event,
+    RootDelegationSummary, SqlDialect, StorageError, TableRowCounts, TelemetryQueryFilter,
+    TelemetryVisibilityFilter, TraceStamp, TraceStampLookup, aggregate_root_delegations,
+    canonical_schema_sql, decide_span_stamp, parse_span_json_fields, plan_retroactive_update,
+    reconstruct_activity_event,
 };
 use deadpool_postgres::{
     Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
@@ -1564,12 +1565,12 @@ impl PostgresStore {
         filter: RecentEventsFilter,
     ) -> Result<Vec<TaskActivityEvent>, StorageError> {
         let client = self.get_client().await?;
-        let limit = filter.limit.clamp(1, 500) as i64;
+        let limit = filter.limit.clamp(1, 10_000) as i64;
         let mut sql = format!("SELECT {SELECT_EVENT_COLUMNS} FROM activity_events WHERE 1=1");
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
         let mut idx = 1usize;
 
-        if let Some(team_id) = filter.team_id {
+        if let Some(team_id) = filter.team_id.filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND team_id = ${idx}"));
             params.push(Box::new(team_id));
             idx += 1;
@@ -1579,19 +1580,39 @@ impl PostgresStore {
             params.push(Box::new(if uv { 1i32 } else { 0i32 }));
             idx += 1;
         }
-        if let Some(root_id) = filter.top_level_task_id {
+        if let Some(root_id) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND top_level_task_id = ${idx}"));
             params.push(Box::new(root_id));
             idx += 1;
         }
-        if let Some(obj_id) = filter.objective_id {
+        if let Some(task_id) = filter.task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND task_id = ${idx}"));
+            params.push(Box::new(task_id));
+            idx += 1;
+        }
+        if let Some(conv_id) = filter.conversation_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND conversation_id = ${idx}"));
+            params.push(Box::new(conv_id));
+            idx += 1;
+        }
+        if let Some(obj_id) = filter.objective_id.filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND objective_id = ${idx}"));
             params.push(Box::new(obj_id));
             idx += 1;
         }
-        if let Some(agent_id) = filter.agent_id {
+        if let Some(agent_id) = filter.agent_id.filter(|s| !s.is_empty()) {
             sql.push_str(&format!(" AND agent_id = ${idx}"));
             params.push(Box::new(agent_id));
+            idx += 1;
+        }
+        if let Some(since) = filter.since.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at >= ${idx}"));
+            params.push(Box::new(since));
+            idx += 1;
+        }
+        if let Some(until) = filter.until.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at <= ${idx}"));
+            params.push(Box::new(until));
             idx += 1;
         }
         if let Some(max_seq) = filter.through_sequence {
@@ -2241,6 +2262,408 @@ impl PostgresStore {
         Ok(inserted)
     }
 
+    pub async fn list_turns(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryTurnRecord>, StorageError> {
+        let client = self.get_client().await?;
+        let mut sql = String::from(
+            "SELECT turn_id, ingest_seq, created_at, team_id, owner_canonical_user_id,
+                    visibility_scope, conversation_id, top_level_task_id, task_id,
+                    parent_task_id, objective_id, schedule_id, agent_id, agent_name,
+                    named_agent_type, provider, model_id, usage_status, input_tokens,
+                    output_tokens, total_tokens, cache_read_tokens, cache_write_tokens,
+                    reasoning_tokens, latency_ms, first_token_ms, cycle_count,
+                    tool_call_count, failover_occurred, failover_from_model,
+                    failover_to_model, failover_reason, outcome, error_kind, trace_id,
+                    span_id, metadata_json
+             FROM telemetry_turns WHERE 1=1",
+        );
+        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+        let mut idx = 1usize;
+        apply_pg_visibility_filter(&mut sql, &mut params, &mut idx, &filter.visibility);
+        if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND team_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at >= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at <= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(seq) = filter.through_sequence {
+            sql.push_str(&format!(" AND COALESCE(ingest_seq, 0) <= ${idx}"));
+            params.push(Box::new(seq));
+            idx += 1;
+        }
+        if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND top_level_task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.conversation_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND conversation_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND agent_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.named_agent_type.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND named_agent_type = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.provider.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND provider = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.model_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND model_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND trace_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY created_at DESC, ingest_seq DESC LIMIT ${idx}"
+        ));
+        params.push(Box::new(filter.limit.clamp(1, 10_000) as i64));
+
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+        let rows = client.query(&sql, &refs).await.map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let vis_raw: String = row.try_get(5).map_err(map_pg_err)?;
+            let usage_raw: String = row.try_get(17).map_err(map_pg_err)?;
+            let failover_int: i32 = row.try_get(28).map_err(map_pg_err)?;
+            let meta_raw: String = row.try_get(36).map_err(map_pg_err)?;
+            let metadata = serde_json::from_str::<Value>(&meta_raw)
+                .unwrap_or_else(|_| Value::Object(Map::new()));
+            out.push(TelemetryTurnRecord {
+                turn_id: row.try_get(0).map_err(map_pg_err)?,
+                ingest_seq: Some(row.try_get(1).map_err(map_pg_err)?),
+                created_at: row.try_get(2).map_err(map_pg_err)?,
+                team_id: row.try_get(3).map_err(map_pg_err)?,
+                owner_canonical_user_id: row.try_get(4).map_err(map_pg_err)?,
+                visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                conversation_id: row.try_get(6).map_err(map_pg_err)?,
+                top_level_task_id: row.try_get(7).map_err(map_pg_err)?,
+                task_id: row.try_get(8).map_err(map_pg_err)?,
+                parent_task_id: row.try_get(9).map_err(map_pg_err)?,
+                objective_id: row.try_get(10).map_err(map_pg_err)?,
+                schedule_id: row.try_get(11).map_err(map_pg_err)?,
+                agent_id: row.try_get(12).map_err(map_pg_err)?,
+                agent_name: row.try_get(13).map_err(map_pg_err)?,
+                named_agent_type: row.try_get(14).map_err(map_pg_err)?,
+                provider: row.try_get(15).map_err(map_pg_err)?,
+                model_id: row.try_get(16).map_err(map_pg_err)?,
+                usage_status: UsageStatus::from_db_str(&usage_raw),
+                input_tokens: row.try_get(18).map_err(map_pg_err)?,
+                output_tokens: row.try_get(19).map_err(map_pg_err)?,
+                total_tokens: row.try_get(20).map_err(map_pg_err)?,
+                cache_read_tokens: row.try_get(21).map_err(map_pg_err)?,
+                cache_write_tokens: row.try_get(22).map_err(map_pg_err)?,
+                reasoning_tokens: row.try_get(23).map_err(map_pg_err)?,
+                latency_ms: row.try_get(24).map_err(map_pg_err)?,
+                first_token_ms: row.try_get(25).map_err(map_pg_err)?,
+                cycle_count: row.try_get(26).map_err(map_pg_err)?,
+                tool_call_count: row.try_get(27).map_err(map_pg_err)?,
+                failover_occurred: failover_int != 0,
+                failover_from_model: row.try_get(29).map_err(map_pg_err)?,
+                failover_to_model: row.try_get(30).map_err(map_pg_err)?,
+                failover_reason: row.try_get(31).map_err(map_pg_err)?,
+                outcome: row.try_get(32).map_err(map_pg_err)?,
+                error_kind: row.try_get(33).map_err(map_pg_err)?,
+                trace_id: row.try_get(34).map_err(map_pg_err)?,
+                span_id: row.try_get(35).map_err(map_pg_err)?,
+                metadata,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_actions(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryActionEvent>, StorageError> {
+        let client = self.get_client().await?;
+        let mut sql = String::from(
+            "SELECT action_event_id, action_id, raw_tool_use_id, input_fingerprint,
+                    ingest_seq, created_at, team_id, owner_canonical_user_id,
+                    visibility_scope, conversation_id, top_level_task_id, task_id,
+                    parent_task_id, objective_id, agent_id, agent_name, named_agent_type,
+                    tool_name, catalog_tool_id, operation_name, phase, status,
+                    duration_ms, error_kind, denial_reason, attempt_number,
+                    redacted_input_preview, redacted_output_preview, debug_input_preview,
+                    debug_output_preview, input_bytes, output_bytes, redaction_applied,
+                    trace_id, span_id, metadata_json
+             FROM telemetry_actions WHERE 1=1",
+        );
+        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+        let mut idx = 1usize;
+        apply_pg_visibility_filter(&mut sql, &mut params, &mut idx, &filter.visibility);
+        if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND team_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at >= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at <= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(seq) = filter.through_sequence {
+            sql.push_str(&format!(" AND COALESCE(ingest_seq, 0) <= ${idx}"));
+            params.push(Box::new(seq));
+            idx += 1;
+        }
+        if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND top_level_task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.conversation_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND conversation_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND agent_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.named_agent_type.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND named_agent_type = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.tool_name.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND tool_name = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND trace_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY created_at DESC, ingest_seq DESC LIMIT ${idx}"
+        ));
+        params.push(Box::new(filter.limit.clamp(1, 10_000) as i64));
+
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+        let rows = client.query(&sql, &refs).await.map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let vis_raw: String = row.try_get(8).map_err(map_pg_err)?;
+            let phase_raw: String = row.try_get(20).map_err(map_pg_err)?;
+            let attempt_raw: i32 = row.try_get(25).map_err(map_pg_err)?;
+            let redaction_raw: i32 = row.try_get(32).map_err(map_pg_err)?;
+            let meta_raw: String = row.try_get(35).map_err(map_pg_err)?;
+            let metadata = serde_json::from_str::<Value>(&meta_raw)
+                .unwrap_or_else(|_| Value::Object(Map::new()));
+            out.push(TelemetryActionEvent {
+                action_event_id: row.try_get(0).map_err(map_pg_err)?,
+                action_id: row.try_get(1).map_err(map_pg_err)?,
+                raw_tool_use_id: row.try_get(2).map_err(map_pg_err)?,
+                input_fingerprint: row.try_get(3).map_err(map_pg_err)?,
+                ingest_seq: Some(row.try_get(4).map_err(map_pg_err)?),
+                created_at: row.try_get(5).map_err(map_pg_err)?,
+                team_id: row.try_get(6).map_err(map_pg_err)?,
+                owner_canonical_user_id: row.try_get(7).map_err(map_pg_err)?,
+                visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                conversation_id: row.try_get(9).map_err(map_pg_err)?,
+                top_level_task_id: row.try_get(10).map_err(map_pg_err)?,
+                task_id: row.try_get(11).map_err(map_pg_err)?,
+                parent_task_id: row.try_get(12).map_err(map_pg_err)?,
+                objective_id: row.try_get(13).map_err(map_pg_err)?,
+                agent_id: row.try_get(14).map_err(map_pg_err)?,
+                agent_name: row.try_get(15).map_err(map_pg_err)?,
+                named_agent_type: row.try_get(16).map_err(map_pg_err)?,
+                tool_name: row.try_get(17).map_err(map_pg_err)?,
+                catalog_tool_id: row.try_get(18).map_err(map_pg_err)?,
+                operation_name: row.try_get(19).map_err(map_pg_err)?,
+                phase: ActionPhase::from_db_str(&phase_raw).unwrap_or(ActionPhase::Proposed),
+                status: row.try_get(21).map_err(map_pg_err)?,
+                duration_ms: row.try_get(22).map_err(map_pg_err)?,
+                error_kind: row.try_get(23).map_err(map_pg_err)?,
+                denial_reason: row.try_get(24).map_err(map_pg_err)?,
+                attempt_number: attempt_raw.max(1) as u32,
+                redacted_input_preview: row.try_get(26).map_err(map_pg_err)?,
+                redacted_output_preview: row.try_get(27).map_err(map_pg_err)?,
+                debug_input_preview: row.try_get(28).map_err(map_pg_err)?,
+                debug_output_preview: row.try_get(29).map_err(map_pg_err)?,
+                input_bytes: row.try_get(30).map_err(map_pg_err)?,
+                output_bytes: row.try_get(31).map_err(map_pg_err)?,
+                redaction_applied: redaction_raw != 0,
+                trace_id: row.try_get(33).map_err(map_pg_err)?,
+                span_id: row.try_get(34).map_err(map_pg_err)?,
+                metadata,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_spans(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        let client = self.get_client().await?;
+        let mut sql = String::from(
+            "SELECT span_row_id, ingest_seq, trace_id, span_id, parent_span_id,
+                    service_name, scope_name, name, kind, start_time_unix_nano,
+                    end_time_unix_nano, duration_ms, status_code, status_message,
+                    created_at, team_id, owner_canonical_user_id, visibility_scope,
+                    top_level_task_id, task_id, agent_id, attributes_json, events_json,
+                    resource_json
+             FROM telemetry_spans WHERE 1=1",
+        );
+        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+        let mut idx = 1usize;
+        apply_pg_visibility_filter(&mut sql, &mut params, &mut idx, &filter.visibility);
+        if let Some(v) = filter.team_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND team_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.since.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at >= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.until.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND created_at <= ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(seq) = filter.through_sequence {
+            sql.push_str(&format!(" AND COALESCE(ingest_seq, 0) <= ${idx}"));
+            params.push(Box::new(seq));
+            idx += 1;
+        }
+        if let Some(v) = filter.task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.top_level_task_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND top_level_task_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.agent_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND agent_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        if let Some(v) = filter.trace_id.filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND trace_id = ${idx}"));
+            params.push(Box::new(v));
+            idx += 1;
+        }
+        sql.push_str(&format!(
+            " ORDER BY created_at DESC, start_time_unix_nano DESC LIMIT ${idx}"
+        ));
+        params.push(Box::new(filter.limit.clamp(1, 10_000) as i64));
+
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+        let rows = client.query(&sql, &refs).await.map_err(map_pg_err)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let span_row_id: String = row.try_get(0).map_err(map_pg_err)?;
+            let vis_raw: String = row.try_get(17).map_err(map_pg_err)?;
+            let attrs_raw: String = row.try_get(21).map_err(map_pg_err)?;
+            let events_raw: String = row.try_get(22).map_err(map_pg_err)?;
+            let res_raw: String = row.try_get(23).map_err(map_pg_err)?;
+            let (attributes, events, resource, _) =
+                parse_span_json_fields(&span_row_id, &attrs_raw, &events_raw, &res_raw);
+            out.push(TelemetrySpan {
+                span_row_id,
+                ingest_seq: Some(row.try_get(1).map_err(map_pg_err)?),
+                trace_id: row.try_get(2).map_err(map_pg_err)?,
+                span_id: row.try_get(3).map_err(map_pg_err)?,
+                parent_span_id: row.try_get(4).map_err(map_pg_err)?,
+                service_name: row.try_get(5).map_err(map_pg_err)?,
+                scope_name: row.try_get(6).map_err(map_pg_err)?,
+                name: row.try_get(7).map_err(map_pg_err)?,
+                kind: row.try_get(8).map_err(map_pg_err)?,
+                start_time_unix_nano: row.try_get(9).map_err(map_pg_err)?,
+                end_time_unix_nano: row.try_get(10).map_err(map_pg_err)?,
+                duration_ms: row.try_get(11).map_err(map_pg_err)?,
+                status_code: row.try_get(12).map_err(map_pg_err)?,
+                status_message: row.try_get(13).map_err(map_pg_err)?,
+                created_at: row.try_get(14).map_err(map_pg_err)?,
+                team_id: row.try_get(15).map_err(map_pg_err)?,
+                owner_canonical_user_id: row.try_get(16).map_err(map_pg_err)?,
+                visibility_scope: VisibilityScope::from_db_str(&vis_raw),
+                top_level_task_id: row.try_get(18).map_err(map_pg_err)?,
+                task_id: row.try_get(19).map_err(map_pg_err)?,
+                agent_id: row.try_get(20).map_err(map_pg_err)?,
+                attributes,
+                events,
+                resource,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn table_row_counts(&self) -> Result<TableRowCounts, StorageError> {
+        let client = self.get_client().await?;
+        let row = client
+            .query_one(
+                "SELECT \
+                    (SELECT COUNT(*) FROM activity_events), \
+                    (SELECT COUNT(*) FROM telemetry_turns), \
+                    (SELECT COUNT(*) FROM telemetry_actions), \
+                    (SELECT COUNT(*) FROM telemetry_spans), \
+                    (SELECT COUNT(*) FROM telemetry_scopes), \
+                    COALESCE((SELECT current_seq FROM telemetry_seq WHERE id = 1), 0)",
+                &[],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(TableRowCounts {
+            activity_events: row.try_get(0).map_err(map_pg_err)?,
+            telemetry_turns: row.try_get(1).map_err(map_pg_err)?,
+            telemetry_actions: row.try_get(2).map_err(map_pg_err)?,
+            telemetry_spans: row.try_get(3).map_err(map_pg_err)?,
+            telemetry_scopes: row.try_get(4).map_err(map_pg_err)?,
+            current_seq: row.try_get(5).map_err(map_pg_err)?,
+        })
+    }
+
     pub async fn list_spans_for_trace(
         &self,
         trace_id: String,
@@ -2845,6 +3268,31 @@ async fn verify_readonly_schema(client: &deadpool_postgres::Object) -> Result<()
         ));
     }
     Ok(())
+}
+
+fn apply_pg_visibility_filter(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn ToSql + Sync + Send>>,
+    idx: &mut usize,
+    visibility: &TelemetryVisibilityFilter,
+) {
+    match visibility {
+        TelemetryVisibilityFilter::All => {}
+        TelemetryVisibilityFilter::NoPrivateUnowned => {
+            sql.push_str(" AND visibility_scope != 'private_unowned'");
+        }
+        TelemetryVisibilityFilter::PersonOrShared {
+            owner_canonical_user_id,
+        } => {
+            sql.push_str(&format!(
+                " AND ((visibility_scope = 'person' AND owner_canonical_user_id = ${}) \
+                 OR visibility_scope IN ('team', 'system'))",
+                *idx
+            ));
+            params.push(Box::new(owner_canonical_user_id.clone()));
+            *idx += 1;
+        }
+    }
 }
 
 #[cfg(test)]

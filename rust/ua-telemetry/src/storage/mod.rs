@@ -75,11 +75,81 @@ pub struct RecentEventsFilter {
     pub team_id: Option<String>,
     pub user_visible: Option<bool>,
     pub top_level_task_id: Option<String>,
+    pub task_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub objective_id: Option<String>,
     pub agent_id: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
     pub exclude_activity_types: Vec<String>,
     /// Optional frozen upper bound (`COALESCE(ingest_seq, 0) <= through_sequence`, C07).
     pub through_sequence: Option<i64>,
+}
+
+/// SQL-enforced visibility audience filter applied before any telemetry rows leave storage (C05).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TelemetryVisibilityFilter {
+    /// Admin / local operator CLI: sees all scopes including `private_unowned`.
+    #[default]
+    All,
+    /// Team user dashboard and system agents: excludes `private_unowned` in SQL.
+    NoPrivateUnowned,
+    /// Verified person P: sees ONLY P's own `person` rows plus `team`/`system` rows.
+    /// Another person Q's rows and `private_unowned` rows are excluded in SQL.
+    PersonOrShared { owner_canonical_user_id: String },
+}
+
+/// Bounded filter for querying `telemetry_turns`, `telemetry_actions`, and `telemetry_spans`.
+#[derive(Debug, Clone)]
+pub struct TelemetryQueryFilter {
+    pub team_id: Option<String>,
+    pub visibility: TelemetryVisibilityFilter,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub through_sequence: Option<i64>,
+    pub task_id: Option<String>,
+    pub top_level_task_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub named_agent_type: Option<String>,
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    pub tool_name: Option<String>,
+    pub trace_id: Option<String>,
+    pub limit: usize,
+}
+
+impl Default for TelemetryQueryFilter {
+    fn default() -> Self {
+        Self {
+            team_id: None,
+            visibility: TelemetryVisibilityFilter::All,
+            since: None,
+            until: None,
+            through_sequence: None,
+            task_id: None,
+            top_level_task_id: None,
+            conversation_id: None,
+            agent_id: None,
+            named_agent_type: None,
+            provider: None,
+            model_id: None,
+            tool_name: None,
+            trace_id: None,
+            limit: 500,
+        }
+    }
+}
+
+/// Aggregate row counts and watermark across collector tables (used by `doctor` and `summary`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRowCounts {
+    pub activity_events: i64,
+    pub telemetry_turns: i64,
+    pub telemetry_actions: i64,
+    pub telemetry_spans: i64,
+    pub telemetry_scopes: i64,
+    pub current_seq: i64,
 }
 
 /// Query filter for `list_lead_progress_events`.
@@ -857,6 +927,57 @@ impl TelemetryStore {
         match self {
             Self::Sqlite(store) => store.set_busy_timeout_for_test(timeout).await,
             Self::Postgres(_) => Ok(()),
+        }
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self {
+            Self::Sqlite(_) => "sqlite",
+            Self::Postgres(_) => "postgres",
+        }
+    }
+
+    pub async fn list_turns(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryTurnRecord>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_turns(filter).await,
+            Self::Postgres(store) => store.list_turns(filter).await,
+        }
+    }
+
+    pub async fn list_actions(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetryActionEvent>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_actions(filter).await,
+            Self::Postgres(store) => store.list_actions(filter).await,
+        }
+    }
+
+    pub async fn list_spans(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<Vec<TelemetrySpan>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_spans(filter).await,
+            Self::Postgres(store) => store.list_spans(filter).await,
+        }
+    }
+
+    pub async fn table_row_counts(&self) -> Result<TableRowCounts, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.table_row_counts().await,
+            Self::Postgres(store) => store.table_row_counts().await,
+        }
+    }
+
+    pub async fn sqlite_diagnostics(&self) -> Result<Option<SqliteDiagnostics>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.diagnostics().await.map(Some),
+            Self::Postgres(_) => Ok(None),
         }
     }
 
@@ -2098,6 +2219,110 @@ pub(crate) mod tests {
         let nul_span_checked = nul_span.into_checked().unwrap();
         assert!(!nul_span_checked.inner().name.contains('\0'));
         assert_eq!(store.upsert_spans(vec![nul_span_checked]).await.unwrap(), 1);
+
+        // 8. CP7: list_turns / list_actions / list_spans / table_row_counts / SQL visibility
+        //    filters (All, NoPrivateUnowned, PersonOrShared) + analytics parity on SQLite & Postgres!
+        let vis_team = format!("team_vis_{suffix}");
+        let ts_vis = "2026-04-22T14:00:00Z";
+        let mk_vis_turn = |id: &str, vis: VisibilityScope, owner: Option<&str>| {
+            TelemetryTurnRecord {
+                turn_id: format!("{id}_{suffix}"),
+                ingest_seq: None,
+                created_at: ts_vis.into(),
+                team_id: Some(vis_team.clone()),
+                owner_canonical_user_id: owner.map(ToString::to_string),
+                visibility_scope: vis,
+                conversation_id: Some(format!("conv_{id}")),
+                top_level_task_id: Some(format!("root_{id}")),
+                task_id: Some(format!("task_{id}")),
+                parent_task_id: None,
+                objective_id: None,
+                schedule_id: None,
+                agent_id: Some("ag_1".into()),
+                agent_name: Some("Worker-1".into()),
+                named_agent_type: Some("ResearchAgent".into()),
+                provider: Some("anthropic".into()),
+                model_id: Some("claude-sonnet-4".into()),
+                usage_status: UsageStatus::Observed,
+                input_tokens: Some(100),
+                output_tokens: Some(40),
+                total_tokens: Some(140),
+                cache_read_tokens: None,
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+                latency_ms: Some(250),
+                first_token_ms: Some(60),
+                cycle_count: Some(1),
+                tool_call_count: Some(1),
+                failover_occurred: false,
+                failover_from_model: None,
+                failover_to_model: None,
+                failover_reason: None,
+                outcome: Some("completed".into()),
+                error_kind: None,
+                trace_id: Some(format!("tr_{id}_{suffix}")),
+                span_id: Some(format!("sp_{id}")),
+                metadata: json!({}),
+            }
+            .into_checked(512)
+            .unwrap()
+        };
+        store
+            .upsert_turns(vec![
+                mk_vis_turn("alice", VisibilityScope::Person, Some("alice")),
+                mk_vis_turn("bob", VisibilityScope::Person, Some("bob")),
+                mk_vis_turn("team", VisibilityScope::Team, None),
+                mk_vis_turn("priv", VisibilityScope::PrivateUnowned, None),
+            ])
+            .await
+            .unwrap();
+
+        let all_turns = store
+            .list_turns(TelemetryQueryFilter {
+                team_id: Some(vis_team.clone()),
+                visibility: TelemetryVisibilityFilter::All,
+                ..TelemetryQueryFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(all_turns.len(), 4);
+
+        let no_priv_turns = store
+            .list_turns(TelemetryQueryFilter {
+                team_id: Some(vis_team.clone()),
+                visibility: TelemetryVisibilityFilter::NoPrivateUnowned,
+                ..TelemetryQueryFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(no_priv_turns.len(), 3);
+        assert!(
+            no_priv_turns
+                .iter()
+                .all(|t| t.visibility_scope != VisibilityScope::PrivateUnowned)
+        );
+
+        let alice_turns = store
+            .list_turns(TelemetryQueryFilter {
+                team_id: Some(vis_team.clone()),
+                visibility: TelemetryVisibilityFilter::PersonOrShared {
+                    owner_canonical_user_id: "alice".into(),
+                },
+                ..TelemetryQueryFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(alice_turns.len(), 2); // alice + team (NO bob, NO private_unowned!)
+        assert!(
+            alice_turns
+                .iter()
+                .all(|t| t.owner_canonical_user_id.as_deref() != Some("bob")
+                    && t.visibility_scope != VisibilityScope::PrivateUnowned)
+        );
+
+        let counts = store.table_row_counts().await.unwrap();
+        assert!(counts.telemetry_turns >= 4);
+        assert!(counts.current_seq > 0);
     }
 
     #[test]

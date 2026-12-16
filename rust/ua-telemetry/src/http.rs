@@ -1,10 +1,15 @@
 //! HTTP service for `ua-telemetry`: ingest, user/admin activity APIs, SSE streams, and baseline
 //! dashboard HTML with full parity to the retired Python `activity_collector/service.py`.
 
+use crate::analytics::{
+    AnalyticsError, AnalyticsRequest, AudienceView, query_actions, query_observations,
+    query_summary, query_timeline, query_trace_detail, query_traces, query_turns, query_usage,
+};
 use crate::auth::CollectorAuth;
 use crate::config::CollectorRuntimeConfig;
+use crate::doctor::run_doctor;
 use crate::models::{
-    TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent,
+    TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent, TelemetryScope,
     TelemetryTurnRecord,
 };
 use crate::otlp::{OtlpDecodeError, decode_otlp_trace_request, encode_otlp_response};
@@ -13,7 +18,7 @@ use crate::storage::{LeadProgressQuery, RecentEventsFilter, StorageError, Teleme
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
@@ -249,11 +254,127 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/user/conversation-progress",
             get(handle_user_conversation_progress),
         )
+        .route(
+            "/api/user/telemetry/summary",
+            get(handle_user_telemetry_summary),
+        )
+        .route(
+            "/api/user/telemetry/usage",
+            get(handle_user_telemetry_usage),
+        )
+        .route(
+            "/api/user/telemetry/actions",
+            get(handle_user_telemetry_actions),
+        )
+        .route(
+            "/api/user/telemetry/observations",
+            get(handle_user_telemetry_observations),
+        )
+        .route(
+            "/api/user/telemetry/traces",
+            get(handle_user_telemetry_traces),
+        )
+        .route(
+            "/api/user/telemetry/traces/{trace_id}",
+            get(handle_user_telemetry_trace_detail),
+        )
         .route("/api/admin/agents", get(handle_admin_agents))
         .route("/api/admin/tasks", get(handle_admin_tasks))
         .route("/api/admin/objectives", get(handle_admin_objectives))
         .route("/api/admin/activity", get(handle_admin_activity))
         .route("/api/admin/health", get(handle_admin_health))
+        .route(
+            "/api/admin/telemetry/summary",
+            get(handle_admin_telemetry_summary),
+        )
+        .route(
+            "/api/admin/telemetry/usage",
+            get(handle_admin_telemetry_usage),
+        )
+        .route(
+            "/api/admin/telemetry/turns",
+            get(handle_admin_telemetry_turns),
+        )
+        .route(
+            "/api/admin/telemetry/actions",
+            get(handle_admin_telemetry_actions),
+        )
+        .route(
+            "/api/admin/telemetry/timeline",
+            get(handle_admin_telemetry_timeline),
+        )
+        .route(
+            "/api/admin/telemetry/observations",
+            get(handle_admin_telemetry_observations),
+        )
+        .route(
+            "/api/admin/telemetry/traces",
+            get(handle_admin_telemetry_traces),
+        )
+        .route(
+            "/api/admin/telemetry/traces/{trace_id}",
+            get(handle_admin_telemetry_trace_detail),
+        )
+        .route(
+            "/api/admin/telemetry/scopes",
+            get(handle_admin_telemetry_scopes_list).post(handle_admin_telemetry_scopes_create),
+        )
+        .route(
+            "/api/admin/telemetry/scopes/{scope_id}",
+            get(handle_admin_telemetry_scope_get),
+        )
+        .route(
+            "/api/admin/telemetry/doctor",
+            get(handle_admin_telemetry_doctor),
+        )
+        .route(
+            "/api/agent/telemetry/system/summary",
+            get(handle_agent_system_summary),
+        )
+        .route(
+            "/api/agent/telemetry/system/usage",
+            get(handle_agent_system_usage),
+        )
+        .route(
+            "/api/agent/telemetry/system/observations",
+            get(handle_agent_system_observations),
+        )
+        .route(
+            "/api/agent/telemetry/system/actions",
+            get(handle_agent_system_actions),
+        )
+        .route(
+            "/api/agent/telemetry/system/traces",
+            get(handle_agent_system_traces),
+        )
+        .route(
+            "/api/agent/telemetry/person/summary",
+            get(handle_agent_person_summary),
+        )
+        .route(
+            "/api/agent/telemetry/person/usage",
+            get(handle_agent_person_usage),
+        )
+        .route(
+            "/api/agent/telemetry/person/actions",
+            get(handle_agent_person_actions),
+        )
+        .route(
+            "/api/agent/telemetry/person/timeline",
+            get(handle_agent_person_timeline),
+        )
+        .route(
+            "/api/agent/telemetry/person/observations",
+            get(handle_agent_person_observations),
+        )
+        .route(
+            "/api/agent/telemetry/person/traces",
+            get(handle_agent_person_traces),
+        )
+        .route(
+            "/api/agent/telemetry/person/traces/{trace_id}",
+            get(handle_agent_person_trace_detail),
+        )
         .route("/api/stream/user", get(handle_user_stream))
         .route("/api/stream/admin", get(handle_admin_stream))
         .route(&user_path, get(handle_user_page));
@@ -852,6 +973,7 @@ async fn list_team_wide_events(
                 .map(|s| (*s).to_string())
                 .collect(),
             through_sequence: None,
+            ..RecentEventsFilter::default()
         })
         .await?;
     events.reverse();
@@ -1779,6 +1901,711 @@ async fn handle_admin_health(State(state): State<Arc<AppState>>) -> Response {
         })),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 Telemetry Analytics, Scopes, Doctor & Scoped Agent Query APIs (C05, C07)
+// ---------------------------------------------------------------------------
+
+fn analytics_err_response(err: AnalyticsError) -> Response {
+    match err {
+        AnalyticsError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+        AnalyticsError::NotFound(msg) => (StatusCode::NOT_FOUND, msg).into_response(),
+        AnalyticsError::Storage(storage_err) => storage_err_response(storage_err),
+    }
+}
+
+fn parse_bool_param(params: &HashMap<String, String>, key: &str) -> bool {
+    params
+        .get(key)
+        .map(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn telemetry_req_from_params(
+    params: &HashMap<String, String>,
+    default_team_id: &str,
+    allow_conversation: bool,
+) -> Result<AnalyticsRequest, Response> {
+    let get = |k: &str| {
+        params
+            .get(k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let through_sequence = match get("through_sequence") {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(v) if v >= 0 => Some(v),
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "through_sequence must be a non-negative integer.",
+                )
+                    .into_response());
+            }
+        },
+        None => None,
+    };
+    let limit = match get("limit") {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(v) if v >= 1 => Some(v),
+            _ => {
+                return Err(
+                    (StatusCode::BAD_REQUEST, "limit must be a positive integer.").into_response(),
+                );
+            }
+        },
+        None => None,
+    };
+    let team_id = get("team_id").or_else(|| {
+        let t = default_team_id.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    });
+    Ok(AnalyticsRequest {
+        team_id,
+        since: get("since"),
+        until: get("until"),
+        scope_id: get("scope_id"),
+        through_sequence,
+        task_id: get("task_id"),
+        top_level_task_id: get("top_level_task_id"),
+        conversation_id: if allow_conversation {
+            get("conversation_id")
+        } else {
+            None
+        },
+        agent_id: get("agent_id"),
+        named_agent_type: get("named_agent_type"),
+        provider: get("provider"),
+        model_id: get("model_id"),
+        tool_name: get("tool_name"),
+        trace_id: get("trace_id"),
+        group_by: get("group_by"),
+        limit,
+    })
+}
+
+fn reject_disallowed_system_params(params: &HashMap<String, String>) -> Result<(), Response> {
+    for forbidden in [
+        "owner",
+        "owner_canonical_user_id",
+        "conversation_id",
+        "session_key",
+        "include_debug",
+        "include_previews",
+    ] {
+        if params.contains_key(forbidden) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "Parameter '{forbidden}' is not permitted on system-agent telemetry endpoints."
+                ),
+            )
+                .into_response());
+        }
+    }
+    Ok(())
+}
+
+fn require_person_owner(params: &HashMap<String, String>) -> Result<String, Response> {
+    let owner = params
+        .get("owner")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    owner.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Missing required 'owner' parameter for person-scoped telemetry query.",
+        )
+            .into_response()
+    })
+}
+
+fn admin_audience_from_params(state: &AppState, params: &HashMap<String, String>) -> AudienceView {
+    let include_debug =
+        state.config.manifest.debug_preview_enabled && parse_bool_param(params, "include_debug");
+    AudienceView::Admin { include_debug }
+}
+
+// --- Admin Telemetry Endpoints ---
+
+async fn handle_admin_telemetry_summary(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_summary(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_usage(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_usage(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_turns(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_turns(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_actions(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_actions(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_timeline(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_timeline(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_observations(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_observations(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_traces(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_traces(&state.store, &audience, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_trace_detail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(trace_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let audience = admin_audience_from_params(&state, &params);
+    match query_trace_detail(
+        &state.store,
+        &audience,
+        &trace_id,
+        req.team_id,
+        req.through_sequence,
+    )
+    .await
+    {
+        Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Trace not found.").into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_scopes_list(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let team_id = params
+        .get("team_id")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = state.config.manifest.team_id.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+    match state.store.list_scopes(team_id).await {
+        Ok(scopes) => (StatusCode::OK, Json(json!({ "scopes": scopes }))).into_response(),
+        Err(err) => storage_err_response(err),
+    }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CreateScopePayload {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+    #[serde(default)]
+    team_id: Option<String>,
+    #[serde(default)]
+    through_sequence: Option<i64>,
+    #[serde(default)]
+    filters: Option<Value>,
+}
+
+async fn handle_admin_telemetry_scopes_create(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CreateScopePayload>,
+) -> Response {
+    let name = payload.name.trim().to_string();
+    if name.is_empty() || name.len() > 160 {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Scope name must be between 1 and 160 characters.",
+        )
+            .into_response();
+    }
+    let current_seq = match state.store.current_max_seq().await {
+        Ok(s) => s,
+        Err(err) => return storage_err_response(err),
+    };
+    let through_sequence = match payload.through_sequence {
+        Some(seq) if seq < 0 => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "through_sequence must be non-negative.",
+            )
+                .into_response();
+        }
+        Some(seq) => seq.min(current_seq),
+        None => current_seq,
+    };
+    let team_id = payload
+        .team_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = state.config.manifest.team_id.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        });
+    let scope = TelemetryScope {
+        scope_id: format!("scope_{}", uuid::Uuid::new_v4().simple()),
+        name,
+        description: payload
+            .description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        created_at: format_utc_iso(Utc::now()),
+        created_by: payload
+            .created_by
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        team_id,
+        through_sequence,
+        filters: payload
+            .filters
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| Value::Object(Map::new())),
+    };
+    match state.store.create_scope(scope).await {
+        Ok(created) => (StatusCode::CREATED, Json(created)).into_response(),
+        Err(err) => storage_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_scope_get(
+    State(state): State<Arc<AppState>>,
+    AxumPath(scope_id): AxumPath<String>,
+) -> Response {
+    match state.store.get_scope(scope_id).await {
+        Ok(Some(scope)) => (StatusCode::OK, Json(scope)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Telemetry scope not found.").into_response(),
+        Err(err) => storage_err_response(err),
+    }
+}
+
+async fn handle_admin_telemetry_doctor(State(state): State<Arc<AppState>>) -> Response {
+    match run_doctor(&state.store, Some(&state.config), None).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => storage_err_response(err),
+    }
+}
+
+// --- User Telemetry Endpoints (counts + categorical metadata only; no previews/free text/private_unowned) ---
+
+async fn handle_user_telemetry_summary(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_summary(&state.store, &AudienceView::User, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_user_telemetry_usage(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_usage(&state.store, &AudienceView::User, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_user_telemetry_actions(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_actions(&state.store, &AudienceView::User, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_user_telemetry_observations(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_observations(&state.store, &AudienceView::User, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_user_telemetry_traces(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_traces(&state.store, &AudienceView::User, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_user_telemetry_trace_detail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(trace_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_trace_detail(
+        &state.store,
+        &AudienceView::User,
+        &trace_id,
+        req.team_id,
+        req.through_sequence,
+    )
+    .await
+    {
+        Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Trace not found.").into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+// --- Narrowed System-Agent Telemetry Endpoints (/api/agent/telemetry/system/*) ---
+
+async fn handle_agent_system_summary(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = reject_disallowed_system_params(&params) {
+        return resp;
+    }
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_summary(&state.store, &AudienceView::System, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_system_usage(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = reject_disallowed_system_params(&params) {
+        return resp;
+    }
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_usage(&state.store, &AudienceView::System, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_system_observations(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = reject_disallowed_system_params(&params) {
+        return resp;
+    }
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_observations(&state.store, &AudienceView::System, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_system_actions(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = reject_disallowed_system_params(&params) {
+        return resp;
+    }
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_actions(&state.store, &AudienceView::System, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_system_traces(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    if let Err(resp) = reject_disallowed_system_params(&params) {
+        return resp;
+    }
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, false) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_traces(&state.store, &AudienceView::System, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+// --- Person-Scoped Agent Telemetry Endpoints (/api/agent/telemetry/person/*) ---
+
+async fn handle_agent_person_summary(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_summary(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_usage(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_usage(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_actions(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_actions(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_timeline(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_timeline(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_observations(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_observations(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_traces(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_traces(&state.store, &AudienceView::Person { owner }, &req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => analytics_err_response(err),
+    }
+}
+
+async fn handle_agent_person_trace_detail(
+    State(state): State<Arc<AppState>>,
+    AxumPath(trace_id): AxumPath<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let owner = match require_person_owner(&params) {
+        Ok(o) => o,
+        Err(resp) => return resp,
+    };
+    let req = match telemetry_req_from_params(&params, &state.config.manifest.team_id, true) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    match query_trace_detail(
+        &state.store,
+        &AudienceView::Person { owner },
+        &trace_id,
+        req.team_id,
+        req.through_sequence,
+    )
+    .await
+    {
+        Ok(Some(detail)) => (StatusCode::OK, Json(detail)).into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "Trace not found.").into_response(),
+        Err(err) => analytics_err_response(err),
+    }
 }
 
 type SseBoxStream = Pin<Box<dyn Stream<Item = Result<SseEvent, Infallible>> + Send>>;
@@ -3568,5 +4395,546 @@ mod tests {
 
         assert_eq!(otlp_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(ev_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn cp7_http_telemetry_apis_enforce_visibility_matrix_scopes_and_doctor() {
+        let (_dir, base_state) = test_state_with_flags(25, true, true).await;
+        let mut cfg = base_state.config.clone();
+        cfg.agent_query_token = Some("agent-query-secret".into());
+        let store = base_state.store.clone();
+        let state = Arc::new(AppState::new(cfg, store.clone()));
+        let app = build_router(Arc::clone(&state));
+
+        let now = Utc::now();
+        let ts = format_utc_iso(now - ChronoDuration::minutes(2));
+
+        // Seed Alice (person), Bob (person), Team (team), PrivateUnowned (private_unowned), and THINKING event
+        let mk_turn = |id: &str, vis: &str, owner: Option<&str>, reason: Option<&str>, tr: &str| {
+            json!({
+                "turn_id": id,
+                "created_at": ts,
+                "team_id": "team_test",
+                "owner_canonical_user_id": owner,
+                "visibility_scope": vis,
+                "conversation_id": format!("conv_{id}"),
+                "top_level_task_id": format!("root_{id}"),
+                "task_id": format!("task_{id}"),
+                "agent_id": "worker_1",
+                "agent_name": "Worker-1",
+                "named_agent_type": "ResearchAgent",
+                "provider": "anthropic",
+                "model_id": "claude-sonnet-4",
+                "usage_status": "observed",
+                "input_tokens": 200,
+                "output_tokens": 50,
+                "total_tokens": 250,
+                "latency_ms": 300,
+                "first_token_ms": 80,
+                "cycle_count": 1,
+                "tool_call_count": 1,
+                "failover_occurred": reason.is_some(),
+                "failover_from_model": reason.map(|_| "anthropic/claude-sonnet-4"),
+                "failover_to_model": reason.map(|_| "openai/gpt-5"),
+                "failover_reason": reason,
+                "outcome": "completed",
+                "trace_id": tr,
+                "metadata": {"secret_meta": format!("meta_{id}")}
+            })
+        };
+        let turns_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/turns/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "turns": [
+                                mk_turn("t_alice", "person", Some("alice"), Some("alice failover detail"), "trace_alice_00000000000000000001"),
+                                mk_turn("t_bob", "person", Some("bob"), Some("bob secret failover"), "trace_bob_0000000000000000000002"),
+                                mk_turn("t_team", "team", None, Some("team failover detail"), "trace_team_000000000000000000003"),
+                                mk_turn("t_priv", "private_unowned", None, Some("unverified secret"), "trace_priv_000000000000000000004")
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turns_resp.status(), StatusCode::ACCEPTED);
+
+        let mk_act = |id: &str,
+                      vis: &str,
+                      owner: Option<&str>,
+                      phase: &str,
+                      preview: &str,
+                      dbg: &str,
+                      denial: Option<&str>| {
+            json!({
+                "action_id": id,
+                "input_fingerprint": format!("fp_{id}"),
+                "created_at": ts,
+                "team_id": "team_test",
+                "owner_canonical_user_id": owner,
+                "visibility_scope": vis,
+                "conversation_id": format!("conv_{id}"),
+                "top_level_task_id": format!("root_{id}"),
+                "task_id": format!("task_{id}"),
+                "agent_id": "worker_1",
+                "agent_name": "Worker-1",
+                "named_agent_type": "ResearchAgent",
+                "tool_name": "web_search",
+                "catalog_tool_id": "fn:web",
+                "operation_name": "search",
+                "phase": phase,
+                "status": phase,
+                "duration_ms": 150,
+                "denial_reason": denial,
+                "attempt_number": 1,
+                "redacted_input_preview": preview,
+                "debug_input_preview": dbg,
+                "input_bytes": 42,
+                "redaction_applied": false,
+                "metadata": {"m": preview}
+            })
+        };
+        let actions_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/actions/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "actions": [
+                                mk_act("act_alice", "person", Some("alice"), "completed", "alice preview", "alice debug 4kb", None),
+                                mk_act("act_bob", "person", Some("bob"), "denied", "bob secret preview", "bob debug 4kb", Some("bob denial secret")),
+                                mk_act("act_team", "team", None, "denied", "team preview", "team debug 4kb", Some("team denial note")),
+                                mk_act("act_priv", "private_unowned", None, "completed", "unverified secret preview", "priv debug 4kb", None)
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actions_resp.status(), StatusCode::ACCEPTED);
+
+        // Seed spans for alice, bob, team, and private_unowned
+        let mk_span = |tr: &str,
+                       sp: &str,
+                       vis: crate::models::VisibilityScope,
+                       owner: Option<&str>,
+                       msg: &str| {
+            crate::models::TelemetrySpan {
+                span_row_id: format!("{tr}:{sp}"),
+                ingest_seq: None,
+                trace_id: tr.into(),
+                span_id: sp.into(),
+                parent_span_id: None,
+                service_name: Some("ua".into()),
+                scope_name: Some("ua.test".into()),
+                name: format!("span_{sp}"),
+                kind: 1,
+                start_time_unix_nano: 1_000_000_000,
+                end_time_unix_nano: 1_200_000_000,
+                duration_ms: 200,
+                status_code: 2,
+                status_message: Some(msg.into()),
+                created_at: ts.clone(),
+                team_id: Some("team_test".into()),
+                owner_canonical_user_id: owner.map(ToString::to_string),
+                visibility_scope: vis,
+                top_level_task_id: Some("root_1".into()),
+                task_id: Some("task_1".into()),
+                agent_id: Some("worker_1".into()),
+                attributes: json!({"gen_ai.system": "anthropic"}),
+                events: vec![
+                    json!({"name": "exception", "attributes": {"exception.type": "TimeoutError"}}),
+                ],
+                resource: json!({"service.name": "ua"}),
+            }
+            .into_checked()
+            .unwrap()
+        };
+        store
+            .upsert_spans(vec![
+                mk_span(
+                    "trace_alice_00000000000000000001",
+                    "sp_a",
+                    crate::models::VisibilityScope::Person,
+                    Some("alice"),
+                    "alice span msg",
+                ),
+                mk_span(
+                    "trace_bob_0000000000000000000002",
+                    "sp_b",
+                    crate::models::VisibilityScope::Person,
+                    Some("bob"),
+                    "bob secret span msg",
+                ),
+                mk_span(
+                    "trace_team_000000000000000000003",
+                    "sp_t",
+                    crate::models::VisibilityScope::Team,
+                    None,
+                    "team span msg",
+                ),
+                mk_span(
+                    "trace_priv_000000000000000000004",
+                    "sp_p",
+                    crate::models::VisibilityScope::PrivateUnowned,
+                    None,
+                    "priv secret span msg",
+                ),
+            ])
+            .await
+            .unwrap();
+
+        // Seed a THINKING activity event that must NEVER appear in any telemetry timeline!
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/activity/events")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&mk_event(
+                            "evt-secret-thinking",
+                            TaskActivityType::Thinking,
+                            TaskActivityStage::Running,
+                            "PRIVATE_THINKING_MUST_NOT_LEAK",
+                            &ts,
+                            1,
+                        ))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 1. Auth separation: ingest/user/admin tokens rejected on /api/agent/telemetry/*
+        for bad_tok in ["ingest-token", "user-token", "admin-token"] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/agent/telemetry/system/summary")
+                        .header("authorization", format!("Bearer {bad_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 2. System agent (/api/agent/telemetry/system/*): rejects disallowed params, strips ALL free-text/previews/owner/conversation/private_unowned
+        let sys_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/telemetry/system/actions?owner=alice")
+                    .header("authorization", "Bearer agent-query-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sys_bad.status(), StatusCode::BAD_REQUEST);
+
+        let sys_actions_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/telemetry/system/actions")
+                    .header("authorization", "Bearer agent-query-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sys_actions_resp.status(), StatusCode::OK);
+        let sys_body = String::from_utf8(
+            axum::body::to_bytes(sys_actions_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for forbidden in [
+            "alice preview",
+            "alice debug",
+            "bob secret",
+            "bob denial",
+            "team preview",
+            "team denial",
+            "unverified secret",
+            "act_priv",
+            "fp_act_alice",
+            "conv_act_alice",
+            "PRIVATE_THINKING_MUST_NOT_LEAK",
+        ] {
+            assert!(
+                !sys_body.contains(forbidden),
+                "System agent response leaked forbidden string '{forbidden}': {sys_body}"
+            );
+        }
+
+        // 3. Person agent (/api/agent/telemetry/person/*): requires owner; Alice sees Alice's previews + team metadata ONLY, NEVER Bob, NEVER private_unowned, NEVER debug_preview!
+        let missing_owner = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/telemetry/person/actions")
+                    .header("authorization", "Bearer agent-query-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_owner.status(), StatusCode::BAD_REQUEST);
+
+        let alice_actions_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/telemetry/person/actions?owner=alice&include_debug=true")
+                    .header("authorization", "Bearer agent-query-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_actions_resp.status(), StatusCode::OK);
+        let alice_body = String::from_utf8(
+            axum::body::to_bytes(alice_actions_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(alice_body.contains("alice preview"));
+        assert!(alice_body.contains("act_team")); // team categorical row visible
+        for forbidden in [
+            "alice debug 4kb", // debug preview NEVER exposed to person agent!
+            "act_bob",
+            "bob secret",
+            "act_priv",
+            "unverified secret",
+            "team preview",     // team free text/preview stripped for person agent!
+            "team denial note", // team free text stripped!
+        ] {
+            assert!(
+                !alice_body.contains(forbidden),
+                "Person(alice) response leaked '{forbidden}': {alice_body}"
+            );
+        }
+
+        // Person(alice) cannot inspect Bob's or private_unowned trace -> 404 Not Found!
+        for hidden_trace in [
+            "trace_bob_0000000000000000000002",
+            "trace_priv_000000000000000000004",
+        ] {
+            let tr_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!(
+                            "/api/agent/telemetry/person/traces/{hidden_trace}?owner=alice"
+                        ))
+                        .header("authorization", "Bearer agent-query-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(tr_resp.status(), StatusCode::NOT_FOUND);
+        }
+        // Person(alice) CAN inspect team trace, with team status_message stripped!
+        let team_tr_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/agent/telemetry/person/traces/trace_team_000000000000000000003?owner=alice")
+                    .header("authorization", "Bearer agent-query-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(team_tr_resp.status(), StatusCode::OK);
+        let team_tr_body = String::from_utf8(
+            axum::body::to_bytes(team_tr_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!team_tr_body.contains("team span msg"));
+
+        // 4. User audience (/api/user/telemetry/*): categorical metadata only, NO previews, NO private_unowned, NO debug
+        let user_actions_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/user/telemetry/actions?include_debug=true")
+                    .header("authorization", "Bearer user-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_actions_resp.status(), StatusCode::OK);
+        let user_body = String::from_utf8(
+            axum::body::to_bytes(user_actions_resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for forbidden in [
+            "alice preview",
+            "alice debug",
+            "bob secret",
+            "act_priv",
+            "fp_act_alice",
+            "conv_act_alice",
+        ] {
+            assert!(!user_body.contains(forbidden));
+        }
+
+        // 5. Admin audience: debug_preview gated on include_debug=true; scopes + doctor work; THINKING excluded from timeline
+        let admin_no_dbg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/telemetry/actions")
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_no_dbg.status(), StatusCode::OK);
+        let admin_no_dbg_body = String::from_utf8(
+            axum::body::to_bytes(admin_no_dbg.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(admin_no_dbg_body.contains("alice preview"));
+        assert!(admin_no_dbg_body.contains("act_priv"));
+        assert!(!admin_no_dbg_body.contains("alice debug 4kb"));
+
+        let admin_with_dbg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/telemetry/actions?include_debug=true")
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_with_dbg.status(), StatusCode::OK);
+        let admin_with_dbg_body = String::from_utf8(
+            axum::body::to_bytes(admin_with_dbg.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(admin_with_dbg_body.contains("alice debug 4kb"));
+
+        let admin_timeline = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/telemetry/timeline")
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_timeline.status(), StatusCode::OK);
+        let timeline_body = String::from_utf8(
+            axum::body::to_bytes(admin_timeline.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!timeline_body.contains("PRIVATE_THINKING_MUST_NOT_LEAK"));
+
+        // Create & fetch frozen scope via HTTP
+        let scope_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/admin/telemetry/scopes")
+                    .header("authorization", "Bearer admin-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"name": "incident-1"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_create.status(), StatusCode::CREATED);
+        let created_scope: Value = serde_json::from_slice(
+            &axum::body::to_bytes(scope_create.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let scope_id = created_scope["scope_id"].as_str().unwrap();
+
+        let doctor_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/admin/telemetry/doctor")
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(doctor_resp.status(), StatusCode::OK);
+        let doctor_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(doctor_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(doctor_json["ok"], json!(true));
+        assert_eq!(doctor_json["backend"], json!("sqlite"));
+        assert!(doctor_json["counts"]["telemetry_scopes"].as_i64().unwrap() >= 1);
+
+        let scope_get = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/admin/telemetry/scopes/{scope_id}"))
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scope_get.status(), StatusCode::OK);
     }
 }
