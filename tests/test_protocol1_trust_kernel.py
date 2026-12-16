@@ -25,7 +25,7 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import RETENTION, SKEW, sign_state
 from custom_transport.protocol1 import host_keys, nkeys, private_files
 from custom_transport.protocol1.bootstrap import BootstrapBundle, BootstrapError, read_bundle, write_bundle
-from custom_transport.protocol1.host_keys import HostKeys, KeyFileError
+from custom_transport.protocol1.host_keys import KeyFileError
 from custom_transport.protocol1.identity import HostIdentity, IdentityError
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, request_subject, serving_subject
@@ -33,6 +33,7 @@ from custom_transport.protocol1 import trust_state
 from custom_transport.protocol1.trust_state import DAMAGED_MARK, TRUST_STATE_FILENAME, PersistentTrustStore
 from runtime_settings.instance_layout import InstanceLayout
 from tests import message_contract_support as fixtures
+from tests.protocol1_receiver_support import example_identity as example_identity
 
 MESSAGE_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 
@@ -485,13 +486,6 @@ def test_a_block_list_read_as_another_teams_or_not_a_record_is_refused(tmp_path:
 
 
 # -- identity and signing -------------------------------------------------------------------------
-
-def example_identity(runtime: str, key_id: str, epoch: int, sessions: dict[str, str] | None = None) -> HostIdentity:
-    store = fixtures.trust_store()
-    certificate = store.host_certificate("install_example", runtime, epoch)
-    assert certificate is not None
-    keys = HostKeys(runtime=runtime, key_id=key_id, application_key=fixtures.private_key(key_id), nats_seed=bytes(32))
-    return HostIdentity(keys, certificate, sessions or {})
 
 
 def test_an_identity_signs_only_for_its_certificate_and_its_agents() -> None:

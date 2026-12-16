@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -27,7 +26,7 @@ from custom_tools.code_sandbox import (
     release_sandboxed_command,
 )
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
+from runtime_hosting.authorization import ExecutionAccessGuard
 from runtime_hosting.execution_contracts import (
     ExecutionActivationKind,
     InteractiveSessionStatus,
@@ -70,30 +69,111 @@ from secure_tool_broker.credential_templates import (
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.execution_access_support import activation as build_activation
 from tests.execution_access_support import fake_ssh, host_key_fingerprint, team_owner, write_ssh_material
-
-
-_TEST_CALLER = SSHCallerContext(
-    agent_type="TeamArchitect",
-    task_id="task_change",
-    person_id="user_alice",
+from tests.ssh_test_support import (
+    DEFAULT_CALLER as _TEST_CALLER,
+    free_tcp_port as _free_local_port,
+    generate_ed25519_keypair,
+    wait_for_port as _wait_for_port,
 )
 
 
-def _free_local_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _make_session(
+    session_id: str,
+    binding_id: str,
+    *,
+    owner_scope: OwnerScopeV1 | None = None,
+    key_bytes: bytes = b"host-key-bytes",
+    target: SSHConnectionTargetV1 | None = None,
+    with_activation: bool = True,
+    host: str = "ops.internal",
+    extra_target: dict[str, Any] | None = None,
+) -> InteractiveSessionV1:
+    owner_val = owner_scope or team_owner()
+    if target is None:
+        tgt_kw: dict[str, Any] = {
+            "host": host,
+            "username": "deploy",
+            "host_key_algorithm": "ssh-ed25519",
+            "host_key_fingerprint": host_key_fingerprint(key_bytes),
+            "credential_binding_id": binding_id,
+        }
+        if extra_target:
+            tgt_kw.update(extra_target)
+        target = SSHConnectionTargetV1(**tgt_kw)
+    digest = target.calculate_digest()
+    kw: dict[str, Any] = {
+        "session_id": session_id,
+        "owner": owner_val,
+        "target": target,
+        "target_digest": digest,
+    }
+    if with_activation:
+        kw["connect_activation"] = build_activation(
+            ExecutionActivationKind.SSH_CONNECT,
+            resource_id=session_id,
+            resource_digest=digest,
+            owner_scope=owner_val,
+            function="create_execution_ssh_session",
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+    return InteractiveSessionV1(**kw)
 
 
-def _wait_for_port(port: int, timeout_seconds: float = 5.0) -> None:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.settimeout(0.2)
-            if sock.connect_ex(("127.0.0.1", port)) == 0:
-                return
-        time.sleep(0.05)
-    raise TimeoutError(f"Timed out waiting for local sshd on 127.0.0.1:{port}")
+def _make_broker(
+    tmp_path: Path,
+    repository: SqliteExecutionControlRepository,
+    material_provider: Any,
+    *,
+    broker_id: str,
+    ssh_executable: str | None = None,
+    artifacts_subdir: str = "artifacts",
+    **extra: Any,
+) -> SSHSessionBroker:
+    return SSHSessionBroker(
+        repository=repository,
+        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
+        material_provider=material_provider,
+        artifact_store=FilesystemArtifactStore(tmp_path / artifacts_subdir),
+        team_id="team_alpha",
+        broker_id=broker_id,
+        ssh_executable=ssh_executable or str(fake_ssh(tmp_path / f"bin-{broker_id}")),
+        **extra,
+    )
+
+
+class _TrackedSlowProvider:
+    def __init__(
+        self,
+        identity: Path,
+        known_hosts: Path,
+        *,
+        slow_enter: float = 0.0,
+        slow_exit: float = 0.0,
+        touched_secrets: tuple[str, ...] = (),
+        on_exit: Any = None,
+    ) -> None:
+        self._identity = identity
+        self._known_hosts = known_hosts
+        self.slow_enter = slow_enter
+        self.slow_exit = slow_exit
+        self._touched_secrets = touched_secrets
+        self._on_exit = on_exit
+
+    @contextmanager
+    def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
+        if self.slow_enter:
+            time.sleep(self.slow_enter)
+        try:
+            yield SSHCredentialMaterial(
+                identity_file=self._identity,
+                known_hosts_file=self._known_hosts,
+                touched_secrets=self._touched_secrets,
+            )
+        finally:
+            if self.slow_exit:
+                time.sleep(self.slow_exit)
+            if self._on_exit is not None:
+                self._on_exit()
 
 
 def test_builtin_ssh_credential_templates_load_and_render() -> None:
@@ -580,20 +660,8 @@ def test_catalog_provider_wrong_passphrase_cleans_up_and_scrubs_error(tmp_path: 
         ssh_agent_executable=agent_bin,
         ssh_add_executable=add_bin,
     )
-    target = SSHConnectionTargetV1(
-        host="box.internal",
-        port=22,
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"hostkey"),
-        credential_binding_id="catalog:enc_key",
-    )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_wrong_pw",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
+    session = _make_session(
+        "ssh_sess_wrong_pw", "catalog:enc_key", key_bytes=b"hostkey", host="box.internal", with_activation=False
     )
 
     with pytest.raises(PermissionError) as exc_info:
@@ -1114,71 +1182,39 @@ async def test_broker_open_and_close_do_not_block_event_loop_and_scrub_split_out
     )
     fake_ssh_path.chmod(0o755)
 
-    class _SlowSecretMaterialProvider:
-        @contextmanager
-        def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
-            time.sleep(0.25)
-            try:
-                yield SSHCredentialMaterial(
-                    identity_file=identity,
-                    known_hosts_file=known_hosts,
-                    touched_secrets=(exact_secret,),
-                )
-            finally:
-                time.sleep(0.25)
-
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="slow_binding",
+    slow_provider = _TrackedSlowProvider(
+        identity, known_hosts, slow_enter=0.25, slow_exit=0.25, touched_secrets=(exact_secret,)
     )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_slow_scrub",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_slow_scrub",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    session = _make_session("ssh_sess_slow_scrub", "slow_binding")
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
     repository.create_interactive_session(session)
-    broker = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_SlowSecretMaterialProvider(),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        team_id="team_alpha",
-        broker_id="broker-async-test",
-        ssh_executable=str(fake_ssh_path),
+    broker = _make_broker(
+        tmp_path, repository, slow_provider, broker_id="broker-async-test", ssh_executable=str(fake_ssh_path)
     )
 
-    # Verify concurrent coroutine keeps ticking during broker.open().
-    open_ticks = 0
-    stop_ticking = asyncio.Event()
+    async def _count_ticks_during(coro: Any) -> int:
+        ticks = 0
+        stop = asyncio.Event()
 
-    async def ticker() -> None:
-        nonlocal open_ticks
-        while not stop_ticking.is_set():
-            open_ticks += 1
-            await asyncio.sleep(0.02)
+        async def _tick() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                await asyncio.sleep(0.02)
 
-    tick_task = asyncio.create_task(ticker())
-    try:
-        await broker.open(session_id=session.session_id, lease_token="lease-1", caller=_TEST_CALLER)
-    finally:
-        stop_ticking.set()
-        await tick_task
+        task = asyncio.create_task(_tick())
+        try:
+            await coro
+        finally:
+            stop.set()
+            await task
+        return ticks
+
+    open_ticks = await _count_ticks_during(
+        broker.open(session_id=session.session_id, lease_token="lease-1", caller=_TEST_CALLER)
+    )
     assert open_ticks >= 5, f"Event loop was blocked during broker.open() (ticks={open_ticks})"
 
-    # Read until the script exits (EOF triggers flush + close).
     received_chunks: list[bytes] = []
     for _ in range(20):
         if session.session_id not in broker._sessions:
@@ -1191,59 +1227,22 @@ async def test_broker_open_and_close_do_not_block_event_loop_and_scrub_split_out
             received_chunks.append(chunk)
 
     combined = b"".join(received_chunks).decode("utf-8", errors="replace")
-    assert exact_secret not in combined
-    assert split_token not in combined
-    assert "pw=[REDACTED] tok=[REDACTED]" in combined
-    assert "login as Super" in combined
+    assert exact_secret not in combined and split_token not in combined
+    assert "pw=[REDACTED] tok=[REDACTED]" in combined and "login as Super" in combined
 
     persisted = repository.get_interactive_session(team_id="team_alpha", session_id=session.session_id)
     assert persisted is not None and persisted.transcript_artifact is not None
     transcript_text = broker.artifact_store.read_verified(persisted.transcript_artifact).decode("utf-8")
-    assert exact_secret not in transcript_text
-    assert split_token not in transcript_text
-    assert "pw=[REDACTED] tok=[REDACTED]" in transcript_text
-    assert "login as Super" in transcript_text
+    assert exact_secret not in transcript_text and split_token not in transcript_text
+    assert "pw=[REDACTED] tok=[REDACTED]" in transcript_text and "login as Super" in transcript_text
 
-    # Also verify broker.close() does not block the event loop when __exit__ is slow.
-    session2 = session.model_copy(
-        update={
-            "session_id": "ssh_sess_slow_close",
-            "connect_activation": build_activation(
-                ExecutionActivationKind.SSH_CONNECT,
-                resource_id="ssh_sess_slow_close",
-                resource_digest=digest,
-                function="create_execution_ssh_session",
-                expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-            ),
-        }
-    )
+    session2 = _make_session("ssh_sess_slow_close", "slow_binding")
     repository.create_interactive_session(session2)
-    broker2 = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_SlowSecretMaterialProvider(),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts2"),
-        team_id="team_alpha",
-        broker_id="broker-async-test-2",
-        ssh_executable=str(fake_ssh(tmp_path / "bin2")),
+    broker2 = _make_broker(
+        tmp_path, repository, slow_provider, broker_id="broker-async-test-2", artifacts_subdir="artifacts2"
     )
     await broker2.open(session_id=session2.session_id, lease_token="lease-2", caller=_TEST_CALLER)
-
-    close_ticks = 0
-    stop_close_ticking = asyncio.Event()
-
-    async def close_ticker() -> None:
-        nonlocal close_ticks
-        while not stop_close_ticking.is_set():
-            close_ticks += 1
-            await asyncio.sleep(0.02)
-
-    close_tick_task = asyncio.create_task(close_ticker())
-    try:
-        await broker2.close(session_id=session2.session_id)
-    finally:
-        stop_close_ticking.set()
-        await close_tick_task
+    close_ticks = await _count_ticks_during(broker2.close(session_id=session2.session_id))
     assert close_ticks >= 5, f"Event loop was blocked during broker.close() (ticks={close_ticks})"
 
 
@@ -1257,29 +1256,24 @@ def test_composite_material_provider_preserves_configured_and_routes_catalog(tmp
     configured = ConfiguredSSHCredentialMaterialProvider({"static_binding": static_mat})
     composite_no_catalog = CompositeSSHCredentialMaterialProvider(configured_provider=configured)
 
-    static_target = SSHConnectionTargetV1(
+    static_session = _make_session(
+        "ssh_sess_static",
+        "static_binding",
+        key_bytes=b"legacy-key",
         host="legacy.internal",
-        port=22,
-        username="ops",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"legacy-key"),
-        credential_binding_id="static_binding",
-    )
-    static_session = InteractiveSessionV1(
-        session_id="ssh_sess_static",
-        owner=team_owner(),
-        target=static_target,
-        target_digest=static_target.calculate_digest(),
+        extra_target={"username": "ops"},
+        with_activation=False,
     )
     with composite_no_catalog.prepare(static_session) as resolved:
         assert resolved == static_mat
 
-    catalog_target = static_target.model_copy(update={"credential_binding_id": "catalog:new_key"})
-    catalog_session = InteractiveSessionV1(
-        session_id="ssh_sess_catalog",
-        owner=team_owner(),
-        target=catalog_target,
-        target_digest=catalog_target.calculate_digest(),
+    catalog_session = _make_session(
+        "ssh_sess_catalog",
+        "catalog:new_key",
+        key_bytes=b"legacy-key",
+        host="legacy.internal",
+        extra_target={"username": "ops"},
+        with_activation=False,
     )
     with pytest.raises(PermissionError, match="not enabled"):
         with composite_no_catalog.prepare(catalog_session):
@@ -1523,37 +1517,15 @@ async def test_broker_read_releases_word_prompts_and_handles_delayed_split_token
     )
     prompt_ssh.chmod(0o755)
 
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="prompt_binding",
-    )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_word_prompt",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_word_prompt",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    session = _make_session("ssh_sess_word_prompt", "prompt_binding")
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
     repository.create_interactive_session(session)
-    broker = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=ConfiguredSSHCredentialMaterialProvider(
+    broker = _make_broker(
+        tmp_path,
+        repository,
+        ConfiguredSSHCredentialMaterialProvider(
             {"prompt_binding": SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts)}
         ),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        team_id="team_alpha",
         broker_id="broker-prompt-test",
         ssh_executable=str(prompt_ssh),
     )
@@ -1599,63 +1571,20 @@ async def test_broker_open_and_close_cancellation_cleans_up_material_and_persist
     """C30: Cancelling open() or close() exits material, marks failed/closed, and keeps transcript."""
 
     identity, known_hosts = write_ssh_material(tmp_path / "ssh", key_bytes=b"host-key-bytes")
-    open_exited = False
-    close_exited = False
-
-    class _TrackedSlowProvider:
-        def __init__(self, *, slow_enter: float, slow_exit: float, mark: str) -> None:
-            self.slow_enter = slow_enter
-            self.slow_exit = slow_exit
-            self.mark = mark
-
-        @contextmanager
-        def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
-            nonlocal open_exited, close_exited
-            if self.slow_enter:
-                time.sleep(self.slow_enter)
-            try:
-                yield SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts)
-            finally:
-                if self.slow_exit:
-                    time.sleep(self.slow_exit)
-                if self.mark == "open":
-                    open_exited = True
-                else:
-                    close_exited = True
-
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="slow_cancel_binding",
-    )
-    digest = target.calculate_digest()
+    exited: dict[str, bool] = {"open": False, "close": False}
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
 
     # (a) Cancel during slow open() prepare.
-    sess_open = InteractiveSessionV1(
-        session_id="ssh_sess_cancel_open",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_cancel_open",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    sess_open = _make_session("ssh_sess_cancel_open", "slow_cancel_binding")
     repository.create_interactive_session(sess_open)
-    broker_open = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_TrackedSlowProvider(slow_enter=0.4, slow_exit=0.0, mark="open"),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts-open"),
-        team_id="team_alpha",
+    broker_open = _make_broker(
+        tmp_path,
+        repository,
+        _TrackedSlowProvider(
+            identity, known_hosts, slow_enter=0.4, on_exit=lambda: exited.__setitem__("open", True)
+        ),
         broker_id="broker-cancel-open",
-        ssh_executable=str(fake_ssh(tmp_path / "bin-open")),
+        artifacts_subdir="artifacts-open",
     )
     open_task = asyncio.create_task(
         broker_open.open(session_id=sess_open.session_id, lease_token="lease-cancel-1", caller=_TEST_CALLER)
@@ -1664,46 +1593,29 @@ async def test_broker_open_and_close_cancellation_cleans_up_material_and_persist
     open_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await open_task
-    assert open_exited is True
-    stored_open = repository.get_interactive_session(
-        team_id="team_alpha",
-        session_id=sess_open.session_id,
-    )
-    assert stored_open is not None
-    assert stored_open.status == InteractiveSessionStatus.FAILED
-    assert stored_open.lease_owner is None
-    assert sess_open.session_id not in broker_open._sessions
+    assert exited["open"] is True
+    stored_open = repository.get_interactive_session(team_id="team_alpha", session_id=sess_open.session_id)
+    assert stored_open is not None and stored_open.status == InteractiveSessionStatus.FAILED
+    assert stored_open.lease_owner is None and sess_open.session_id not in broker_open._sessions
 
     # (b) Cancel during slow close() material exit.
-    sess_close = InteractiveSessionV1(
-        session_id="ssh_sess_cancel_close",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_cancel_close",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    sess_close = _make_session("ssh_sess_cancel_close", "slow_cancel_binding")
     repository.create_interactive_session(sess_close)
-    broker_close = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_TrackedSlowProvider(slow_enter=0.0, slow_exit=0.4, mark="close"),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts-close"),
-        team_id="team_alpha",
+    broker_close = _make_broker(
+        tmp_path,
+        repository,
+        _TrackedSlowProvider(
+            identity, known_hosts, slow_exit=0.4, on_exit=lambda: exited.__setitem__("close", True)
+        ),
         broker_id="broker-cancel-close",
-        ssh_executable=str(fake_ssh(tmp_path / "bin-close")),
+        artifacts_subdir="artifacts-close",
     )
     await broker_close.open(session_id=sess_close.session_id, lease_token="lease-cancel-2", caller=_TEST_CALLER)
     repository.put_ssh_interaction(
         build_activation(
             ExecutionActivationKind.SSH_INTERACT,
             resource_id=sess_close.session_id,
-            resource_digest=digest,
+            resource_digest=sess_close.target_digest,
             function="change:execution_ssh_interaction",
         )
     )
@@ -1720,17 +1632,11 @@ async def test_broker_open_and_close_cancellation_cleans_up_material_and_persist
     close_task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await close_task
-    assert close_exited is True
-    stored_close = repository.get_interactive_session(
-        team_id="team_alpha",
-        session_id=sess_close.session_id,
-    )
-    assert stored_close is not None
-    assert stored_close.status == InteractiveSessionStatus.CLOSED
-    assert stored_close.lease_owner is None
-    assert stored_close.transcript_artifact is not None
-    transcript = broker_close.artifact_store.read_verified(stored_close.transcript_artifact)
-    assert b"remote:keep-transcript" in transcript
+    assert exited["close"] is True
+    stored_close = repository.get_interactive_session(team_id="team_alpha", session_id=sess_close.session_id)
+    assert stored_close is not None and stored_close.status == InteractiveSessionStatus.CLOSED
+    assert stored_close.lease_owner is None and stored_close.transcript_artifact is not None
+    assert b"remote:keep-transcript" in broker_close.artifact_store.read_verified(stored_close.transcript_artifact)
 
 
 @pytest.mark.asyncio
@@ -1772,46 +1678,19 @@ async def test_dot_leading_paths_truncated_secret_transcript_and_repr_hiding(
     )
     trunc_ssh.chmod(0o755)
 
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="trunc_binding",
-    )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_trunc",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_trunc",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    session = _make_session("ssh_sess_trunc", "trunc_binding")
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
     repository.create_interactive_session(session)
-    broker = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=ConfiguredSSHCredentialMaterialProvider(
-            {
-                "trunc_binding": SSHCredentialMaterial(
-                    identity_file=identity,
-                    known_hosts_file=known_hosts,
-                    touched_secrets=(secret_pw,),
-                )
-            }
+    broker = _make_broker(
+        tmp_path,
+        repository,
+        ConfiguredSSHCredentialMaterialProvider(
+            {"trunc_binding": SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts, touched_secrets=(secret_pw,))}
         ),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts-trunc"),
-        team_id="team_alpha",
         broker_id="broker-trunc",
         ssh_executable=str(trunc_ssh),
-        transcript_limit_bytes=18,  # cuts 15 bytes into the 22-byte secret ("pw=SuperSecretBrok")
+        artifacts_subdir="artifacts-trunc",
+        transcript_limit_bytes=18,
     )
 
     await broker.open(session_id=session.session_id, lease_token="lease-trunc", caller=_TEST_CALLER)
@@ -1837,63 +1716,20 @@ async def test_broker_loop_shutdown_cancellation_does_not_spin_on_open_or_close(
     """C32: Cancelling every task on the loop (like asyncio.run shutdown) exits promptly without spinning."""
 
     identity, known_hosts = write_ssh_material(tmp_path / "ssh", key_bytes=b"host-key-bytes")
-    open_exited = False
-    close_exited = False
-
-    class _SlowProvider:
-        def __init__(self, *, slow_enter: float, slow_exit: float, mark: str) -> None:
-            self.slow_enter = slow_enter
-            self.slow_exit = slow_exit
-            self.mark = mark
-
-        @contextmanager
-        def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
-            nonlocal open_exited, close_exited
-            if self.slow_enter:
-                time.sleep(self.slow_enter)
-            try:
-                yield SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts)
-            finally:
-                if self.slow_exit:
-                    time.sleep(self.slow_exit)
-                if self.mark == "open":
-                    open_exited = True
-                else:
-                    close_exited = True
-
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="shutdown_cancel_binding",
-    )
-    digest = target.calculate_digest()
+    exited: dict[str, bool] = {"open": False, "close": False}
     repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
 
     # (a) Cancel EVERY task created by open() (mirroring asyncio.run's _cancel_all_tasks).
-    sess_open = InteractiveSessionV1(
-        session_id="ssh_sess_shutdown_open",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_shutdown_open",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    sess_open = _make_session("ssh_sess_shutdown_open", "shutdown_cancel_binding")
     repository.create_interactive_session(sess_open)
-    broker_open = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_SlowProvider(slow_enter=0.5, slow_exit=0.0, mark="open"),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts-shutdown-open"),
-        team_id="team_alpha",
+    broker_open = _make_broker(
+        tmp_path,
+        repository,
+        _TrackedSlowProvider(
+            identity, known_hosts, slow_enter=0.5, on_exit=lambda: exited.__setitem__("open", True)
+        ),
         broker_id="broker-shutdown-open",
-        ssh_executable=str(fake_ssh(tmp_path / "bin-shutdown-open")),
+        artifacts_subdir="artifacts-shutdown-open",
     )
     current = asyncio.current_task()
     before_open_tasks = set(asyncio.all_tasks())
@@ -1907,44 +1743,26 @@ async def test_broker_loop_shutdown_cancellation_does_not_spin_on_open_or_close(
         task.cancel()
     t0 = time.monotonic()
     await asyncio.wait_for(asyncio.gather(*spawned_open, return_exceptions=True), timeout=2.0)
-    assert time.monotonic() - t0 < 2.0
-    assert open_task.cancelled()
-    stored_open = repository.get_interactive_session(
-        team_id="team_alpha",
-        session_id=sess_open.session_id,
-    )
-    assert stored_open is not None
-    assert stored_open.status == InteractiveSessionStatus.FAILED
+    assert time.monotonic() - t0 < 2.0 and open_task.cancelled()
+    stored_open = repository.get_interactive_session(team_id="team_alpha", session_id=sess_open.session_id)
+    assert stored_open is not None and stored_open.status == InteractiveSessionStatus.FAILED
     assert stored_open.lease_owner is None
-    # Wait for the background prepare thread to finish and confirm it still exits the material.
     deadline = time.monotonic() + 2.0
-    while not open_exited and time.monotonic() < deadline:
+    while not exited["open"] and time.monotonic() < deadline:
         await asyncio.sleep(0.05)
-    assert open_exited is True
+    assert exited["open"] is True
 
     # (b) Cancel EVERY task created by close() (mirroring asyncio.run's _cancel_all_tasks).
-    sess_close = InteractiveSessionV1(
-        session_id="ssh_sess_shutdown_close",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_shutdown_close",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
+    sess_close = _make_session("ssh_sess_shutdown_close", "shutdown_cancel_binding")
     repository.create_interactive_session(sess_close)
-    broker_close = SSHSessionBroker(
-        repository=repository,
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=_SlowProvider(slow_enter=0.0, slow_exit=0.5, mark="close"),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts-shutdown-close"),
-        team_id="team_alpha",
+    broker_close = _make_broker(
+        tmp_path,
+        repository,
+        _TrackedSlowProvider(
+            identity, known_hosts, slow_exit=0.5, on_exit=lambda: exited.__setitem__("close", True)
+        ),
         broker_id="broker-shutdown-close",
-        ssh_executable=str(fake_ssh(tmp_path / "bin-shutdown-close")),
+        artifacts_subdir="artifacts-shutdown-close",
     )
     await broker_close.open(session_id=sess_close.session_id, lease_token="lease-sd-close", caller=_TEST_CALLER)
     before_close_tasks = set(asyncio.all_tasks())
@@ -1956,13 +1774,11 @@ async def test_broker_loop_shutdown_cancellation_does_not_spin_on_open_or_close(
         task.cancel()
     t1 = time.monotonic()
     await asyncio.wait_for(asyncio.gather(*spawned_close, return_exceptions=True), timeout=2.0)
-    assert time.monotonic() - t1 < 2.0
-    assert close_task.cancelled()
-    # Wait for the background exit thread to finish cleanly.
+    assert time.monotonic() - t1 < 2.0 and close_task.cancelled()
     deadline = time.monotonic() + 2.0
-    while not close_exited and time.monotonic() < deadline:
+    while not exited["close"] and time.monotonic() < deadline:
         await asyncio.sleep(0.05)
-    assert close_exited is True
+    assert exited["close"] is True
 
 
 def test_stream_scrubber_releases_word_attached_progress_dots_without_redacting() -> None:
@@ -2007,17 +1823,9 @@ def test_catalog_provider_uses_approved_credential_scope_and_verifies_fingerprin
     if not (keygen_bin and agent_bin and add_bin):
         pytest.skip("OpenSSH binaries are not installed in this environment.")
 
-    team_key = tmp_path / "team_ed25519"
-    user_key = tmp_path / "user_ed25519"
-    host_key = tmp_path / "host_ed25519"
-    for path in (team_key, user_key, host_key):
-        subprocess.run([keygen_bin, "-q", "-t", "ed25519", "-N", "", "-f", str(path)], check=True)
-
-    team_priv = team_key.read_text(encoding="utf-8")
-    team_pub = team_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    user_priv = user_key.read_text(encoding="utf-8")
-    user_pub = user_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
+    _, team_priv, team_pub = generate_ed25519_keypair(tmp_path, name="team_ed25519")
+    _, user_priv, user_pub = generate_ed25519_keypair(tmp_path, name="user_ed25519")
+    _, _, host_pub = generate_ed25519_keypair(tmp_path, name="host_ed25519")
 
     from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
 
@@ -2062,110 +1870,40 @@ def test_catalog_provider_uses_approved_credential_scope_and_verifies_fingerprin
         credential_owner_scope=team_scope,
         credential_public_key_fingerprint=team_pub_fp,
     )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_scope_check",
-        owner=alice_scope,
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_scope_check",
-            resource_digest=digest,
-            owner_scope=alice_scope,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
-
+    session = _make_session("ssh_sess_scope_check", "catalog:shared_ssh_key", owner_scope=alice_scope, target=target)
     with provider.prepare(session) as material:
         assert material.public_key == team_pub
     assert resolved_scopes and all(scope == team_scope for scope in resolved_scopes)
 
-    # Mismatched credential_public_key_fingerprint fails closed even if key resolves.
-    wrong_fp_target = target.model_copy(
-        update={"credential_public_key_fingerprint": user_pub_fp}
-    )
-    wrong_digest = wrong_fp_target.calculate_digest()
-    wrong_session = InteractiveSessionV1(
-        session_id="ssh_sess_wrong_fp",
-        owner=alice_scope,
-        target=wrong_fp_target,
-        target_digest=wrong_digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_wrong_fp",
-            resource_digest=wrong_digest,
+    for sid, fp_val, match_msg in (
+        ("ssh_sess_wrong_fp", user_pub_fp, "fingerprint does not match"),
+        ("ssh_sess_no_fp", None, "missing a pinned credential_public_key_fingerprint"),
+    ):
+        bad_sess = _make_session(
+            sid,
+            "catalog:shared_ssh_key",
             owner_scope=alice_scope,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
-    with pytest.raises(PermissionError, match="fingerprint does not match"):
-        with provider.prepare(wrong_session):
-            pass
-
-    # C51(c): Missing credential_public_key_fingerprint fails closed instead of skipping verification.
-    no_fp_target = target.model_copy(update={"credential_public_key_fingerprint": None})
-    no_fp_digest = no_fp_target.calculate_digest()
-    no_fp_session = InteractiveSessionV1(
-        session_id="ssh_sess_no_fp",
-        owner=alice_scope,
-        target=no_fp_target,
-        target_digest=no_fp_digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_no_fp",
-            resource_digest=no_fp_digest,
-            owner_scope=alice_scope,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-        ),
-    )
-    with pytest.raises(PermissionError, match="missing a pinned credential_public_key_fingerprint"):
-        with provider.prepare(no_fp_session):
-            pass
+            target=target.model_copy(update={"credential_public_key_fingerprint": fp_val}),
+        )
+        with pytest.raises(PermissionError, match=match_msg):
+            with provider.prepare(bad_sess):
+                pass
 
 
 def test_ssh_command_separates_options_from_destination_with_double_dash(tmp_path: Path) -> None:
     """C36: Broker ssh command always inserts '--' before username@host."""
 
     identity, known_hosts = write_ssh_material(tmp_path / "ssh", key_bytes=b"host-key-bytes")
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(b"host-key-bytes"),
-        credential_binding_id="b1",
-        remote_persistent_session_name="work",
-    )
-    digest = target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id="ssh_sess_dash_check",
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_dash_check",
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-        ),
-    )
-    broker = SSHSessionBroker(
-        repository=SqliteExecutionControlRepository(str(tmp_path / "execution.db")),
-        authorization_guard=ExecutionAccessGuard(authorization_enabled=False),
-        material_provider=ConfiguredSSHCredentialMaterialProvider(
+    session = _make_session("ssh_sess_dash_check", "b1", extra_target={"remote_persistent_session_name": "work"})
+    broker = _make_broker(
+        tmp_path,
+        SqliteExecutionControlRepository(str(tmp_path / "execution.db")),
+        ConfiguredSSHCredentialMaterialProvider(
             {"b1": SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts)}
         ),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        team_id="team_alpha",
         broker_id="broker-dash",
     )
-    argv = broker._ssh_argv(
-        session,
-        SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts),
-    )
+    argv = broker._ssh_argv(session, SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts))
     dest_idx = argv.index("deploy@ops.internal")
     assert argv[dest_idx - 1] == "--"
     assert argv[dest_idx + 1 :] == ("tmux", "new-session", "-A", "-s", "work")

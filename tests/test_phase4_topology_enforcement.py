@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from access_control.authority_verifier import use_process_verifier
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
@@ -31,8 +32,9 @@ from custom_agents.protocol1_routing import (
     render_topology_contact_paragraph,
     resolve_rule_target,
 )
-from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
 from custom_agents.runtime_state_store import RuntimeStateStore
+from custom_agents.task_manager import TaskManager
 from custom_agents.thread_records import (
     ResolvedTarget,
     TaskThreadDelegationRow,
@@ -41,18 +43,30 @@ from custom_agents.thread_records import (
     ThreadRecordChanges,
     ThreadRecordStore,
 )
+from custom_agents.turn_action_outbox_runtime import _schedule_turn_action_recovery
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,
     SecureCredentialFieldSpec,
     ToolSetupRequestV1,
 )
 from custom_messages.contracts.delivery_v1 import UserNotification
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
+from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    PlanStepTaskLink,
+    RecoveryTaskLink,
+    RuntimeSnapshotV3,
+)
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, VerifiedFrame, sign_frame, verify_frame
+from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.topology import DOWN, NOT_CHECKED, edge_allowed
 from custom_messages.wire.trust import sign_state
 from custom_tools.providers.communication import notify_user
@@ -70,11 +84,18 @@ from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from tests import message_contract_support as fixtures
-from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
-from tests.test_protocol1_trust_kernel import example_identity
-from custom_messages.wire.kinds import PROTOCOL
+from tests.broker_access_support import broker_authority_verifier, signed_scheduler_token
+from tests.protocol1_receiver_support import INSTALLATION, TEAM, example_identity
 
 NOW = fixtures.NOW
+ALICE_PERSON = "p-alice11111111111111111"
+ALICE_REF = "dr_alice_0123456789abcdef"
+SCHED_REF = "dr_sched_0123456789abcdef"
+EDGE_WEB_AUD = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
+
+
+def _agent_aud(agent_id: str, *, team: str = TEAM) -> dict[str, str]:
+    return {"installation": INSTALLATION, "team": team, "target": "agent", "id": agent_id}
 
 
 class _Clock:
@@ -100,6 +121,49 @@ class _CaptureJS:
         _ = timeout
         self.published.append((subject, bytes(payload), dict(headers or {})))
         return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
+
+
+class _FakeTeamView:
+    """Shared lightweight TeamViewReader stand-in for roster and task lookups."""
+
+    def __init__(
+        self,
+        *,
+        roster: dict[str, str] | None = None,
+        tasks: dict[str, Any] | None = None,
+        cold_roster: bool = False,
+        refresh_roster: dict[str, str] | None = None,
+    ) -> None:
+        self._roster = {
+            aid: SimpleNamespace(agent_id=aid, role=role)
+            for aid, role in (roster or {"lead_1": "lead", "worker_1": "worker", "worker_2": "worker"}).items()
+        }
+        self._tasks = dict(tasks or {})
+        self._cold_roster = cold_roster
+        self._refresh_roster = {
+            aid: SimpleNamespace(agent_id=aid, role=role) for aid, role in (refresh_roster or {}).items()
+        }
+        self.roster_refreshes: list[tuple[str, bool]] = []
+        self.task_refreshes: list[str] = []
+
+    def roster_agent(self, agent_id: str) -> Any:
+        return None if self._cold_roster else self._roster.get(agent_id)
+
+    async def lookup_roster_agent(self, agent_id: str, *, refresh: bool = False) -> Any:
+        self.roster_refreshes.append((agent_id, refresh))
+        if self._cold_roster:
+            return self._refresh_roster.get(agent_id) if refresh else None
+        return self._roster.get(agent_id)
+
+    async def lookup_task(self, task_id: str, *, refresh: bool = False) -> Any:
+        if refresh:
+            self.task_refreshes.append(task_id)
+        return self._tasks.get(task_id)
+
+
+class _SnapshotTeamView(_FakeTeamView):
+    def snapshot(self) -> Any:
+        return SimpleNamespace(roster=dict(self._roster))
 
 
 def _sqlite_settings(tmp_path: Path, name: str = "topo.db") -> StorageSettings:
@@ -171,6 +235,17 @@ def _build_trust_identities(clock: _Clock) -> dict[str, Any]:
     }
 
 
+def _verify_signed(trust: Any, signed: Any, *, receiver: Receiver, now: datetime) -> VerifiedFrame:
+    return verify_frame(
+        signed.frame_bytes,
+        arrived_on=signed.subject,
+        receiver=receiver,
+        trust=trust,
+        now=now,
+        replay=lambda _k: None,
+    )
+
+
 def _make_delivery(
     trust: Any,
     signed: Any,
@@ -179,22 +254,58 @@ def _make_delivery(
     receiver_scope: str,
     now: datetime,
 ) -> DurableDelivery:
-    verified = verify_frame(
-        signed.frame_bytes,
-        arrived_on=signed.subject,
-        receiver=receiver,
-        trust=trust,
-        now=now,
-        replay=lambda _k: None,
-    )
-    admission = ReplayAdmission.from_verified(receiver_scope, verified, now=now)
+    verified = _verify_signed(trust, signed, receiver=receiver, now=now)
     return DurableDelivery(
         verified=verified,
-        admission=admission,
+        admission=ReplayAdmission.from_verified(receiver_scope, verified, now=now),
         message=None,
         stored_at=now,
         arrived_on=signed.subject,
     )
+
+
+def _spoof_worker_sender(delivery: DurableDelivery, *, agent_id: str = "worker_2") -> DurableDelivery:
+    assert delivery.verified.certificate is not None
+    spoofed = replace(
+        delivery.verified,
+        frame=delivery.verified.frame.model_copy(
+            update={"issuer": delivery.verified.frame.issuer.model_copy(update={"agent": agent_id})}
+        ),
+        certificate=replace(delivery.verified.certificate, roles=frozenset({"worker_host"})),
+        session=replace(delivery.verified.session, agent=agent_id, agent_role="worker")
+        if delivery.verified.session
+        else None,
+    )
+    return replace(delivery, verified=spoofed)
+
+
+def _fake_verified(
+    kind: str,
+    *,
+    sender: str,
+    sender_role: str,
+    target: str,
+    audience_id: str,
+    raw: dict[str, Any],
+    agent_type: str = "Researcher",
+    authority: Any = None,
+    message_id: str | None = None,
+) -> Any:
+    frame_kwargs: dict[str, Any] = {
+        "kind": kind,
+        "issuer": SimpleNamespace(kind="agent", id=sender, agent=sender, team=TEAM),
+        "audience": SimpleNamespace(installation=INSTALLATION, team=TEAM, target=target, id=audience_id),
+    }
+    if message_id is not None:
+        frame_kwargs["message_id"] = message_id
+    ns_kwargs: dict[str, Any] = {
+        "frame": SimpleNamespace(**frame_kwargs),
+        "session": SimpleNamespace(agent=sender, agent_role=sender_role, agent_type=agent_type),
+        "raw": raw,
+    }
+    if authority is not None:
+        ns_kwargs["authority"] = authority
+    return SimpleNamespace(**ns_kwargs)
 
 
 def _make_bridge(
@@ -202,44 +313,56 @@ def _make_bridge(
     *,
     name: str,
     agent_id: str,
-    agent_role: str,
+    agent_role: str | None,
     identity: Any,
     clock: _Clock,
     js: _CaptureJS | None = None,
     runtime_state_store: RuntimeStateStore | None = None,
     team_view_reader: Any = None,
     task_info_lookup: Any = None,
+    on_task_request: Any = None,
+    on_control_delivery: Any = None,
+    emit_claim_on_admit: bool = False,
+    owner_scope: str | None = None,
+    partitions: int | None = None,
 ) -> tuple[AgentProtocol1WorkBridge, _CaptureJS, Protocol1DurableOutboxRepository]:
     settings = _sqlite_settings(tmp_path, name)
     outbox_repo = Protocol1DurableOutboxRepository(settings)
     capture = js or _CaptureJS()
-    outbox = Protocol1DurableOutbox(
-        repository=outbox_repo,
-        js=capture,
-        identity_provider=lambda: identity,
-        owner_scope=f"agent:{TEAM}:{agent_id}",
-        clock=clock,
-    )
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id=agent_id,
-        agent_role=agent_role,
-        outbox=outbox,
-        replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:{agent_id}"),
-        identity_provider=lambda: identity,
-        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
-        on_task_answer=AsyncMock(return_value=ReplayStatus.NEW),
-        on_task_result=AsyncMock(return_value=ReplayStatus.NEW),
-        on_task_question=AsyncMock(return_value=ReplayStatus.NEW),
-        on_task_stop=AsyncMock(return_value=ReplayStatus.NEW),
-        on_task_steer=AsyncMock(return_value=ReplayStatus.NEW),
-        runtime_state_store=runtime_state_store,
-        team_view_reader=team_view_reader,
-        task_info_lookup=task_info_lookup,
-        owns_outbox_drainer=False,
-        clock=clock,
-    )
-    return bridge, capture, outbox_repo
+    outbox_kw: dict[str, Any] = {
+        "repository": outbox_repo,
+        "js": capture,
+        "identity_provider": lambda: identity,
+        "owner_scope": owner_scope or f"agent:{TEAM}:{agent_id}",
+        "clock": clock,
+    }
+    if partitions is not None:
+        outbox_kw["partitions"] = partitions
+    outbox = Protocol1DurableOutbox(**outbox_kw)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:{agent_id}")
+    bridge_kw: dict[str, Any] = {
+        "team_id": TEAM,
+        "agent_id": agent_id,
+        "agent_role": agent_role,
+        "outbox": outbox,
+        "replay_ledger": replay_ledger,
+        "identity_provider": lambda: identity,
+        "on_task_request": on_task_request or AsyncMock(return_value=ReplayStatus.NEW),
+        "on_task_answer": AsyncMock(return_value=ReplayStatus.NEW),
+        "on_task_result": AsyncMock(return_value=ReplayStatus.NEW),
+        "on_task_question": AsyncMock(return_value=ReplayStatus.NEW),
+        "on_task_stop": AsyncMock(return_value=ReplayStatus.NEW),
+        "on_task_steer": AsyncMock(return_value=ReplayStatus.NEW),
+        "runtime_state_store": runtime_state_store,
+        "team_view_reader": team_view_reader,
+        "task_info_lookup": task_info_lookup,
+        "owns_outbox_drainer": False,
+        "emit_claim_on_admit": emit_claim_on_admit,
+        "clock": clock,
+    }
+    if on_control_delivery is not None:
+        bridge_kw["on_control_delivery"] = on_control_delivery
+    return AgentProtocol1WorkBridge(**bridge_kw), capture, outbox_repo
 
 
 def _seed_thread_record(
@@ -254,7 +377,7 @@ def _seed_thread_record(
     requester_role: str = "lead",
     parent_task_id: str | None = None,
     person_edge: str | None = "web",
-    person_delivery_ref: str | None = "dr_alice_0123456789abcdef",
+    person_delivery_ref: str | None = ALICE_REF,
 ) -> None:
     now_iso = format_timestamp(NOW)
     row = TaskThreadRecordRow(
@@ -264,7 +387,7 @@ def _seed_thread_record(
         requester_target=requester_target,
         requester_id=requester_id,
         requester_role=requester_role,
-        person_ref="p-alice11111111111111111",
+        person_ref=ALICE_PERSON,
         delivery_ref=person_delivery_ref,
         delivery_edge=person_edge,
         root_task_id=root_task_id,
@@ -293,6 +416,62 @@ def _seed_thread_record(
     )
 
 
+def _seed_lead_delegation_and_question(
+    store: RuntimeStateStore,
+    *,
+    root_task_id: str,
+    child_task_id: str,
+    question_id: str,
+    expect_existing: bool,
+) -> None:
+    now_iso = format_timestamp(NOW)
+    store.save_task_runtime(
+        owner_agent_id="lead_1",
+        owner_agent_name="lead_1",
+        team_id=TEAM,
+        owner_named_agent_type="TeamArchitect",
+        runtime_state_json=RuntimeSnapshotV3(schema_version=3).model_dump_json(),
+        expect_existing=expect_existing,
+        thread_changes=ThreadRecordChanges(
+            upsert_delegations=(
+                TaskThreadDelegationRow(
+                    team_id=TEAM,
+                    owner_agent_id="lead_1",
+                    parent_task_id=root_task_id,
+                    child_task_id=child_task_id,
+                    target_kind="pool",
+                    target_id="Researcher",
+                    holder_agent_id="worker_1",
+                    status="open",
+                    opened_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            ),
+            upsert_questions=(
+                TaskThreadQuestionRow(
+                    team_id=TEAM,
+                    owner_agent_id="lead_1",
+                    question_id=question_id,
+                    task_id=root_task_id,
+                    direction="inbound",
+                    peer_target="agent",
+                    peer_id="worker_1",
+                    status="open",
+                    opened_at=now_iso,
+                    updated_at=now_iso,
+                ),
+            ),
+        ),
+    )
+
+
+async def _assert_refused(coro: Any, *, reason: str = "edge_not_allowed") -> DeliveryRefused:
+    with pytest.raises(DeliveryRefused) as exc_info:
+        await coro
+    assert exc_info.value.reason == reason
+    return exc_info.value
+
+
 # ---------------------------------------------------------------------------
 # 1. Registry parity, Layer 1 contact_text, and resolve_rule_target
 # ---------------------------------------------------------------------------
@@ -310,24 +489,15 @@ def test_layer1_contact_text_and_registry_rule_resolution(
         assert texts[topo].get("lead")
         assert texts[topo].get("worker")
 
-    lead_para = render_topology_contact_paragraph("lead", topology="hub_and_spoke")
-    worker_para = render_topology_contact_paragraph("worker", topology="hub_and_spoke")
-    assert "hub_and_spoke" in lead_para
-    assert texts["hub_and_spoke"]["lead"] in lead_para
-    assert "hub_and_spoke" in worker_para
-    assert texts["hub_and_spoke"]["worker"] in worker_para
-
-    # Phase 7 topology names render their active contact text; only unknown names fall back safely.
-    all_peers_para = render_topology_contact_paragraph("worker", topology="all_peers")
-    assert "all_peers" in all_peers_para
-    assert texts["all_peers"]["worker"] in all_peers_para
+    for role, topo in (("lead", "hub_and_spoke"), ("worker", "hub_and_spoke"), ("worker", "all_peers")):
+        para = render_topology_contact_paragraph(role, topology=topo)
+        assert topo in para and texts[topo][role] in para
 
     caplog.set_level(logging.WARNING)
     fallback_para = render_topology_contact_paragraph("worker", topology="unknown_mesh")
     assert "hub_and_spoke" in fallback_para
     assert any("unknown_topology_fallback_to_hub_and_spoke" in rec.message for rec in caplog.records)
 
-    # All 5 routing rules from KINDS resolve deterministically via ThreadRecordStore.
     store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "rules.db"))
     _seed_thread_record(
         store,
@@ -338,60 +508,18 @@ def test_layer1_contact_text_and_registry_rule_resolution(
         requester_target="edge",
         requester_id="web",
         requester_role="gateway",
-        person_edge="web",
-        person_delivery_ref="dr_alice_0123456789abcdef",
     )
-    now_iso = format_timestamp(NOW)
-    snap_json = RuntimeSnapshotV3(schema_version=3).model_dump_json()
-    store.save_task_runtime(
-        owner_agent_id="lead_1",
-        owner_agent_name="lead_1",
-        team_id=TEAM,
-        owner_named_agent_type="TeamArchitect",
-        runtime_state_json=snap_json,
-        expect_existing=False,
-        thread_changes=ThreadRecordChanges(
-            upsert_delegations=(
-                TaskThreadDelegationRow(
-                    team_id=TEAM,
-                    owner_agent_id="lead_1",
-                    parent_task_id="root_1",
-                    child_task_id="child_1",
-                    target_kind="pool",
-                    target_id="Researcher",
-                    holder_agent_id="worker_1",
-                    status="open",
-                    opened_at=now_iso,
-                    updated_at=now_iso,
-                ),
-            ),
-            upsert_questions=(
-                TaskThreadQuestionRow(
-                    team_id=TEAM,
-                    owner_agent_id="lead_1",
-                    question_id="q_1",
-                    task_id="root_1",
-                    direction="inbound",
-                    peer_target="agent",
-                    peer_id="worker_1",
-                    status="open",
-                    opened_at=now_iso,
-                    updated_at=now_iso,
-                ),
-            ),
-        ),
+    _seed_lead_delegation_and_question(
+        store, root_task_id="root_1", child_task_id="child_1", question_id="q_1", expect_existing=False
     )
-    ts = ThreadRecordStore(store, team_id=TEAM, owner_agent_id="lead_1")
-    rec = ts.get("root_1")
+    rec = ThreadRecordStore(store, team_id=TEAM, owner_agent_id="lead_1").get("root_1")
     assert rec is not None
 
     assert resolve_rule_target("access.request") == ResolvedTarget(target="team_services", target_id="team_services")
-    assert resolve_rule_target("person.notify", thread_record=rec) == ResolvedTarget(
-        target="edge", target_id="web", delivery_ref="dr_alice_0123456789abcdef"
-    )
-    assert resolve_rule_target("task.result", thread_record=rec) == ResolvedTarget(
-        target="edge", target_id="web", delivery_ref="dr_alice_0123456789abcdef"
-    )
+    for kind in ("person.notify", "task.result"):
+        assert resolve_rule_target(kind, thread_record=rec) == ResolvedTarget(
+            target="edge", target_id="web", delivery_ref=ALICE_REF
+        )
     assert resolve_rule_target("task.stop", thread_record=rec, child_task_id="child_1") == ResolvedTarget(
         target="agent", target_id="worker_1"
     )
@@ -399,7 +527,6 @@ def test_layer1_contact_text_and_registry_rule_resolution(
         target="agent", target_id="worker_1"
     )
 
-    # Verify every topology-checked kind in KINDS is recognized by classify_outbound_publish without error.
     for kind, spec in KINDS.items():
         if spec.topology_edges == (NOT_CHECKED,):
             dec = classify_outbound_publish(
@@ -421,26 +548,20 @@ def test_c03_protocol1_work_has_zero_direct_outbox_publish_calls_outside_checked
 
     src_path = Path(__file__).resolve().parent.parent / "custom_agents" / "protocol1_work.py"
     tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
-
-    allowed_methods = {
-        "_enqueue_and_publish_checked",
-        "_publish_or_enqueue_idempotent_checked",
-    }
+    allowed_methods = {"_enqueue_and_publish_checked", "_publish_or_enqueue_idempotent_checked"}
     direct_calls: list[tuple[str, int, str]] = []
 
     class _Visitor(ast.NodeVisitor):
         def __init__(self) -> None:
             self.fn_stack: list[str] = []
 
-        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        def _visit_fn(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
             self.fn_stack.append(node.name)
             self.generic_visit(node)
             self.fn_stack.pop()
 
-        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-            self.fn_stack.append(node.name)
-            self.generic_visit(node)
-            self.fn_stack.pop()
+        visit_FunctionDef = _visit_fn
+        visit_AsyncFunctionDef = _visit_fn
 
         def visit_Call(self, node: ast.Call) -> None:
             if (
@@ -474,17 +595,12 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
     auth = root_task_token(
-        ids["gw"],
-        team=TEAM,
-        person_ref="p-alice11111111111111111",
-        root_task_id="root_1",
-        request_id="req_1",
-        issued=clock.now,
+        ids["gw"], team=TEAM, person_ref=ALICE_PERSON, root_task_id="root_1", request_id="req_1", issued=clock.now
     )
     sched_auth = root_task_token(
         ids["sched"],
         team=TEAM,
-        person_ref="p-alice11111111111111111",
+        person_ref=ALICE_PERSON,
         root_task_id="sched_task_1",
         request_id="req_sched_1",
         schedule_id="sched_daily_1",
@@ -492,46 +608,23 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
     )
 
     worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "worker_state.db"))
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="sub_1",
-        root_task_id="root_1",
-        parent_task_id="root_1",
-        origin="delegation",
-        requester_target="agent",
-        requester_id="lead_1",
-    )
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="sched_task_1",
-        root_task_id="sched_task_1",
-        parent_task_id=None,
-        origin="schedule_run",
-        requester_target="edge",
-        requester_id="web",
-    )
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="sys_task_1",
-        root_task_id="sys_task_1",
-        parent_task_id=None,
-        origin="system_work",
-        requester_target="edge",
-        requester_id="web",
-    )
-
-    roster_reader = SimpleNamespace(
-        roster_agent=lambda aid: SimpleNamespace(
-            agent_id=aid,
-            role="lead" if aid == "lead_1" else "worker",
+    for tid, root_id, parent_id, origin, req_tgt, req_id in (
+        ("sub_1", "root_1", "root_1", "delegation", "agent", "lead_1"),
+        ("sched_task_1", "sched_task_1", None, "schedule_run", "edge", "web"),
+        ("sys_task_1", "sys_task_1", None, "system_work", "edge", "web"),
+    ):
+        _seed_thread_record(
+            worker_store,
+            owner_agent_id="worker_1",
+            task_id=tid,
+            root_task_id=root_id,
+            parent_task_id=parent_id,
+            origin=origin,
+            requester_target=req_tgt,
+            requester_id=req_id,
         )
-        if aid in {"lead_1", "worker_1", "worker_2"}
-        else None
-    )
 
+    roster_reader = _FakeTeamView()
     worker_bridge, worker_js, worker_outbox_repo = _make_bridge(
         tmp_path,
         name="worker_bridge.db",
@@ -560,26 +653,22 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
         task_state=[(ProgressState.COMPLETED, format_timestamp(clock.now))],
         answer=TaskAnswer(answer="Done"),
     )
+    sideways_req = Task(
+        task_id="sub_sideways",
+        parent_task_id="sub_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Do this for me",
+    )
 
-    # --- Disallowed worker -> person on delegated work (all 5 person kinds) ---
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_task_result(
-            task=delegated_task,
+    disallowed_calls = (
+        worker_bridge.send_task_result(task=delegated_task, reply_edge="web", delivery_ref=ALICE_REF),
+        worker_bridge.send_person_notify(
+            notification=UserNotification(text="Direct ping from delegated worker", source_task_id="sub_1"),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_person_notify(
-            notification=UserNotification(
-                text="Direct ping from delegated worker",
-                source_task_id="sub_1",
-            ),
-            reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             authority=auth,
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_task_question(
+        ),
+        worker_bridge.send_task_question(
             query=TaskQuery(
                 task_query_id="q_person_1",
                 parent_task_id="sub_1",
@@ -587,11 +676,10 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
                 message="Need person input",
             ),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             task_id="sub_1",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_credential_form_request(
+        ),
+        worker_bridge.send_credential_form_request(
             request=SecureCredentialCollectionRequest(
                 credential_request_id="form_1",
                 parent_task_id="sub_1",
@@ -601,12 +689,11 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
                 fields=[SecureCredentialFieldSpec(name="token", label="Token", kind="secret")],
             ),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             authority=auth,
             task_id="sub_1",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_tool_setup_request(
+        ),
+        worker_bridge.send_tool_setup_request(
             request=ToolSetupRequestV1(
                 setup_request_id="setup_1",
                 parent_task_id="sub_1",
@@ -616,20 +703,11 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
                 reason="Sign in to GitHub",
             ),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             authority=auth,
             task_id="sub_1",
-        )
-
-    # --- Disallowed worker -> worker (sideways) ---
-    sideways_req = Task(
-        task_id="sub_sideways",
-        parent_task_id="sub_1",
-        task_type=MessageMetaType.REQUEST,
-        problem_statement="Do this for me",
-    )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_delegated_task_request(
+        ),
+        worker_bridge.send_delegated_task_request(
             task=sideways_req,
             target_kind="agent",
             target_id="worker_2",
@@ -638,17 +716,15 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
             reply_target="agent",
             reply_id="worker_1",
             authority=auth,
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_task_answer(
+        ),
+        worker_bridge.send_task_answer(
             recipient_agent_id="worker_2",
             question_id="q_sideways",
             task_id="sub_1",
             text="Sideways answer",
             authority=auth,
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_agent_task_question(
+        ),
+        worker_bridge.send_agent_task_question(
             recipient_agent_id="worker_2",
             query=TaskQuery(
                 task_query_id="q_sideways_2",
@@ -657,48 +733,29 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
                 message="Sideways question",
             ),
             task_id="sub_1",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_task_steer(
-            holder_agent_id="worker_2",
-            task_id="sub_1",
-            steer_id="st_sideways",
-            action_type="hold",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_task_stop(
-            holder_agent_id="worker_2",
-            task_id="sub_1",
-            stop_id="stop_sideways",
-        )
+        ),
+        worker_bridge.send_task_steer(
+            holder_agent_id="worker_2", task_id="sub_1", steer_id="st_sideways", action_type="hold"
+        ),
+        worker_bridge.send_task_stop(holder_agent_id="worker_2", task_id="sub_1", stop_id="stop_sideways"),
+    )
+    for coro in disallowed_calls:
+        with pytest.raises(TopologyEdgeNotAllowedError):
+            await coro
 
-    # --- Disallowed worker -> outside (edge task.request / cross-team) ---
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        worker_bridge._enforce_outbound_before_publish(
-            kind="task.request",
-            body={"task_id": "out_1"},
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-        )
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        worker_bridge._enforce_outbound_before_publish(
-            kind="task.request",
-            body={"task_id": "out_2"},
-            audience={"installation": INSTALLATION, "team": "other-team", "target": "agent", "id": "lead_other"},
-            agent="worker_1",
-        )
+    for body, aud in (
+        ({"task_id": "out_1"}, EDGE_WEB_AUD),
+        ({"task_id": "out_2"}, _agent_aud("lead_other", team="other-team")),
+    ):
+        with pytest.raises(TopologyEdgeNotAllowedError):
+            worker_bridge._enforce_outbound_before_publish(kind="task.request", body=body, audience=aud, agent="worker_1")
 
-    # Zero frames leaked to the outbox or NATS across all 12 refused calls!
     assert worker_js.published == []
     assert worker_outbox_repo.count_pending(owner_scope=f"agent:{TEAM}:worker_1") == 0
 
-    # --- Allowed edges ---
-    # 1. Worker -> lead (up): task.result and task.question
+    # Allowed worker edges: up to lead, direct schedule_run/system_work -> person, access.request -> team_services.
     await worker_bridge.send_delegated_task_result(
-        task=delegated_task,
-        requester_agent_id="lead_1",
-        custody_version=1,
-        authority=auth,
+        task=delegated_task, requester_agent_id="lead_1", custody_version=1, authority=auth
     )
     await worker_bridge.send_agent_task_question(
         recipient_agent_id="lead_1",
@@ -710,7 +767,6 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
         ),
         task_id="sub_1",
     )
-    # 2. Worker direct schedule_run and system_work output -> person (given_by_person=True, C04)
     sched_res = Task(
         task_id="sched_task_1",
         task_type=MessageMetaType.RESPONSE,
@@ -718,29 +774,18 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
         task_state=[(ProgressState.COMPLETED, format_timestamp(clock.now))],
         answer=TaskAnswer(answer="Scheduled summary"),
     )
-    await worker_bridge.send_task_result(
-        task=sched_res,
-        reply_edge="web",
-        delivery_ref="dr_alice_0123456789abcdef",
-    )
+    await worker_bridge.send_task_result(task=sched_res, reply_edge="web", delivery_ref=ALICE_REF)
     await worker_bridge.send_person_notify(
-        notification=UserNotification(
-            text="Direct schedule_run notification",
-            source_task_id="sched_task_1",
-        ),
+        notification=UserNotification(text="Direct schedule_run notification", source_task_id="sched_task_1"),
         reply_edge="web",
-        delivery_ref="dr_alice_0123456789abcdef",
+        delivery_ref=ALICE_REF,
         authority=sched_auth,
     )
     await worker_bridge.send_person_notify(
-        notification=UserNotification(
-            text="Direct system_work notification",
-            source_task_id="sys_task_1",
-        ),
+        notification=UserNotification(text="Direct system_work notification", source_task_id="sys_task_1"),
         reply_edge="web",
-        delivery_ref="dr_alice_0123456789abcdef",
+        delivery_ref=ALICE_REF,
     )
-    # 3. Worker access.request -> team_services (topology_edges == ('none',))
     worker_bridge._enforce_outbound_before_publish(
         kind="access.request",
         body={"request_id": "ar_1", "task_id": "sub_1"},
@@ -750,21 +795,12 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
     worker_primary_kinds = [
         hdrs.get("UA-Kind") for subj, _raw, hdrs in worker_js.published if not subj.endswith(".work.team")
     ]
-    assert worker_primary_kinds == [
-        "task.result",
-        "task.question",
-        "task.result",
-        "person.notify",
-        "person.notify",
-    ]
+    assert worker_primary_kinds == ["task.result", "task.question", "task.result", "person.notify", "person.notify"]
 
-    # 4. Lead -> worker (down) and Lead -> person (person)
+    # Allowed lead edges: down to worker and person.notify to person.
     await lead_bridge.send_delegated_task_request(
         task=Task(
-            task_id="sub_2",
-            parent_task_id="root_1",
-            task_type=MessageMetaType.REQUEST,
-            problem_statement="Research",
+            task_id="sub_2", parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement="Research"
         ),
         target_kind="agent",
         target_id="worker_1",
@@ -782,12 +818,9 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
         authority=auth,
     )
     await lead_bridge.send_person_notify(
-        notification=UserNotification(
-            text="Lead update to person",
-            source_task_id="root_1",
-        ),
+        notification=UserNotification(text="Lead update to person", source_task_id="root_1"),
         reply_edge="web",
-        delivery_ref="dr_alice_0123456789abcdef",
+        delivery_ref=ALICE_REF,
         authority=auth,
     )
     lead_primary_kinds = [
@@ -848,13 +881,10 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
     cfg_path = inst_root / "instance_config.yaml"
     cfg.save(cfg_path)
 
-    active_task_id = "sub_c05"
     meta = MessageMeta(
         conversation_id="conv_alice",
         gateway_context=GatewayContext(
-            delivery_ref="dr_alice_0123456789abcdef",
-            canonical_user_id="usr_alice",
-            delivery_mode="interactive",
+            delivery_ref=ALICE_REF, canonical_user_id="usr_alice", delivery_mode="interactive"
         ),
     )
     fake_tm = SimpleNamespace(
@@ -876,7 +906,7 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _logger=logging.getLogger("test.c05.worker"),
-        test_task_id=active_task_id,
+        test_task_id="sub_c05",
     )
 
     def _run_notify(task_id: str, text: str) -> dict[str, Any]:
@@ -899,7 +929,6 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         for rec in caplog.records
     )
 
-    # Direct schedule_run root task succeeds!
     sched_res = await asyncio.to_thread(_run_notify, "sched_c05", "Scheduled summary update")
     assert sched_res["status"] == "success", sched_res
     assert len(worker_js.published) == 1
@@ -920,43 +949,21 @@ async def test_layer3_agent_refuses_forged_sideways_and_defers_unknown_sender_ro
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
     auth = root_task_token(
-        ids["gw"],
-        team=TEAM,
-        person_ref="p-alice11111111111111111",
-        root_task_id="root_l3",
-        request_id="req_l3",
-        issued=clock.now,
+        ids["gw"], team=TEAM, person_ref=ALICE_PERSON, root_task_id="root_l3", request_id="req_l3", issued=clock.now
     )
-
     w1_bridge, _, _ = _make_bridge(
-        tmp_path,
-        name="l3_w1.db",
-        agent_id="worker_1",
-        agent_role="worker",
-        identity=ids["w1"],
-        clock=clock,
+        tmp_path, name="l3_w1.db", agent_id="worker_1", agent_role="worker", identity=ids["w1"], clock=clock
     )
     lead_bridge, _, _ = _make_bridge(
-        tmp_path,
-        name="l3_lead.db",
-        agent_id="lead_1",
-        agent_role="lead",
-        identity=ids["lead"],
-        clock=clock,
+        tmp_path, name="l3_lead.db", agent_id="lead_1", agent_role="lead", identity=ids["lead"], clock=clock
     )
-
     w1_receiver = Receiver(INSTALLATION, TEAM, "agent", "worker_1", ids["w1"].runtime)
     lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead_1", ids["lead"].runtime)
 
-    # Forged worker_2 -> worker_1 task.request: wire layer refuses wrong_sender AND Layer 3
-    # defense-in-depth refuses with edge_not_allowed even on a synthetic verified worker frame.
-    lead_req = sign_durable_frame(
-        identity=ids["lead"],
-        kind="task.request",
-        team=TEAM,
-        body={
-            "task_id": "forged_sideways_req",
-            "instructions": "Forged sideways delegation",
+    def _work_body(task_id: str, instructions: str) -> dict[str, Any]:
+        return {
+            "task_id": task_id,
+            "instructions": instructions,
             "work": {
                 "parent_task_id": "root_l3",
                 "root_task_id": "root_l3",
@@ -964,29 +971,60 @@ async def test_layer3_agent_refuses_forged_sideways_and_defers_unknown_sender_ro
                 "topology": DEFAULT_THREAD_TOPOLOGY,
                 "reply_to": {"target": "agent", "id": "worker_2"},
             },
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
-        agent="lead_1",
-        authority=auth,
-        issued_at=clock.now,
-    )
-    lead_deliv = _make_delivery(ids["trust"], lead_req, receiver=w1_receiver, receiver_scope="agent:w1", now=clock.now)
-    assert lead_deliv.verified.certificate is not None
-    spoofed_worker_req = replace(
-        lead_deliv.verified,
-        frame=lead_deliv.verified.frame.model_copy(
-            update={"issuer": lead_deliv.verified.frame.issuer.model_copy(update={"agent": "worker_2"})}
-        ),
-        certificate=replace(lead_deliv.verified.certificate, roles=frozenset({"worker_host"})),
-        session=replace(lead_deliv.verified.session, agent="worker_2", agent_role="worker")
-        if lead_deliv.verified.session
-        else None,
-    )
-    with pytest.raises(DeliveryRefused) as exc_req:
-        await w1_bridge.handle_inbox_delivery(replace(lead_deliv, verified=spoofed_worker_req))
-    assert exc_req.value.reason == "edge_not_allowed"
+        }
 
-    # Forged worker_2 -> worker_1 task.question -> edge_not_allowed (real verified worker_host frame!)
+    # Forged worker_2 -> worker_1 task.request, task.stop, and worker_2 -> lead_1 task.request.
+    for signed, receiver, scope, handler in (
+        (
+            sign_durable_frame(
+                identity=ids["lead"],
+                kind="task.request",
+                team=TEAM,
+                body=_work_body("forged_sideways_req", "Forged sideways delegation"),
+                audience=_agent_aud("worker_1"),
+                agent="lead_1",
+                authority=auth,
+                issued_at=clock.now,
+            ),
+            w1_receiver,
+            "agent:w1",
+            w1_bridge.handle_inbox_delivery,
+        ),
+        (
+            sign_durable_frame(
+                identity=ids["lead"],
+                kind="task.stop",
+                team=TEAM,
+                body={"stop_id": "stop_forged", "task_id": "sub_1", "reason": "cancel", "cascade_to_subtasks": True},
+                audience=_agent_aud("worker_1"),
+                agent="lead_1",
+                authority=auth,
+                issued_at=clock.now,
+            ),
+            w1_receiver,
+            "agent:w1",
+            w1_bridge.handle_control_delivery,
+        ),
+        (
+            sign_durable_frame(
+                identity=ids["lead"],
+                kind="task.request",
+                team=TEAM,
+                body=_work_body("forged_w_to_lead", "Worker commanding lead"),
+                audience=_agent_aud("lead_1"),
+                agent="lead_1",
+                authority=auth,
+                issued_at=clock.now,
+            ),
+            lead_receiver,
+            "agent:lead_1",
+            lead_bridge.handle_inbox_delivery,
+        ),
+    ):
+        deliv = _make_delivery(ids["trust"], signed, receiver=receiver, receiver_scope=scope, now=clock.now)
+        await _assert_refused(handler(_spoof_worker_sender(deliv)))
+
+    # Forged worker_2 -> worker_1 task.question (real verified worker_host frame).
     forged_q = sign_durable_frame(
         identity=ids["w2"],
         kind="task.question",
@@ -999,83 +1037,17 @@ async def test_layer3_agent_refuses_forged_sideways_and_defers_unknown_sender_ro
             "can_answer": "lead",
             "purpose": {"type": "input", "allow_free_text": True},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        audience=_agent_aud("worker_1"),
         agent="worker_2",
         issued_at=clock.now,
     )
-    with pytest.raises(DeliveryRefused) as exc_q:
-        await w1_bridge.handle_inbox_delivery(
+    await _assert_refused(
+        w1_bridge.handle_inbox_delivery(
             _make_delivery(ids["trust"], forged_q, receiver=w1_receiver, receiver_scope="agent:w1", now=clock.now)
         )
-    assert exc_q.value.reason == "edge_not_allowed"
+    )
 
-    # Forged worker_2 -> worker_1 task.stop on control queue -> edge_not_allowed
-    lead_stop = sign_durable_frame(
-        identity=ids["lead"],
-        kind="task.stop",
-        team=TEAM,
-        body={"stop_id": "stop_forged", "task_id": "sub_1", "reason": "cancel", "cascade_to_subtasks": True},
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
-        agent="lead_1",
-        authority=auth,
-        issued_at=clock.now,
-    )
-    stop_deliv = _make_delivery(ids["trust"], lead_stop, receiver=w1_receiver, receiver_scope="agent:w1", now=clock.now)
-    assert stop_deliv.verified.certificate is not None
-    spoofed_stop = replace(
-        stop_deliv.verified,
-        frame=stop_deliv.verified.frame.model_copy(
-            update={"issuer": stop_deliv.verified.frame.issuer.model_copy(update={"agent": "worker_2"})}
-        ),
-        certificate=replace(stop_deliv.verified.certificate, roles=frozenset({"worker_host"})),
-        session=replace(stop_deliv.verified.session, agent="worker_2", agent_role="worker")
-        if stop_deliv.verified.session
-        else None,
-    )
-    with pytest.raises(DeliveryRefused) as exc_stop:
-        await w1_bridge.handle_control_delivery(replace(stop_deliv, verified=spoofed_stop))
-    assert exc_stop.value.reason == "edge_not_allowed"
-
-    # Forged worker_2 -> lead_1 task.request -> edge_not_allowed
-    lead_to_lead_req = sign_durable_frame(
-        identity=ids["lead"],
-        kind="task.request",
-        team=TEAM,
-        body={
-            "task_id": "forged_w_to_lead",
-            "instructions": "Worker commanding lead",
-            "work": {
-                "parent_task_id": "root_l3",
-                "root_task_id": "root_l3",
-                "origin": "delegation",
-                "topology": DEFAULT_THREAD_TOPOLOGY,
-                "reply_to": {"target": "agent", "id": "worker_2"},
-            },
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
-        agent="lead_1",
-        authority=auth,
-        issued_at=clock.now,
-    )
-    w2l_deliv = _make_delivery(
-        ids["trust"], lead_to_lead_req, receiver=lead_receiver, receiver_scope="agent:lead_1", now=clock.now
-    )
-    assert w2l_deliv.verified.certificate is not None
-    spoofed_w2l = replace(
-        w2l_deliv.verified,
-        frame=w2l_deliv.verified.frame.model_copy(
-            update={"issuer": w2l_deliv.verified.frame.issuer.model_copy(update={"agent": "worker_2"})}
-        ),
-        certificate=replace(w2l_deliv.verified.certificate, roles=frozenset({"worker_host"})),
-        session=replace(w2l_deliv.verified.session, agent="worker_2", agent_role="worker")
-        if w2l_deliv.verified.session
-        else None,
-    )
-    with pytest.raises(DeliveryRefused) as exc_w2l:
-        await lead_bridge.handle_inbox_delivery(replace(w2l_deliv, verified=spoofed_w2l))
-    assert exc_w2l.value.reason == "edge_not_allowed"
-
-    # Cold-cache TeamViewReader refresh (C02): missing session + cold roster refreshes once and allows worker -> lead task.question.
+    # Cold-cache TeamViewReader refresh (C02): missing session + cold roster refreshes once and allows worker -> lead.
     valid_w_q = sign_durable_frame(
         identity=ids["w2"],
         kind="task.question",
@@ -1088,60 +1060,30 @@ async def test_layer3_agent_refuses_forged_sideways_and_defers_unknown_sender_ro
             "can_answer": "lead",
             "purpose": {"type": "input", "allow_free_text": True},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead_1"},
+        audience=_agent_aud("lead_1"),
         agent="worker_2",
         issued_at=clock.now,
     )
-    verified_q = verify_frame(
-        valid_w_q.frame_bytes,
-        arrived_on=valid_w_q.subject,
-        receiver=lead_receiver,
-        trust=ids["trust"],
-        now=clock.now,
-        replay=lambda _k: None,
-    )
-    # Strip session to simulate a cold/unloaded session where TeamViewReader must resolve sender role.
-    no_session_q = replace(verified_q, session=None)
-    refresh_calls: list[tuple[str, bool]] = []
-
-    class _ColdRosterReader:
-        def roster_agent(self, agent_id: str) -> Any:
-            _ = agent_id
-            return None
-
-        async def lookup_roster_agent(self, agent_id: str, *, refresh: bool = False) -> Any:
-            refresh_calls.append((agent_id, refresh))
-            if refresh and agent_id == "worker_2":
-                return SimpleNamespace(agent_id="worker_2", role="worker")
-            return None
-
+    no_session_q = replace(_verify_signed(ids["trust"], valid_w_q, receiver=lead_receiver, now=clock.now), session=None)
+    cold_reader = _FakeTeamView(cold_roster=True, refresh_roster={"worker_2": "worker"})
     decision = await enforce_inbound_topology_on_agent(
         verified=no_session_q,
         kind="task.question",
         receiver_agent_id="lead_1",
         receiver_role="lead",
-        team_view_reader=_ColdRosterReader(),
+        team_view_reader=cold_reader,
     )
     assert decision is not None and decision.edge == "up" and decision.sender_role == "worker"
-    assert refresh_calls == [("worker_2", True)]
+    assert cold_reader.roster_refreshes == [("worker_2", True)]
 
-    # Missing verified sender role (no session + unavailable roster) -> DeferDelivery, NEVER terminal edge_not_allowed (C02/C14).
-    class _UnavailableRosterReader:
-        def roster_agent(self, agent_id: str) -> Any:
-            _ = agent_id
-            return None
-
-        async def lookup_roster_agent(self, agent_id: str, *, refresh: bool = False) -> Any:
-            _ = (agent_id, refresh)
-            return None
-
+    # Missing verified sender role (no session + unavailable roster) -> DeferDelivery, NEVER terminal edge_not_allowed.
     with pytest.raises(DeferDelivery):
         await enforce_inbound_topology_on_agent(
             verified=no_session_q,
             kind="task.question",
             receiver_agent_id="lead_1",
             receiver_role="lead",
-            team_view_reader=_UnavailableRosterReader(),
+            team_view_reader=_FakeTeamView(cold_roster=True),
         )
 
 
@@ -1164,198 +1106,101 @@ async def test_layer3_gateway_enforces_worker_direct_schedule_vs_delegated_and_c
     auth_sched = root_task_token(
         ids["sched"],
         team=TEAM,
-        person_ref="p-alice11111111111111111",
+        person_ref=ALICE_PERSON,
         root_task_id="sched_gw_1",
         request_id="req_sched_gw_1",
         schedule_id="sched_morning",
         issued=clock.now,
     )
-
-    def _verify(signed: Any) -> VerifiedFrame:
-        return verify_frame(
-            signed.frame_bytes,
-            arrived_on=signed.subject,
-            receiver=gw_receiver,
-            trust=ids["trust"],
-            now=clock.now,
-            replay=lambda _k: None,
-        )
-
-    class _FakeGatewayTeamView:
-        def __init__(self, tasks: dict[str, Any]) -> None:
-            self._tasks = tasks
-            self.roster = {
-                "lead_1": SimpleNamespace(agent_id="lead_1", role="lead"),
-                "worker_1": SimpleNamespace(agent_id="worker_1", role="worker"),
-            }
-            self.task_refreshes: list[str] = []
-
-        def roster_agent(self, agent_id: str) -> Any:
-            return self.roster.get(agent_id)
-
-        async def lookup_roster_agent(self, agent_id: str, *, refresh: bool = False) -> Any:
-            _ = refresh
-            return self.roster.get(agent_id)
-
-        async def lookup_task(self, task_id: str, *, refresh: bool = False) -> Any:
-            if refresh:
-                self.task_refreshes.append(task_id)
-            return self._tasks.get(task_id)
-
-    tv = _FakeGatewayTeamView(
-        {
-            # Delegated subtask: task_id != request_id, requester is lead_1
+    tv = _SnapshotTeamView(
+        roster={"lead_1": "lead", "worker_1": "worker"},
+        tasks={
             "sub_gw_1": SimpleNamespace(
-                task_id="sub_gw_1",
-                request_id="root_gw_1",
-                holder="worker_1",
-                requester="lead_1",
+                task_id="sub_gw_1", request_id="root_gw_1", holder="worker_1", requester="lead_1"
             ),
-            # Direct schedule_run root task: task_id == request_id, holder == worker_1, requester is scheduler
             "sched_gw_1": SimpleNamespace(
-                task_id="sched_gw_1",
-                request_id="sched_gw_1",
-                holder="worker_1",
-                requester="scheduler",
+                task_id="sched_gw_1", request_id="sched_gw_1", holder="worker_1", requester="scheduler"
             ),
+        },
+    )
+
+    def _w1_edge_frame(kind: str, body: dict[str, Any], *, authority: Any = None) -> VerifiedFrame:
+        signed = sign_durable_frame(
+            identity=ids["w1"],
+            kind=kind,
+            team=TEAM,
+            body=body,
+            audience=EDGE_WEB_AUD,
+            agent="worker_1",
+            authority=authority,
+            issued_at=clock.now,
+        )
+        return _verify_signed(ids["trust"], signed, receiver=gw_receiver, now=clock.now)
+
+    def _result_body(task_id: str, delivery_ref: str, text: str) -> dict[str, Any]:
+        return {
+            "task_id": task_id,
+            "sequence": 1,
+            "delivery_ref": delivery_ref,
+            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": text}},
         }
-    )
 
-    # 1. Delegated worker task.result -> edge_not_allowed (wire spec: task.result to edge takes no authority)
-    delegated_res = _verify(
-        sign_durable_frame(
-            identity=ids["w1"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "sub_gw_1",
-                "sequence": 1,
-                "delivery_ref": "dr_alice_0123456789abcdef",
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Hijack"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-            issued_at=clock.now,
-        )
-    )
-    with pytest.raises(DeliveryRefused) as exc_del_res:
-        await enforce_inbound_topology_on_gateway(
-            verified=delegated_res,
-            kind="task.result",
-            task_id="sub_gw_1",
+    def _check_gw(verified: VerifiedFrame, kind: str, task_id: str) -> Any:
+        return enforce_inbound_topology_on_gateway(
+            verified=verified,
+            kind=kind,
+            task_id=task_id,
             team_view_tasks=tv,
-            is_registered_scheduled_target=lambda ref, _c: ref == "dr_sched_0123456789abcdef",
+            is_registered_scheduled_target=lambda ref, _c: ref == SCHED_REF,
         )
-    assert exc_del_res.value.reason == "edge_not_allowed"
 
-    # 2. Direct schedule_run worker task.result and person.notify -> ALLOWED (given_by_person=True, C04)
-    sched_res = _verify(
-        sign_durable_frame(
-            identity=ids["w1"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "sched_gw_1",
-                "sequence": 1,
-                "delivery_ref": "dr_sched_0123456789abcdef",
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Digest"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-            issued_at=clock.now,
-        )
+    # 1. Delegated worker task.result -> edge_not_allowed.
+    await _assert_refused(
+        _check_gw(_w1_edge_frame("task.result", _result_body("sub_gw_1", ALICE_REF, "Hijack")), "task.result", "sub_gw_1")
     )
-    dec_res = await enforce_inbound_topology_on_gateway(
-        verified=sched_res,
-        kind="task.result",
-        task_id="sched_gw_1",
-        team_view_tasks=tv,
-        is_registered_scheduled_target=lambda ref, _c: ref == "dr_sched_0123456789abcdef",
+
+    # 2. Direct schedule_run worker task.result and person.notify -> ALLOWED (given_by_person=True, C04).
+    dec_res = await _check_gw(
+        _w1_edge_frame("task.result", _result_body("sched_gw_1", SCHED_REF, "Digest")), "task.result", "sched_gw_1"
     )
     assert dec_res is not None and dec_res.given_by_person is True
 
-    sched_notify = _verify(
-        sign_durable_frame(
-            identity=ids["w1"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_sched_1",
-                "task_id": "sched_gw_1",
-                "recipient": {"type": "person", "delivery_ref": "dr_sched_0123456789abcdef"},
-                "text": "Morning digest ready",
-                "urgency": "normal",
-                "reason": {"source": "agent", "note": "schedule"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-            authority=auth_sched,
-            issued_at=clock.now,
-        )
+    sched_notify = _w1_edge_frame(
+        "person.notify",
+        {
+            "notice_id": "n_sched_1",
+            "task_id": "sched_gw_1",
+            "recipient": {"type": "person", "delivery_ref": SCHED_REF},
+            "text": "Morning digest ready",
+            "urgency": "normal",
+            "reason": {"source": "agent", "note": "schedule"},
+        },
+        authority=auth_sched,
     )
-    dec_notify = await enforce_inbound_topology_on_gateway(
-        verified=sched_notify,
-        kind="person.notify",
-        task_id="sched_gw_1",
-        team_view_tasks=tv,
-        is_registered_scheduled_target=lambda ref, _c: ref == "dr_sched_0123456789abcdef",
-    )
+    dec_notify = await _check_gw(sched_notify, "person.notify", "sched_gw_1")
     assert dec_notify is not None and dec_notify.given_by_person is True
 
     # 3. Worker administrator broadcast is refused EVEN with schedule authority.
-    sched_admin_notify = _verify(
-        sign_durable_frame(
-            identity=ids["w1"],
-            kind="person.notify",
-            team=TEAM,
-            body={
-                "notice_id": "n_sched_admin",
-                "task_id": "sched_gw_1",
-                "recipient": {"type": "administrators"},
-                "text": "Fake admin alert",
-                "urgency": "urgent",
-                "reason": {"source": "code", "code": "messages_set_aside"},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-            authority=auth_sched,
-            issued_at=clock.now,
-        )
+    sched_admin = _w1_edge_frame(
+        "person.notify",
+        {
+            "notice_id": "n_sched_admin",
+            "task_id": "sched_gw_1",
+            "recipient": {"type": "administrators"},
+            "text": "Fake admin alert",
+            "urgency": "urgent",
+            "reason": {"source": "code", "code": "messages_set_aside"},
+        },
+        authority=auth_sched,
     )
-    with pytest.raises(DeliveryRefused) as exc_admin:
-        await enforce_inbound_topology_on_gateway(
-            verified=sched_admin_notify,
-            kind="person.notify",
-            task_id="sched_gw_1",
-            team_view_tasks=tv,
-            is_registered_scheduled_target=lambda ref, _c: ref == "dr_sched_0123456789abcdef",
-        )
-    assert exc_admin.value.reason == "edge_not_allowed"
+    await _assert_refused(_check_gw(sched_admin, "person.notify", "sched_gw_1"))
 
     # 4. Fast schedule run whose UA1_TEAM_VIEW task entry is still cold -> DeferDelivery, NEVER terminal refusal (C02).
-    cold_sched_res = _verify(
-        sign_durable_frame(
-            identity=ids["w1"],
-            kind="task.result",
-            team=TEAM,
-            body={
-                "task_id": "sched_cold_1",
-                "sequence": 1,
-                "delivery_ref": "dr_sched_0123456789abcdef",
-                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Fast!"}},
-            },
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="worker_1",
-            issued_at=clock.now,
-        )
-    )
     with pytest.raises(DeferDelivery):
-        await enforce_inbound_topology_on_gateway(
-            verified=cold_sched_res,
-            kind="task.result",
-            task_id="sched_cold_1",
-            team_view_tasks=tv,
-            is_registered_scheduled_target=lambda ref, _c: ref == "dr_sched_0123456789abcdef",
+        await _check_gw(
+            _w1_edge_frame("task.result", _result_body("sched_cold_1", SCHED_REF, "Fast!")),
+            "task.result",
+            "sched_cold_1",
         )
     assert "sched_cold_1" in tv.task_refreshes
 
@@ -1379,7 +1224,7 @@ def test_task_probe_preserves_requester_kinds_fixed_rule_1(tmp_path: Path) -> No
     w1_receiver = Receiver(INSTALLATION, TEAM, "agent", "worker_1", ids["w1"].runtime)
 
     def _probe_frame(sender_id: Any, sender_agent: str) -> VerifiedFrame:
-        audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"}
+        audience = _agent_aud("worker_1")
         subject = request_subject("task.probe", audience, sender_id.runtime)
         unsigned = build_frame(
             "task.probe",
@@ -1401,12 +1246,10 @@ def test_task_probe_preserves_requester_kinds_fixed_rule_1(tmp_path: Path) -> No
 
     lead_probe = _probe_frame(ids["lead"], "lead_1")
     w2_probe = _probe_frame(ids["w2"], "worker_2")
-
     assert check_task_probe_topology(verified=lead_probe, is_requester=True, task_id="sub_probe_1") is True
     assert check_task_probe_topology(verified=w2_probe, is_requester=True, task_id="sub_probe_1") is True
     assert check_task_probe_topology(verified=w2_probe, is_requester=False, task_id="sub_probe_1") is False
 
-    # Exercise live_controls._may_probe_task with a durable thread record naming lead_1 as requester.
     probe_settings = _sqlite_settings(tmp_path, "probe_state.db")
     store = RuntimeStateStore(storage_settings=probe_settings)
     _seed_thread_record(
@@ -1453,54 +1296,21 @@ async def test_c20_schedule_and_system_work_worker_report_and_escalation_to_lead
     (needs_user_input) to their team lead via send_agent_outbound are classified 'up' and allowed,
     while the same frames sent to another worker are classified 'sideways' and refused."""
 
-    from custom_agents.protocol1_work import send_agent_outbound
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import (
-        ManagerEscalationContext,
-        MessageHeader,
-    )
-
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
     worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c20_worker.db"))
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="sched_c20",
-        root_task_id="sched_c20",
-        parent_task_id=None,
-        origin="schedule_run",
-        requester_target="edge",
-        requester_id="web",
-        requester_role="scheduler",
-    )
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="sys_c20",
-        root_task_id="sys_c20",
-        parent_task_id=None,
-        origin="system_work",
-        requester_target="edge",
-        requester_id="web",
-        requester_role="scheduler",
-    )
-
-    roster_reader = SimpleNamespace(
-        roster_agent=lambda aid: SimpleNamespace(
-            agent_id=aid,
-            role="lead" if aid == "lead_1" else "worker",
+    for tid, origin in (("sched_c20", "schedule_run"), ("sys_c20", "system_work")):
+        _seed_thread_record(
+            worker_store,
+            owner_agent_id="worker_1",
+            task_id=tid,
+            root_task_id=tid,
+            parent_task_id=None,
+            origin=origin,
+            requester_target="edge",
+            requester_id="web",
+            requester_role="scheduler",
         )
-        if aid in {"lead_1", "worker_1", "worker_2"}
-        else None,
-        snapshot=lambda: SimpleNamespace(
-            roster={
-                "lead_1": SimpleNamespace(agent_id="lead_1", role="lead"),
-                "worker_1": SimpleNamespace(agent_id="worker_1", role="worker"),
-                "worker_2": SimpleNamespace(agent_id="worker_2", role="worker"),
-            }
-        ),
-    )
 
     worker_bridge, worker_js, _ = _make_bridge(
         tmp_path,
@@ -1510,9 +1320,8 @@ async def test_c20_schedule_and_system_work_worker_report_and_escalation_to_lead
         identity=ids["w1"],
         clock=clock,
         runtime_state_store=worker_store,
-        team_view_reader=roster_reader,
+        team_view_reader=_SnapshotTeamView(),
     )
-
     worker_agent = SimpleNamespace(
         id="worker_1",
         team_id=TEAM,
@@ -1520,76 +1329,47 @@ async def test_c20_schedule_and_system_work_worker_report_and_escalation_to_lead
         named_agent_type="Researcher",
         named_agent_type_queue_map={"TeamArchitect": f"{TEAM}_TeamArchitect"},
         known_agents=SimpleNamespace(
-            agent_map={
-                "lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect"),
-            }
+            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
         ),
         _protocol1_work_bridge=worker_bridge,
         team_comms=None,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
     )
 
+    lead_route = f"{TEAM}_TeamArchitect"
     for source_task_id, esc_prefix in (("sched_c20", "sched"), ("sys_c20", "sys")):
-        # 1. worker_result -> task.report to lead_1 via send_agent_outbound -> ALLOWED ('up')
-        report_task = Task(
-            task_id=f"rep_{esc_prefix}_1",
-            parent_task_id=source_task_id,
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=f"Maintenance report for {source_task_id}",
-        )
-        report_meta = MessageMeta(
-            manager_escalation=ManagerEscalationContext(
-                escalation_type="worker_result",
-                source_task_id=source_task_id,
-                source_agent_id="worker_1",
-            )
-        )
-        await send_agent_outbound(
-            worker_agent,
-            routing_key=f"{TEAM}_TeamArchitect",
-            message=MessageEnvelope(
-                msg_header=MessageHeader(
-                    from_agent_id="worker_1",
-                    to_routing_path=f"{TEAM}_TeamArchitect",
-                    team_id=TEAM,
+        for task_prefix, esc_type, stmt in (
+            ("rep", "worker_result", f"Maintenance report for {source_task_id}"),
+            ("esc", "needs_user_input", f"Need user decision for {source_task_id}"),
+        ):
+            await send_agent_outbound(
+                worker_agent,
+                routing_key=lead_route,
+                message=MessageEnvelope(
+                    msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=lead_route, team_id=TEAM),
+                    msg_content=Task(
+                        task_id=f"{task_prefix}_{esc_prefix}_1",
+                        parent_task_id=source_task_id,
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement=stmt,
+                    ),
+                    msg_meta=MessageMeta(
+                        manager_escalation=ManagerEscalationContext(
+                            escalation_type=esc_type,
+                            source_task_id=source_task_id,
+                            source_agent_id="worker_1",
+                        )
+                    ),
                 ),
-                msg_content=report_task,
-                msg_meta=report_meta,
-            ),
-        )
-
-        # 2. needs_user_input -> task.question to lead_1 via send_agent_outbound -> ALLOWED ('up')
-        esc_task = Task(
-            task_id=f"esc_{esc_prefix}_1",
-            parent_task_id=source_task_id,
-            task_type=MessageMetaType.REQUEST,
-            problem_statement=f"Need user decision for {source_task_id}",
-        )
-        esc_meta = MessageMeta(
-            manager_escalation=ManagerEscalationContext(
-                escalation_type="needs_user_input",
-                source_task_id=source_task_id,
-                source_agent_id="worker_1",
             )
-        )
-        await send_agent_outbound(
-            worker_agent,
-            routing_key=f"{TEAM}_TeamArchitect",
-            message=MessageEnvelope(
-                msg_header=MessageHeader(
-                    from_agent_id="worker_1",
-                    to_routing_path=f"{TEAM}_TeamArchitect",
-                    team_id=TEAM,
-                ),
-                msg_content=esc_task,
-                msg_meta=esc_meta,
-            ),
-        )
 
-    published_kinds = [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published]
-    assert published_kinds == ["task.report", "task.question", "task.report", "task.question"]
+    assert [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published] == [
+        "task.report",
+        "task.question",
+        "task.report",
+        "task.question",
+    ]
 
-    # 3. Same frames sent to another worker (worker_2) are STILL refused ('sideways')!
     with pytest.raises(TopologyEdgeNotAllowedError):
         await worker_bridge.send_task_report(
             recipient_agent_id="worker_2",
@@ -1637,44 +1417,8 @@ def test_c22_batched_routing_context_loads_in_one_call_and_only_reads_parent_whe
         requester_id="web",
         requester_role="gateway",
     )
-    now_iso = format_timestamp(NOW)
-    store.save_task_runtime(
-        owner_agent_id="lead_1",
-        owner_agent_name="lead_1",
-        team_id=TEAM,
-        owner_named_agent_type="TeamArchitect",
-        runtime_state_json=RuntimeSnapshotV3(schema_version=3).model_dump_json(),
-        expect_existing=True,
-        thread_changes=ThreadRecordChanges(
-            upsert_delegations=(
-                TaskThreadDelegationRow(
-                    team_id=TEAM,
-                    owner_agent_id="lead_1",
-                    child_task_id="child_c22",
-                    parent_task_id="root_c22",
-                    target_kind="pool",
-                    target_id="Researcher",
-                    holder_agent_id="worker_1",
-                    status="open",
-                    opened_at=now_iso,
-                    updated_at=now_iso,
-                ),
-            ),
-            upsert_questions=(
-                TaskThreadQuestionRow(
-                    team_id=TEAM,
-                    owner_agent_id="lead_1",
-                    question_id="q_c22",
-                    task_id="root_c22",
-                    direction="inbound",
-                    peer_target="agent",
-                    peer_id="worker_1",
-                    status="open",
-                    opened_at=now_iso,
-                    updated_at=now_iso,
-                ),
-            ),
-        ),
+    _seed_lead_delegation_and_question(
+        store, root_task_id="root_c22", child_task_id="child_c22", question_id="q_c22", expect_existing=True
     )
 
     ts = ThreadRecordStore(store, team_id=TEAM, owner_agent_id="lead_1")
@@ -1683,7 +1427,6 @@ def test_c22_batched_routing_context_loads_in_one_call_and_only_reads_parent_whe
     assert ctx_root.question is not None and ctx_root.question.question_id == "q_c22"
     assert ctx_root.parent_topology is None
 
-    # Child task has no own record on lead_1, so get_routing_context resolves delegation + parent_topology in 1 connection.
     ctx_child = ts.get_routing_context(task_id="child_c22")
     assert ctx_child.record is None
     assert ctx_child.delegation is not None and ctx_child.delegation.holder_agent_id == "worker_1"
@@ -1703,33 +1446,24 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     escalation task classifies as edge='down' and is allowed at Layer 2 and Layer 3; unexplained
     unknown targets classify as 'unknown_target' and fail terminally in turn-action outbox."""
 
-    from custom_agents.protocol1_routing import classify_outbound_publish, enforce_inbound_topology_on_agent
-    from custom_agents.turn_action_outbox_runtime import _schedule_turn_action_recovery
-
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
     lead_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c28_lead.db"))
     worker_store = RuntimeStateStore(storage_settings=_sqlite_settings(tmp_path, "c28_worker.db"))
-    _seed_thread_record(
-        lead_store,
-        owner_agent_id="lead_1",
-        task_id="esc_c28",
-        root_task_id="esc_c28",
-        origin="escalation",
-        requester_target="agent",
-        requester_id="worker_1",
-        requester_role="worker",
-    )
-    _seed_thread_record(
-        worker_store,
-        owner_agent_id="worker_1",
-        task_id="esc_c28",
-        root_task_id="esc_c28",
-        origin="escalation",
-        requester_target="agent",
-        requester_id="lead_1",
-        requester_role="lead",
-    )
+    for store, owner, req_id, req_role in (
+        (lead_store, "lead_1", "worker_1", "worker"),
+        (worker_store, "worker_1", "lead_1", "lead"),
+    ):
+        _seed_thread_record(
+            store,
+            owner_agent_id=owner,
+            task_id="esc_c28",
+            root_task_id="esc_c28",
+            origin="escalation",
+            requester_target="agent",
+            requester_id=req_id,
+            requester_role=req_role,
+        )
     lead_bridge, lead_js, _ = _make_bridge(
         tmp_path,
         name="c28_lead_bridge.db",
@@ -1739,42 +1473,34 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         clock=clock,
         runtime_state_store=lead_store,
     )
-
     lead_thread_store = ThreadRecordStore(lead_store, team_id=TEAM, owner_agent_id="lead_1")
     worker_thread_store = ThreadRecordStore(worker_store, team_id=TEAM, owner_agent_id="worker_1")
 
-    # 1. Lead -> worker_1 escalation replies classify as 'down' and pass Layer 2 + Layer 3.
-    esc_body_result = {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}
+    worker_aud = _agent_aud("worker_1")
     for kind, body in (
         ("task.claimed", {"task_id": "esc_c28", "worker_agent_id": "lead_1"}),
-        ("task.result", esc_body_result),
+        ("task.result", {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}),
         ("task.question", {"task_id": "esc_c28", "question_id": "q_esc_1", "text": "Which account?"}),
     ):
-        audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"}
         decision = classify_outbound_publish(
             team_id=TEAM,
             sender_agent_id="lead_1",
             sender_role="lead",
             kind=kind,
             body=body,
-            audience=audience,
+            audience=worker_aud,
             thread_store=lead_thread_store,
             team_view_reader=None,
         )
         assert decision.edge == "down", (kind, decision)
-        lead_bridge._enforce_outbound_before_publish(
-            kind=kind,
-            body=body,
-            audience=audience,
-            agent="lead_1",
-        )
-        fake_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind=kind,
-                issuer=SimpleNamespace(kind="agent", id="lead_1", agent="lead_1", team=TEAM),
-                audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_1"),
-            ),
-            session=SimpleNamespace(agent="lead_1", agent_role="lead", agent_type="TeamArchitect"),
+        lead_bridge._enforce_outbound_before_publish(kind=kind, body=body, audience=worker_aud, agent="lead_1")
+        fake_verified = _fake_verified(
+            kind,
+            sender="lead_1",
+            sender_role="lead",
+            agent_type="TeamArchitect",
+            target="agent",
+            audience_id="worker_1",
             raw={"kind": kind, "body": body, "team": TEAM},
         )
         inbound_decision = await enforce_inbound_topology_on_agent(
@@ -1790,14 +1516,14 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         )
         assert inbound_decision is not None and inbound_decision.edge == "down", (kind, inbound_decision)
 
-    # 2. Unexplained unknown target on lead classifies as 'unknown_target' and is refused (never 'up').
-    unknown_audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "ghost_99"}
+    unknown_audience = _agent_aud("ghost_99")
+    unknown_body = {"task_id": "mystery_task_99", "text": "Reply"}
     unknown_decision = classify_outbound_publish(
         team_id=TEAM,
         sender_agent_id="lead_1",
         sender_role="lead",
         kind="task.result",
-        body={"task_id": "mystery_task_99", "text": "Reply"},
+        body=unknown_body,
         audience=unknown_audience,
         thread_store=lead_thread_store,
         team_view_reader=None,
@@ -1805,15 +1531,11 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     assert unknown_decision.edge == "unknown_target"
     with pytest.raises(TopologyEdgeNotAllowedError) as exc_info:
         lead_bridge._enforce_outbound_before_publish(
-            kind="task.result",
-            body={"task_id": "mystery_task_99", "text": "Reply"},
-            audience=unknown_audience,
-            agent="lead_1",
+            kind="task.result", body=unknown_body, audience=unknown_audience, agent="lead_1"
         )
     assert exc_info.value.edge == "unknown_target"
     assert lead_js.published == []
 
-    # 3. Turn-action outbox marks TopologyEdgeNotAllowedError as failed_terminal (zero retries scheduled).
     marked_records: list[tuple[str, dict[str, Any]]] = []
     marked_batches: list[tuple[str, str]] = []
     history_entries: list[tuple[str, str, dict[str, Any]]] = []
@@ -1853,21 +1575,14 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     )
     with pytest.raises(TopologyEdgeNotAllowedError):
         await _schedule_turn_action_recovery(
-            fake_agent,
-            batch_id="batch_c28_topo",
-            action_id="act_c28_topo",
-            exc=exc_info.value,
+            fake_agent, batch_id="batch_c28_topo", action_id="act_c28_topo", exc=exc_info.value
         )
     assert any(
-        kw.get("status") == "failed_terminal" and kw.get("recoverability") == "terminal"
-        for _, kw in marked_records
+        kw.get("status") == "failed_terminal" and kw.get("recoverability") == "terminal" for _, kw in marked_records
     )
     assert not any(kw.get("status") == "retry_scheduled" for _, kw in marked_records)
     assert ("batch_c28_topo", "failed") in marked_batches
-    assert any(
-        tid == "mystery_task_99" and "refused for good" in summary
-        for tid, summary, _ in history_entries
-    )
+    assert any(tid == "mystery_task_99" and "refused for good" in summary for tid, summary, _ in history_entries)
 
 
 @pytest.mark.asyncio
@@ -1914,7 +1629,6 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
         task_info_lookup=lambda tid: delegated_unrecorded if tid == "delegated_no_record_c33" else None,
     )
 
-    # 1. Trusted schedule_run context allows the notice even with an ordinary reason (not via body reason).
     await worker_bridge.send_person_notify(
         notification=UserNotification(
             text="A scheduled run fired while this scheduled task was already running.",
@@ -1922,68 +1636,30 @@ async def test_c30_worker_coalesced_scheduled_fire_notify_allowed_under_hub_and_
             reason="status_update",
         ),
         reply_edge="web",
-        delivery_ref="dr_alice_0123456789abcdef",
+        delivery_ref=ALICE_REF,
         schedule_run={"schedule_id": "sched_job_1", "fired_at": format_timestamp(NOW)},
     )
     assert len(worker_js.published) == 1
     assert worker_js.published[0][2].get("UA-Kind") == "person.notify"
 
-    # 2. C33: A worker with NO thread record and a model-supplied reason='scheduled_fire_coalesced'
-    #    (no trusted schedule_run or authority) is REFUSED at Layer 2.
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_person_notify(
-            notification=UserNotification(
-                text="Model tried to spoof scheduled_fire_coalesced without record",
-                source_task_id="unrecorded_task_c33",
-                reason="scheduled_fire_coalesced",
-            ),
-            reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
-        )
-
-    # 3. C33: A delegated task_info (parent_task_id set) with NO thread record is REFUSED even if
-    #    both model reason='scheduled_fire_coalesced' AND schedule_run are passed.
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_person_notify(
-            notification=UserNotification(
-                text="Delegated task without thread record must be refused",
-                source_task_id="delegated_no_record_c33",
-                reason="scheduled_fire_coalesced",
-            ),
-            reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
-            schedule_run={"schedule_id": "sched_parent_leak"},
-        )
-
-    # 4. C33: root_task schedule authority requires task_id to be present and equal bound_to.id.
-    root_sched_auth = {
-        "schedule_id": "sched_job_1",
-        "bound_to": {"type": "root_task", "id": "sched_root_exact"},
-    }
-    for bad_task_id in (None, "different_task_c33"):
+    root_sched_auth = {"schedule_id": "sched_job_1", "bound_to": {"type": "root_task", "id": "sched_root_exact"}}
+    refused_cases: tuple[tuple[str | None, str, dict[str, Any]], ...] = (
+        ("unrecorded_task_c33", "scheduled_fire_coalesced", {}),
+        ("delegated_no_record_c33", "scheduled_fire_coalesced", {"schedule_run": {"schedule_id": "sched_parent_leak"}}),
+        (None, "status_update", {"authority": root_sched_auth}),
+        ("different_task_c33", "status_update", {"authority": root_sched_auth}),
+        ("delegated_c30", "scheduled_fire_coalesced", {}),
+    )
+    for source_task_id, reason, extra_kw in refused_cases:
         with pytest.raises(TopologyEdgeNotAllowedError):
             await worker_bridge.send_person_notify(
                 notification=UserNotification(
-                    text="Authority bound_to.id mismatch or empty task_id must be refused",
-                    source_task_id=bad_task_id,
-                    reason="status_update",
+                    text=f"Must be refused ({source_task_id})", source_task_id=source_task_id, reason=reason
                 ),
                 reply_edge="web",
-                delivery_ref="dr_alice_0123456789abcdef",
-                authority=root_sched_auth,
+                delivery_ref=ALICE_REF,
+                **extra_kw,
             )
-
-    # 5. A delegated worker task with a thread record STILL cannot bypass hub_and_spoke.
-    with pytest.raises(TopologyEdgeNotAllowedError):
-        await worker_bridge.send_person_notify(
-            notification=UserNotification(
-                text="Should be refused on delegated task",
-                source_task_id="delegated_c30",
-                reason="scheduled_fire_coalesced",
-            ),
-            reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
-        )
     assert len(worker_js.published) == 1
 
 
@@ -1996,152 +1672,97 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
     bound_to.id verification), while a plan-step or recovery task of the worker's own
     direct scheduled run is still allowed."""
 
-    from access_control.authority_verifier import use_process_verifier
-    from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.routing_v1 import MessageHeader
-    from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoveryTaskLink
-    from tests.broker_access_support import broker_authority_verifier, signed_scheduler_token
-
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
     tm = TaskManager(db_path=str(tmp_path / "c34_tasks.db"))
     tm.set_owner_identity("worker_1", "Researcher-1", TEAM, "Researcher")
 
-    # Lead's scheduled root token inherited by delegated task D, and worker's own scheduled root token.
     lead_sched_token = signed_scheduler_token(
-        "alice",
-        team_id=TEAM,
-        root_task_id="lead_sched_root",
-        schedule_id="sched_lead_daily",
+        "alice", team_id=TEAM, root_task_id="lead_sched_root", schedule_id="sched_lead_daily"
     )
     worker_own_sched_token = signed_scheduler_token(
-        "alice",
-        team_id=TEAM,
-        root_task_id="worker_sched_root",
+        "alice", team_id=TEAM, root_task_id="worker_sched_root", schedule_id="sched_worker_daily"
+    )
+
+    def _seed_family(
+        *,
+        suffix: str,
+        root_tid: str,
+        owner_tid: str,
+        parent_tid: str | None,
+        from_agent: str,
+        origin: str,
+        schedule_id: str,
+        token: Any,
+    ) -> None:
+        meta = MessageMeta(
+            conversation_id=f"conv_{suffix}",
+            gateway_context=GatewayContext(
+                canonical_user_id="alice",
+                delivery_ref=ALICE_REF,
+                scheduled_job_id=schedule_id,
+                task_context=token,
+            ),
+        )
+        step_tid = f"plan_step_task_{suffix}_c34"
+        rec_tid = f"recovery_task_{suffix}_c34"
+        with use_process_verifier(broker_authority_verifier()):
+            assert tm.add_task(
+                Task(
+                    task_id=owner_tid,
+                    parent_task_id=parent_tid,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=f"Owner task ({suffix})",
+                ),
+                MessageHeader(from_agent_id=from_agent, to_routing_path="worker_1"),
+                meta,
+                owner_person_id="alice",
+                protocol1_origin=origin,
+                protocol1_root_task_id=root_tid,
+            )
+            for child_tid, stmt in ((step_tid, f"Local plan step ({suffix})"), (rec_tid, f"Isolated recovery ({suffix})")):
+                assert tm.add_task(
+                    Task(task_id=child_tid, task_type=MessageMetaType.REQUEST, problem_statement=stmt),
+                    MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
+                    meta.model_copy(deep=True),
+                    owner_person_id="alice",
+                )
+        tm.plan_state.plan_step_task_links[step_tid] = PlanStepTaskLink(
+            root_task_id=owner_tid,
+            plan_id=f"plan_{suffix}_c34",
+            step_id="step_1",
+            step_task_id=step_tid,
+            created_at=format_timestamp(NOW),
+        )
+        tm.plan_state.recovery_links[rec_tid] = RecoveryTaskLink(
+            recovery_task_id=rec_tid,
+            original_task_id=owner_tid,
+            original_plan_id=f"plan_{suffix}_c34",
+            branch_id=f"branch_{suffix}_c34",
+            failure_type="tool_error",
+            failure_summary="Recover step",
+            affected_step_id="step_1",
+        )
+
+    _seed_family(
+        suffix="del",
+        root_tid="lead_sched_root",
+        owner_tid="delegated_d_c34",
+        parent_tid="lead_sched_root",
+        from_agent="lead_1",
+        origin="delegation",
+        schedule_id="sched_lead_daily",
+        token=lead_sched_token,
+    )
+    _seed_family(
+        suffix="own",
+        root_tid="worker_sched_root",
+        owner_tid="worker_sched_root",
+        parent_tid=None,
+        from_agent="scheduler",
+        origin="schedule_run",
         schedule_id="sched_worker_daily",
-    )
-
-    # Delegated task D (no thread record in DB to prove even without a record it is refused)
-    # and its local plan-step task S_del + isolated recovery task R_del (both with copied meta
-    # carrying scheduled_job_id and parent_task_id=None, protocol1_origin=None).
-    delegated_meta = MessageMeta(
-        conversation_id="conv_del",
-        gateway_context=GatewayContext(
-            canonical_user_id="alice",
-            delivery_ref="dr_alice_0123456789abcdef",
-            scheduled_job_id="sched_lead_daily",
-            task_context=lead_sched_token,
-        ),
-    )
-    with use_process_verifier(broker_authority_verifier()):
-        assert tm.add_task(
-            Task(
-                task_id="delegated_d_c34",
-                parent_task_id="lead_sched_root",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Delegated work from lead's scheduled run",
-            ),
-            MessageHeader(from_agent_id="lead_1", to_routing_path="worker_1"),
-            delegated_meta,
-            owner_person_id="alice",
-            protocol1_origin="delegation",
-            protocol1_root_task_id="lead_sched_root",
-        )
-        assert tm.add_task(
-            Task(
-                task_id="plan_step_task_del_c34",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Local plan step of delegated task D",
-            ),
-            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-            delegated_meta.model_copy(deep=True),
-            owner_person_id="alice",
-        )
-        assert tm.add_task(
-            Task(
-                task_id="recovery_task_del_c34",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Isolated recovery of delegated task D",
-            ),
-            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-            delegated_meta.model_copy(deep=True),
-            owner_person_id="alice",
-        )
-    tm.plan_state.plan_step_task_links["plan_step_task_del_c34"] = PlanStepTaskLink(
-        root_task_id="delegated_d_c34",
-        plan_id="plan_del_c34",
-        step_id="step_1",
-        step_task_id="plan_step_task_del_c34",
-        created_at=format_timestamp(NOW),
-    )
-    tm.plan_state.recovery_links["recovery_task_del_c34"] = RecoveryTaskLink(
-        recovery_task_id="recovery_task_del_c34",
-        original_task_id="delegated_d_c34",
-        original_plan_id="plan_del_c34",
-        branch_id="branch_del_c34",
-        failure_type="tool_error",
-        failure_summary="Recover step",
-        affected_step_id="step_1",
-    )
-
-    # Worker's own direct scheduled run W_sched and its plan-step S_own + recovery R_own.
-    own_sched_meta = MessageMeta(
-        conversation_id="conv_own_sched",
-        gateway_context=GatewayContext(
-            canonical_user_id="alice",
-            delivery_ref="dr_alice_0123456789abcdef",
-            scheduled_job_id="sched_worker_daily",
-            task_context=worker_own_sched_token,
-        ),
-    )
-    with use_process_verifier(broker_authority_verifier()):
-        assert tm.add_task(
-            Task(
-                task_id="worker_sched_root",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Worker's own direct scheduled run",
-            ),
-            MessageHeader(from_agent_id="scheduler", to_routing_path="worker_1"),
-            own_sched_meta,
-            owner_person_id="alice",
-            protocol1_origin="schedule_run",
-            protocol1_root_task_id="worker_sched_root",
-        )
-        assert tm.add_task(
-            Task(
-                task_id="plan_step_task_own_c34",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Local plan step of worker's own scheduled run",
-            ),
-            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-            own_sched_meta.model_copy(deep=True),
-            owner_person_id="alice",
-        )
-        assert tm.add_task(
-            Task(
-                task_id="recovery_task_own_c34",
-                task_type=MessageMetaType.REQUEST,
-                problem_statement="Isolated recovery of worker's own scheduled run",
-            ),
-            MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),
-            own_sched_meta.model_copy(deep=True),
-            owner_person_id="alice",
-        )
-    tm.plan_state.plan_step_task_links["plan_step_task_own_c34"] = PlanStepTaskLink(
-        root_task_id="worker_sched_root",
-        plan_id="plan_own_c34",
-        step_id="step_1",
-        step_task_id="plan_step_task_own_c34",
-        created_at=format_timestamp(NOW),
-    )
-    tm.plan_state.recovery_links["recovery_task_own_c34"] = RecoveryTaskLink(
-        recovery_task_id="recovery_task_own_c34",
-        original_task_id="worker_sched_root",
-        original_plan_id="plan_own_c34",
-        branch_id="branch_own_c34",
-        failure_type="tool_error",
-        failure_summary="Recover step",
-        affected_step_id="step_1",
+        token=worker_own_sched_token,
     )
 
     worker_bridge, worker_js, _ = _make_bridge(
@@ -2155,7 +1776,6 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
         task_info_lookup=tm.get_task_info,
     )
 
-    # 1. Delegated task D, its plan step S_del, and its recovery R_del are ALL refused at Layer 2.
     lead_auth_dict = lead_sched_token.model_dump(mode="json", exclude_none=True)
     for refused_tid in ("delegated_d_c34", "plan_step_task_del_c34", "recovery_task_del_c34"):
         with pytest.raises(TopologyEdgeNotAllowedError):
@@ -2166,13 +1786,10 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
                     reason="status_update",
                 ),
                 reply_edge="web",
-                delivery_ref="dr_alice_0123456789abcdef",
+                delivery_ref=ALICE_REF,
                 authority=lead_auth_dict,
             )
 
-    # 2. Even WITHOUT plan_step_task_links (standalone task_info lookup for plan step S_del),
-    #    the mismatched root_task token bound_to.id ('lead_sched_root' != 'plan_step_task_del_c34')
-    #    prevents inherited scheduled_job_id from passing Layer 2.
     standalone_step_info = tm.get_task_info("plan_step_task_del_c34")
     standalone_bridge, standalone_js, _ = _make_bridge(
         tmp_path,
@@ -2192,13 +1809,11 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
                 reason="status_update",
             ),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             authority=lead_auth_dict,
         )
     assert standalone_js.published == []
 
-    # 3. Worker's own direct scheduled run W_sched AND its plan step S_own and recovery R_own are ALLOWED
-    #    at Layer 2, emit body["task_id"] == "worker_sched_root" (F3), AND pass Gateway Layer 3!
     own_auth_dict = worker_own_sched_token.model_dump(mode="json", exclude_none=True)
     for allowed_tid in ("plan_step_task_own_c34", "recovery_task_own_c34"):
         await worker_bridge.send_person_notify(
@@ -2208,34 +1823,14 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
                 reason="status_update",
             ),
             reply_edge="web",
-            delivery_ref="dr_alice_0123456789abcdef",
+            delivery_ref=ALICE_REF,
             authority=own_auth_dict,
         )
-    assert len(worker_js.published) == 2
-    assert [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published] == [
-        "person.notify",
-        "person.notify",
-    ]
+    assert [hdrs.get("UA-Kind") for _s, _b, hdrs in worker_js.published] == ["person.notify", "person.notify"]
 
-    # F3: Verify emitted wire frames carry the owning root task id and pass Gateway Layer 3!
-    from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
-
-    class _FakeTeamViewTasks:
-        def __init__(self, entries: dict[str, Any]) -> None:
-            self._entries = entries
-
-        def lookup_task(self, tid: str, *, refresh: bool = False) -> Any:
-            return self._entries.get(tid)
-
-        def roster_agent(self, aid: str) -> Any:
-            if aid == "lead_1":
-                return SimpleNamespace(role="lead")
-            if aid == "worker_1":
-                return SimpleNamespace(role="worker")
-            return None
-
-    fake_tv = _FakeTeamViewTasks(
-        {
+    fake_tv = _SnapshotTeamView(
+        roster={"lead_1": "lead", "worker_1": "worker"},
+        tasks={
             "worker_sched_root": SimpleNamespace(
                 task_id="worker_sched_root",
                 request_id="worker_sched_root",
@@ -2243,18 +1838,17 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
                 holder="worker_1",
                 requester="scheduler",
             )
-        }
+        },
     )
     for _subj, raw_bytes, _hdrs in worker_js.published:
         frame_dict = json.loads(raw_bytes.decode("utf-8"))
         assert frame_dict["body"]["task_id"] == "worker_sched_root"
-        fake_gw_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="person.notify",
-                issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
-                audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="edge", id="web"),
-            ),
-            session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
+        fake_gw_verified = _fake_verified(
+            "person.notify",
+            sender="worker_1",
+            sender_role="worker",
+            target="edge",
+            audience_id="web",
             authority=SimpleNamespace(token=worker_own_sched_token),
             raw=frame_dict,
         )
@@ -2272,118 +1866,67 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
     """F1: A delegated worker under a lead's scheduled run cannot bypass Gateway Layer 3 on
     person.notify by omitting optional body.task_id while carrying the lead's root_task token."""
 
-    from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
-    from tests.broker_access_support import signed_scheduler_token
-
     lead_sched_token = signed_scheduler_token(
-        "alice",
-        team_id=TEAM,
-        root_task_id="lead_sched_root_f1",
-        schedule_id="sched_lead_f1",
+        "alice", team_id=TEAM, root_task_id="lead_sched_root_f1", schedule_id="sched_lead_f1"
     )
     raw_frame = {
         "kind": "person.notify",
         "team": TEAM,
         "body": {
             "notice_id": "n_f1_omit",
-            "recipient": {"type": "person", "delivery_ref": "dr_alice_0123456789abcdef"},
+            "recipient": {"type": "person", "delivery_ref": ALICE_REF},
             "text": "Bypass attempt omitting task_id",
             "urgency": "normal",
             "reason": {"source": "model", "text": "status_update"},
         },
     }
-    verified = SimpleNamespace(
-        frame=SimpleNamespace(
-            kind="person.notify",
-            message_id="msg_f1_omit",
-            issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
-            audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="edge", id="web"),
-        ),
-        session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
+    verified = _fake_verified(
+        "person.notify",
+        sender="worker_1",
+        sender_role="worker",
+        target="edge",
+        audience_id="web",
+        message_id="msg_f1_omit",
         authority=SimpleNamespace(token=lead_sched_token),
         raw=raw_frame,
     )
-
-    class _LeadHeldView:
-        def lookup_task(self, tid: str, *, refresh: bool = False) -> Any:
-            if tid == "lead_sched_root_f1":
-                return SimpleNamespace(
-                    task_id="lead_sched_root_f1",
-                    request_id="lead_sched_root_f1",
-                    number=1,
-                    holder="lead_1",
-                    requester="scheduler",
-                )
-            return None
-
-        def roster_agent(self, aid: str) -> Any:
-            return SimpleNamespace(role="lead") if aid == "lead_1" else SimpleNamespace(role="worker")
-
-    # 1. With team_view_tasks: lookup_task_id resolves to lead_sched_root_f1 (held by lead_1 != worker_1) -> REFUSED.
-    with pytest.raises(DeliveryRefused) as exc1:
-        await enforce_inbound_topology_on_gateway(
-            verified=verified,  # type: ignore[arg-type]
-            kind="person.notify",
-            task_id=None,
-            team_view_tasks=_LeadHeldView(),
-            is_gateway_request=lambda _tid: False,
-        )
-    assert exc1.value.reason == "edge_not_allowed"
-
-    # 2. Without team_view_tasks: root_task token with omitted task_id is STILL refused (never allowed via has_schedule_id).
-    with pytest.raises(DeliveryRefused) as exc2:
-        await enforce_inbound_topology_on_gateway(
-            verified=verified,  # type: ignore[arg-type]
-            kind="person.notify",
-            task_id=None,
-            team_view_tasks=None,
-            is_gateway_request=lambda _tid: False,
-        )
-    assert exc2.value.reason == "edge_not_allowed"
-
-    # 3. Interactive gateway request with omitted body.task_id is caught via lookup_task_id on is_gateway_request.
-    with pytest.raises(DeliveryRefused) as exc3:
-        await enforce_inbound_topology_on_gateway(
-            verified=verified,  # type: ignore[arg-type]
-            kind="person.notify",
-            task_id=None,
-            team_view_tasks=None,
-            is_gateway_request=lambda tid: tid == "lead_sched_root_f1",
-        )
-    assert exc3.value.reason == "edge_not_allowed"
-
-    # 4. C38: A genuinely taskless person.notify with a non-root_task token (e.g. command-bound)
-    # is refused immediately (never deferred with DeferDelivery) even when team_view_tasks is cold.
+    lead_held_view = _SnapshotTeamView(
+        roster={"lead_1": "lead", "worker_1": "worker"},
+        tasks={
+            "lead_sched_root_f1": SimpleNamespace(
+                task_id="lead_sched_root_f1",
+                request_id="lead_sched_root_f1",
+                number=1,
+                holder="lead_1",
+                requester="scheduler",
+            )
+        },
+    )
     cmd_token_verified = SimpleNamespace(
         frame=verified.frame,
         session=verified.session,
         authority=SimpleNamespace(
-            token=SimpleNamespace(
-                schedule_id="sched_worker_f1",
-                bound_to=SimpleNamespace(type="command", id="cmd_f1"),
-            )
+            token=SimpleNamespace(schedule_id="sched_worker_f1", bound_to=SimpleNamespace(type="command", id="cmd_f1"))
         ),
         raw=raw_frame,
     )
-    with pytest.raises(DeliveryRefused) as exc4:
-        await enforce_inbound_topology_on_gateway(
-            verified=cmd_token_verified,  # type: ignore[arg-type]
-            kind="person.notify",
-            task_id="sched_task_cmd_f1",
-            team_view_tasks=_LeadHeldView(),  # cold for sched_task_cmd_f1 -> must refuse immediately, not DeferDelivery
-            is_gateway_request=lambda _tid: False,
-        )
-    assert exc4.value.reason == "edge_not_allowed"
 
-    with pytest.raises(DeliveryRefused) as exc5:
-        await enforce_inbound_topology_on_gateway(
-            verified=cmd_token_verified,  # type: ignore[arg-type]
-            kind="person.notify",
-            task_id=None,
-            team_view_tasks=None,
-            is_gateway_request=lambda _tid: False,
+    for v, tid, tv, is_gw in (
+        (verified, None, lead_held_view, lambda _tid: False),
+        (verified, None, None, lambda _tid: False),
+        (verified, None, None, lambda tid: tid == "lead_sched_root_f1"),
+        (cmd_token_verified, "sched_task_cmd_f1", lead_held_view, lambda _tid: False),
+        (cmd_token_verified, None, None, lambda _tid: False),
+    ):
+        await _assert_refused(
+            enforce_inbound_topology_on_gateway(
+                verified=v,  # type: ignore[arg-type]
+                kind="person.notify",
+                task_id=tid,
+                team_view_tasks=tv,
+                is_gateway_request=is_gw,
+            )
         )
-    assert exc5.value.reason == "edge_not_allowed"
 
 
 @pytest.mark.asyncio
@@ -2397,36 +1940,23 @@ async def test_c37_worker_outbound_claim_and_handback_to_verified_admitted_reque
 
     clock = _Clock()
     ids = _build_trust_identities(clock)
-    storage = _sqlite_settings(tmp_path, "c37_worker.db")
-    outbox_repo = Protocol1DurableOutboxRepository(storage)
-    js = _CaptureJS()
-    replay_ledger = Protocol1ReplayLedger(storage, receiver_scope=f"agent:{TEAM}:worker_1")
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js,
-        owner_scope=f"host:{TEAM}:worker-host-1",
-        identity_provider=lambda: ids["w1"],
+    worker_bridge, js, _ = _make_bridge(
+        tmp_path,
+        name="c37_worker.db",
+        agent_id="worker_1",
+        agent_role="worker",
+        identity=ids["w1"],
         clock=clock,
+        owner_scope=f"host:{TEAM}:worker-host-1",
         partitions=8,
+        emit_claim_on_admit=True,
     )
 
     async def _admit(_decoded: Any, admission: ReplayAdmission) -> ReplayStatus:
-        return replay_ledger.record_standalone(admission)
+        return worker_bridge._replay_ledger.record_standalone(admission)
 
-    worker_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="worker_1",
-        agent_role="worker",
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: ids["w1"],
-        on_task_request=_admit,
-        emit_claim_on_admit=True,
-        # Intentionally NO team_view_reader, NO team_lead_id_provider, NO runtime_state_store!
-        clock=clock,
-    )
+    worker_bridge._on_task_request = _admit
 
-    # Lead sends a verified delegated task.request to worker_1.
     req_signed = sign_durable_frame(
         identity=ids["lead"],
         kind="task.request",
@@ -2443,7 +1973,7 @@ async def test_c37_worker_outbound_claim_and_handback_to_verified_admitted_reque
             },
             "instructions": "Collect diagnostics",
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"},
+        audience=_agent_aud("worker_1"),
         agent="lead_1",
         issued_at=clock.now,
     )
@@ -2465,12 +1995,10 @@ async def test_c37_worker_outbound_claim_and_handback_to_verified_admitted_reque
         arrived_on=req_signed.subject,
     )
 
-    # 1. Admission emits task.claimed upward to lead_1 without needing roster/lead provider.
     assert await worker_bridge.handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
     published_kinds = [json.loads(payload.decode("utf-8"))["kind"] for _subj, payload, _hdrs in js.published]
     assert "task.claimed" in published_kinds
 
-    # 2. Subsequent task.report, task.handback, and task.result back to lead_1 all succeed as 'up'.
     await worker_bridge.send_task_report(
         recipient_agent_id="lead_1",
         worker_result_task=Task(
@@ -2502,13 +2030,9 @@ async def test_c37_worker_outbound_claim_and_handback_to_verified_admitted_reque
     published_kinds = [json.loads(payload.decode("utf-8"))["kind"] for _subj, payload, _hdrs in js.published]
     assert {"task.claimed", "task.report", "task.handback", "task.result"} <= set(published_kinds)
 
-    # 3. Sending task.claimed or task.handback for the same task to an UNRELATED agent still fails closed!
     with pytest.raises(TopologyEdgeNotAllowedError) as exc_other:
         await worker_bridge.send_task_claimed(
-            task_id="sub_c37_1",
-            reply_target="agent",
-            reply_id="unverified_peer",
-            parent_task_id="root_c37_1",
+            task_id="sub_c37_1", reply_target="agent", reply_id="unverified_peer", parent_task_id="root_c37_1"
         )
     assert exc_other.value.edge == "unknown_target"
 
@@ -2521,12 +2045,9 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
     _self_topology_role never infers 'lead' from a lead_host certificate; handle_control_delivery
     enforces Layer 3 before invoking a custom on_control_delivery callback."""
 
-    from custom_agents.protocol1_routing import classify_outbound_publish
-
     clock = _Clock(NOW)
     ids = _build_trust_identities(clock)
 
-    # F5: Worker sending task.result / task.question without thread record or roster entry fails closed.
     for kind, body in (
         ("task.result", {"task_id": "t_f5_1", "text": "done"}),
         ("task.question", {"task_id": "t_f5_1", "question_id": "q_f5_1", "text": "question"}),
@@ -2537,61 +2058,41 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
             sender_role="worker",
             kind=kind,
             body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "mystery_agent"},
+            audience=_agent_aud("mystery_agent"),
             thread_store=None,
             team_view_reader=None,
             resolved_team_lead_id="lead_1",
         )
         assert dec.edge == "unknown_target", (kind, dec)
 
-    # F8(a): Bridge with unset agent_role on a lead_host certificate fails closed to 'worker' (not 'lead').
-    lead_cert_identity = ids["lead"]
-    settings = _sqlite_settings(tmp_path, "f8_role.db")
-    outbox = Protocol1DurableOutbox(
-        repository=Protocol1DurableOutboxRepository(settings),
-        js=_CaptureJS(),
-        identity_provider=lambda: lead_cert_identity,
-        owner_scope=f"agent:{TEAM}:worker_on_lead_host",
-        clock=clock,
-    )
     custom_called: list[str] = []
 
     async def _custom_control(_delivery: DurableDelivery) -> ReplayStatus:
         custom_called.append("called")
         return ReplayStatus.NEW
 
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    bridge, _, _ = _make_bridge(
+        tmp_path,
+        name="f8_role.db",
         agent_id="worker_on_lead_host",
         agent_role=None,
-        outbox=outbox,
-        replay_ledger=Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:worker_on_lead_host"),
-        identity_provider=lambda: lead_cert_identity,
-        on_task_request=AsyncMock(return_value=ReplayStatus.NEW),
-        on_control_delivery=_custom_control,
-        owns_outbox_drainer=False,
+        identity=ids["lead"],
         clock=clock,
+        on_control_delivery=_custom_control,
     )
     assert bridge._self_topology_role() == "worker"
 
-    # F8(b): handle_control_delivery runs Layer 3 BEFORE calling _on_control_delivery.
-    ctrl_verified = SimpleNamespace(
-        frame=SimpleNamespace(
-            kind="task.stop",
-            message_id="msg_f8_ctrl",
-            issuer=SimpleNamespace(kind="agent", id="worker_2", agent="worker_2", team=TEAM),
-            audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_on_lead_host"),
-        ),
-        session=SimpleNamespace(agent="worker_2", agent_role="worker", agent_type="Researcher"),
+    ctrl_verified = _fake_verified(
+        "task.stop",
+        sender="worker_2",
+        sender_role="worker",
+        target="agent",
+        audience_id="worker_on_lead_host",
+        message_id="msg_f8_ctrl",
         raw={
             "kind": "task.stop",
             "team": TEAM,
-            "body": {
-                "task_id": "sub_f8",
-                "stop_id": "stop_f8",
-                "reason": "sideways",
-                "cascade_to_subtasks": True,
-            },
+            "body": {"task_id": "sub_f8", "stop_id": "stop_f8", "reason": "sideways", "cascade_to_subtasks": True},
         },
     )
     ctrl_delivery = DurableDelivery(
@@ -2601,11 +2102,5 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
         arrived_on="work.control.worker_on_lead_host",
         stored_at=clock.now,
     )
-    with pytest.raises(DeliveryRefused) as ctrl_exc:
-        await bridge.handle_control_delivery(ctrl_delivery)
-    assert ctrl_exc.value.reason == "edge_not_allowed"
+    await _assert_refused(bridge.handle_control_delivery(ctrl_delivery))
     assert custom_called == []
-
-
-
-

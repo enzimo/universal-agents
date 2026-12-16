@@ -24,7 +24,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from nats.js.errors import KeyNotFoundError, NotFoundError
 
-from custom_messages.wire.encoding import b64url, format_timestamp
+from custom_messages.wire.encoding import b64url, b64url_decode, format_timestamp
+from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import kept_for
@@ -32,12 +33,16 @@ from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1 import host_keys
 from custom_transport.protocol1.bootstrap import BootstrapBundle, read_bundle, write_bundle
 from custom_transport.protocol1.bucket_reads import BucketReadTimedOut
-from custom_transport.protocol1.live import utc_now
+from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.joining import HostProfile
+from custom_transport.protocol1.live import LiveHost, utc_now
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
+from custom_transport.protocol1.trust_state import PersistentTrustStore
 from installation_authority import process as authority_process
 from installation_authority import service as authority_service
 from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts, write_expected_hosts
 from installation_authority.ledger import ISSUED_FILENAME, OUTCOME_RETENTION, IssueLedger
+from installation_authority.revocation import RevocationOutcome
 from installation_authority.service import (
     AUTHORITY_RUNTIME,
     AuthorityDisconnected,
@@ -963,68 +968,241 @@ def test_host_keys_rotate_nats_key_prefers_pending_then_generates_fresh(tmp_path
     assert host_keys.load_host_keys(layout, "worker-1").nats_public_key == fresh.nats_public_key
 
 
+_DEFAULT_NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+
+
+class _TrackingRevoker:
+    def __init__(self) -> None:
+        self.fail_next = False
+        self.calls: list[tuple[str, int]] = []
+        self.batches: list[tuple[str, set[str]]] = []
+
+    @property
+    def supports_instant_revocation(self) -> bool:
+        return True
+
+    async def revoke(
+        self,
+        nats_public_key: str,
+        *,
+        revoke_until: int,
+        all_revocations: dict[str, int] = {},  # noqa: B006
+        prune_before: int | None = None,
+    ) -> RevocationOutcome:
+        self.calls.append((nats_public_key, revoke_until))
+        if self.fail_next:
+            self.fail_next = False
+            return RevocationOutcome(revoked=False, revoked_at=revoke_until, detail="transient error")
+        merged = dict(all_revocations)
+        merged[nats_public_key] = max(merged.get(nats_public_key, 0), revoke_until)
+        if prune_before is not None:
+            merged = {k: v for k, v in merged.items() if k == nats_public_key or v >= prune_before}
+        self.batches.append((nats_public_key, set(merged)))
+        return RevocationOutcome(
+            revoked=True,
+            revoked_at=merged[nats_public_key],
+            detail="ok",
+            confirmed_revocations=merged,
+        )
+
+
+def _worker_expected(runtime: str, keys: Any) -> ExpectedHost:
+    return ExpectedHost(
+        runtime,
+        keys.key_id,
+        keys.public_key_text,
+        frozenset({"worker_host"}),
+        frozenset({"team_a"}),
+        agent_types=frozenset({"researcher"}),
+        session_limit=4,
+    )
+
+
+def _worker_cert_request(
+    runtime: str,
+    keys: Any,
+    nats_public_key: str,
+    *,
+    agent_types: tuple[str, ...] = ("researcher",),
+) -> CertificateRequest:
+    return CertificateRequest(
+        runtime=runtime,
+        teams=("team_a",),
+        roles=("worker_host",),
+        agent_types=agent_types,
+        session_limit=4,
+        connection_class="connected",
+        key_id=keys.key_id,
+        public_key=keys.public_key_text,
+        nats_public_key=nats_public_key,
+    )
+
+
+def _renew_frame(
+    cert: Any, body: dict[str, Any], *, key: str, rk: str = "rk", fd: str = "fd"
+) -> VerifiedFrame:
+    return VerifiedFrame(
+        frame=SimpleNamespace(idempotency_key=key, kind="host.renew"),  # type: ignore[arg-type]
+        body=body,
+        raw={"body": body},
+        certificate=cert,
+        session=None,
+        authority=None,
+        replay_key=rk,
+        frame_digest=fd,
+    )
+
+
+def _install_track_revoke(authority: InstallationAuthority) -> list[str]:
+    revoked: list[str] = []
+
+    async def _track(key: str, *, revoke_until: int, now: datetime) -> Any:
+        del revoke_until, now
+        revoked.append(key)
+        return SimpleNamespace(revoked=True, revoked_at=0, confirmed_revocations={})
+
+    authority._revoke_nats_key = _track  # type: ignore[method-assign]
+    return revoked
+
+
+def _install_own_then_release(
+    authority: InstallationAuthority, release_result: tuple[dict[str, Any], dict[str, Any]]
+) -> None:
+    reads = 0
+
+    async def _ownership(_rt: str, _teams: Any, _now: datetime) -> Any:
+        nonlocal reads
+        reads += 1
+        if reads <= 2:
+            return {"team_a": {0: 100}}, {}
+        return release_result
+
+    authority._read_host_partition_ownership = _ownership  # type: ignore[method-assign]
+
+
+def _setup_worker_authority(
+    tmp_path: Path,
+    sub: str,
+    *,
+    installation: str | None = None,
+    now: datetime = _DEFAULT_NOW,
+    clock: Any = None,
+    expected_keys: Any = None,
+    with_account: bool = False,
+    revoker: Any = None,
+    seed_cert: bool = True,
+    record_partitions: dict[int, int] | None = None,
+    signed_revocations: bool = False,
+) -> dict[str, Any]:
+    inst_id = installation or f"install-{sub}"
+    layout = InstanceLayout.at(tmp_path / sub)
+    auth_keys, _ = host_keys.ensure_authority_keys(layout, inst_id)
+    auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
+    w_keys, _ = host_keys.ensure_host_keys(layout, "worker-1")
+    k1 = NatsSigningKey.generate("user").public_key
+    write_expected_hosts(
+        layout.trust_expected_hosts_path,
+        {"worker-1": _worker_expected("worker-1", expected_keys or w_keys)},
+    )
+    bundle = BootstrapBundle(inst_id, ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
+    write_bundle(layout.trust_bootstrap_path, bundle)
+    extra: dict[str, Any] = {}
+    if with_account:
+        acct = NatsSigningKey.generate("account")
+        extra["nats_account_public_key"] = acct.public_key
+        extra["nats_account_signing_key"] = acct
+    if revoker is not None:
+        extra["revoker"] = revoker
+    authority = InstallationAuthority(
+        layout,
+        auth_keys,
+        auth_host_keys,
+        partitions=8,
+        queues=TEST_QUEUE_LIMITS,
+        clock=clock or (lambda: now),
+        credential_lifetime_seconds=300,
+        **extra,
+    )
+    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
+    if signed_revocations:
+        rev0 = authority.revocations_record(sequence=1, revocation_epoch=1, entries=[], issued=now)
+        authority._trust.add(json.dumps(rev0).encode(), now=now)
+        authority._revocations = rev0
+    else:
+        authority._revocations = {"body": {"revocation_epoch": 1, "entries": []}}
+    authority._teams = ("team_a",)
+    authority._started = True
+    authority.live = SimpleNamespace()  # type: ignore[assignment]
+    bucket = _Bucket()
+    authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
+    out: dict[str, Any] = {
+        "authority": authority,
+        "layout": layout,
+        "w_keys": w_keys,
+        "bucket": bucket,
+        "now": now,
+        "k1": k1,
+    }
+    if seed_cert:
+        req = _worker_cert_request("worker-1", w_keys, k1)
+        rec = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=now)
+        authority._trust.add(json.dumps(rec).encode(), now=now)
+        authority._ledger.take_epoch("worker-1", 1)
+        if record_partitions is not None:
+            authority._ledger.record_certificate_partitions(str(rec["body"]["certificate_id"]), record_partitions)
+        cert = authority._trust.store.host_certificate(inst_id, "worker-1", 1)
+        assert cert is not None
+        authority._latest_certificate = AsyncMock(return_value=rec)  # type: ignore[method-assign]
+        out["cert"] = cert
+        out["rec"] = rec
+    return out
+
+
+def _setup_dlq_authority(
+    tmp_path: Path,
+    *,
+    own_teams: tuple[str, ...],
+    served_teams: tuple[str, ...],
+    clock: Any = None,
+) -> tuple[InstallationAuthority, Any]:
+    from tests import message_contract_support as fixtures
+    from tests.test_protocol1_dead_letters import FakeNatsConnection
+
+    authority = authority_at(tmp_path, partitions=2)
+    if clock is not None:
+        authority.clock = clock
+    nc = FakeNatsConnection()
+    nc.is_closed = False  # type: ignore[attr-defined]
+    bundle = BootstrapBundle(
+        authority.installation,
+        ((authority.authority.key_id, authority.authority.public_key_text),),
+        partitions=2,
+    )
+    trust = authority._trust = PersistentTrustStore.open(
+        bundle, authority.layout.host_trust_dir(AUTHORITY_RUNTIME), fixtures.NOW
+    )
+    own_rec = authority.certificate_record(
+        authority._own_request(own_teams), epoch=1, revocation_epoch=1, issued=fixtures.NOW
+    )
+    trust.add(json.dumps(own_rec).encode("utf-8"), now=fixtures.NOW)
+    ident = HostIdentity(authority.host_keys, authority._held_certificate(own_rec))
+    authority.live = LiveHost(nc, ident, trust, clock=lambda: fixtures.NOW)
+    authority._nc = nc
+    authority._teams = served_teams
+    authority._own = own_rec
+    return authority, nc
+
+
 @pytest.mark.asyncio
 async def test_retire_host_validation_max_expires_and_upkeep_revocation_reconciliation(tmp_path: Path) -> None:
     """C12, C13, C14: retire_host default reason & validation, max key_expires_at/revoke_until, and upkeep retry."""
-
-    from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
-    from custom_transport.protocol1.nats_jwt import NatsSigningKey
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.revocation import RevocationOutcome
-    from installation_authority.service import AUTHORITY_RUNTIME, CertificateRequest, InstallationAuthority
-
-    class _FakeRevoker:
-        def __init__(self) -> None:
-            self.fail_next = False
-            self.calls: list[tuple[str, int]] = []
-
-        @property
-        def supports_instant_revocation(self) -> bool:
-            return True
-
-        async def revoke(
-            self,
-            nats_public_key: str,
-            *,
-            revoke_until: int,
-            all_revocations: dict[str, int] = {},  # noqa: B006
-            prune_before: int | None = None,
-        ) -> RevocationOutcome:
-            self.calls.append((nats_public_key, revoke_until))
-            if self.fail_next:
-                self.fail_next = False
-                return RevocationOutcome(revoked=False, revoked_at=revoke_until, detail="transient error")
-            merged = dict(all_revocations)
-            merged[nats_public_key] = max(merged.get(nats_public_key, 0), revoke_until)
-            if prune_before is not None:
-                merged = {k: v for k, v in merged.items() if k == nats_public_key or v >= prune_before}
-            return RevocationOutcome(
-                revoked=True,
-                revoked_at=merged[nats_public_key],
-                detail="ok",
-                confirmed_revocations=merged,
-            )
-
-    class _FakeBucket:
-        def __init__(self) -> None:
-            self.data: dict[str, bytes] = {}
-
-        async def get(self, key: str) -> Any:
-            from nats.js.errors import KeyNotFoundError
-
-            if key not in self.data:
-                raise KeyNotFoundError()
-            return type("Entry", (), {"value": self.data[key]})()
-
-        async def put(self, key: str, value: bytes) -> None:
-            self.data[key] = value
 
     layout = InstanceLayout.at(tmp_path / "instance")
     auth_keys, _ = host_keys.ensure_authority_keys(layout, "install-c13")
     auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
     worker_keys, _ = host_keys.ensure_host_keys(layout, "worker-1")
-    now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
-    revoker = _FakeRevoker()
+    now = _DEFAULT_NOW
+    revoker = _TrackingRevoker()
     authority = InstallationAuthority(
         layout,
         auth_keys,
@@ -1037,25 +1215,14 @@ async def test_retire_host_validation_max_expires_and_upkeep_revocation_reconcil
     bundle = BootstrapBundle("install-c13", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
     write_bundle(layout.trust_bootstrap_path, bundle)
     authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
-    bucket = _FakeBucket()
-    authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
+    authority._records = AsyncMock(return_value=_Bucket())  # type: ignore[method-assign]
 
     # Invalid reason is rejected before touching state.
     with pytest.raises(ValueError, match="revocation reason"):
         await authority.retire_host("worker-1", reason="retired", now=now)
 
     # Issue two epochs sharing both application key and NATS key, 10 days apart.
-    req = CertificateRequest(
-        runtime="worker-1",
-        teams=("team_a",),
-        roles=("worker_host",),
-        agent_types=("helper",),
-        session_limit=4,
-        connection_class="connected",
-        key_id=worker_keys.key_id,
-        public_key=worker_keys.public_key_text,
-        nats_public_key=worker_keys.nats_public_key,
-    )
+    req = _worker_cert_request("worker-1", worker_keys, worker_keys.nats_public_key, agent_types=("helper",))
     t1 = now - timedelta(days=10)
     cert1 = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=t1)
     cert2 = authority.certificate_record(req, epoch=2, revocation_epoch=1, issued=now, replaces=cert1["body"]["certificate_id"])
@@ -1108,17 +1275,11 @@ async def test_retire_host_validation_max_expires_and_upkeep_revocation_reconcil
 async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_path: Path) -> None:
     """C15: gateway/team_services renewals do not scan UA1_PLACEMENT."""
 
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
-    from custom_transport.protocol1.joining import HostProfile
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.service import AUTHORITY_RUNTIME, CertificateRequest, InstallationAuthority
-
     layout = InstanceLayout.at(tmp_path / "instance")
     auth_keys, _ = host_keys.ensure_authority_keys(layout, "install-c15")
     auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
     gw_keys, _ = host_keys.ensure_host_keys(layout, "gateway-1")
-    now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    now = _DEFAULT_NOW
 
     gw_profile = HostProfile("gateway-1", ("team_a", "team_b"), ("gateway",), (), 0)
     write_expected_hosts(
@@ -1170,8 +1331,7 @@ async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_pat
     scan_mock = AsyncMock(side_effect=AssertionError("UA1_PLACEMENT must not be scanned for gateway renewals"))
     authority._read_host_partition_ownership = scan_mock  # type: ignore[method-assign]
     authority._latest_certificate = AsyncMock(return_value=cert_rec)  # type: ignore[method-assign]
-    fake_bucket = AsyncMock()
-    authority._records = AsyncMock(return_value=fake_bucket)  # type: ignore[method-assign]
+    authority._records = AsyncMock(return_value=AsyncMock())  # type: ignore[method-assign]
 
     body = {
         "renew_id": "renew-gw-1",
@@ -1180,17 +1340,7 @@ async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_pat
         "profile_sha256": gw_profile.digest(),
         "contract_sha256": authority.contract_sha256,
     }
-    fake_frame = type("Frame", (), {"idempotency_key": "gateway-1|renew-gw-1", "kind": "host.renew"})()
-    verified = VerifiedFrame(
-        frame=fake_frame,  # type: ignore[arg-type]
-        body=body,
-        raw={"body": body},
-        certificate=gw_cert,
-        session=None,
-        authority=None,
-        replay_key="rk",
-        frame_digest="fd",
-    )
+    verified = _renew_frame(gw_cert, body, key="gateway-1|renew-gw-1")
 
     reply = await authority._renew(verified, give_up=False)
     assert reply["outcome"] == "ok"
@@ -1201,50 +1351,19 @@ async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_pat
 async def test_c17_host_lost_spares_fast_reassignment_within_clock_skew_window(tmp_path: Path) -> None:
     """C17: post-recovery reassignment + renewal within CLOCK_SKEW_SECONDS is spared using owner_sequence < release_sequence."""
 
-    from datetime import timedelta
-
-    from custom_transport.protocol1 import host_keys
-    from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
-    from custom_transport.protocol1.nats_jwt import NatsSigningKey
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.service import AUTHORITY_RUNTIME, CertificateRequest, InstallationAuthority
-
-    layout = InstanceLayout.at(tmp_path / "instance")
-    auth_keys, _ = host_keys.ensure_authority_keys(layout, "install-c17")
-    auth_host_keys, _ = host_keys.ensure_host_keys(layout, AUTHORITY_RUNTIME)
-    w_keys, _ = host_keys.ensure_host_keys(layout, "worker-1")
-    t0 = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    t0 = _DEFAULT_NOW
+    env = _setup_worker_authority(
+        tmp_path, "instance", installation="install-c17", now=t0, clock=lambda: t0 + timedelta(seconds=5), seed_cert=False
+    )
+    authority, w_keys = env["authority"], env["w_keys"]
     k1 = NatsSigningKey.generate("user").public_key
     k1_pre_renew = NatsSigningKey.generate("user").public_key
     k2_recovered = NatsSigningKey.generate("user").public_key
 
-    bundle = BootstrapBundle("install-c17", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-    write_bundle(layout.trust_bootstrap_path, bundle)
-    authority = InstallationAuthority(
-        layout,
-        auth_keys,
-        auth_host_keys,
-        partitions=8,
-        queues=TEST_QUEUE_LIMITS,
-        clock=lambda: t0 + timedelta(seconds=5),
-    )
-    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), t0)
-    authority._teams = ("team_a",)
-    authority._started = True
-
     def _add_cert(epoch: int, nats_key: str, issued: datetime, part_seqs: dict[int, int]) -> None:
-        req = CertificateRequest(
-            runtime="worker-1",
-            teams=("team_a",),
-            roles=("worker_host",),
-            agent_types=("researcher",),
-            session_limit=4,
-            connection_class="connected",
-            key_id=w_keys.key_id,
-            public_key=w_keys.public_key_text,
-            nats_public_key=nats_key,
+        rec = authority.certificate_record(
+            _worker_cert_request("worker-1", w_keys, nats_key), epoch=epoch, revocation_epoch=1, issued=issued
         )
-        rec = authority.certificate_record(req, epoch=epoch, revocation_epoch=1, issued=issued)
         authority._trust.add(json.dumps(rec).encode(), now=issued)
         authority._ledger.take_epoch("worker-1", epoch)
         authority._ledger.record_certificate_partitions(str(rec["body"]["certificate_id"]), part_seqs)
@@ -1446,34 +1565,10 @@ async def test_f5_pending_flush_revocations_withheld_from_upkeep_and_concurrent_
     """F5/CR-2: Outgoing keys in ReplyWithAfterFlush are banned in IssueLedger but excluded from upkeep
     and unrelated concurrent pushes until their own after_flush runs."""
 
-    from installation_authority.revocation import RevocationOutcome
-
-    pushed_batches: list[tuple[str, set[str]]] = []
-
-    class _TrackingRevoker:
-        @property
-        def supports_instant_revocation(self) -> bool:
-            return True
-
-        async def revoke(
-            self,
-            nats_public_key: str,
-            *,
-            revoke_until: int,
-            all_revocations: dict[str, int] = {},  # noqa: B006
-            prune_before: int | None = None,
-        ) -> RevocationOutcome:
-            pushed = set(all_revocations) | {nats_public_key}
-            pushed_batches.append((nats_public_key, pushed))
-            return RevocationOutcome(
-                revoked=True,
-                revoked_at=revoke_until,
-                confirmed_revocations={k: revoke_until for k in pushed},
-            )
-
-    now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    now = _DEFAULT_NOW
     authority = authority_at(tmp_path)
-    authority._revoker = _TrackingRevoker()
+    revoker = _TrackingRevoker()
+    authority._revoker = revoker
     k_inflight = NatsSigningKey.generate("user").public_key
     k_other = NatsSigningKey.generate("user").public_key
     deferred: list[Any] = []
@@ -1490,13 +1585,13 @@ async def test_f5_pending_flush_revocations_withheld_from_upkeep_and_concurrent_
     assert k_inflight not in authority._unconfirmed_nats_revocations(now)
     # Concurrent unrelated revocation must not piggyback k_inflight before after_flush.
     await authority._revoke_nats_key(k_other, revoke_until=exp_ts, now=now)
-    assert pushed_batches == [(k_other, {k_other})]
+    assert revoker.batches == [(k_other, {k_other})]
     assert not authority.is_nats_key_revocation_confirmed(k_inflight)
 
     # Once after_flush runs, k_inflight is pushed and confirmed.
     await deferred[0]()
     assert authority.is_nats_key_revocation_confirmed(k_inflight)
-    assert k_inflight in pushed_batches[-1][1]
+    assert k_inflight in revoker.batches[-1][1]
 
 
 @pytest.mark.asyncio
@@ -1552,99 +1647,16 @@ async def test_f4_authority_dekker_revokes_and_refuses_when_partition_released_d
     """F4/CR-1/DI-5/SEC-03: If UA1_PLACEMENT releases a partition while _issue() is in flight,
     the post-issue Dekker re-read revokes the minted NATS key immediately and returns not_allowed."""
 
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.service import CertificateRequest
-
-    layout = InstanceLayout.at(tmp_path / "inst-f4")
-    auth_keys, _ = ensure_authority_keys(layout, "install-f4")
-    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
-    w_keys, _ = ensure_host_keys(layout, "worker-1")
-    now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
-    k1 = NatsSigningKey.generate("user").public_key
+    env = _setup_worker_authority(tmp_path, "inst-f4", installation="install-f4")
+    authority, cert, rec = env["authority"], env["cert"], env["rec"]
     k2 = NatsSigningKey.generate("user").public_key
-    write_expected_hosts(
-        layout.trust_expected_hosts_path,
-        {
-            "worker-1": ExpectedHost(
-                "worker-1",
-                w_keys.key_id,
-                w_keys.public_key_text,
-                frozenset({"worker_host"}),
-                frozenset({"team_a"}),
-                agent_types=frozenset({"researcher"}),
-                session_limit=4,
-            )
-        },
-    )
-    bundle = BootstrapBundle("install-f4", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-    write_bundle(layout.trust_bootstrap_path, bundle)
-    authority = InstallationAuthority(
-        layout,
-        auth_keys,
-        auth_host_keys,
-        partitions=8,
-        queues=TEST_QUEUE_LIMITS,
-        clock=lambda: now,
-        credential_lifetime_seconds=300,
-    )
-    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
-    authority._revocations = {"body": {"revocation_epoch": 1, "entries": []}}
-    authority._teams = ("team_a",)
-    authority._started = True
-    authority.live = SimpleNamespace()  # type: ignore[assignment]
-    authority._records = AsyncMock(return_value=_Bucket())  # type: ignore[method-assign]
-
-    req = CertificateRequest(
-        runtime="worker-1",
-        teams=("team_a",),
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        session_limit=4,
-        connection_class="connected",
-        key_id=w_keys.key_id,
-        public_key=w_keys.public_key_text,
-        nats_public_key=k1,
-    )
-    rec = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=now)
-    authority._trust.add(json.dumps(rec).encode(), now=now)
-    authority._ledger.take_epoch("worker-1", 1)
-    cert = authority._trust.store.host_certificate("install-f4", "worker-1", 1)
-    assert cert is not None
-    authority._latest_certificate = AsyncMock(return_value=rec)  # type: ignore[method-assign]
 
     # Simulate UA1_PLACEMENT transitioning partition 0 from OWNED to RELEASED right as _issue publishes the cert.
-    reads = 0
-
-    async def changing_ownership(_runtime: str, _teams: tuple[str, ...], _now: datetime) -> Any:
-        nonlocal reads
-        reads += 1
-        if reads <= 2:
-            return {"team_a": {0: 100}}, {}
-        return {}, {"team_a": {0: (1, "host_lost")}}
-
-    authority._read_host_partition_ownership = changing_ownership  # type: ignore[method-assign]
-    revoked_keys: list[str] = []
-
-    async def track_revoke(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked_keys.append(key)
-        return SimpleNamespace(revoked=True)
-
-    authority._revoke_nats_key = track_revoke  # type: ignore[method-assign]
+    _install_own_then_release(authority, ({}, {"team_a": {0: (1, "host_lost")}}))
+    revoked_keys = _install_track_revoke(authority)
 
     body = {"profile_sha256": str(rec["body"]["profile_sha256"]), "partitions": [0], "new_nats_public_key": k2}
-    verified = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-f4", kind="host.renew"),  # type: ignore[arg-type]
-        body=body,
-        raw={"body": body},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk",
-        frame_digest="fd",
-    )
+    verified = _renew_frame(cert, body, key="worker-1|renew-f4")
     reply = await authority._renew(verified, give_up=False)
     assert isinstance(reply, dict) and reply["outcome"] == "not_allowed"
     assert k2 in revoked_keys
@@ -1656,75 +1668,10 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
     """C31/F4: retire_host holds _issue_lock across cert discovery, revocations publish, and ledger updates
     so a concurrent key-rotating renew cannot slip an unrevoked NATS key past retirement."""
 
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.service import CertificateRequest
-
-    def _make_authority(sub: str) -> tuple[InstallationAuthority, Any, Any, datetime, str]:
-        layout = InstanceLayout.at(tmp_path / sub)
-        auth_keys, _ = ensure_authority_keys(layout, f"install-{sub}")
-        auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
-        w_keys, _ = ensure_host_keys(layout, "worker-1")
-        now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
-        k1 = NatsSigningKey.generate("user").public_key
-        write_expected_hosts(
-            layout.trust_expected_hosts_path,
-            {
-                "worker-1": ExpectedHost(
-                    "worker-1",
-                    w_keys.key_id,
-                    w_keys.public_key_text,
-                    frozenset({"worker_host"}),
-                    frozenset({"team_a"}),
-                    agent_types=frozenset({"researcher"}),
-                    session_limit=4,
-                )
-            },
-        )
-        bundle = BootstrapBundle(f"install-{sub}", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-        write_bundle(layout.trust_bootstrap_path, bundle)
-        authority = InstallationAuthority(
-            layout,
-            auth_keys,
-            auth_host_keys,
-            partitions=8,
-            queues=TEST_QUEUE_LIMITS,
-            clock=lambda: now,
-            credential_lifetime_seconds=300,
-        )
-        authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
-        rev0 = authority.revocations_record(sequence=1, revocation_epoch=1, entries=[], issued=now)
-        authority._trust.add(json.dumps(rev0).encode(), now=now)
-        authority._revocations = rev0
-        authority._teams = ("team_a",)
-        authority._started = True
-        authority.live = SimpleNamespace()  # type: ignore[assignment]
-        bucket = _Bucket()
-        authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
-
-        req = CertificateRequest(
-            runtime="worker-1",
-            teams=("team_a",),
-            roles=("worker_host",),
-            agent_types=("researcher",),
-            session_limit=4,
-            connection_class="connected",
-            key_id=w_keys.key_id,
-            public_key=w_keys.public_key_text,
-            nats_public_key=k1,
-        )
-        rec = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=now)
-        authority._trust.add(json.dumps(rec).encode(), now=now)
-        authority._ledger.take_epoch("worker-1", 1)
-        cert = authority._trust.store.host_certificate(f"install-{sub}", "worker-1", 1)
-        assert cert is not None
-        authority._latest_certificate = AsyncMock(return_value=rec)  # type: ignore[method-assign]
-        return authority, cert, rec, now, k1
-
     # Interleaving 1: retire_host enters _issue_lock first and pauses during cert discovery;
     # concurrent key-rotating renew must wait for _issue_lock and then see outcome == "revoked".
-    auth1, cert1, rec1, now1, k1_a = _make_authority("c31-retire-first")
+    env1 = _setup_worker_authority(tmp_path, "c31-retire-first", signed_revocations=True)
+    auth1, cert1, rec1, now1, k1_a = env1["authority"], env1["cert"], env1["rec"], env1["now"], env1["k1"]
     k2_a = NatsSigningKey.generate("user").public_key
     retire_in_discovery = asyncio.Event()
     release_retire = asyncio.Event()
@@ -1736,25 +1683,9 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
         return await orig_discover(runtime, now, min_epoch=min_epoch, include_epoch=include_epoch)
 
     auth1._host_certificates_for_revocation = slow_discover  # type: ignore[method-assign]
-    revoked_a: list[str] = []
-
-    async def track_a(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked_a.append(key)
-        return SimpleNamespace(revoked=True, revoked_at=0, confirmed_revocations={})
-
-    auth1._revoke_nats_key = track_a  # type: ignore[method-assign]
+    revoked_a = _install_track_revoke(auth1)
     body_a = {"profile_sha256": str(rec1["body"]["profile_sha256"]), "new_nats_public_key": k2_a}
-    verified_a = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c31-a", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_a,
-        raw={"body": body_a},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk-a",
-        frame_digest="fd-a",
-    )
+    verified_a = _renew_frame(cert1, body_a, key="worker-1|renew-c31-a", rk="rk-a", fd="fd-a")
 
     retire_task = asyncio.create_task(auth1.retire_host("worker-1", now=now1))
     await retire_in_discovery.wait()
@@ -1771,7 +1702,8 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
 
     # Interleaving 2: key-rotating renew enters _issue_lock first and pauses before issuing cert2;
     # concurrent retire_host waits for _issue_lock and then revokes BOTH cert1/K1 AND cert2/K2.
-    auth2, cert2, rec2, now2, k1_b = _make_authority("c31-renew-first")
+    env2 = _setup_worker_authority(tmp_path, "c31-renew-first", signed_revocations=True)
+    auth2, cert2, rec2, now2, k1_b = env2["authority"], env2["cert"], env2["rec"], env2["now"], env2["k1"]
     k2_b = NatsSigningKey.generate("user").public_key
     renew_in_flight = asyncio.Event()
     release_renew = asyncio.Event()
@@ -1783,25 +1715,9 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
         return rec2
 
     auth2._latest_certificate = slow_latest  # type: ignore[method-assign]
-    revoked_b: list[str] = []
-
-    async def track_b(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked_b.append(key)
-        return SimpleNamespace(revoked=True, revoked_at=0, confirmed_revocations={})
-
-    auth2._revoke_nats_key = track_b  # type: ignore[method-assign]
+    revoked_b = _install_track_revoke(auth2)
     body_b = {"profile_sha256": str(rec2["body"]["profile_sha256"]), "new_nats_public_key": k2_b}
-    verified_b = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c31-b", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_b,
-        raw={"body": body_b},
-        certificate=cert2,
-        session=None,
-        authority=None,
-        replay_key="rk-b",
-        frame_digest="fd-b",
-    )
+    verified_b = _renew_frame(cert2, body_b, key="worker-1|renew-c31-b", rk="rk-b", fd="fd-b")
 
     renew_task_b = asyncio.create_task(auth2._renew(verified_b, give_up=False))
     await renew_in_flight.wait()
@@ -1830,102 +1746,15 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
     - Key-rotating renew racing with connected handover revokes ONLY K2 immediately and keeps K1 alive;
     - Same-key renew racing with host_lost or partition move defers K1 post-flush instead of immediate revoke."""
 
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.service import CertificateRequest
-
-    def _setup(sub: str) -> tuple[InstallationAuthority, InstanceLayout, Any, Any, datetime, str]:
-        layout = InstanceLayout.at(tmp_path / sub)
-        auth_keys, _ = ensure_authority_keys(layout, f"install-{sub}")
-        auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
-        w_keys, _ = ensure_host_keys(layout, "worker-1")
-        acct = NatsSigningKey.generate("account")
-        now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
-        k1 = NatsSigningKey.generate("user").public_key
-        write_expected_hosts(
-            layout.trust_expected_hosts_path,
-            {
-                "worker-1": ExpectedHost(
-                    "worker-1",
-                    w_keys.key_id,
-                    w_keys.public_key_text,
-                    frozenset({"worker_host"}),
-                    frozenset({"team_a"}),
-                    agent_types=frozenset({"researcher"}),
-                    session_limit=4,
-                )
-            },
-        )
-        bundle = BootstrapBundle(f"install-{sub}", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-        write_bundle(layout.trust_bootstrap_path, bundle)
-        authority = InstallationAuthority(
-            layout,
-            auth_keys,
-            auth_host_keys,
-            partitions=8,
-            queues=TEST_QUEUE_LIMITS,
-            clock=lambda: now,
-            credential_lifetime_seconds=300,
-            nats_account_public_key=acct.public_key,
-            nats_account_signing_key=acct,
-        )
-        authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
-        authority._revocations = {"body": {"revocation_epoch": 1, "entries": []}}
-        authority._teams = ("team_a",)
-        authority._started = True
-        authority.live = SimpleNamespace()  # type: ignore[assignment]
-        authority._records = AsyncMock(return_value=_Bucket())  # type: ignore[method-assign]
-        req = CertificateRequest(
-            runtime="worker-1",
-            teams=("team_a",),
-            roles=("worker_host",),
-            agent_types=("researcher",),
-            session_limit=4,
-            connection_class="connected",
-            key_id=w_keys.key_id,
-            public_key=w_keys.public_key_text,
-            nats_public_key=k1,
-        )
-        rec = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=now)
-        authority._trust.add(json.dumps(rec).encode(), now=now)
-        authority._ledger.take_epoch("worker-1", 1)
-        cert = authority._trust.store.host_certificate(f"install-{sub}", "worker-1", 1)
-        assert cert is not None
-        authority._latest_certificate = AsyncMock(return_value=rec)  # type: ignore[method-assign]
-        return authority, layout, cert, rec, now, k1
-
     # Case 1: Same-key renew (K1 -> K1) racing with connected handover (reason="operator").
-    auth1, layout1, cert1, rec1, now1, k1_1 = _setup("c32-same-key-connected")
-    reads1 = 0
-
-    async def own_then_connected_release(_rt: str, _teams: Any, _now: datetime) -> Any:
-        nonlocal reads1
-        reads1 += 1
-        if reads1 <= 2:
-            return {"team_a": {0: 100}}, {}
-        return {}, {"team_a": {0: (1, "operator")}}
-
-    auth1._read_host_partition_ownership = own_then_connected_release  # type: ignore[method-assign]
-    revoked1: list[str] = []
-
-    async def track1(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked1.append(key)
-        return SimpleNamespace(revoked=True)
-
-    auth1._revoke_nats_key = track1  # type: ignore[method-assign]
-    body1 = {"profile_sha256": str(rec1["body"]["profile_sha256"]), "partitions": [0]}
-    vf1 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=body1,
-        raw={"body": body1},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk1",
-        frame_digest="fd1",
+    env1 = _setup_worker_authority(tmp_path, "c32-same-key-connected", with_account=True)
+    auth1, layout1, cert1, rec1, now1, k1_1 = (
+        env1["authority"], env1["layout"], env1["cert"], env1["rec"], env1["now"], env1["k1"]
     )
+    _install_own_then_release(auth1, ({}, {"team_a": {0: (1, "operator")}}))
+    revoked1 = _install_track_revoke(auth1)
+    body1 = {"profile_sha256": str(rec1["body"]["profile_sha256"]), "partitions": [0]}
+    vf1 = _renew_frame(cert1, body1, key="worker-1|renew-c32-1", rk="rk1", fd="fd1")
     deferred1: list[Any] = []
     reply1 = await auth1._renew(vf1, give_up=False, deferred=deferred1)
     assert reply1["outcome"] == "not_allowed"
@@ -1941,37 +1770,13 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
     assert retry_refused.value.code == "invalid_body" and retry_refused.value.at == "/body/partitions"
 
     # Case 2: Key-rotating renew (K1 -> K2) racing with connected handover (reason="rebalanced").
-    auth2, _layout2, cert2, rec2, now2, k1_2 = _setup("c32-rotating-connected")
+    env2 = _setup_worker_authority(tmp_path, "c32-rotating-connected", with_account=True)
+    auth2, cert2, rec2, now2, k1_2 = env2["authority"], env2["cert"], env2["rec"], env2["now"], env2["k1"]
     k2_2 = NatsSigningKey.generate("user").public_key
-    reads2 = 0
-
-    async def own_then_rebalanced(_rt: str, _teams: Any, _now: datetime) -> Any:
-        nonlocal reads2
-        reads2 += 1
-        if reads2 <= 2:
-            return {"team_a": {0: 100}}, {}
-        return {}, {"team_a": {0: (1, "rebalanced")}}
-
-    auth2._read_host_partition_ownership = own_then_rebalanced  # type: ignore[method-assign]
-    revoked2: list[str] = []
-
-    async def track2(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked2.append(key)
-        return SimpleNamespace(revoked=True)
-
-    auth2._revoke_nats_key = track2  # type: ignore[method-assign]
+    _install_own_then_release(auth2, ({}, {"team_a": {0: (1, "rebalanced")}}))
+    revoked2 = _install_track_revoke(auth2)
     body2 = {"profile_sha256": str(rec2["body"]["profile_sha256"]), "partitions": [0], "new_nats_public_key": k2_2}
-    vf2 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-2", kind="host.renew"),  # type: ignore[arg-type]
-        body=body2,
-        raw={"body": body2},
-        certificate=cert2,
-        session=None,
-        authority=None,
-        replay_key="rk2",
-        frame_digest="fd2",
-    )
+    vf2 = _renew_frame(cert2, body2, key="worker-1|renew-c32-2", rk="rk2", fd="fd2")
     deferred2: list[Any] = []
     reply2 = await auth2._renew(vf2, give_up=False, deferred=deferred2)
     assert reply2["outcome"] == "not_allowed"
@@ -1982,36 +1787,12 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
     assert auth2._ledger.renewal("worker-1|renew-c32-2", now2) is None
 
     # Case 3: Same-key renew (K1 -> K1) racing with partition moved/lost -> defer K1 post-flush (never immediate).
-    auth3, _layout3, cert3, rec3, now3, k1_3 = _setup("c32-same-key-moved")
-    reads3 = 0
-
-    async def own_then_moved(_rt: str, _teams: Any, _now: datetime) -> Any:
-        nonlocal reads3
-        reads3 += 1
-        if reads3 <= 2:
-            return {"team_a": {0: 100}}, {}
-        return {}, {}  # Partition moved to another host!
-
-    auth3._read_host_partition_ownership = own_then_moved  # type: ignore[method-assign]
-    revoked3: list[str] = []
-
-    async def track3(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked3.append(key)
-        return SimpleNamespace(revoked=True)
-
-    auth3._revoke_nats_key = track3  # type: ignore[method-assign]
+    env3 = _setup_worker_authority(tmp_path, "c32-same-key-moved", with_account=True)
+    auth3, cert3, rec3, now3, k1_3 = env3["authority"], env3["cert"], env3["rec"], env3["now"], env3["k1"]
+    _install_own_then_release(auth3, ({}, {}))
+    revoked3 = _install_track_revoke(auth3)
     body3 = {"profile_sha256": str(rec3["body"]["profile_sha256"]), "partitions": [0]}
-    vf3 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-3", kind="host.renew"),  # type: ignore[arg-type]
-        body=body3,
-        raw={"body": body3},
-        certificate=cert3,
-        session=None,
-        authority=None,
-        replay_key="rk3",
-        frame_digest="fd3",
-    )
+    vf3 = _renew_frame(cert3, body3, key="worker-1|renew-c32-3", rk="rk3", fd="fd3")
     deferred3: list[Any] = []
     reply3 = await auth3._renew(vf3, give_up=False, deferred=deferred3)
     assert reply3["outcome"] == "not_allowed"
@@ -2030,110 +1811,28 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
     application_key_rotation and new_nats_public_key=K2 must rotate to K2 (and return connection),
     and a same-key retry must never receive the aborted certificate."""
 
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.ledger import IssueLedger
-    from installation_authority.service import CertificateRequest
-
-    layout = InstanceLayout.at(tmp_path / "inst-c35")
-    auth_keys, _ = ensure_authority_keys(layout, "install-c35")
-    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
-    w_keys, _ = ensure_host_keys(layout, "worker-1")
-    rotated_app, _ = ensure_host_keys(layout, "worker-1-rotated")
-    now = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
-    k1 = NatsSigningKey.generate("user").public_key
+    rotated_app, _ = host_keys.ensure_host_keys(InstanceLayout.at(tmp_path / "inst-c35"), "worker-1-rotated")
+    env = _setup_worker_authority(
+        tmp_path,
+        "inst-c35",
+        installation="install-c35",
+        expected_keys=rotated_app,
+        with_account=True,
+        record_partitions={0: 100},
+    )
+    authority, layout, cert, rec, k1 = env["authority"], env["layout"], env["cert"], env["rec"], env["k1"]
     k2 = NatsSigningKey.generate("user").public_key
-    op_acc = NatsSigningKey.generate("account")
-
-    write_expected_hosts(
-        layout.trust_expected_hosts_path,
-        {
-            "worker-1": ExpectedHost(
-                "worker-1",
-                rotated_app.key_id,
-                rotated_app.public_key_text,
-                frozenset({"worker_host"}),
-                frozenset({"team_a"}),
-                agent_types=frozenset({"researcher"}),
-                session_limit=4,
-            )
-        },
-    )
-    bundle = BootstrapBundle("install-c35", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-    write_bundle(layout.trust_bootstrap_path, bundle)
-    authority = InstallationAuthority(
-        layout,
-        auth_keys,
-        auth_host_keys,
-        partitions=8,
-        queues=TEST_QUEUE_LIMITS,
-        clock=lambda: now,
-        credential_lifetime_seconds=300,
-        nats_account_public_key=op_acc.public_key,
-        nats_account_signing_key=op_acc,
-    )
-    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
-    authority._revocations = {"body": {"revocation_epoch": 1, "entries": []}}
-    authority._teams = ("team_a",)
-    authority._started = True
-    authority.live = SimpleNamespace()  # type: ignore[assignment]
-    bucket = _Bucket()
-    authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
-
-    req = CertificateRequest(
-        runtime="worker-1",
-        teams=("team_a",),
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        session_limit=4,
-        connection_class="connected",
-        key_id=w_keys.key_id,
-        public_key=w_keys.public_key_text,
-        nats_public_key=k1,
-    )
-    rec = authority.certificate_record(req, epoch=1, revocation_epoch=1, issued=now)
-    authority._trust.add(json.dumps(rec).encode(), now=now)
-    authority._ledger.take_epoch("worker-1", 1)
-    authority._ledger.record_certificate_partitions(str(rec["body"]["certificate_id"]), {0: 100})
-    cert = authority._trust.store.host_certificate("install-c35", "worker-1", 1)
-    assert cert is not None
-    authority._latest_certificate = AsyncMock(return_value=rec)  # type: ignore[method-assign]
-
-    reads = 0
-
-    async def own_then_connected_release(_rt: str, _teams: Any, _now: datetime) -> Any:
-        nonlocal reads
-        reads += 1
-        if reads <= 2:
-            return {"team_a": {0: 100}}, {}
-        return {}, {"team_a": {0: (1, "operator")}}
-
-    authority._read_host_partition_ownership = own_then_connected_release  # type: ignore[method-assign]
-    revoked_keys: list[str] = []
-
-    async def track_revoke(key: str, *, revoke_until: int, now: datetime) -> Any:
-        del revoke_until, now
-        revoked_keys.append(key)
-        return SimpleNamespace(revoked=True)
-
-    authority._revoke_nats_key = track_revoke  # type: ignore[method-assign]
+    _install_own_then_release(authority, ({}, {"team_a": {0: (1, "operator")}}))
+    revoked_keys = _install_track_revoke(authority)
 
     rotation_payload = {"key": {"key_id": rotated_app.key_id, "public_key": rotated_app.public_key_text}}
-    body_aborted = {
-        "profile_sha256": str(rec["body"]["profile_sha256"]),
-        "partitions": [0],
-        "application_key_rotation": rotation_payload,
-    }
-    vf_aborted = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_aborted,
-        raw={"body": body_aborted},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk-c35-1",
-        frame_digest="fd-c35-1",
+    profile_sha = str(rec["body"]["profile_sha256"])
+    vf_aborted = _renew_frame(
+        cert,
+        {"profile_sha256": profile_sha, "partitions": [0], "application_key_rotation": rotation_payload},
+        key="worker-1|renew-c35-1",
+        rk="rk-c35-1",
+        fd="fd-c35-1",
     )
     reply1 = await authority._renew(vf_aborted, give_up=False, deferred=[])
     assert reply1["outcome"] == "not_allowed"
@@ -2143,25 +1842,12 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
     assert reopened.is_aborted_certificate("cert.worker-1.2")
 
     # Same-key retry with same application_key_rotation (new renew_id) must NOT get aborted cert back.
-    vf_same_key_retry = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-same", kind="host.renew"),  # type: ignore[arg-type]
-        body={
-            "profile_sha256": str(rec["body"]["profile_sha256"]),
-            "partitions": [],
-            "application_key_rotation": rotation_payload,
-        },
-        raw={
-            "body": {
-                "profile_sha256": str(rec["body"]["profile_sha256"]),
-                "partitions": [],
-                "application_key_rotation": rotation_payload,
-            }
-        },
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk-c35-same",
-        frame_digest="fd-c35-same",
+    vf_same_key_retry = _renew_frame(
+        cert,
+        {"profile_sha256": profile_sha, "partitions": [], "application_key_rotation": rotation_payload},
+        key="worker-1|renew-c35-same",
+        rk="rk-c35-same",
+        fd="fd-c35-same",
     )
     with pytest.raises(FrameRefused) as same_key_refused:
         await authority._renew(vf_same_key_retry, give_up=False, deferred=[])
@@ -2169,21 +1855,17 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
 
     # Step 3 arrives with the same application_key_rotation and new_nats_public_key=K2:
     # must NOT return aborted K1 cert; must mint epoch 3 with K2 + connection JWT and defer-revoke K1.
-    body_step3 = {
-        "profile_sha256": str(rec["body"]["profile_sha256"]),
-        "partitions": [],
-        "new_nats_public_key": k2,
-        "application_key_rotation": rotation_payload,
-    }
-    vf_step3 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-step3", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_step3,
-        raw={"body": body_step3},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk-c35-step3",
-        frame_digest="fd-c35-step3",
+    vf_step3 = _renew_frame(
+        cert,
+        {
+            "profile_sha256": profile_sha,
+            "partitions": [],
+            "new_nats_public_key": k2,
+            "application_key_rotation": rotation_payload,
+        },
+        key="worker-1|renew-c35-step3",
+        rk="rk-c35-step3",
+        fd="fd-c35-step3",
     )
     deferred_step3: list[Any] = []
     reply_step3 = await authority._renew(vf_step3, give_up=False, deferred=deferred_step3)
@@ -2264,32 +1946,11 @@ async def test_authority_sweep_delivery_limits_and_install_dead_letter_routing(t
     routes _install traffic to its first served team, and isolates sweep failures in upkeep."""
 
     from custom_transport.protocol1.dead_letters import dlq_notice_subject, dlq_raw_subject
-    from custom_transport.protocol1.identity import HostIdentity
-    from custom_transport.protocol1.live import LiveHost
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
     from tests import message_contract_support as fixtures
-    from tests.test_protocol1_dead_letters import FakeNatsConnection
 
-    authority = authority_at(tmp_path, partitions=2)
-    nc = FakeNatsConnection()
-    nc.is_closed = False  # type: ignore[attr-defined]
-    bundle = BootstrapBundle(
-        authority.installation,
-        ((authority.authority.key_id, authority.authority.public_key_text),),
-        partitions=2,
+    authority, nc = _setup_dlq_authority(
+        tmp_path, own_teams=("team_beta", "team_alpha"), served_teams=("team_alpha", "team_beta")
     )
-    trust = authority._trust = PersistentTrustStore.open(
-        bundle, authority.layout.host_trust_dir(AUTHORITY_RUNTIME), fixtures.NOW
-    )
-    own_req = authority._own_request(("team_beta", "team_alpha"))
-    own_rec = authority.certificate_record(own_req, epoch=1, revocation_epoch=1, issued=fixtures.NOW)
-    trust.add(json.dumps(own_rec).encode("utf-8"), now=fixtures.NOW)
-    ident = HostIdentity(authority.host_keys, authority._held_certificate(own_rec))
-    live = LiveHost(nc, ident, trust, clock=lambda: fixtures.NOW)
-    authority.live = live
-    authority._nc = nc
-    authority._teams = ("team_alpha", "team_beta")
-    authority._own = own_rec
     authority._revocations = {"issued_at": format_timestamp(fixtures.NOW), "body": {"revocation_epoch": 1, "entries": []}}
     authority._forgotten_at = fixtures.NOW
 
@@ -2370,34 +2031,12 @@ async def test_f1_authority_advisory_watch_and_near_expiry_summary(
         dlq_advisory_authority_consumer_name,
         dlq_advisory_stream_name,
     )
-    from custom_transport.protocol1.identity import HostIdentity
-    from custom_transport.protocol1.live import LiveHost
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from tests import message_contract_support as fixtures
-    from tests.test_protocol1_dead_letters import FakeDelivery, FakeNatsConnection
+    from tests.test_protocol1_dead_letters import FakeDelivery
 
     now = datetime(2026, 10, 29, 0, 0, 0, tzinfo=timezone.utc)
-
-    authority = authority_at(tmp_path, partitions=2)
-    authority.clock = lambda: now
-    nc = FakeNatsConnection()
-    nc.is_closed = False  # type: ignore[attr-defined]
-    bundle = BootstrapBundle(
-        authority.installation,
-        ((authority.authority.key_id, authority.authority.public_key_text),),
-        partitions=2,
+    authority, nc = _setup_dlq_authority(
+        tmp_path, own_teams=("team_alpha",), served_teams=("team_alpha",), clock=lambda: now
     )
-    trust = authority._trust = PersistentTrustStore.open(
-        bundle, authority.layout.host_trust_dir(AUTHORITY_RUNTIME), fixtures.NOW
-    )
-    own_req = authority._own_request(("team_alpha",))
-    own_rec = authority.certificate_record(own_req, epoch=1, revocation_epoch=1, issued=fixtures.NOW)
-    trust.add(json.dumps(own_rec).encode("utf-8"), now=fixtures.NOW)
-    ident = HostIdentity(authority.host_keys, authority._held_certificate(own_rec))
-    live = LiveHost(nc, ident, trust, clock=lambda: fixtures.NOW)
-    authority.live = live
-    authority._nc = nc
-    authority._teams = ("team_alpha",)
 
     stream = "UA1_TEAM_WORK_team_alpha"
     max_age_ns = 604_860 * 1_000_000_000
@@ -2641,89 +2280,25 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
 ) -> None:
     """Real join and renew JWTs record exp >= iat, and 1-second wall-clock ticks never re-push confirmed keys."""
 
-    from custom_messages.wire.encoding import b64url_decode
-    from custom_messages.wire.frame import VerifiedFrame
-    from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
-    from custom_transport.protocol1.joining import HostProfile
-    from custom_transport.protocol1.trust_state import PersistentTrustStore
-    from installation_authority.revocation import RevocationOutcome
-    from installation_authority.service import CertificateRequest
-
-    class _TrackingRevoker:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, int]] = []
-
-        @property
-        def supports_instant_revocation(self) -> bool:
-            return True
-
-        async def revoke(
-            self,
-            nats_public_key: str,
-            *,
-            revoke_until: int,
-            all_revocations: dict[str, int] = {},  # noqa: B006
-            prune_before: int | None = None,
-        ) -> RevocationOutcome:
-            self.calls.append((nats_public_key, revoke_until))
-            merged = dict(all_revocations)
-            merged[nats_public_key] = max(merged.get(nats_public_key, 0), revoke_until)
-            if prune_before is not None:
-                merged = {k: v for k, v in merged.items() if k == nats_public_key or v >= prune_before}
-            return RevocationOutcome(
-                revoked=True,
-                revoked_at=merged[nats_public_key],
-                detail="ok",
-                confirmed_revocations=merged,
-            )
-
     def _decode_jwt_claims(token: str) -> dict[str, Any]:
         return json.loads(b64url_decode(token.split(".")[1]).decode("utf-8"))
 
-    layout = InstanceLayout.at(tmp_path / "inst-jwt-ticks")
-    auth_keys, _ = ensure_authority_keys(layout, "install-ticks")
-    auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
-    w_keys, _ = ensure_host_keys(layout, "worker-1")
-    acct = NatsSigningKey.generate("account")
-    t0 = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    t0 = _DEFAULT_NOW
     clock_now = t0
     revoker = _TrackingRevoker()
-    profile = HostProfile("worker-1", ("team_a",), ("worker_host",), ("researcher",), 4, "connected")
-    write_expected_hosts(
-        layout.trust_expected_hosts_path,
-        {
-            "worker-1": ExpectedHost(
-                "worker-1",
-                w_keys.key_id,
-                w_keys.public_key_text,
-                frozenset({"worker_host"}),
-                frozenset({"team_a"}),
-                agent_types=frozenset({"researcher"}),
-                session_limit=4,
-            )
-        },
-    )
-    bundle = BootstrapBundle("install-ticks", ((auth_keys.key_id, auth_keys.public_key_text),), partitions=8)
-    write_bundle(layout.trust_bootstrap_path, bundle)
-    authority = InstallationAuthority(
-        layout,
-        auth_keys,
-        auth_host_keys,
-        partitions=8,
-        queues=TEST_QUEUE_LIMITS,
+    env = _setup_worker_authority(
+        tmp_path,
+        "inst-jwt-ticks",
+        installation="install-ticks",
+        now=t0,
         clock=lambda: clock_now,
-        credential_lifetime_seconds=300,
-        nats_account_public_key=acct.public_key,
-        nats_account_signing_key=acct,
+        with_account=True,
         revoker=revoker,
+        seed_cert=False,
+        signed_revocations=True,
     )
-    authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), t0)
-    authority._revocations = authority.revocations_record(sequence=1, revocation_epoch=1, entries=[], issued=t0)
-    authority._teams = ("team_a",)
-    authority._started = True
-    authority.live = SimpleNamespace()  # type: ignore[assignment]
-    bucket = _Bucket()
-    authority._records = AsyncMock(return_value=bucket)  # type: ignore[method-assign]
+    authority, layout, w_keys, bucket = env["authority"], env["layout"], env["w_keys"], env["bucket"]
+    profile = HostProfile("worker-1", ("team_a",), ("worker_host",), ("researcher",), 4, "connected")
     authority._bucket_keys = AsyncMock(  # type: ignore[method-assign]
         side_effect=lambda prefix: [k for k in bucket.values if k.startswith(prefix.removesuffix(">"))]
     )
@@ -2731,19 +2306,14 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
 
     # 1. Real answer_join mints a JWT for k_join and persists recorded_jwt_exp >= iat.
     k_join = NatsSigningKey.generate("user").public_key
-    join_req = {
-        "runtime": "worker-1",
-        "teams": ["team_a"],
-        "roles": ["worker_host"],
-        "agent_types": ["researcher"],
-        "session_limit": 4,
-        "connection_class": "connected",
-        "deployment": "local",
-        "application_key": {"key_id": w_keys.key_id, "public_key": w_keys.public_key_text},
-        "nats_public_key": k_join,
-        "profile_sha256": profile.digest(),
-        "contract_sha256": authority.contract_sha256,
-    }
+    join_req = join_body(
+        runtime="worker-1",
+        teams=["team_a"],
+        application_key={"key_id": w_keys.key_id, "public_key": w_keys.public_key_text},
+        nats_public_key=k_join,
+        profile_sha256=profile.digest(),
+        contract_sha256=authority.contract_sha256,
+    )
     join_reply = await authority.answer_join(SimpleNamespace(raw={"body": join_req}))  # type: ignore[arg-type]
     assert join_reply["outcome"] == "ok"
     join_claims = _decode_jwt_claims(join_reply["connection"]["jwt"])
@@ -2762,16 +2332,7 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
         "profile_sha256": profile.digest(),
         "contract_sha256": authority.contract_sha256,
     }
-    verified_renew = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-active-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=renew_body,
-        raw={"body": renew_body},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk-1",
-        frame_digest="fd-1",
-    )
+    verified_renew = _renew_frame(cert1, renew_body, key="worker-1|renew-active-1", rk="rk-1", fd="fd-1")
     renew_reply = await authority._renew(verified_renew, give_up=False)
     assert renew_reply["outcome"] == "ok"
     renew_claims = _decode_jwt_claims(renew_reply["connection"]["jwt"])
@@ -2800,43 +2361,20 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
 
     # 3. Expired JWT (recorded_jwt_exp < now_ts): a second worker joins, its JWT expires, then multi-partition
     # host_lost runs across 3 consecutive seconds — must push once with revoke_until == jwt_exp >= jwt_iat.
-    w2_keys, _ = ensure_host_keys(layout, "worker-2")
+    w2_keys, _ = host_keys.ensure_host_keys(layout, "worker-2")
     k_exp = NatsSigningKey.generate("user").public_key
     profile2 = HostProfile("worker-2", ("team_a",), ("worker_host",), ("researcher",), 4, "connected")
-    write_expected_hosts(
-        layout.trust_expected_hosts_path,
-        {
-            "worker-2": ExpectedHost(
-                "worker-2",
-                w2_keys.key_id,
-                w2_keys.public_key_text,
-                frozenset({"worker_host"}),
-                frozenset({"team_a"}),
-                agent_types=frozenset({"researcher"}),
-                session_limit=4,
-            )
-        },
-    )
+    write_expected_hosts(layout.trust_expected_hosts_path, {"worker-2": _worker_expected("worker-2", w2_keys)})
     clock_now = t0 + timedelta(seconds=200)
-    join2_reply = await authority.answer_join(
-        SimpleNamespace(
-            raw={
-                "body": {
-                    "runtime": "worker-2",
-                    "teams": ["team_a"],
-                    "roles": ["worker_host"],
-                    "agent_types": ["researcher"],
-                    "session_limit": 4,
-                    "connection_class": "connected",
-                    "deployment": "local",
-                    "application_key": {"key_id": w2_keys.key_id, "public_key": w2_keys.public_key_text},
-                    "nats_public_key": k_exp,
-                    "profile_sha256": profile2.digest(),
-                    "contract_sha256": authority.contract_sha256,
-                }
-            }
-        )  # type: ignore[arg-type]
+    join2_body = join_body(
+        runtime="worker-2",
+        teams=["team_a"],
+        application_key={"key_id": w2_keys.key_id, "public_key": w2_keys.public_key_text},
+        nats_public_key=k_exp,
+        profile_sha256=profile2.digest(),
+        contract_sha256=authority.contract_sha256,
     )
+    join2_reply = await authority.answer_join(SimpleNamespace(raw={"body": join2_body}))  # type: ignore[arg-type]
     assert join2_reply["outcome"] == "ok"
     exp_claims = _decode_jwt_claims(join2_reply["connection"]["jwt"])
     w2_jwt_exp = int(exp_claims["exp"])
@@ -2872,19 +2410,10 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
     # 4. Pre-existing ledger with confirmed revoke_until > recorded_jwt_exp (written by older code clamping to now):
     # must neither downgrade the stored timestamp nor re-push across 1-second ticks.
     k_legacy = NatsSigningKey.generate("user").public_key
-    w3_keys, _ = ensure_host_keys(layout, "worker-3")
-    req3 = CertificateRequest(
-        runtime="worker-3",
-        teams=("team_a",),
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        session_limit=4,
-        connection_class="connected",
-        key_id=w3_keys.key_id,
-        public_key=w3_keys.public_key_text,
-        nats_public_key=k_legacy,
+    w3_keys, _ = host_keys.ensure_host_keys(layout, "worker-3")
+    cert3 = authority.certificate_record(
+        _worker_cert_request("worker-3", w3_keys, k_legacy), epoch=1, revocation_epoch=1, issued=t0
     )
-    cert3 = authority.certificate_record(req3, epoch=1, revocation_epoch=1, issued=t0)
     authority._trust.add(json.dumps(cert3).encode(), now=t0)
     legacy_exp = int(t0.timestamp()) + 300
     legacy_clamped = legacy_exp + 500
@@ -2924,19 +2453,10 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
 
     # 6. No-recorded-expiry branch (C04): once banned and confirmed, subsequent 1-second ticks do not re-push.
     k_no_exp = NatsSigningKey.generate("user").public_key
-    w4_keys, _ = ensure_host_keys(layout, "worker-4")
-    req4 = CertificateRequest(
-        runtime="worker-4",
-        teams=("team_a",),
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        session_limit=4,
-        connection_class="connected",
-        key_id=w4_keys.key_id,
-        public_key=w4_keys.public_key_text,
-        nats_public_key=k_no_exp,
+    w4_keys, _ = host_keys.ensure_host_keys(layout, "worker-4")
+    cert4 = authority.certificate_record(
+        _worker_cert_request("worker-4", w4_keys, k_no_exp), epoch=1, revocation_epoch=1, issued=t0
     )
-    cert4 = authority.certificate_record(req4, epoch=1, revocation_epoch=1, issued=t0)
     authority._trust.add(json.dumps(cert4).encode(), now=t0)
     assert authority._ledger.nats_key_jwt_expiry(k_no_exp) is None
     revoker.calls.clear()

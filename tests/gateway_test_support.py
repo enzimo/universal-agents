@@ -34,7 +34,7 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
-from tests.test_protocol1_durable_receiver import (
+from tests.protocol1_receiver_support import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
@@ -47,12 +47,13 @@ from tests.test_protocol1_durable_receiver import (
 class SimpleIdGen:
     """Deterministic sequential ID generator for gateway client tests."""
 
-    def __init__(self) -> None:
+    def __init__(self, tag: str = "") -> None:
         self._n = 0
+        self._tag = f"_{tag}" if tag else ""
 
     def next_id(self, prefix: str = "id") -> str:
         self._n += 1
-        return f"{prefix}_{self._n}"
+        return f"{prefix}{self._tag}_{self._n}"
 
     def new_correlation_id(self) -> str:
         return self.next_id("corr")

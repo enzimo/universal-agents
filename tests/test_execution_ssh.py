@@ -13,10 +13,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -26,7 +26,6 @@ from strands.interrupt import InterruptException
 from access_catalog.catalog import CatalogSource
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
-from custom_agents.access_runtime import decide_call
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
 from custom_tools.providers import execution_control as tools
 from custom_tools.providers.changes import apply_change
@@ -69,88 +68,34 @@ from tests.execution_access_support import (
     team_owner,
     write_ssh_material,
 )
-
-_AGREEMENT_GUARD = ExecutionAccessGuard(authorization_enabled=False)
-_DEFAULT_CALLER = SSHCallerContext(
-    agent_type="TeamArchitect",
-    task_id="task_change",
-    person_id="user_alice",
+from tests.ssh_test_support import (
+    AGREEMENT_GUARD as _AGREEMENT_GUARD,
+    DEFAULT_CALLER as _DEFAULT_CALLER,
+    MaterialProvider as _MaterialProvider,
+    create_session_and_delegation,
+    framed_ed25519_pub as _framed_ed25519_pub,
+    generate_ed25519_keypair,
+    make_basic_broker as _broker,
+    make_basic_session as _session,
+    make_enrolled_target,
+    make_pinned_target_settings,
+    make_typing_approval as _typing_approval,
+    make_worker_agent as _make_worker_agent,
+    running_ssh_broker as _running_ssh_broker,
+    seed_ssh_catalog as _seed_ssh_catalog,
+    setup_cedar_ssh_e2e_world,
+    write_fake_keyscan as _write_fake_keyscan,
+    write_fake_ssh_exec,
+    write_fake_sudo,
 )
 
 
-def _session(key_bytes: bytes, *, session_id: str = "ssh_sess_test") -> InteractiveSessionV1:
-    target = SSHConnectionTargetV1(
-        host="ops.internal",
-        username="deploy",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=host_key_fingerprint(key_bytes),
-        credential_binding_id="credential_binding_ssh",
-    )
-    digest = target.calculate_digest()
-    return InteractiveSessionV1(
-        session_id=session_id,
-        owner=team_owner(),
-        target=target,
-        target_digest=digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id=session_id,
-            resource_digest=digest,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        ),
-    )
+def _write_fake_tool_ssh(directory: Path, *, extract_root: Path, state_dir: Path) -> Path:
+    return write_fake_ssh_exec(directory, mode="tool", extract_root=extract_root, state_dir=state_dir)
 
 
-def _typing_approval(session: InteractiveSessionV1) -> ActivationRecordV2:
-    return build_activation(
-        ExecutionActivationKind.SSH_INTERACT,
-        resource_id=session.session_id,
-        resource_digest=session.target_digest,
-        function="change:execution_ssh_interaction",
-    )
-
-
-class _MaterialProvider:
-    def __init__(self, material: SSHCredentialMaterial):
-        self.material = material
-
-    @contextmanager
-    def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
-        yield self.material
-
-
-class _UnavailableMaterialProvider:
-    @contextmanager
-    def prepare(self, _session: InteractiveSessionV1) -> Iterator[SSHCredentialMaterial]:
-        raise PermissionError("credential material unavailable")
-        yield  # pragma: no cover
-
-
-def _material(tmp_path: Path, *, key_bytes: bytes) -> SSHCredentialMaterial:
-    identity, known_hosts = write_ssh_material(tmp_path / "ssh", key_bytes=key_bytes)
-    return SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts)
-
-
-def _broker(
-    tmp_path: Path,
-    repository: SqliteExecutionControlRepository,
-    *,
-    key_bytes: bytes = b"test-host-public-key",
-    material_provider: Any = None,
-    broker_id: str = "ssh-broker-a",
-    **extra: Any,
-) -> SSHSessionBroker:
-    return SSHSessionBroker(
-        repository=repository,
-        authorization_guard=_AGREEMENT_GUARD,
-        material_provider=material_provider or _MaterialProvider(_material(tmp_path, key_bytes=key_bytes)),
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        team_id="team_alpha",
-        broker_id=broker_id,
-        ssh_executable=str(fake_ssh(tmp_path / "bin")),
-        **extra,
-    )
+def _write_fake_tool_sudo(directory: Path, *, expected_password: str) -> Path:
+    return write_fake_sudo(directory, expected_password=expected_password, isolate_child_session=False)
 
 
 async def _read_until(broker: SSHSessionBroker, session_id: str, expected: bytes) -> bytes:
@@ -239,62 +184,6 @@ async def test_an_agreement_session_is_refused_once_authorization_is_on(tmp_path
 # -- end to end through the agent tools -------------------------------------------
 
 
-@asynccontextmanager
-async def _running_ssh_broker(
-    instance: Any,
-    lead: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    root_token: str = "test-ssh-broker-root",
-    configure_runtime: Any = None,
-) -> AsyncIterator[tuple[Any, Any, str]]:
-    """Start a real ``SecureToolBrokerService`` for SSH tests and bind agent env vars to it."""
-
-    from aiohttp.test_utils import TestServer
-    from access_control.caller_tokens import CALLER_MANAGER, derive_caller_token
-    from secure_tool_broker.access_gate import build_broker_access_gate
-    from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig
-    from secure_tool_broker.service import SecureToolBrokerService
-    from tests.broker_access_support import broker_authority_verifier
-
-    auth_enabled = bool(instance.config.authorization.enabled)
-    gate = build_broker_access_gate(
-        instance_root=instance.root,
-        team_id=lead.team_id,
-        authorization_enabled=auth_enabled,
-        storage_settings=instance.config.manager_storage_settings,
-        cedar_binary=str(CEDAR_BINARY) if auth_enabled else None,
-        verifier=broker_authority_verifier(),
-        lead_agent_type="TeamArchitect",
-    )
-    ssh_cfg = BrokerExecutionSSHConfig.from_runtime_settings(
-        instance_root_path=str(instance.root),
-        instance_name=instance.config.instance_name,
-        storage_settings=instance.config.manager_storage_settings,
-        ssh=instance.config.execution_control.ssh,
-        execution_enabled=instance.config.execution_control.enabled,
-        lead_agent_type="TeamArchitect",
-        config_path=str(instance.config_path),
-        config_source_revision=instance.config.source_revision,
-    )
-    broker_service = SecureToolBrokerService(
-        token=root_token,
-        access_gate=gate,
-        execution_ssh_config=ssh_cfg,
-    )
-    if configure_runtime is not None:
-        assert broker_service._execution_ssh is not None
-        configure_runtime(broker_service._execution_ssh)
-    async with TestServer(broker_service.build_app()) as server:
-        base_url = str(server.make_url("")).rstrip("/")
-        monkeypatch.setenv("SECURE_TOOL_BROKER_INTERNAL_BASE_URL", base_url)
-        monkeypatch.setenv(
-            "SECURE_TOOL_BROKER_TOKEN",
-            derive_caller_token(root_token, CALLER_MANAGER),
-        )
-        yield broker_service, server, root_token
-
-
 @pytest_asyncio.fixture
 async def lead(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest):
     use_signed_contexts(monkeypatch)
@@ -358,99 +247,6 @@ async def test_a_session_is_used_only_for_the_person_it_was_created_for(lead: An
 
 
 # -- Checkpoint 6: Enrollment, Bounded Delegation, and ExecutionAccessGuard -------
-
-
-def _framed_ed25519_pub(seed: bytes = b"\x09" * 32) -> str:
-    import base64
-    import struct
-
-    wire = b"ssh-ed25519"
-    blob = struct.pack(">I", len(wire)) + wire + struct.pack(">I", len(seed)) + seed
-    return f"ssh-ed25519 {base64.b64encode(blob).decode('ascii')} test@host"
-
-
-def _seed_ssh_catalog(
-    db_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    owner_scope: Any,
-    key_name: str = "build_mac_ssh_key",
-    boot_name: str | None = "build_mac_ssh_bootstrap",
-    pub_line: str | None = None,
-    boot_username: str = "admin",
-    include_tailscale_key: bool = True,
-) -> str:
-    from secure_tool_broker import credential_catalog
-    from secure_tool_broker.credential_catalog import (
-        CatalogCredential,
-        CatalogCredentialField,
-        CatalogSourceRef,
-        CredentialCatalog,
-    )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-
-    monkeypatch.setenv("SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH", str(db_path))
-    key_pub = pub_line or _framed_ed25519_pub(b"\x11" * 32)
-    creds: dict[str, CatalogCredential] = {
-        key_name: CatalogCredential(
-            display_name="Build Mac SSH Key",
-            purpose="SSH key for build host",
-            fields={
-                "ssh_public_key": CatalogCredentialField(
-                    kind="custom",
-                    visibility="metadata_visible",
-                    value_source="user_provided",
-                    value=key_pub,
-                ),
-                "ssh_private_key": CatalogCredentialField(
-                    kind="credential_file",
-                    visibility="secret",
-                    value_source="existing_source",
-                    resolution_order=[
-                        CatalogSourceRef(source="sealbox", item_name=key_name, field_ref="ssh_private_key")
-                    ],
-                ),
-            },
-        )
-    }
-    if boot_name is not None:
-        boot_fields: dict[str, CatalogCredentialField] = {
-            "username": CatalogCredentialField(
-                kind="username",
-                visibility="metadata_visible",
-                value_source="user_provided",
-                value=boot_username,
-            ),
-            "admin_password": CatalogCredentialField(
-                kind="password",
-                visibility="secret",
-                value_source="existing_source",
-                resolution_order=[
-                    CatalogSourceRef(source="sealbox", item_name=boot_name, field_ref="admin_password")
-                ],
-            ),
-        }
-        if include_tailscale_key:
-            boot_fields["tailscale_auth_key"] = CatalogCredentialField(
-                kind="token",
-                visibility="secret",
-                value_source="existing_source",
-                resolution_order=[
-                    CatalogSourceRef(source="sealbox", item_name=boot_name, field_ref="tailscale_auth_key")
-                ],
-            )
-        creds[boot_name] = CatalogCredential(
-            display_name="Build Mac Bootstrap",
-            purpose="One-time bootstrap password",
-            fields=boot_fields,
-        )
-    scope = (
-        CredentialOwnerScope.user(owner_scope.owner_id)
-        if owner_scope.scope_kind.value == "user"
-        else CredentialOwnerScope.team(owner_scope.team_id)
-    )
-    credential_catalog.save_catalog(CredentialCatalog(credentials=creds), scope=scope)
-    return key_pub
 
 
 @needs_cedar
@@ -2108,363 +1904,39 @@ def test_ssh_delegation_uses_agent_type_port_and_refuses_when_unconfigured(
     assert staged["status"] == "staged"
 
 
-def _make_worker_agent(lead: Any, *, agent_id: str, agent_type: str) -> Any:
-    """Create a worker agent sharing the manager's instance, access store, and signed task context."""
-
-    from types import SimpleNamespace
-
-    fields = dict(vars(lead))
-    fields["id"] = agent_id
-    fields["agent_id"] = agent_id
-    fields["named_agent_type"] = agent_type
-    fields["is_team_lead"] = False
-    return SimpleNamespace(**fields)
-
-
-def _write_fake_keyscan(directory: Path, *, public_key: str) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    script = directory / "fake-ssh-keyscan"
-    script.write_text(
-        f"#!/bin/sh\nprintf '198.51.100.77 {public_key}\\n'\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return script
-
-
-def _write_fake_tool_ssh(directory: Path, *, extract_root: Path, state_dir: Path) -> Path:
-    """Fake ssh binary supporting -T command/sudo/bootstrap/tar-extract and -tt interactive PTY."""
-
-    import sys
-
-    directory.mkdir(parents=True, exist_ok=True)
-    script = directory / "fake-tool-ssh"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import os, pathlib, subprocess, sys\n"
-        f"extract_root = pathlib.Path({str(extract_root)!r})\n"
-        f"state_dir = pathlib.Path({str(state_dir)!r})\n"
-        "state_dir.mkdir(parents=True, exist_ok=True)\n"
-        "argv = sys.argv[1:]\n"
-        "if '-tt' in argv:\n"
-        "    line = sys.stdin.readline()\n"
-        "    sys.stdout.write(f'pty:{line}')\n"
-        "    sys.stdout.flush()\n"
-        "    import time; time.sleep(10)\n"
-        "    sys.exit(0)\n"
-        "if '--' not in argv:\n"
-        "    sys.exit(2)\n"
-        "idx = argv.index('--')\n"
-        "remote_parts = argv[idx + 2 :]\n"
-        "remote_cmd = ' '.join(remote_parts)\n"
-        "if os.environ.get('SSH_ASKPASS') and 'authorized_keys' in remote_cmd:\n"
-        "    pw = subprocess.check_output([os.environ['SSH_ASKPASS']], text=True).strip()\n"
-        "    pub = sys.stdin.readline().strip()\n"
-        "    (state_dir / 'askpass_pw.txt').write_text(pw, encoding='utf-8')\n"
-        "    (state_dir / 'enrolled_pub.txt').write_text(pub, encoding='utf-8')\n"
-        "    sys.exit(0)\n"
-        "if 'tar -xzf -' in remote_cmd:\n"
-        "    extract_root.mkdir(parents=True, exist_ok=True)\n"
-        "    data = sys.stdin.buffer.read()\n"
-        "    proc = subprocess.run(['tar', '-xzf', '-', '-C', str(extract_root)], input=data)\n"
-        "    sys.exit(proc.returncode)\n"
-        "env = dict(os.environ)\n"
-        "env['HOME'] = str(state_dir)\n"
-        "proc = subprocess.run(['sh', '-c', remote_cmd], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env)\n"
-        "sys.exit(proc.returncode)\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return script
-
-
-def _write_fake_tool_sudo(directory: Path, *, expected_password: str) -> Path:
-    import sys
-
-    directory.mkdir(parents=True, exist_ok=True)
-    script = directory / "fake-tool-sudo"
-    stamp_dir = directory / "stamps"
-    stamp_dir.mkdir(parents=True, exist_ok=True)
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import os, pathlib, subprocess, sys\n"
-        f"stamp = pathlib.Path({str(stamp_dir)!r}) / f'ppid_{{os.getppid()}}'\n"
-        f"expected = {expected_password!r}\n"
-        "args = sys.argv[1:]\n"
-        "if args == ['-k']:\n"
-        "    stamp.unlink(missing_ok=True)\n"
-        "    sys.exit(0)\n"
-        "if '-S' in args and '-v' in args:\n"
-        "    pw = sys.stdin.readline().rstrip('\\r\\n')\n"
-        "    if pw != expected:\n"
-        "        sys.stderr.write('Sorry, try again.\\n')\n"
-        "        sys.exit(1)\n"
-        "    stamp.write_text('ok', encoding='utf-8')\n"
-        "    sys.exit(0)\n"
-        "if '-n' in args and args[-1] == 'true':\n"
-        "    sys.exit(0 if stamp.exists() else 1)\n"
-        "if '-n' in args and '--' in args:\n"
-        "    if not stamp.exists():\n"
-        "        sys.stderr.write('sudo: a password is required\\n')\n"
-        "        sys.exit(1)\n"
-        "    cmd = args[args.index('--') + 1 :]\n"
-        "    sys.exit(subprocess.run(cmd).returncode)\n"
-        "sys.exit(2)\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return script
-
-
-def _write_fake_tool_tailscale(directory: Path, record_file: Path) -> Path:
-    import sys
-
-    directory.mkdir(parents=True, exist_ok=True)
-    script = directory / "fake-tool-tailscale"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import json, pathlib, sys\n"
-        f"record = pathlib.Path({str(record_file)!r})\n"
-        "args = sys.argv[1:]\n"
-        "auth_key = ''\n"
-        "for item in args:\n"
-        "    if item.startswith('--auth-key=file:'):\n"
-        "        auth_key = pathlib.Path(item.split('file:', 1)[1]).read_text(encoding='utf-8').strip()\n"
-        "record.write_text(json.dumps({'args': args, 'auth_key': auth_key}), encoding='utf-8')\n"
-        "print('tailscale-connected')\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-    return script
-
-
 @needs_cedar
 @pytest.mark.asyncio
 async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdown(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End-to-end real Cedar + SQLite + live SecureToolBrokerService test (C71, C74, C75, C76).
+    """End-to-end real Cedar + SQLite + live SecureToolBrokerService test (C71, C74, C75, C76)."""
 
-    Verifies:
-    - All Sealbox-backed SSH operations run inside SecureToolBrokerService (C71).
-    - plan_execution_ssh_target runs a trusted broker probe and refuses a mismatched
-      expected_host_key_fingerprint (C74).
-    - Delegated worker receives fn:execution_control only via TeamLead hand-on for
-      the task (NO lasting worker grant), verified through BOTH the agent Cedar
-      access hook (decide_call) and BrokerAccessGate; a worker without access is
-      refused by the hook and gate, while an unrelated worker with hand-on access
-      is refused by ExecutionAccessGuard (C75).
-    - close_execution_ssh_session enforces ExecutionAccessGuard.require_ssh_close
-      and _error_payload maps missing path, file-size/type, and lost lease to
-      distinct actionable error codes (C76).
-    """
-
-    import subprocess
-    from custom_agents import access_runtime
-    from custom_agents.execution_control_service import ExecutionControlService
-    from custom_messages.contracts.access_v2 import (
-        AccessLevel,
-        DelegationMode,
-        GrantKind,
-        GrantLifetime,
-        GrantV1,
-        SubjectKind,
-        SubjectRefV1,
-        TargetKind,
-        TargetRefV1,
-    )
-    from custom_tools import agent_team_port
     from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_REGULAR_FILE, PathPolicyError
     from custom_tools.providers import _execution_ssh
     from custom_tools.workspace_scope import current_workspace_scope
     from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
-    from secure_tool_broker import credential_catalog
-    from secure_tool_broker.credential_catalog import (
-        CatalogCredential,
-        CatalogCredentialField,
-        CatalogSourceRef,
-        CredentialCatalog,
-    )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
     from storage.execution_control_repository import StaleExecutionFence
-    from tests.change_approval_support import owner
 
-    use_signed_contexts(monkeypatch)
-    monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
-        lambda: {
-            "TeamArchitect": {},
-            "CodeWritingAgent": {},
-            "WebResearchAgent": {},
-            "BlockedWorker": {},
-        },
-    )
-
-    # Generate a real ed25519 keypair so ssh-agent / ssh-add unlock it cleanly inside the broker.
-    keygen_dir = tmp_path / "keys"
-    keygen_dir.mkdir()
-    client_key = keygen_dir / "client_ed25519"
-    subprocess.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(client_key)],
-        check=True,
-    )
-    client_priv = client_key.read_text(encoding="utf-8")
-    client_pub = client_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    _, client_pub_fp = ssh_public_key_sha256_fingerprint(client_pub)
-
-    host_pub = _framed_ed25519_pub(b"\x55" * 32)
-    _, host_fp = ssh_public_key_sha256_fingerprint(host_pub)
-    other_host_pub = _framed_ed25519_pub(b"\x99" * 32)
-    _, other_host_fp = ssh_public_key_sha256_fingerprint(other_host_pub)
-
-    extract_root = tmp_path / "remote_extract"
-    remote_state = tmp_path / "remote_state"
-    fake_ssh_bin = _write_fake_tool_ssh(tmp_path / "tool_bin", extract_root=extract_root, state_dir=remote_state)
-    fake_keyscan_bin = _write_fake_keyscan(tmp_path / "tool_bin", public_key=host_pub)
     admin_pw = "ToolE2EAdminPass!99"
     ts_key = "tskey-auth-tool-e2e-secret-99"
-    fake_sudo_bin = _write_fake_tool_sudo(tmp_path / "tool_sudo", expected_password=admin_pw)
-    ts_record = tmp_path / "ts_record.json"
-    fake_ts_bin = _write_fake_tool_tailscale(tmp_path / "tool_ts", ts_record)
-
-    instance = execution_instance(tmp_path, authorization_enabled=True)
-    instance.config.user.display_name = "Alice Smith"
-    instance.config.execution_control.ssh.ssh_executable = str(fake_ssh_bin)
-    instance.config.execution_control.ssh.allow_password_bootstrap = True
-    instance.config.execution_control.ssh.max_delegation_ttl_seconds = 1800
-    instance.config.save(instance.config_path)
-
-    lead = execution_lead(instance)
-    set_agent_ref(lead)
-
-    # C75: Give TeamArchitect a delegable fn:execution_control grant for Alice's work.
-    # NO lasting worker grants are created for CodeWritingAgent or WebResearchAgent.
-    access_svc = access_runtime.runtime_access(lead).service
-    assert access_svc is not None
-    access_svc.grant_by_person(
-        owner(lead),
-        GrantV1(
-            grant_id="new",
-            team_id=lead.team_id,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{lead.team_id}/TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.UNTIL_REVOKED,
-            delegation_depth=1,
-            delegation_mode=DelegationMode.AUTOMATIC,
-            for_person_id=owner(lead).person_id,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner(lead).person_id),
-            created_at_utc=datetime.now(timezone.utc),
-        ),
+    world = setup_cedar_ssh_e2e_world(
+        tmp_path,
+        monkeypatch,
+        key_name="e2e_ssh_key",
+        boot_name="e2e_boot",
+        admin_password=admin_pw,
+        tailscale_key=ts_key,
+        host_pub_seed=b"\x55" * 32,
+        agent_types={"TeamArchitect": {}, "CodeWritingAgent": {}, "WebResearchAgent": {}, "BlockedWorker": {}},
+        block_worker_type="BlockedWorker",
     )
-    # Block BlockedWorker on fn:execution_control so the access hook and broker gate refuse it.
-    access_svc.grant_by_person(
-        owner(lead),
-        GrantV1(
-            grant_id="new",
-            team_id=lead.team_id,
-            kind=GrantKind.BLOCK,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{lead.team_id}/BlockedWorker"),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-            level=AccessLevel.READ,
-            lifetime=GrantLifetime.UNTIL_REVOKED,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner(lead).person_id),
-            created_at_utc=datetime.now(timezone.utc),
-        ),
-    )
-
-    exec_service = ExecutionControlService(lead)
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH",
-        str(instance.config.credential_catalog_database_path),
-    )
-    from tests.broker_web_support import fake_sealbox
-
-    held = fake_sealbox(monkeypatch)
-    held["e2e_ssh_key:ssh_private_key"] = client_priv
-    held["e2e_boot:admin_password"] = admin_pw
-    held["e2e_boot:tailscale_auth_key"] = ts_key
-    scope = CredentialOwnerScope.user(exec_service.owner.owner_id)
-    credential_catalog.save_catalog(
-        CredentialCatalog(
-            credentials={
-                "e2e_ssh_key": CatalogCredential(
-                    display_name="E2E SSH Key",
-                    purpose="Deploy E2E host",
-                    fields={
-                        "ssh_public_key": CatalogCredentialField(
-                            kind="custom",
-                            visibility="metadata_visible",
-                            value_source="user_provided",
-                            value=client_pub,
-                        ),
-                        "ssh_private_key": CatalogCredentialField(
-                            kind="credential_file",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(source="sealbox", item_id="e2e_ssh_key", field_ref="ssh_private_key")
-                            ],
-                        ),
-                    },
-                ),
-                "e2e_boot": CatalogCredential(
-                    display_name="E2E Host Bootstrap",
-                    purpose="Bootstrap admin account",
-                    fields={
-                        "username": CatalogCredentialField(
-                            kind="username",
-                            visibility="metadata_visible",
-                            value_source="user_provided",
-                            value="ops",
-                        ),
-                        "admin_password": CatalogCredentialField(
-                            kind="password",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(source="sealbox", item_id="e2e_boot", field_ref="admin_password")
-                            ],
-                        ),
-                        "tailscale_auth_key": CatalogCredentialField(
-                            kind="token",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(source="sealbox", item_id="e2e_boot", field_ref="tailscale_auth_key")
-                            ],
-                        ),
-                    },
-                ),
-            }
-        ),
-        scope=scope,
-    )
-
-    # Start a real SecureToolBrokerService with real Cedar BrokerAccessGate and BrokerExecutionSSHRuntime.
-    def _configure_e2e(rt: Any) -> None:
-        rt.broker.ssh_keyscan_executable = str(fake_keyscan_bin)
-        rt.broker.sudo_search_paths = (str(fake_sudo_bin),)
-        rt.broker.tailscale_search_paths = (str(fake_ts_bin),)
-
-    async def _invoke_with_access_hook(agent: Any, tool_fn: Any, **kwargs: Any) -> dict[str, Any]:
-        """Run the real Cedar access hook (decide_call) before invoking the tool function."""
-        set_agent_ref(agent)
-        fn_name = tool_fn._tool_func.__name__
-        decision = decide_call(agent, fn_name, kwargs)
-        assert decision is not None
-        if not decision.allowed:
-            return {
-                "status": "access_denied",
-                "error_code": "hook_access_denied",
-                "reason": decision.reason,
-            }
-        result = tool_fn._tool_func(**kwargs)
-        if asyncio.iscoroutine(result):
-            result = await result
-        return json.loads(result)
+    instance, lead, held = world.instance, world.lead, world.held
+    client_pub, client_pub_fp = world.client_pub, world.client_pub_fp
+    host_fp = world.host_fp
+    extract_root, remote_state, ts_record = world.extract_root, world.remote_state, world.ts_record
+    _configure_e2e, _invoke_with_access_hook = world.configure_e2e, world.invoke_with_access_hook
+    _, other_host_fp = ssh_public_key_sha256_fingerprint(_framed_ed25519_pub(b"\x99" * 32))
 
     async with _running_ssh_broker(
         instance,
@@ -4342,14 +3814,13 @@ async def test_c84_shared_binding_pinned_target_enforcement_and_inflight_open_ra
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.execution_contracts import (
-        EnrolledSSHTargetV1,
         SSHTargetLifecycle,
         SSHTargetPlatform,
         ssh_public_key_sha256_fingerprint,
     )
     from runtime_hosting.ssh import ConfiguredSSHCredentialMaterialProvider
     from runtime_hosting.ssh_network import SSHNetworkPolicy
-    from runtime_settings.execution import ExecutionSSHSettings, ExecutionSSHTargetSettings
+    from runtime_settings.execution import ExecutionSSHSettings
 
     use_signed_contexts(monkeypatch)
     key_bytes = b"c84-shared-binding-key"
@@ -4370,28 +3841,8 @@ async def test_c84_shared_binding_pinned_target_enforcement_and_inflight_open_ra
         state_dir=tmp_path / "c84_state",
     )
     fp = host_key_fingerprint(key_bytes)
-    target_a = ExecutionSSHTargetSettings(
-        target_id="ops.a",
-        host="ops-a.internal",
-        port=22,
-        username="automation",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=fp,
-        credential_binding_id="shared_binding",
-        identity_file=str(identity),
-        known_hosts_file=str(known_hosts),
-    )
-    target_b = ExecutionSSHTargetSettings(
-        target_id="ops.b",
-        host="ops-b.internal",
-        port=22,
-        username="automation",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=fp,
-        credential_binding_id="shared_binding",
-        identity_file=str(identity),
-        known_hosts_file=str(known_hosts),
-    )
+    target_a = make_pinned_target_settings("ops.a", "ops-a.internal", fp, "shared_binding", identity, known_hosts)
+    target_b = make_pinned_target_settings("ops.b", "ops-b.internal", fp, "shared_binding", identity, known_hosts)
     instance.config.execution_control.ssh.enabled = True
     instance.config.execution_control.ssh.ssh_executable = str(fake_ssh_bin)
     instance.config.execution_control.ssh.targets = (target_a, target_b)
@@ -4518,73 +3969,37 @@ async def test_c84_shared_binding_pinned_target_enforcement_and_inflight_open_ra
 
     # Case 1: Enrolled target whose network_policy tightens during await _enter_context_safely.
     host_pub = _framed_ed25519_pub(b"\x84" * 32)
-    enrolled_algo, enrolled_fp = ssh_public_key_sha256_fingerprint(host_pub)
+    enrolled_algo, _ = ssh_public_key_sha256_fingerprint(host_pub)
     enrolled_key_bytes = base64.b64decode(host_pub.split()[1])
     owner_scope = team_owner()
-    enrolled_seed = {
-        "target_id": "c84_race_enrolled",
-        "owner": owner_scope,
-        "host": "race.example.com",
-        "port": 22,
-        "username": "deploy",
-        "platform": SSHTargetPlatform.LINUX,
-        "host_key_algorithm": enrolled_algo,
-        "host_key_fingerprint": enrolled_fp,
-        "host_key_public_key": host_pub,
-        "credential_key": "race_ssh_key",
-        "credential_owner_scope": owner_scope,
-        "credential_public_key_fingerprint": enrolled_fp,
-        "lifecycle": SSHTargetLifecycle.PERSISTENT,
-        "expires_at_utc": None,
-        "reason": "C84 in-flight open race test",
-    }
-    placeholder = build_activation(
-        ExecutionActivationKind.SSH_TARGET_ENROLL,
-        resource_id="c84_race_enrolled",
-        resource_digest="0" * 64,
+    enrolled = make_enrolled_target(
+        target_id="c84_race_enrolled",
+        host="race.example.com",
+        port=22,
+        username="deploy",
+        platform=SSHTargetPlatform.LINUX,
+        host_pub=host_pub,
+        credential_key="race_ssh_key",
         owner_scope=owner_scope,
+        lifecycle=SSHTargetLifecycle.PERSISTENT,
+        reason="C84 in-flight open race test",
         mode=ChangeApprovalMode.AGREEMENT,
-        function="change:execution_ssh_target_enroll",
-    )
-    enrolled_digest = EnrolledSSHTargetV1.model_construct(activation=placeholder, **enrolled_seed).enrollment_digest()
-    enrolled = EnrolledSSHTargetV1(
-        activation=build_activation(
-            ExecutionActivationKind.SSH_TARGET_ENROLL,
-            resource_id="c84_race_enrolled",
-            resource_digest=enrolled_digest,
-            owner_scope=owner_scope,
-            mode=ChangeApprovalMode.AGREEMENT,
-            function="change:execution_ssh_target_enroll",
-        ),
-        **enrolled_seed,
     )
     repo.put_ssh_target(enrolled)
-    race_id, race_kh = write_ssh_material(
-        tmp_path / "race-enrolled-mat",
-        key_bytes=enrolled_key_bytes,
-    )
+    race_id, race_kh = write_ssh_material(tmp_path / "race-enrolled-mat", key_bytes=enrolled_key_bytes)
     race_kh.write_text(
         f"race.example.com {enrolled_algo} {base64.b64encode(enrolled_key_bytes).decode('ascii')}\n",
         encoding="utf-8",
     )
-    enrolled_conn_target = enrolled.to_connection_target()
-    enrolled_target_digest = enrolled_conn_target.calculate_digest()
-    enrolled_session = InteractiveSessionV1(
+    enrolled_session = create_session_and_delegation(
+        repo,
+        enrolled,
+        None,
         session_id="ssh_sess_c84_race_enrolled",
-        owner=owner_scope,
-        target=enrolled_conn_target,
-        target_digest=enrolled_target_digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_c84_race_enrolled",
-            resource_digest=enrolled_target_digest,
-            owner_scope=owner_scope,
-            mode=ChangeApprovalMode.AGREEMENT,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        ),
+        owner_scope=owner_scope,
+        mode=ChangeApprovalMode.AGREEMENT,
     )
-    repo.create_interactive_session(enrolled_session)
+    enrolled_conn_target = enrolled_session.target
 
     enrolled_broker = SSHSessionBroker(
         repository=repo,
@@ -4976,21 +4391,16 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
 
     import base64
     from contextlib import contextmanager
-    import subprocess
     import threading
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import ExecutionAuthorizationDenied
     from runtime_hosting.execution_contracts import (
         EnrolledSSHTargetV1,
-        ExecutionActivationKind,
         InteractiveSessionStatus,
-        InteractiveSessionV1,
         SSHDelegationBoundsV1,
         SSHTargetLifecycle,
         SSHTargetPlatform,
-        ssh_interaction_resource_digest,
-        ssh_public_key_sha256_fingerprint,
     )
     from runtime_hosting.ssh import (
         CatalogSSHCredentialMaterialProvider,
@@ -5004,15 +4414,7 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
     use_signed_contexts(monkeypatch)
     owner_scope = team_owner()
     host_pub = _framed_ed25519_pub(b"\x87" * 32)
-    host_algo, host_fp = ssh_public_key_sha256_fingerprint(host_pub)
-    user_key_path = tmp_path / "c87_user_ed25519"
-    subprocess.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(user_key_path)],
-        check=True,
-    )
-    user_pub = user_key_path.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    priv_pem = user_key_path.read_text(encoding="utf-8")
-    _user_algo, user_fp = ssh_public_key_sha256_fingerprint(user_pub)
+    _, priv_pem, user_pub = generate_ed25519_keypair(tmp_path, name="c87_user_ed25519")
 
     def _make_enrolled_and_session(
         repo: SqliteExecutionControlRepository,
@@ -5024,84 +4426,38 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
         scope: Any = None,
     ) -> tuple[EnrolledSSHTargetV1, InteractiveSessionV1]:
         active_scope = scope or owner_scope
-        seed = {
-            "target_id": target_id,
-            "owner": active_scope,
-            "host": "race87.example.com",
-            "port": 22,
-            "username": "deploy",
-            "platform": SSHTargetPlatform.LINUX,
-            "host_key_algorithm": host_algo,
-            "host_key_fingerprint": host_fp,
-            "host_key_public_key": host_pub,
-            "credential_key": "race87_ssh_key",
-            "credential_owner_scope": active_scope,
-            "credential_public_key_fingerprint": user_fp,
-            "bootstrap_credential_key": "race87_boot_cred",
-            "bootstrap_credential_owner_scope": active_scope,
-            "lifecycle": SSHTargetLifecycle.PERSISTENT,
-            "expires_at_utc": None,
-            "reason": "C87 in-flight recheck test",
-        }
-        placeholder = build_activation(
-            ExecutionActivationKind.SSH_TARGET_ENROLL,
-            resource_id=target_id,
-            resource_digest="0" * 64,
+        enrolled = make_enrolled_target(
+            target_id=target_id,
+            host="race87.example.com",
+            port=22,
+            username="deploy",
+            platform=SSHTargetPlatform.LINUX,
+            host_pub=host_pub,
+            credential_key="race87_ssh_key",
+            credential_pub=user_pub,
+            bootstrap_credential_key="race87_boot_cred",
             owner_scope=active_scope,
+            lifecycle=SSHTargetLifecycle.PERSISTENT,
+            reason="C87 in-flight recheck test",
             mode=ChangeApprovalMode.AGREEMENT,
-            function="change:execution_ssh_target_enroll",
-        )
-        digest = EnrolledSSHTargetV1.model_construct(activation=placeholder, **seed).enrollment_digest()
-        enrolled = EnrolledSSHTargetV1(
-            activation=build_activation(
-                ExecutionActivationKind.SSH_TARGET_ENROLL,
-                resource_id=target_id,
-                resource_digest=digest,
-                owner_scope=active_scope,
-                mode=ChangeApprovalMode.AGREEMENT,
-                function="change:execution_ssh_target_enroll",
-            ),
-            **seed,
         )
         repo.put_ssh_target(enrolled)
-        conn_target = enrolled.to_connection_target()
-        target_digest = conn_target.calculate_digest()
-        session = InteractiveSessionV1(
-            session_id=session_id,
-            owner=active_scope,
-            target=conn_target,
-            target_digest=target_digest,
-            connect_activation=build_activation(
-                ExecutionActivationKind.SSH_CONNECT,
-                resource_id=session_id,
-                resource_digest=target_digest,
-                owner_scope=active_scope,
-                mode=ChangeApprovalMode.AGREEMENT,
-                function="create_execution_ssh_session",
-                expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-            ),
+        bounds = (
+            SSHDelegationBoundsV1(
+                allow_broker_sudo=allow_broker_sudo, allow_password_bootstrap=allow_password_bootstrap
+            )
+            if (allow_broker_sudo or allow_password_bootstrap)
+            else None
         )
-        repo.create_interactive_session(session)
-        if allow_broker_sudo or allow_password_bootstrap:
-            bounds = SSHDelegationBoundsV1(
-                allow_broker_sudo=allow_broker_sudo,
-                allow_password_bootstrap=allow_password_bootstrap,
-            )
-            repo.put_ssh_interaction(
-                build_activation(
-                    ExecutionActivationKind.SSH_INTERACT,
-                    resource_id=session_id,
-                    resource_digest=ssh_interaction_resource_digest(
-                        target_digest=target_digest,
-                        bounds=bounds,
-                    ),
-                    owner_scope=active_scope,
-                    mode=ChangeApprovalMode.AGREEMENT,
-                    function="change:execution_ssh_interaction",
-                    expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-                ),
-                bounds=bounds,
-            )
+        session = create_session_and_delegation(
+            repo,
+            enrolled,
+            bounds,
+            session_id=session_id,
+            expires_in_seconds=3600,
+            owner_scope=active_scope,
+            mode=ChangeApprovalMode.AGREEMENT,
+        )
         return enrolled, session
 
     # (a) run_sudo(): policy tightened (1) during _probe_remote_sudo prepare AND (2) during probe exit
@@ -5479,7 +4835,8 @@ exit 0
         enrolled_sid = created_enrolled["session_id"]
         rt._broker.resolver = lambda host, port: ["198.51.100.89"]
         rt._broker.local_address_checker = lambda ip: False
-        enrolled_key_bytes = base64.b64decode(host_pub.split()[1])
+        host_algo, host_key_b64 = host_pub.split()[:2]
+        enrolled_key_bytes = base64.b64decode(host_key_b64)
         enrolled_id_file, enrolled_kh_file = write_ssh_material(
             tmp_path / "c87-enrolled-disk-mat", key_bytes=enrolled_key_bytes
         )
@@ -5654,8 +5011,6 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
     from contextlib import contextmanager
 
     from runtime_hosting.execution_contracts import (
-        EnrolledSSHTargetV1,
-        ExecutionActivationKind,
         SSHTargetLifecycle,
         SSHTargetPlatform,
         ssh_public_key_sha256_fingerprint,
@@ -5698,27 +5053,11 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
         encoding="utf-8",
     )
     pinned_fp = host_key_fingerprint(pinned_key_bytes)
-    target_a = ExecutionSSHTargetSettings(
-        target_id="c89.pinned.a",
-        host="pinned-a.internal",
-        port=22,
-        username="automation",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=pinned_fp,
-        credential_binding_id="c89_binding_a",
-        identity_file=str(pinned_id),
-        known_hosts_file=str(pinned_kh),
+    target_a = make_pinned_target_settings(
+        "c89.pinned.a", "pinned-a.internal", pinned_fp, "c89_binding_a", pinned_id, pinned_kh
     )
-    target_b = ExecutionSSHTargetSettings(
-        target_id="c89.pinned.b",
-        host="pinned-b.internal",
-        port=22,
-        username="automation",
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=pinned_fp,
-        credential_binding_id="c89_binding_b",
-        identity_file=str(pinned_id),
-        known_hosts_file=str(pinned_kh),
+    target_b = make_pinned_target_settings(
+        "c89.pinned.b", "pinned-b.internal", pinned_fp, "c89_binding_b", pinned_id, pinned_kh
     )
 
     def _save_config(
@@ -5771,42 +5110,18 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
 
         # Enroll a target in the broker's repository so enforce_settings_on_live_work validates its host.
         inst_scope = team_owner().model_copy(update={"team_id": broker.team_id})
-        seed = {
-            "target_id": "c89_enrolled",
-            "owner": inst_scope,
-            "host": "c89-enrolled.example.com",
-            "port": 22,
-            "username": "deploy",
-            "platform": SSHTargetPlatform.LINUX,
-            "host_key_algorithm": host_algo,
-            "host_key_fingerprint": host_fp,
-            "host_key_public_key": host_pub,
-            "credential_key": "c89_ssh_key",
-            "credential_owner_scope": inst_scope,
-            "credential_public_key_fingerprint": host_fp,
-            "lifecycle": SSHTargetLifecycle.PERSISTENT,
-            "expires_at_utc": None,
-            "reason": "C89 concurrency test",
-        }
-        placeholder = build_activation(
-            ExecutionActivationKind.SSH_TARGET_ENROLL,
-            resource_id="c89_enrolled",
-            resource_digest="0" * 64,
+        enrolled = make_enrolled_target(
+            target_id="c89_enrolled",
+            host="c89-enrolled.example.com",
+            port=22,
+            username="deploy",
+            platform=SSHTargetPlatform.LINUX,
+            host_pub=host_pub,
+            credential_key="c89_ssh_key",
             owner_scope=inst_scope,
+            lifecycle=SSHTargetLifecycle.PERSISTENT,
+            reason="C89 concurrency test",
             mode=ChangeApprovalMode.AGREEMENT,
-            function="change:execution_ssh_target_enroll",
-        )
-        digest = EnrolledSSHTargetV1.model_construct(activation=placeholder, **seed).enrollment_digest()
-        enrolled = EnrolledSSHTargetV1(
-            activation=build_activation(
-                ExecutionActivationKind.SSH_TARGET_ENROLL,
-                resource_id="c89_enrolled",
-                resource_digest=digest,
-                owner_scope=inst_scope,
-                mode=ChangeApprovalMode.AGREEMENT,
-                function="change:execution_ssh_target_enroll",
-            ),
-            **seed,
         )
         broker.repository.put_ssh_target(enrolled)
 
@@ -6020,7 +5335,6 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
     from custom_tools import agent_team_port
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
     from runtime_hosting.execution_contracts import (
-        ActivationRecordV2,
         ChangeApprovalMode,
         ChangeApprovalRecordV1,
         ExecutionActivationKind,
@@ -6164,15 +5478,11 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
     import base64
     import threading
     from runtime_hosting.execution_contracts import (
-        EnrolledSSHTargetV1,
         OwnerScopeKind,
         OwnerScopeV1,
         SSHDelegationBoundsV1,
         SSHTargetLifecycle,
         SSHTargetPlatform,
-        enrolled_ssh_target_digest,
-        ssh_interaction_resource_digest,
-        ssh_public_key_sha256_fingerprint,
     )
     from runtime_hosting.ssh import (
         ConfiguredSSHCredentialMaterialProvider,
@@ -6192,71 +5502,26 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
     host_pub = _framed_ed25519_pub(b"\x44" * 32)
     host_pub_parts = host_pub.split()
     host_pub_clean = f"{host_pub_parts[0]} {host_pub_parts[1]}"
-    _algo, fp = ssh_public_key_sha256_fingerprint(host_pub_clean)
     identity, known_hosts = write_ssh_material(tmp_path / "f4_mat", key_bytes=base64.b64decode(host_pub_parts[1]))
     owner_scope = OwnerScopeV1(scope_kind=OwnerScopeKind.TEAM, owner_id="team_alpha", team_id="team_alpha")
-    target = EnrolledSSHTargetV1(
+    target = make_enrolled_target(
         target_id="ssh_tgt_f4_direct",
-        owner=owner_scope,
         host="f4.example.internal",
         port=22,
         username="ops",
         platform=SSHTargetPlatform.LINUX,
-        host_key_algorithm="ssh-ed25519",
-        host_key_fingerprint=fp,
-        host_key_public_key=host_pub_clean,
+        host_pub=host_pub_clean,
         credential_key="f4_key",
-        credential_owner_scope=owner_scope,
-        credential_public_key_fingerprint=fp,
+        owner_scope=owner_scope,
         lifecycle=SSHTargetLifecycle.PERSISTENT,
         reason="f4 test",
-        activation=build_activation(
-            ExecutionActivationKind.SSH_TARGET_ENROLL,
-            resource_id="ssh_tgt_f4_direct",
-            resource_digest=enrolled_ssh_target_digest(
-                target_id="ssh_tgt_f4_direct",
-                owner=owner_scope,
-                host="f4.example.internal",
-                port=22,
-                username="ops",
-                platform=SSHTargetPlatform.LINUX,
-                host_key_algorithm="ssh-ed25519",
-                host_key_fingerprint=fp,
-                host_key_public_key=host_pub_clean,
-                credential_key="f4_key",
-                credential_owner_scope=owner_scope,
-                credential_public_key_fingerprint=fp,
-                bootstrap_credential_key=None,
-                bootstrap_credential_owner_scope=None,
-                lifecycle=SSHTargetLifecycle.PERSISTENT,
-                expires_at_utc=None,
-                reason="f4 test",
-            ),
-            owner_scope=owner_scope,
-            function="plan_execution_ssh_target",
-        ),
+        function="plan_execution_ssh_target",
     )
     repo.put_ssh_target(target)
-    known_hosts.write_text(
-        f"f4.example.internal {host_pub_clean}\n",
-        encoding="utf-8",
+    known_hosts.write_text(f"f4.example.internal {host_pub_clean}\n", encoding="utf-8")
+    sess = create_session_and_delegation(
+        repo, target, None, session_id="ssh_sess_f4_direct", owner_scope=owner_scope
     )
-    conn_target = target.to_connection_target()
-    conn_digest = conn_target.calculate_digest()
-    sess = InteractiveSessionV1(
-        session_id="ssh_sess_f4_direct",
-        owner=owner_scope,
-        target=conn_target,
-        target_digest=conn_digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id="ssh_sess_f4_direct",
-            resource_digest=conn_digest,
-            owner_scope=owner_scope,
-            function="create_execution_ssh_session",
-        ),
-    )
-    repo.create_interactive_session(sess)
 
     entered_direct = threading.Event()
     release_direct = threading.Event()
@@ -6327,49 +5592,20 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
         broker.local_address_checker = lambda ip: False
         broker.revocation_poll_interval_seconds = 60.0  # trigger _monitor_tick explicitly
 
-        # Seed enrolled target + session + typing approval in the runtime's own repository.
         rt_repo = rt._ensure_repository()
         rt_owner = OwnerScopeV1(scope_kind=OwnerScopeKind.USER, owner_id=lead.task_manager.person_id, team_id=lead.team_id)
-        rt_target = EnrolledSSHTargetV1(
+        rt_target = make_enrolled_target(
             target_id="ssh_tgt_f4_rt",
-            owner=rt_owner,
             host="f4-rt.example.internal",
             port=22,
             username="ops",
             platform=SSHTargetPlatform.LINUX,
-            host_key_algorithm="ssh-ed25519",
-            host_key_fingerprint=fp,
-            host_key_public_key=host_pub_clean,
+            host_pub=host_pub_clean,
             credential_key="f4_rt_key",
-            credential_owner_scope=rt_owner,
-            credential_public_key_fingerprint=fp,
+            owner_scope=rt_owner,
             lifecycle=SSHTargetLifecycle.PERSISTENT,
             reason="f4 runtime test",
-            activation=build_activation(
-                ExecutionActivationKind.SSH_TARGET_ENROLL,
-                resource_id="ssh_tgt_f4_rt",
-                resource_digest=enrolled_ssh_target_digest(
-                    target_id="ssh_tgt_f4_rt",
-                    owner=rt_owner,
-                    host="f4-rt.example.internal",
-                    port=22,
-                    username="ops",
-                    platform=SSHTargetPlatform.LINUX,
-                    host_key_algorithm="ssh-ed25519",
-                    host_key_fingerprint=fp,
-                    host_key_public_key=host_pub_clean,
-                    credential_key="f4_rt_key",
-                    credential_owner_scope=rt_owner,
-                    credential_public_key_fingerprint=fp,
-                    bootstrap_credential_key=None,
-                    bootstrap_credential_owner_scope=None,
-                    lifecycle=SSHTargetLifecycle.PERSISTENT,
-                    expires_at_utc=None,
-                    reason="f4 runtime test",
-                ),
-                owner_scope=rt_owner,
-                function="plan_execution_ssh_target",
-            ),
+            function="plan_execution_ssh_target",
         )
         rt_repo.put_ssh_target(rt_target)
         rt_kh = tmp_path / "f4_rt_kh"
@@ -6380,33 +5616,8 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
         broker._checked_material_provider = broker.material_provider
 
         def _make_rt_session(sid: str) -> str:
-            t_conn = rt_target.to_connection_target()
-            t_dig = t_conn.calculate_digest()
-            s = InteractiveSessionV1(
-                session_id=sid,
-                owner=rt_owner,
-                target=t_conn,
-                target_digest=t_dig,
-                connect_activation=build_activation(
-                    ExecutionActivationKind.SSH_CONNECT,
-                    resource_id=sid,
-                    resource_digest=t_dig,
-                    owner_scope=rt_owner,
-                    function="create_execution_ssh_session",
-                ),
-            )
-            rt_repo.create_interactive_session(s)
-            bounds = SSHDelegationBoundsV1(allow_typing=True)
-            rt_repo.put_ssh_interaction(
-                build_activation(
-                    ExecutionActivationKind.SSH_INTERACT,
-                    resource_id=sid,
-                    resource_digest=ssh_interaction_resource_digest(target_digest=t_dig, bounds=bounds),
-                    owner_scope=rt_owner,
-                    function="plan_execution_ssh_interaction",
-                    expires_at=datetime.now(timezone.utc) + timedelta(minutes=10),
-                ),
-                bounds=bounds,
+            create_session_and_delegation(
+                rt_repo, rt_target, SSHDelegationBoundsV1(allow_typing=True), session_id=sid, owner_scope=rt_owner
             )
             return sid
 
@@ -7026,187 +6237,26 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
 ) -> None:
     """#186 (A3, A4, A5, C05): Real-Cedar E2E recipe-only delegation runs tailscale_up, refuses free-form sudo, distinguishes Inbox cards and list_execution_ssh_sessions, and bounds long titles."""
 
-    import subprocess
-    from custom_agents import access_runtime
-    from custom_agents.access_runtime import decide_call
     from custom_agents.execution_changes import SSHInteractionChangeService
-    from custom_agents.execution_control_service import ExecutionControlService
-    from custom_messages.contracts.access_v2 import (
-        AccessLevel,
-        DelegationMode,
-        GrantLifetime,
-        GrantV1,
-        SubjectKind,
-        SubjectRefV1,
-        TargetKind,
-        TargetRefV1,
-    )
-    from custom_tools import agent_team_port
-    from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
-    from secure_tool_broker import credential_catalog
-    from secure_tool_broker.credential_catalog import (
-        CatalogCredential,
-        CatalogCredentialField,
-        CatalogSourceRef,
-        CredentialCatalog,
-    )
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-    from tests.change_approval_support import owner
 
-    use_signed_contexts(monkeypatch)
-    monkeypatch.setattr(
-        agent_team_port,
-        "_agent_type_source",
-        lambda: {
-            "TeamArchitect": {},
-            "CodeWritingAgent": {},
-            "WebResearchAgent": {},
-        },
-    )
-
-    keygen_dir = tmp_path / "keys"
-    keygen_dir.mkdir()
-    client_key = keygen_dir / "client_ed25519"
-    subprocess.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(client_key)],
-        check=True,
-    )
-    client_priv = client_key.read_text(encoding="utf-8")
-    client_pub = client_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    _, client_pub_fp = ssh_public_key_sha256_fingerprint(client_pub)
-
-    host_pub = _framed_ed25519_pub(b"\x66" * 32)
-    extract_root = tmp_path / "remote_extract"
-    remote_state = tmp_path / "remote_state"
-    fake_ssh_bin = _write_fake_tool_ssh(tmp_path / "tool_bin", extract_root=extract_root, state_dir=remote_state)
-    fake_keyscan_bin = _write_fake_keyscan(tmp_path / "tool_bin", public_key=host_pub)
     admin_pw = "RecipeOnlyAdminPass!88"
     ts_key = "tskey-auth-recipe-only-e2e-secret-88"
-    fake_sudo_bin = _write_fake_tool_sudo(tmp_path / "tool_sudo", expected_password=admin_pw)
-    ts_record = tmp_path / "ts_record.json"
-    fake_ts_bin = _write_fake_tool_tailscale(tmp_path / "tool_ts", ts_record)
-
-    instance = execution_instance(tmp_path, authorization_enabled=True)
-    instance.config.user.display_name = "Alice Smith"
-    instance.config.execution_control.ssh.ssh_executable = str(fake_ssh_bin)
-    instance.config.execution_control.ssh.allow_password_bootstrap = True
-    instance.config.execution_control.ssh.max_delegation_ttl_seconds = 1800
-    instance.config.save(instance.config_path)
-
-    lead = execution_lead(instance)
-    set_agent_ref(lead)
-
-    access_svc = access_runtime.runtime_access(lead).service
-    assert access_svc is not None
-    access_svc.grant_by_person(
-        owner(lead),
-        GrantV1(
-            grant_id="new",
-            team_id=lead.team_id,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{lead.team_id}/TeamArchitect"),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="fn:execution_control"),
-            level=AccessLevel.WRITE,
-            lifetime=GrantLifetime.UNTIL_REVOKED,
-            delegation_depth=1,
-            delegation_mode=DelegationMode.AUTOMATIC,
-            for_person_id=owner(lead).person_id,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=owner(lead).person_id),
-            created_at_utc=datetime.now(timezone.utc),
-        ),
+    world = setup_cedar_ssh_e2e_world(
+        tmp_path,
+        monkeypatch,
+        key_name="recipe_ssh_key",
+        boot_name="recipe_boot",
+        admin_password=admin_pw,
+        tailscale_key=ts_key,
+        host_pub_seed=b"\x66" * 32,
+        key_display_name="Recipe SSH Key",
+        key_purpose="Deploy host with recipe-only delegation",
+        boot_display_name="Recipe Host Bootstrap",
+        boot_purpose="Bootstrap admin and Tailscale key",
     )
-
-    exec_service = ExecutionControlService(lead)
-    monkeypatch.setenv(
-        "SECURE_TOOL_BROKER_CREDENTIAL_CATALOG_DB_PATH",
-        str(instance.config.credential_catalog_database_path),
-    )
-    from tests.broker_web_support import fake_sealbox
-
-    held = fake_sealbox(monkeypatch)
-    held["recipe_ssh_key:ssh_private_key"] = client_priv
-    held["recipe_boot:admin_password"] = admin_pw
-    held["recipe_boot:tailscale_auth_key"] = ts_key
-    scope = CredentialOwnerScope.user(exec_service.owner.owner_id)
-    credential_catalog.save_catalog(
-        CredentialCatalog(
-            credentials={
-                "recipe_ssh_key": CatalogCredential(
-                    display_name="Recipe SSH Key",
-                    purpose="Deploy host with recipe-only delegation",
-                    fields={
-                        "ssh_public_key": CatalogCredentialField(
-                            kind="custom",
-                            visibility="metadata_visible",
-                            value_source="user_provided",
-                            value=client_pub,
-                        ),
-                        "ssh_private_key": CatalogCredentialField(
-                            kind="credential_file",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(
-                                    source="sealbox", item_id="recipe_ssh_key", field_ref="ssh_private_key"
-                                )
-                            ],
-                        ),
-                    },
-                ),
-                "recipe_boot": CatalogCredential(
-                    display_name="Recipe Host Bootstrap",
-                    purpose="Bootstrap admin and Tailscale key",
-                    fields={
-                        "username": CatalogCredentialField(
-                            kind="username",
-                            visibility="metadata_visible",
-                            value_source="user_provided",
-                            value="ops",
-                        ),
-                        "admin_password": CatalogCredentialField(
-                            kind="password",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(source="sealbox", item_id="recipe_boot", field_ref="admin_password")
-                            ],
-                        ),
-                        "tailscale_auth_key": CatalogCredentialField(
-                            kind="token",
-                            visibility="secret",
-                            value_source="existing_source",
-                            resolution_order=[
-                                CatalogSourceRef(
-                                    source="sealbox", item_id="recipe_boot", field_ref="tailscale_auth_key"
-                                )
-                            ],
-                        ),
-                    },
-                ),
-            }
-        ),
-        scope=scope,
-    )
-
-    def _configure_e2e(rt: Any) -> None:
-        rt.broker.ssh_keyscan_executable = str(fake_keyscan_bin)
-        rt.broker.sudo_search_paths = (str(fake_sudo_bin),)
-        rt.broker.tailscale_search_paths = (str(fake_ts_bin),)
-
-    async def _invoke_with_access_hook(agent: Any, tool_fn: Any, **kwargs: Any) -> dict[str, Any]:
-        set_agent_ref(agent)
-        fn_name = tool_fn._tool_func.__name__
-        decision = decide_call(agent, fn_name, kwargs)
-        assert decision is not None
-        if not decision.allowed:
-            return {
-                "status": "access_denied",
-                "error_code": "hook_access_denied",
-                "reason": decision.reason,
-            }
-        result = tool_fn._tool_func(**kwargs)
-        if asyncio.iscoroutine(result):
-            result = await result
-        return json.loads(result)
+    instance, lead = world.instance, world.lead
+    client_pub_fp, ts_record = world.client_pub_fp, world.ts_record
+    _configure_e2e, _invoke_with_access_hook = world.configure_e2e, world.invoke_with_access_hook
 
     async with _running_ssh_broker(
         instance,

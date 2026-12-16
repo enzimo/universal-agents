@@ -56,7 +56,7 @@ from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox
 from tests.message_contract_support import NOW as FIXTURE_NOW
-from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
+from tests.protocol1_receiver_support import INSTALLATION, TEAM, _FakeClock
 
 NOW = FIXTURE_NOW
 PARTITIONS = DEFAULT_PARTITION_COUNT

@@ -48,7 +48,7 @@ from tests.protocol1_custody_support import (
     make_new_custody_request,
     make_root_token,
 )
-from tests.test_protocol1_durable_receiver import (
+from tests.protocol1_receiver_support import (
     INSTALLATION,
     TEAM,
     _FakeClock,
@@ -59,8 +59,6 @@ from tests.test_protocol1_durable_receiver import (
 
 NOW = FIXTURE_NOW
 ALICE_PERSON_REF = "p-alice11111111111111111"
-_verify_edge_delivery = verify_edge_delivery
-_sign_edge_frame = sign_edge_frame
 
 
 def _setup_gateway_with_team_view(
@@ -351,8 +349,8 @@ async def _deliver_edge(
     body: dict[str, Any],
     **sign_kwargs: Any,
 ) -> tuple[Any, ReplayStatus]:
-    signed = _sign_edge_frame(identity, kind, body, clock.now, **sign_kwargs)
-    status = await env["bridge"].handle_edge_delivery(_verify_edge_delivery(env, signed, clock))
+    signed = sign_edge_frame(identity, kind, body, clock.now, **sign_kwargs)
+    status = await env["bridge"].handle_edge_delivery(verify_edge_delivery(env, signed, clock))
     return signed, status
 
 
@@ -565,7 +563,7 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         assert await writer.sync_record(claim.record, now=clock.now)
 
         # 2. Non-holder (lead_2) task.result refused via real Protocol1DurableReceiver -> emits signed delivery.refused!
-        wrong_lead_res = _sign_edge_frame(
+        wrong_lead_res = sign_edge_frame(
             env["lead_id"],
             "task.result",
             _task_result_body("task_alice_root", alice_ref, alice_sess.conversation_id, text="spoof"),

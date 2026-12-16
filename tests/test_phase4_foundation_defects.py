@@ -74,36 +74,14 @@ from storage.protocol1_durable_repository import (
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from tests.task_work_support import TurnHost
 from tests.test_phase4_team_view import NOW, _make_agent, _setup_writer_env
-from tests.test_protocol1_durable_receiver import (
+from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
+from tests.protocol1_receiver_support import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
     _FakeClock,
     _build_trust_and_hosts,
 )
-
-
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_b2_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_b2_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_b2_{self._n}"
-
-
-class _EmptyAttachments:
-    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
-        del person_id
-        return ()
 
 
 class _MemoryEventOutput:
@@ -173,7 +151,7 @@ async def test_b2_c11_delivery_receipt_persisted_offline_survives_restart_and_de
             sessions=state_repo,
             delivery=delivery_service,
             presentation=GatewayDeliveryPresentation(),
-            attachments=_EmptyAttachments(),
+            attachments=EmptyAttachments(),
             delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
         )
         manager_client = GatewayManagerClient(
@@ -185,7 +163,7 @@ async def test_b2_c11_delivery_receipt_persisted_offline_survives_restart_and_de
                 response_route="gateway_response",
                 initial_manager_id="lead",
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("b2"),
             logger=logging.getLogger("test.b2.client"),
         )
         outbox = Protocol1DurableOutbox(
@@ -416,7 +394,7 @@ async def test_c26_pre_join_release_defers_all_unsigned_receipts_and_flushes_aft
             sessions=state_repo,
             delivery=delivery_service,
             presentation=GatewayDeliveryPresentation(),
-            attachments=_EmptyAttachments(),
+            attachments=EmptyAttachments(),
             delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
         )
         manager_client = GatewayManagerClient(
@@ -428,7 +406,7 @@ async def test_c26_pre_join_release_defers_all_unsigned_receipts_and_flushes_aft
                 response_route="gateway_response",
                 initial_manager_id="lead",
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("b2"),
             logger=logging.getLogger("test.c26.client"),
         )
         outbox = Protocol1DurableOutbox(
@@ -566,7 +544,7 @@ async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_ro
         sessions=state_repo,
         delivery=delivery_service,
         presentation=GatewayDeliveryPresentation(),
-        attachments=_EmptyAttachments(),
+        attachments=EmptyAttachments(),
         delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
     )
     manager_client = GatewayManagerClient(
@@ -578,7 +556,7 @@ async def test_c29_pending_unsigned_receipts_paginate_past_100_and_flush_late_ro
             response_route="gateway_response",
             initial_manager_id="lead",
         ),
-        id_generator=_SimpleIdGen(),
+        id_generator=SimpleIdGen("b2"),
         logger=logging.getLogger("test.c29.client"),
     )
     outbox = Protocol1DurableOutbox(
@@ -700,7 +678,7 @@ async def test_c27_disconnected_receipts_do_not_wait_for_slow_js_publish_timeout
         sessions=state_repo,
         delivery=delivery_service,
         presentation=GatewayDeliveryPresentation(),
-        attachments=_EmptyAttachments(),
+        attachments=EmptyAttachments(),
         delivery_refs=DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789"),
     )
     manager_client = GatewayManagerClient(
@@ -712,7 +690,7 @@ async def test_c27_disconnected_receipts_do_not_wait_for_slow_js_publish_timeout
             response_route="gateway_response",
             initial_manager_id="lead",
         ),
-        id_generator=_SimpleIdGen(),
+        id_generator=SimpleIdGen("b2"),
         logger=logging.getLogger("test.c27.client"),
     )
     outbox = Protocol1DurableOutbox(
