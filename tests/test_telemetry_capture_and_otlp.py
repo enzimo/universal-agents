@@ -1924,20 +1924,41 @@ async def test_f7_failover_requeue_emits_telemetry_uses_selection_reason_and_doe
         agent_name="Worker",
         named_agent_type="ResearchAgent",
     )
+    # C125: Simulate _invoke_model deferring the failed call's telemetry payload before calling
+    # _recover_invocation -> _recover_after_provider_failure -> finally flush.
+    turn.pending_failed_call_telemetry = {
+        "turn_id": turn.telemetry_turn_id,
+        "outcome": "failed",
+        "error_kind": "RuntimeError",
+        "metrics_source": None,
+        "metrics_before": None,
+        "elapsed_ms": 123,
+        "first_token_ms": None,
+        "tool_seq_delta": 0,
+        "provider": "anthropic",
+        "model_id": "claude-sonnet-4",
+    }
 
     with pytest.raises(ProviderFailoverRequeued):
-        await executor._recover_after_provider_failure(
-            error=RuntimeError("429 rate limited"),
-            task_id="t1",
-            tool_calls_started=True,
-            msg_content=turn.msg_content,
-            msg_header=turn.msg_header,
-            msg_meta=turn.msg_meta,
-            tool_call_limit_handler=None,
-            turn_state=turn,
-        )
+        try:
+            await executor._recover_after_provider_failure(
+                error=RuntimeError("429 rate limited"),
+                task_id="t1",
+                tool_calls_started=True,
+                msg_content=turn.msg_content,
+                msg_header=turn.msg_header,
+                msg_meta=turn.msg_meta,
+                tool_call_limit_handler=None,
+                turn_state=turn,
+            )
+        finally:
+            executor._flush_pending_failed_call_telemetry(turn)
 
+    # C125: Exactly ONE failed row for the failed model call (no phantom second row),
+    # keeping its real turn_id and elapsed_ms while carrying failover_*.
     assert len(emitted) == 1
+    assert emitted[0]["turn_id"] == turn.telemetry_turn_id
+    assert emitted[0]["latency_ms"] == 123
     assert emitted[0]["failover_occurred"] is True
     assert emitted[0]["failover_reason"] == "provider_failover_rate_limit"
     assert emitted[0]["failover_from_model"] == from_cand.key
@@ -1959,6 +1980,65 @@ async def test_f7_failover_requeue_emits_telemetry_uses_selection_reason_and_doe
     assert len(emitted) == 2
     assert emitted[1]["failover_occurred"] is False
     assert emitted[1]["failover_reason"] is None
+
+    # C125: Inline retry flushes the failed pre-failover call without failover_*, then the
+    # retried call records failover_occurred=True exactly once.
+    emitted.clear()
+    inline_outcome = ModelFailoverOutcome(
+        from_candidate=from_cand,
+        to_candidate=to_cand,
+        notice="Switched inline",
+        retry_inline=True,
+        requeue_required=False,
+        selection_reason="provider_failover_timeout",
+    )
+    effects.handle_provider_failure = AsyncMock(return_value=inline_outcome)
+    turn.pending_failed_call_telemetry = {
+        "turn_id": "turn_pre_inline",
+        "outcome": "failed",
+        "error_kind": "TimeoutError",
+        "metrics_source": None,
+        "metrics_before": None,
+        "elapsed_ms": 200,
+        "first_token_ms": None,
+        "tool_seq_delta": 0,
+        "provider": "anthropic",
+        "model_id": "claude-sonnet-4",
+    }
+    try:
+        should_retry = await executor._recover_after_provider_failure(
+            error=TimeoutError("timed out"),
+            task_id="t1",
+            tool_calls_started=False,
+            msg_content=turn.msg_content,
+            msg_header=turn.msg_header,
+            msg_meta=turn.msg_meta,
+            tool_call_limit_handler=None,
+            turn_state=turn,
+        )
+    finally:
+        executor._flush_pending_failed_call_telemetry(turn)
+    assert should_retry is True
+    assert len(emitted) == 1
+    assert emitted[0]["turn_id"] == "turn_pre_inline"
+    assert emitted[0]["failover_occurred"] is False
+    assert turn.failover_occurred is True
+    executor._emit_turn_telemetry(
+        turn,
+        turn_id="turn_post_inline",
+        metrics_source=None,
+        metrics_before=None,
+        elapsed_ms=80,
+        first_token_ms=None,
+        tool_seq_delta=0,
+        outcome="completed",
+        error_kind=None,
+    )
+    assert len(emitted) == 2
+    assert emitted[1]["turn_id"] == "turn_post_inline"
+    assert emitted[1]["failover_occurred"] is True
+    assert emitted[1]["failover_reason"] == "provider_failover_timeout"
+    assert turn.failover_occurred is False
 
 
 @pytest.mark.asyncio
@@ -2066,3 +2146,60 @@ async def test_f13_f14_activity_client_emit_before_close_and_non_retryable_4xx_h
     assert client2._turn_buffer[0]["turn_id"] == "retry_503"
     client2._turn_buffer.clear()
     await client2.close()
+
+    # C129(1): Activity batch with 1 invalid event + 1 valid event gets 400 on batch, then
+    # isolates individually via /api/activity/events so the valid live-progress event is saved.
+    posted.clear()
+
+    def _activity_status(url: str, body: dict) -> int:
+        if url.endswith("/api/activity/batch"):
+            return 400
+        if body.get("activity_event_id") == "ev_bad":
+            return 400
+        return 202
+
+    client3 = ActivityCollectorClient(
+        ActivityCollectorClientSettings(
+            base_url="http://127.0.0.1:9999",
+            flush_interval_seconds=60.0,
+            drop_when_unavailable=False,
+            batch_max_events=10,
+        ),
+        logger=logging.getLogger("test.c129"),
+    )
+    await client3.start()
+    assert client3._session is not None
+    await client3._session.close()
+    client3._session = _FakeSession(_activity_status)  # type: ignore[assignment]
+    client3.emit(
+        TaskActivityEvent(
+            activity_event_id="ev_bad",
+            created_at="2026-04-22T12:00:00+00:00",
+            sequence=1,
+            team_id="team_c129",
+            activity_type=TaskActivityType.COMPLETED,
+            stage=TaskActivityStage.COMPLETED,
+            summary="bad",
+            user_visible=True,
+        )
+    )
+    client3.emit(
+        TaskActivityEvent(
+            activity_event_id="ev_good",
+            created_at="2026-04-22T12:00:01+00:00",
+            sequence=2,
+            team_id="team_c129",
+            activity_type=TaskActivityType.COMPLETED,
+            stage=TaskActivityStage.COMPLETED,
+            summary="good",
+            user_visible=True,
+        )
+    )
+    await client3.close()
+    single_posts = [
+        body.get("activity_event_id")
+        for url, body in posted
+        if url.endswith("/api/activity/events")
+    ]
+    assert single_posts == ["ev_bad", "ev_good"]
+    assert client3._dropped_events == 1

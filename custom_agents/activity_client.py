@@ -368,6 +368,12 @@ class ActivityCollectorClient:
                     )
         except Exception as exc:
             retryable = not isinstance(exc, _CollectorHttpError) or exc.retryable
+            if not retryable and len(batch) > 1:
+                # C129(1): A single invalid event causes /api/activity/batch to return 400 for the
+                # whole batch; isolate by re-sending each event individually once so valid live
+                # progress events are preserved.
+                await self._flush_activity_individually(batch)
+                return
             if not self.settings.drop_when_unavailable and retryable:
                 while batch and len(self._buffer) < self.settings.max_buffered_events:
                     self._buffer.appendleft(batch.pop())
@@ -381,6 +387,38 @@ class ActivityCollectorClient:
             self._dropped_events += len(batch)
             self._log_warning(
                 f"Activity collector submission failed; dropped {len(batch)} event(s): {exc}"
+            )
+
+    async def _flush_activity_individually(self, batch: list[TaskActivityEvent]) -> None:
+        if self._session is None or not self._ingest_token:
+            return
+        dropped = 0
+        for event in batch:
+            try:
+                async with self._session.post(
+                    f"{self.settings.base_url}/api/activity/events",
+                    json=event.model_dump(mode="json"),
+                    headers={"Authorization": f"Bearer {self._ingest_token}"},
+                ) as response:
+                    if response.status >= 300:
+                        raise _CollectorHttpError(
+                            response.status, f"collector returned HTTP {response.status}"
+                        )
+            except Exception as exc:
+                retryable = not isinstance(exc, _CollectorHttpError) or exc.retryable
+                if (
+                    not self.settings.drop_when_unavailable
+                    and retryable
+                    and len(self._buffer) < self.settings.max_buffered_events
+                ):
+                    self._buffer.append(event)
+                else:
+                    dropped += 1
+        if dropped:
+            self._dropped_events += dropped
+            self._log_warning(
+                f"Activity batch had permanent 4xx rejection; isolated and dropped {dropped} "
+                f"invalid event(s) out of {len(batch)}."
             )
 
     async def _flush_telemetry_batch(

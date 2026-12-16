@@ -125,11 +125,20 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn normalize_bind_host(host: &str) -> &str {
+    // C126: Strip one pair of surrounding brackets from IPv6 literals like `[::1]` or `[::]`
+    // so `TcpListener::bind((host, port))` parses them as IPv6 addresses instead of DNS lookups.
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn format_bind_display(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
+    let bare = normalize_bind_host(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{bare}:{port}")
     }
 }
 
@@ -144,9 +153,11 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    // F12: Bind via `(host, port)` tuple so bare IPv6 literals like `::1` or `::` work cleanly.
+    // F12/C126: Bind via `(normalize_bind_host(host), port)` so both bare (`::1`, `::`)
+    // and bracketed (`[::1]`, `[::]`) IPv6 literals work cleanly.
+    let bind_host = normalize_bind_host(&cfg.manifest.bind_host);
     let bind_display = format_bind_display(&cfg.manifest.bind_host, cfg.manifest.bind_port);
-    let listener = TcpListener::bind((cfg.manifest.bind_host.as_str(), cfg.manifest.bind_port))
+    let listener = TcpListener::bind((bind_host, cfg.manifest.bind_port))
         .await
         .map_err(|err| format!("Failed to bind activity collector on {bind_display}: {err}"))?;
     let local_addr = listener
@@ -351,15 +362,18 @@ mod tests {
 
     #[tokio::test]
     async fn f12_tcp_listener_binds_bare_ipv6_loopback_tuple() {
-        // Binds via `(host, port)` tuple; skips cleanly only if host disables IPv6.
-        match TcpListener::bind(("::1", 0u16)).await {
-            Ok(listener) => {
-                let addr = listener.local_addr().unwrap();
-                assert!(addr.is_ipv6());
-                assert!(addr.port() > 0);
+        // F12/C126: Bind BOTH bare `::1` and bracketed `[::1]` through normalize_bind_host.
+        for raw_host in ["::1", "[::1]"] {
+            let bind_host = normalize_bind_host(raw_host);
+            match TcpListener::bind((bind_host, 0u16)).await {
+                Ok(listener) => {
+                    let addr = listener.local_addr().unwrap();
+                    assert!(addr.is_ipv6());
+                    assert!(addr.port() > 0);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {}
+                Err(err) => panic!("unexpected error binding {raw_host} via {bind_host}: {err}"),
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {}
-            Err(err) => panic!("unexpected error binding bare ::1 via tuple: {err}"),
         }
     }
 }

@@ -38,11 +38,11 @@ use crate::storage::{
 use deadpool_postgres::{
     Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime, Timeouts, Transaction,
 };
-use der::Decode as _;
+use der::{Decode as _, Encode as _};
 use percent_encoding::percent_decode_str;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -924,10 +924,103 @@ impl ServerCertVerifier for PostgresCertVerifier {
     }
 }
 
+/// Verify a TLS 1.2 or TLS 1.3 handshake signature against `cert`, falling back to
+/// `x509_cert` SPKI extraction + `webpki::RawPublicKeyEntity` when `webpki::EndEntityCert`
+/// rejects an X.509 v1 certificate (F3, C127). Any invalid/tampered signature is still refused.
+fn verify_cert_handshake_signature(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    scheme: SignatureScheme,
+    signature: &[u8],
+    algorithms: &rustls::crypto::WebPkiSupportedAlgorithms,
+    tls13: bool,
+) -> Result<HandshakeSignatureValid, rustls::Error> {
+    if tls13
+        && matches!(
+            scheme,
+            SignatureScheme::RSA_PKCS1_SHA1
+                | SignatureScheme::ECDSA_SHA1_Legacy
+                | SignatureScheme::RSA_PKCS1_SHA256
+                | SignatureScheme::RSA_PKCS1_SHA384
+                | SignatureScheme::RSA_PKCS1_SHA512
+        )
+    {
+        return Err(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+    let possible_algs = algorithms
+        .mapping
+        .iter()
+        .find_map(|(s, algs)| (*s == scheme).then_some(*algs))
+        .filter(|algs| !algs.is_empty())
+        .ok_or(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme)?;
+
+    if let Ok(end_entity) = webpki::EndEntityCert::try_from(cert) {
+        if tls13 {
+            end_entity
+                .verify_signature(possible_algs[0], message, signature)
+                .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadSignature))?;
+            return Ok(HandshakeSignatureValid::assertion());
+        }
+        for alg in possible_algs {
+            match end_entity.verify_signature(*alg, message, signature) {
+                Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+                Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {
+                    continue;
+                }
+                Err(_) => {
+                    return Err(rustls::Error::InvalidCertificate(
+                        CertificateError::BadSignature,
+                    ));
+                }
+            }
+        }
+        return Err(rustls::Error::InvalidCertificate(
+            CertificateError::BadSignature,
+        ));
+    }
+
+    // C127: `rustls-webpki` refuses X.509 v1 certificates (`UnsupportedCertVersion`), which
+    // libpq accepts under `sslmode=require` without `sslrootcert`. Parse SPKI with `x509_cert`
+    // and cryptographically verify the signature through `webpki::RawPublicKeyEntity`.
+    let parsed = x509_cert::Certificate::from_der(cert.as_ref())
+        .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+    let spki_bytes = parsed
+        .tbs_certificate
+        .subject_public_key_info
+        .to_der()
+        .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+    let spki_der = SubjectPublicKeyInfoDer::from(spki_bytes);
+    let raw_key = webpki::RawPublicKeyEntity::try_from(&spki_der)
+        .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+
+    if tls13 {
+        raw_key
+            .verify_signature(possible_algs[0], message, signature)
+            .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadSignature))?;
+        return Ok(HandshakeSignatureValid::assertion());
+    }
+    for alg in possible_algs {
+        match raw_key.verify_signature(*alg, message, signature) {
+            Ok(()) => return Ok(HandshakeSignatureValid::assertion()),
+            Err(webpki::Error::UnsupportedSignatureAlgorithmForPublicKeyContext(_)) => {
+                continue;
+            }
+            Err(_) => {
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::BadSignature,
+                ));
+            }
+        }
+    }
+    Err(rustls::Error::InvalidCertificate(
+        CertificateError::BadSignature,
+    ))
+}
+
 /// Certificate verifier for libpq `sslmode=allow|prefer|require` without `sslrootcert`:
-/// encrypts the transport without rejecting self-signed certificates (matching libpq) while
-/// still verifying TLS 1.2/1.3 `CertificateVerify` handshake signatures so SCRAM channel binding
-/// stays cryptographically bound to the peer's certificate key (F3).
+/// encrypts the transport without rejecting self-signed or X.509 v1 certificates (matching libpq)
+/// while still cryptographically verifying TLS 1.2/1.3 `CertificateVerify` handshake signatures so
+/// SCRAM channel binding stays cryptographically bound to the peer's certificate key (F3, C127).
 #[derive(Debug)]
 struct EncryptedNoVerifyCertVerifier {
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
@@ -951,7 +1044,14 @@ impl ServerCertVerifier for EncryptedNoVerifyCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+        verify_cert_handshake_signature(
+            message,
+            cert,
+            dss.scheme,
+            dss.signature(),
+            &self.algorithms,
+            false,
+        )
     }
 
     fn verify_tls13_signature(
@@ -960,7 +1060,14 @@ impl ServerCertVerifier for EncryptedNoVerifyCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+        verify_cert_handshake_signature(
+            message,
+            cert,
+            dss.scheme,
+            dss.signature(),
+            &self.algorithms,
+            true,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -3663,41 +3770,78 @@ async fn init_postgres_schema_with_lock_timeout(
     Ok(())
 }
 
-const REQUIRED_POSTGRES_INDEXES: &[&str] = &[
-    "idx_activity_events_created_at",
-    "idx_activity_events_team_id",
-    "idx_activity_events_top_level_task_id",
-    "idx_activity_events_objective_id",
-    "idx_activity_events_agent_id",
-    "idx_activity_events_ingest_seq",
-    "idx_activity_events_root_order",
-    "idx_activity_events_conv_order",
-    "idx_telemetry_turns_created",
-    "idx_telemetry_turns_team_created",
-    "idx_telemetry_turns_ingest_seq",
-    "idx_telemetry_turns_owner_created",
-    "idx_telemetry_turns_task_created",
-    "idx_telemetry_turns_model_created",
-    "idx_telemetry_actions_created",
-    "idx_telemetry_actions_action_order",
-    "idx_telemetry_actions_team_created",
-    "idx_telemetry_actions_ingest_seq",
-    "idx_telemetry_actions_owner_created",
-    "idx_telemetry_actions_task_tool",
-    "idx_telemetry_spans_created",
-    "idx_telemetry_spans_trace_start",
-    "idx_telemetry_spans_trace_stamp",
-    "idx_telemetry_spans_team_created",
-    "idx_telemetry_spans_ingest_seq",
-    "idx_telemetry_spans_owner_created",
-];
+/// Expected tables, per-table columns, and indexes parsed directly from
+/// `canonical_schema_sql(SqlDialect::Postgres)` so `is_postgres_schema_fully_ready` can NEVER drift
+/// from the canonical DDL across releases (F15, C128).
+struct CanonicalPostgresExpectations {
+    tables: Vec<(String, Vec<String>)>,
+    indexes: Vec<String>,
+}
 
-/// Fast read-only check confirming every required table, `activity_events` column, canonical index,
-/// and the `telemetry_seq` seed row already exist (F15). Takes zero DDL or SHARE locks.
+fn parse_canonical_postgres_expectations() -> CanonicalPostgresExpectations {
+    let sql = canonical_schema_sql(SqlDialect::Postgres);
+    let mut tables: Vec<(String, Vec<String>)> = Vec::new();
+    let mut indexes: Vec<String> = Vec::new();
+    let mut current_table: Option<(String, Vec<String>)> = None;
+
+    for raw_line in sql.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("CREATE TABLE IF NOT EXISTS ") {
+            let name = rest
+                .split(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !name.is_empty() {
+                current_table = Some((name.to_string(), Vec::new()));
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("CREATE INDEX IF NOT EXISTS ") {
+            let name = rest.split_whitespace().next().unwrap_or("").trim();
+            if !name.is_empty() {
+                indexes.push(name.to_string());
+            }
+            continue;
+        }
+        if let Some((tbl_name, mut cols)) = current_table.take() {
+            if line.starts_with(");") {
+                tables.push((tbl_name, cols));
+            } else {
+                let upper = line.to_ascii_uppercase();
+                if !upper.starts_with("PRIMARY ")
+                    && !upper.starts_with("UNIQUE ")
+                    && !upper.starts_with("CHECK ")
+                    && !upper.starts_with("CONSTRAINT ")
+                    && !upper.starts_with("FOREIGN ")
+                    && let Some(col_name) = line.split_whitespace().next()
+                {
+                    let cleaned = col_name.trim_matches('"').trim_end_matches(',');
+                    if !cleaned.is_empty() {
+                        cols.push(cleaned.to_string());
+                    }
+                }
+                current_table = Some((tbl_name, cols));
+            }
+        }
+    }
+    CanonicalPostgresExpectations { tables, indexes }
+}
+
+/// Fast read-only check confirming every table, column, and index declared in
+/// `canonical_schema_sql(SqlDialect::Postgres)` plus the `telemetry_seq` seed row already exist
+/// (F15, C128). Takes zero DDL or SHARE locks.
 async fn is_postgres_schema_fully_ready(
     client: &deadpool_postgres::Object,
 ) -> Result<bool, StorageError> {
-    for table in REQUIRED_TELEMETRY_TABLES {
+    let expected = parse_canonical_postgres_expectations();
+    if expected.tables.is_empty() || expected.indexes.is_empty() {
+        return Ok(false);
+    }
+    for (table, expected_cols) in &expected.tables {
         let exists: bool = client
             .query_one("SELECT to_regclass($1) IS NOT NULL", &[table])
             .await
@@ -3707,27 +3851,27 @@ async fn is_postgres_schema_fully_ready(
         if !exists {
             return Ok(false);
         }
-    }
-    let cols: Vec<String> = client
-        .query(
-            "SELECT attname FROM pg_attribute
-             WHERE attrelid = to_regclass('activity_events')
-               AND attnum > 0
-               AND NOT attisdropped",
-            &[],
-        )
-        .await
-        .map_err(map_pg_err)?
-        .into_iter()
-        .map(|row| row.get::<_, String>(0))
-        .collect();
-    let existing_cols: HashSet<&str> = cols.iter().map(String::as_str).collect();
-    for (col_name, _) in ACTIVITY_EVENT_COLUMNS {
-        if !existing_cols.contains(*col_name) {
-            return Ok(false);
+        let cols: Vec<String> = client
+            .query(
+                "SELECT attname FROM pg_attribute
+                 WHERE attrelid = to_regclass($1)
+                   AND attnum > 0
+                   AND NOT attisdropped",
+                &[table],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect();
+        let existing_cols: HashSet<&str> = cols.iter().map(String::as_str).collect();
+        for col in expected_cols {
+            if !existing_cols.contains(col.as_str()) {
+                return Ok(false);
+            }
         }
     }
-    for idx in REQUIRED_POSTGRES_INDEXES {
+    for idx in &expected.indexes {
         let exists: bool = client
             .query_one("SELECT to_regclass($1) IS NOT NULL", &[idx])
             .await
@@ -4286,26 +4430,120 @@ CduMkG80nQ==
     }
 
     #[test]
-    fn f3_encrypted_no_verify_verifier_uses_provider_signature_algorithms() {
+    fn f3_c127_encrypted_no_verify_verifier_verifies_v3_and_v1_signatures_and_rejects_tampering() {
+        use base64::Engine as _;
+
+        // Deterministic ECDSA P-256 certificate + valid signatures over `ua-tls12-test-msg` and
+        // `ua-tls13-test-msg`. We test BOTH the original v3 cert AND a v1 cert built from the
+        // exact same SPKI so rustls-webpki's EndEntityCert rejects v1 while our SPKI fallback
+        // still cryptographically verifies the signature (and rejects 1-bit tampering).
+        const V3_CERT_B64: &str = "MIIBXDCCAQGgAwIBAgIUCtcuVFQ285lLdj5d8Wspf7kQa6QwCgYIKoZIzj0EAwIwHDEaMBgGA1UEAwwRdjEtdGVzdC5sb2NhbGhvc3QwHhcNMjYxMjE2MTQ1ODIxWhcNMzYxMjEzMTQ1ODIxWjAcMRowGAYDVQQDDBF2MS10ZXN0LmxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMq+ruFxYnlqFVPVGeiRVa1T04WfpHujxrNoulHrIPcxgc8CD1cktY2JvZONjodPApDP8D7nDCSPj+Rtxg9kw3+jITAfMB0GA1UdDgQWBBQPPMe11Uxcwl2vv4IjDpHV2mQlFDAKBggqhkjOPQQDAgNJADBGAiEAoNfrzLh+siglKkn+XDmJSPYreWhe0YSxy5XbDqHuGbkCIQDKiNAh68E+Rbdw/j6E5j5unkuMX3vhNtnDAvRxyphajQ==";
+        const SIG12_HEX: &str = "304502202f7daf30686f694869d551735289f3f8b2cd04fc4de2941534a2233311844518022100a3acd0b86d098c5f42232c235c0d130cc1628778208aca8eb146aaddfd55729c";
+        const SIG13_HEX: &str = "3046022100b4fad93cd4639aab0f4e7a8423f1dbd12dd0a36b9422612ee9ddcbdeae71721c022100a2e2fd806e558ffda62fe7d36119040ae392f1300e4290bb0f9d5c6ab38c1052";
+
         #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
-        let verifier = EncryptedNoVerifyCertVerifier {
-            algorithms: provider.signature_verification_algorithms,
-        };
-        assert_eq!(
-            verifier.supported_verify_schemes(),
-            provider
-                .signature_verification_algorithms
-                .supported_schemes()
-        );
-        assert!(!verifier.supported_verify_schemes().is_empty());
-        let server_der = parse_single_pem_der(TEST_SERVER_PEM);
-        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
-        let localhost = ServerName::try_from("localhost").unwrap();
+        let algorithms = provider.signature_verification_algorithms;
+        let v3_der_bytes = base64::engine::general_purpose::STANDARD
+            .decode(V3_CERT_B64)
+            .unwrap();
+        let v3_der = CertificateDer::from(v3_der_bytes.clone());
+
+        // Construct a true X.509 v1 certificate with the same SPKI and prove webpki rejects it.
+        let mut parsed = x509_cert::Certificate::from_der(&v3_der_bytes).unwrap();
+        parsed.tbs_certificate.version = x509_cert::Version::V1;
+        parsed.tbs_certificate.extensions = None;
+        let v1_der = CertificateDer::from(parsed.to_der().unwrap());
         assert!(
-            verifier
-                .verify_server_cert(&server_der, &[], &localhost, &[], now)
-                .is_ok()
+            webpki::EndEntityCert::try_from(&v1_der).is_err(),
+            "test fixture must be a true X.509 v1 cert rejected by webpki EndEntityCert"
+        );
+
+        let sig12 = hex::decode(SIG12_HEX).unwrap();
+        let sig13 = hex::decode(SIG13_HEX).unwrap();
+        let mut bad_sig12 = sig12.clone();
+        bad_sig12[sig12.len() - 1] ^= 0x01;
+        let mut bad_sig13 = sig13.clone();
+        bad_sig13[sig13.len() - 1] ^= 0x01;
+
+        for (label, cert_der) in [("v3", &v3_der), ("v1", &v1_der)] {
+            assert!(
+                verify_cert_handshake_signature(
+                    b"ua-tls12-test-msg",
+                    cert_der,
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    &sig12,
+                    &algorithms,
+                    false,
+                )
+                .is_ok(),
+                "{label}: valid TLS 1.2 signature must be accepted"
+            );
+            assert!(
+                verify_cert_handshake_signature(
+                    b"ua-tls12-test-msg",
+                    cert_der,
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    &bad_sig12,
+                    &algorithms,
+                    false,
+                )
+                .is_err(),
+                "{label}: tampered TLS 1.2 signature must be rejected"
+            );
+            assert!(
+                verify_cert_handshake_signature(
+                    b"ua-tls13-test-msg",
+                    cert_der,
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    &sig13,
+                    &algorithms,
+                    true,
+                )
+                .is_ok(),
+                "{label}: valid TLS 1.3 signature must be accepted"
+            );
+            assert!(
+                verify_cert_handshake_signature(
+                    b"ua-tls13-test-msg",
+                    cert_der,
+                    SignatureScheme::ECDSA_NISTP256_SHA256,
+                    &bad_sig13,
+                    &algorithms,
+                    true,
+                )
+                .is_err(),
+                "{label}: tampered TLS 1.3 signature must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn c128_canonical_postgres_expectations_cover_all_required_tables_and_indexes() {
+        let exp = parse_canonical_postgres_expectations();
+        let table_names: HashSet<&str> = exp.tables.iter().map(|(t, _)| t.as_str()).collect();
+        for required in REQUIRED_TELEMETRY_TABLES {
+            assert!(
+                table_names.contains(*required),
+                "missing table {required} from parsed canonical DDL"
+            );
+        }
+        let act_cols: HashSet<&str> = exp
+            .tables
+            .iter()
+            .find(|(t, _)| t == "activity_events")
+            .map(|(_, cols)| cols.iter().map(String::as_str).collect())
+            .unwrap();
+        for (col_name, _) in ACTIVITY_EVENT_COLUMNS {
+            assert!(
+                act_cols.contains(*col_name),
+                "missing activity_events column {col_name} from parsed canonical DDL"
+            );
+        }
+        assert!(
+            exp.indexes.len() >= 26,
+            "expected at least 26 parsed canonical indexes, got {}",
+            exp.indexes.len()
         );
     }
 
@@ -5152,5 +5390,82 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
         .unwrap();
         assert!(doc.ok);
         assert!(doc.counts.estimated);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs UA_TEST_POSTGRES_DSN"]
+    async fn live_postgres_f15_c128_ready_open_rw_skips_ddl_locks_and_recreates_dropped_index() {
+        let dsn = std::env::var("UA_TEST_POSTGRES_DSN").expect("UA_TEST_POSTGRES_DSN");
+        let schema = format!(
+            "ua_f15_c128_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        );
+        let scoped_dsn = format!("{dsn}?options=-c%20search_path%3D{schema}");
+        {
+            let parsed = parse_postgres_dsn(&dsn).unwrap();
+            let pool = PostgresStore::build_pool(&parsed).unwrap();
+            let client = pool.get().await.unwrap();
+            client
+                .batch_execute(&format!("CREATE SCHEMA {schema};"))
+                .await
+                .unwrap();
+        }
+
+        // 1. First open_rw initializes schema completely.
+        let store1 = PostgresStore::open_rw(&scoped_dsn).await.unwrap();
+        drop(store1);
+
+        // 2. While another session holds ROW EXCLUSIVE on activity_events (conflicting with
+        //    CREATE INDEX SHARE locks), a second open_rw on the ready database MUST succeed
+        //    immediately without waiting!
+        let parsed_scoped = parse_postgres_dsn(&scoped_dsn).unwrap();
+        let holder_pool = PostgresStore::build_pool(&parsed_scoped).unwrap();
+        let holder = holder_pool.get().await.unwrap();
+        holder
+            .batch_execute("BEGIN; LOCK TABLE activity_events IN ROW EXCLUSIVE MODE;")
+            .await
+            .unwrap();
+        let opened =
+            tokio::time::timeout(Duration::from_secs(5), PostgresStore::open_rw(&scoped_dsn))
+                .await
+                .expect("ready open_rw must not block on ROW EXCLUSIVE table lock")
+                .unwrap();
+        drop(opened);
+        holder.batch_execute("ROLLBACK;").await.unwrap();
+
+        // 3. Dropping one index makes the next open_rw detect the gap and recreate it.
+        holder
+            .batch_execute("DROP INDEX idx_telemetry_turns_model_created;")
+            .await
+            .unwrap();
+        let exists_before: bool = holder
+            .query_one(
+                "SELECT to_regclass('idx_telemetry_turns_model_created') IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(!exists_before);
+
+        let store_repaired = PostgresStore::open_rw(&scoped_dsn).await.unwrap();
+        drop(store_repaired);
+
+        let exists_after: bool = holder
+            .query_one(
+                "SELECT to_regclass('idx_telemetry_turns_model_created') IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            exists_after,
+            "open_rw must recreate dropped canonical index"
+        );
+
+        let _ = holder
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE;"))
+            .await;
     }
 }

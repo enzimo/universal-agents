@@ -471,7 +471,7 @@ pub fn render_dashboard_html(
 
     function renderAdmin(payload) {{
       return `
-        ${{renderObjectives(payload.objectives)}}
+        <div id="admin-objectives">${{renderObjectives(payload.objectives)}}</div>
         <section class="panel">
           <h2>Recent Admin Activity</h2>
           <ul>${{(payload.activity || []).map(item => `<li><strong>${{escapeHtml(item.summary)}}</strong><div class="muted">${{escapeHtml(item.created_at)}} • ${{escapeHtml(item.agent_name || "-")}} • ${{escapeHtml(item.stage)}}</div>${{safeTraceLink(item.trace_url)}}<div>${{escapeHtml(item.detail || "")}}</div></li>`).join("") || "<li>No activity.</li>"}}</ul>
@@ -500,17 +500,35 @@ pub fn render_dashboard_html(
         content.innerHTML = renderUser(payload);
         return;
       }}
-      const [objectives, agents, tasks, health] = await Promise.all([
-        fetch(apiUrl("/api/admin/objectives")).then(r => r.json()),
-        fetch(apiUrl("/api/admin/agents")).then(r => r.json()),
-        fetch(apiUrl("/api/admin/tasks")).then(r => r.json()),
-        fetch(apiUrl("/api/admin/health")).then(r => r.json()),
-      ]);
-      payload.objectives = objectives.objectives || [];
+      // C129(2): Draw the admin activity panel first, then fill secondary panels independently
+      // via Promise.allSettled so one transient panel error never blanks out /admin.
       content.innerHTML = renderAdmin(payload);
-      document.getElementById("admin-agents").innerHTML = (agents.agents || []).map(agent => `<li><strong>${{escapeHtml(agent.name || agent.agent_id)}}</strong> (${{escapeHtml(agent.named_agent_type || "unknown")}})<div class="muted">${{escapeHtml(agent.agent_id)}} • executing=${{escapeHtml(agent.is_executing)}} • paused=${{escapeHtml(agent.is_paused)}}</div></li>`).join("") || "<li>No agents.</li>";
-      document.getElementById("admin-tasks").innerHTML = (tasks.tasks || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.top_level_task_id)}} • ${{escapeHtml(task.stage)}}</div></li>`).join("") || "<li>No tasks.</li>";
-      document.getElementById("admin-health").textContent = JSON.stringify(health, null, 2);
+      const fetchJson = (url) => fetch(apiUrl(url)).then(r => {{
+        if (!r.ok) throw new Error(`HTTP ${{r.status}}`);
+        return r.json();
+      }});
+      const [objRes, agentsRes, tasksRes, healthRes] = await Promise.allSettled([
+        fetchJson("/api/admin/objectives"),
+        fetchJson("/api/admin/agents"),
+        fetchJson("/api/admin/tasks"),
+        fetchJson("/api/admin/health"),
+      ]);
+      if (objRes.status === "fulfilled") {{
+        const el = document.getElementById("admin-objectives");
+        if (el) el.innerHTML = renderObjectives(objRes.value.objectives || []);
+      }}
+      if (agentsRes.status === "fulfilled") {{
+        const el = document.getElementById("admin-agents");
+        if (el) el.innerHTML = (agentsRes.value.agents || []).map(agent => `<li><strong>${{escapeHtml(agent.name || agent.agent_id)}}</strong> (${{escapeHtml(agent.named_agent_type || "unknown")}})<div class="muted">${{escapeHtml(agent.agent_id)}} • executing=${{escapeHtml(agent.is_executing)}} • paused=${{escapeHtml(agent.is_paused)}}</div></li>`).join("") || "<li>No agents.</li>";
+      }}
+      if (tasksRes.status === "fulfilled") {{
+        const el = document.getElementById("admin-tasks");
+        if (el) el.innerHTML = (tasksRes.value.tasks || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.top_level_task_id)}} • ${{escapeHtml(task.stage)}}</div></li>`).join("") || "<li>No tasks.</li>";
+      }}
+      if (healthRes.status === "fulfilled") {{
+        const el = document.getElementById("admin-health");
+        if (el) el.textContent = JSON.stringify(healthRes.value, null, 2);
+      }}
     }}
 
     function buildQueryParams(extra) {{
