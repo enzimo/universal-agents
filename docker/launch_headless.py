@@ -38,7 +38,7 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.instance_layout import InstanceLayout, resolve_instance_path
 from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
@@ -881,6 +881,17 @@ def build_process_env(
     process_env.update(ambient_env)
     materialize_secret_file_envs(process_env)
     reject_plaintext_remote_nats_env_vars(process_env)
+    for tls_env_key in (
+        NATS_TLS_CA_CERT_ENV,
+        NATS_TLS_CLIENT_CERT_ENV,
+        NATS_TLS_CLIENT_KEY_ENV,
+    ):
+        resolved_tls = resolve_instance_path(
+            process_env.get(tls_env_key),
+            instance_root_path=config.instance_root_path,
+        )
+        if resolved_tls is not None:
+            process_env[tls_env_key] = resolved_tls
     # This convenience value must reflect the final env precedence, not the instance defaults.
     explicit_website_base_url = str(
         runtime_env.get("INTERNAL_WEBSITE_BASE_URL") or ""

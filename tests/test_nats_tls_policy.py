@@ -983,6 +983,44 @@ def test_relative_tls_paths_in_config_and_env_resolve_against_instance_root_rega
     assert env_cfg.transport.tls.client_cert_path == str(client_cert.resolve())
     assert env_cfg.transport.tls.client_key_path == str(client_key.resolve())
 
+    # C66: build_process_env hands children resolved instance-root paths for relative NATS_TLS_*
+    # in team.env and ambient env, and agent runtime _apply_env_overrides agrees when TEAM_INSTANCE_ROOT is set.
+    from docker.launch_headless import build_process_env
+    from runtime_settings.environment import _apply_env_overrides
+
+    team_env = inst_root / "team.env"
+    team_env.write_text(
+        "NATS_URL=tls://nats.example.test:4222\n"
+        "NATS_TLS_CA_CERT=certs/ca.pem\n"
+        "NATS_TLS_CLIENT_CERT=certs/client.pem\n"
+        "NATS_TLS_CLIENT_KEY=certs/client.key\n",
+        encoding="utf-8",
+    )
+    proc_env = build_process_env(env_cfg, env_path=team_env, base_env={})
+    assert proc_env["NATS_TLS_CA_CERT"] == str(ca_file.resolve())
+    assert proc_env["NATS_TLS_CLIENT_CERT"] == str(client_cert.resolve())
+    assert proc_env["NATS_TLS_CLIENT_KEY"] == str(client_key.resolve())
+
+    # Ambient env override with a different relative path also resolves against instance_root.
+    alt_ca = _write_self_signed_ca(certs_dir, name="alt-ca.pem")
+    proc_env_ambient = build_process_env(
+        env_cfg,
+        env_path=team_env,
+        base_env={"NATS_TLS_CA_CERT": "certs/alt-ca.pem"},
+    )
+    assert proc_env_ambient["NATS_TLS_CA_CERT"] == str(alt_ca.resolve())
+
+    # Direct agent process startup with TEAM_INSTANCE_ROOT resolves relative NATS_TLS_* identically.
+    monkeypatch.setenv("TEAM_INSTANCE_ROOT", str(inst_root))
+    monkeypatch.setenv("NATS_URL", "tls://nats.example.test:4222")
+    monkeypatch.setenv("NATS_TLS_CA_CERT", "certs/ca.pem")
+    monkeypatch.setenv("NATS_TLS_CLIENT_CERT", "certs/client.pem")
+    monkeypatch.setenv("NATS_TLS_CLIENT_KEY", "certs/client.key")
+    agent_cfg = _apply_env_overrides({"transport": {}, "agent": {}, "llm": {}, "gateway": {}, "storage": {}, "web_services": {}, "retention": {}, "tool_policy": {}, "execution_control": {}, "authorization": {}})
+    assert agent_cfg["transport"]["tls"]["ca_cert_path"] == str(ca_file.resolve())
+    assert agent_cfg["transport"]["tls"]["client_cert_path"] == str(client_cert.resolve())
+    assert agent_cfg["transport"]["tls"]["client_key_path"] == str(client_key.resolve())
+
 
 def test_unsupported_non_nats_scheme_reports_unsupported_scheme_not_plaintext() -> None:
     """F11: Non-nats schemes like wss:// or http:// report Unsupported scheme, not Plaintext."""

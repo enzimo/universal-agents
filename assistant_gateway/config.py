@@ -54,7 +54,10 @@ from storage.config import (
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.instance_layout import (
+    InstanceLayout,
+    resolve_instance_path as _resolve_instance_path,
+)
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
     present_removed_location_settings,
@@ -216,19 +219,6 @@ def _migrate_instance_to_layout(migrated: Dict[str, Any]) -> None:
         storage["sqlite"] = sqlite
         state["storage"] = storage
         migrated["state"] = state
-
-
-def _resolve_instance_path(
-    raw_path: Optional[str], *, instance_root_path: Path
-) -> Optional[str]:
-    if not raw_path:
-        return None
-    target_path = Path(raw_path).expanduser()
-    if not target_path.is_absolute():
-        target_path = (instance_root_path / target_path).resolve()
-    else:
-        target_path = target_path.resolve()
-    return str(target_path)
 
 
 def _is_path_within(root: Path, candidate: Path) -> bool:

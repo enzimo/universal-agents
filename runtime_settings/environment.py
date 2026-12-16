@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from pathlib import Path
 from typing import Any, Dict
 from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
@@ -18,6 +19,7 @@ from default_values import (
     WEB_SERVICES_DEFAULTS,
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
+from runtime_settings.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
@@ -212,12 +214,22 @@ def _apply_env_overrides(
             env_value or "0"
         )
     tls_cfg = dict(config["transport"].get("tls") or {})
-    if env_value := os.getenv(NATS_TLS_CA_CERT_ENV):
-        tls_cfg["ca_cert_path"] = env_value.strip()
-    if env_value := os.getenv(NATS_TLS_CLIENT_CERT_ENV):
-        tls_cfg["client_cert_path"] = env_value.strip()
-    if env_value := os.getenv(NATS_TLS_CLIENT_KEY_ENV):
-        tls_cfg["client_key_path"] = env_value.strip()
+    instance_root_raw = str(
+        os.getenv("TEAM_INSTANCE_ROOT")
+        or (config.get("agent") or {}).get("instance_root")
+        or ""
+    ).strip()
+    instance_root_path = Path(instance_root_raw).expanduser().resolve() if instance_root_raw else None
+    for env_name, field_name in (
+        (NATS_TLS_CA_CERT_ENV, "ca_cert_path"),
+        (NATS_TLS_CLIENT_CERT_ENV, "client_cert_path"),
+        (NATS_TLS_CLIENT_KEY_ENV, "client_key_path"),
+    ):
+        if env_value := os.getenv(env_name):
+            cleaned = env_value.strip()
+            if instance_root_path is not None:
+                cleaned = resolve_instance_path(cleaned, instance_root_path=instance_root_path) or cleaned
+            tls_cfg[field_name] = cleaned
     if env_value := os.getenv(NATS_TLS_CHECK_HOSTNAME_ENV):
         tls_cfg["check_hostname"] = parse_bool_env_value(
             NATS_TLS_CHECK_HOSTNAME_ENV,

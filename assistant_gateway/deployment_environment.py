@@ -14,9 +14,9 @@ so every connection string is covered however it is read.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Mapping
 
+from runtime_settings.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import normalize_api_request_user_agent
 from runtime_settings.transport import (
@@ -38,16 +38,6 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 def _flag(env: Mapping[str, str], name: str) -> bool | None:
     raw = str(env.get(name) or "").strip()
     return raw.lower() in _TRUE_VALUES if raw else None
-
-
-def _resolve_tls_path(config: "GatewayInstanceConfig", raw_value: str) -> str | None:
-    cleaned = str(raw_value or "").strip()
-    if not cleaned:
-        return None
-    candidate = Path(cleaned).expanduser()
-    if not candidate.is_absolute():
-        candidate = config.instance_root_path / candidate
-    return str(candidate.resolve())
 
 
 def _apply_transport(config: "GatewayInstanceConfig", env: Mapping[str, str]) -> None:
@@ -74,11 +64,17 @@ def _apply_transport(config: "GatewayInstanceConfig", env: Mapping[str, str]) ->
             env["NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS"]
         )
     if env.get(NATS_TLS_CA_CERT_ENV):
-        transport.tls.ca_cert_path = _resolve_tls_path(config, env[NATS_TLS_CA_CERT_ENV])
+        transport.tls.ca_cert_path = resolve_instance_path(
+            env[NATS_TLS_CA_CERT_ENV], instance_root_path=config.instance_root_path
+        )
     if env.get(NATS_TLS_CLIENT_CERT_ENV):
-        transport.tls.client_cert_path = _resolve_tls_path(config, env[NATS_TLS_CLIENT_CERT_ENV])
+        transport.tls.client_cert_path = resolve_instance_path(
+            env[NATS_TLS_CLIENT_CERT_ENV], instance_root_path=config.instance_root_path
+        )
     if env.get(NATS_TLS_CLIENT_KEY_ENV):
-        transport.tls.client_key_path = _resolve_tls_path(config, env[NATS_TLS_CLIENT_KEY_ENV])
+        transport.tls.client_key_path = resolve_instance_path(
+            env[NATS_TLS_CLIENT_KEY_ENV], instance_root_path=config.instance_root_path
+        )
     check_host = _flag(env, NATS_TLS_CHECK_HOSTNAME_ENV)
     if check_host is not None:
         transport.tls.check_hostname = check_host
