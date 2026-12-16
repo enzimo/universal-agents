@@ -859,7 +859,9 @@ def setup_cedar_ssh_e2e_world(
 
     extract_root = tmp_path / "remote_extract"
     remote_state = tmp_path / "remote_state"
-    fake_ssh_bin = write_fake_ssh_exec(tmp_path / "tool_bin", mode="tool", extract_root=extract_root, state_dir=remote_state)
+    fake_ssh_bin = write_fake_ssh_exec(
+        tmp_path / "tool_bin", mode="tool", extract_root=extract_root, state_dir=remote_state
+    )
     fake_keyscan_bin = write_fake_keyscan(tmp_path / "tool_bin", public_key=host_pub)
     fake_sudo_bin = write_fake_sudo(
         tmp_path / "tool_sudo", expected_password=admin_password, isolate_child_session=False

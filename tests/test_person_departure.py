@@ -1115,7 +1115,9 @@ def _logs_with(caplog: pytest.LogCaptureFixture, event: str, *, level: int | Non
     ]
 
 
-def _run_concurrent_ref_roundtrip(store: Any, prefix_a: str, prefix_b: str, *, count: int, barrier_timeout: int) -> None:
+def _run_concurrent_ref_roundtrip(
+    store: Any, prefix_a: str, prefix_b: str, *, count: int, barrier_timeout: int
+) -> None:
     import threading
 
     barrier = threading.Barrier(2)
@@ -1413,7 +1415,8 @@ def test_c10_retry_loop_survives_unexpected_exception_and_continues(
     world.disable(OTTO, OLIVE)
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
 
-    # Tick 1 raises out of retry_pending_departure_refs; tick 2 raises inside team_standing; tick 3 succeeds and clears row.
+    # Tick 1 raises out of retry_pending_departure_refs; tick 2 raises inside team_standing; tick 3 succeeds and
+    # clears row.
     real_retry = world.lifecycle.retry_pending_departure_refs
     real_standing = world.identity.team_standing
     tick = {"n": 0}
@@ -1584,7 +1587,8 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert "event=person_delivery_refs_retry_refused" not in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
-    # Call 3 (retry 2 after 300s backoff): consecutive_refusals=3 -> single ERROR alert while lifecycle logs WARNING (C16).
+    # Call 3 (retry 2 after 300s backoff): consecutive_refusals=3 -> single ERROR alert while lifecycle logs WARNING
+    # (C16).
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert _retry(1301.0) == 0
@@ -1607,7 +1611,8 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert "consecutive_refusals=1" in caplog.text
 
-    # After 300s backoff expires, signed not_allowed backs off, logs ERROR refused events, and clears GatewayTeamData counter.
+    # After 300s backoff expires, signed not_allowed backs off, logs ERROR refused events, and clears GatewayTeamData
+    # counter.
     fake_cmds._behavior = {"outcome": "not_allowed", "message": "administrator required"}
     caplog.clear()
     with caplog.at_level(logging.WARNING):

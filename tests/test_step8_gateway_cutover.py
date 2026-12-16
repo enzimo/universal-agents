@@ -659,7 +659,9 @@ async def test_c30_invalid_guidance_settles_refused_without_blocking_later_guida
     w = _build_cutover_world(tmp_path)
     gateway: UserGateway = w["gateway"]
     session = gateway.application.start_new_session()
-    running = _start_running_task(w, session, task_id="task_live_c30", correlation_id="corr_live_c30", request_text="Start task")
+    running = _start_running_task(
+        w, session, task_id="task_live_c30", correlation_id="corr_live_c30", request_text="Start task"
+    )
 
     # 1) Overlong (>32768 chars) guidance settles immediately as refused, not held.
     overlong_text = "x" * 32769
@@ -893,7 +895,9 @@ async def test_f16_thread_guidance_malformed_steering_json_and_in_flight_covers_
 
     # 2) _in_flight stays held across BOTH _attempt and _settle so a concurrent deliver() waits/dedupes.
     session = gateway.application.start_new_session()
-    running = _start_running_task(w, session, task_id="task_f16", correlation_id="corr_run_f16", request_text="Run work")
+    running = _start_running_task(
+        w, session, task_id="task_f16", correlation_id="corr_run_f16", request_text="Run work"
+    )
     _enqueue_held_guidance(w, session, running, correlation_id="corr_steer_f16", text="Update approach")
 
     entered_settle = asyncio.Event()
@@ -1313,7 +1317,11 @@ async def test_unsigned_refusal_two_held_messages_flow_when_request_finishes_or_
     # Case 2: New running request where first held message recovers after backoff expires ->
     # both messages flow through in order on the same retry_held() pass.
     running2 = _start_running_task(
-        w, session, task_id="task_two_held_recover", correlation_id="corr_run_two_recover", request_text="Second run task"
+        w,
+        session,
+        task_id="task_two_held_recover",
+        correlation_id="corr_run_two_recover",
+        request_text="Second run task",
     )
     for cid, text in (("corr_rec_1", "First recovered"), ("corr_rec_2", "Second recovered")):
         _enqueue_held_guidance(w, session, running2, correlation_id=cid, text=text)

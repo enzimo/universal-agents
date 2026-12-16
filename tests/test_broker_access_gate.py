@@ -1107,7 +1107,8 @@ def test_f2_broker_ssh_decides_fresh_and_rejects_forged_replayed_or_mismatched_o
                 "execution_ssh", "open_execution_ssh_session", s1, base_ctx, op_id=op_id, **(ctx_ov or {})
             )
 
-        # 1. Replaying the same call_operation_id after broker claim: 1-use grant refuses; 2-use spends fresh (never reuses).
+        # 1. Replaying the same call_operation_id after broker claim: 1-use grant refuses; 2-use spends fresh (never
+        # reuses).
         g_replay_1 = _grant(uses=1)
         assert env.hook_decide(
             ua_agent, "task-ssh-1", "open_execution_ssh_session", s1, op_id="tool_call:ssh-replay-1"
@@ -1126,13 +1127,15 @@ def test_f2_broker_ssh_decides_fresh_and_rejects_forged_replayed_or_mismatched_o
         assert _open(op_id="tool_call:ssh-replay-2").allowed and env.repo.get(g_replay_2.grant_id).uses_remaining == 0
         assert not _open(op_id="tool_call:ssh-replay-2").allowed
 
-        # 2. Forged call_operation_id (hook never ran): spends 1-use normally without creating a reusable held use -> 2nd refused.
+        # 2. Forged call_operation_id (hook never ran): spends 1-use normally without creating a reusable held use ->
+        # 2nd refused.
         g_forged = _grant(uses=1)
         assert _open(op_id="tool_call:forged-never-in-hook").allowed
         assert env.repo.get(g_forged.grant_id).uses_remaining == 0
         assert not _open(op_id="tool_call:forged-never-in-hook").allowed
 
-        # 3. Mismatched local tool, action, agent_id, or task_id cannot reuse a held use; legitimate call still succeeds once.
+        # 3. Mismatched local tool, action, agent_id, or task_id cannot reuse a held use; legitimate call still
+        # succeeds once.
         g_scope = _grant(uses=1)
         assert env.hook_decide(
             ua_agent, "task-ssh-1", "list_execution_ssh_sessions", {}, op_id="tool_call:ssh-local-list"
@@ -1237,14 +1240,17 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
                 "execution_ssh", "open_execution_ssh_session", s1, member_ctx, op_id=op_id, **(ctx_ov or {})
             )
 
-        # 1. Both agent and person hold 1-use grants: hook spends both under op_both; broker claims both once; replay refuses.
+        # 1. Both agent and person hold 1-use grants: hook spends both under op_both; broker claims both once; replay
+        # refuses.
         g_agent = give(worker_subject, "fn:execution_control", for_person_id=member.person_id)
         g_person = give(member_subject, "fn:execution_control")
         op_both = "tool_call:ssh-both-1"
         hook_dec = env.hook_decide(ua_agent, "task-ssh-1", "open_execution_ssh_session", s1, op_id=op_both)
         assert hook_dec is not None and hook_dec.allowed
         assert set(hook_dec.consumed_grant_ids) == {g_agent.grant_id, g_person.grant_id}
-        assert env.repo.get(g_agent.grant_id).uses_remaining == 0 and env.repo.get(g_person.grant_id).uses_remaining == 0
+        assert (
+            env.repo.get(g_agent.grant_id).uses_remaining == 0 and env.repo.get(g_person.grant_id).uses_remaining == 0
+        )
 
         first_broker = _open(op_id=op_both)
         assert first_broker.allowed, (first_broker.reason_code, first_broker.message)
@@ -1252,7 +1258,8 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
         replay_broker = _open(op_id=op_both)
         assert not replay_broker.allowed and replay_broker.reason_code == REASON_ACCESS_DENIED
 
-        # 2. Forged call_operation_id with person 1-use grant (agent holds TASK grant): spends 1 use without held row -> 2nd refused.
+        # 2. Forged call_operation_id with person 1-use grant (agent holds TASK grant): spends 1 use without held row
+        # -> 2nd refused.
         give(
             worker_subject,
             "fn:execution_control",
@@ -1266,7 +1273,8 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
         assert not _open(op_id="tool_call:forged-person-ssh").allowed
 
         # 3. Mismatched action, agent_id, or person_id cannot claim a person's hook-held row.
-        # TEAM 1-use grant + reusable worker TASK grants for both MEMBER and user-99 isolate person_id binding on op_scope.
+        # TEAM 1-use grant + reusable worker TASK grants for both MEMBER and user-99 isolate person_id binding on
+        # op_scope.
         team_subject = SubjectRefV1(kind=SubjectKind.TEAM, id=TEST_TEAM)
         give(worker_subject, "fn:execution_control", lifetime=GrantLifetime.TASK, uses=None, for_person_id="user-99")
         g_person_scope = give(team_subject, "fn:execution_control")
@@ -1274,16 +1282,25 @@ def test_c03f_broker_ssh_and_direct_broker_spend_person_one_time_grant_once(tmp_
         hook_scope = env.hook_decide(ua_agent, "task-ssh-1", "open_execution_ssh_session", s1, op_id=op_scope)
         assert hook_scope is not None and hook_scope.allowed
         assert hook_scope.consumed_grant_ids == (g_person_scope.grant_id,)
-        # Wrong action, wrong agent_id, and wrong person_id (same agent_id, work_id, and shared TEAM grant) all refuse on person side.
+        # Wrong action, wrong agent_id, and wrong person_id (same agent_id, work_id, and shared TEAM grant) all refuse
+        # on person side.
         assert not env.check(
-            "execution_ssh", "run_execution_ssh_command", {"session_id": "s1", "command": "id"}, member_ctx, op_id=op_scope
+            "execution_ssh",
+            "run_execution_ssh_command",
+            {"session_id": "s1", "command": "id"},
+            member_ctx,
+            op_id=op_scope,
         ).allowed
         assert not _open({"agent_id": "agent-other-worker"}, op_id=op_scope).allowed
         other_signed = signed_task_token(
             "user-99", team_id=TEST_TEAM, roles=("member",), root_task_id="task-ssh-1", request_id=ua_agent.work_id
         )
         wrong_person_res = _open(
-            {"canonical_user_id": "user-99", "task_id": "task-ssh-1", "task_context": other_signed.model_dump(mode="json")},
+            {
+                "canonical_user_id": "user-99",
+                "task_id": "task-ssh-1",
+                "task_context": other_signed.model_dump(mode="json"),
+            },
             op_id=op_scope,
         )
         assert not wrong_person_res.allowed and wrong_person_res.reason_code == REASON_ACCESS_DENIED
@@ -1402,7 +1419,8 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
                 **(ctx_ov or {}),
             )
 
-        # 1. C01 case 1: Presenting exa_search's op_id on Brave GET or Exa /contents (wrong route) refuses and keeps row unclaimed.
+        # 1. C01 case 1: Presenting exa_search's op_id on Brave GET or Exa /contents (wrong route) refuses and keeps
+        # row unclaimed.
         g_set_cross = _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=1)
         op_exa = "tool_call:exa-cross-1"
         assert env.hook_decide(worker_agent, "task-web-bg", "exa_search", {"query": "q"}, op_id=op_exa).allowed
@@ -1438,7 +1456,8 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
         assert env.claimed_at(g_set_cross.grant_id, op_exa) is None
         assert _exa_search(op_id=op_exa).allowed and env.claimed_at(g_set_cross.grant_id, op_exa) is not None
 
-        # 3. C01 case 2: Replaying an already-claimed op_id on a 2-use grant spends fresh and keeps claimed row unchanged.
+        # 3. C01 case 2: Replaying an already-claimed op_id on a 2-use grant spends fresh and keeps claimed row
+        # unchanged.
         env.revoke_active(worker_subj)
         g_replay = _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
         op_replay = "tool_call:exa-replay-2use"
@@ -1468,7 +1487,9 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
         _grant_worker(TargetKind.TOOL_SET, INTERNET_SET, uses=2)
         op_blk = "tool_call:exa-mid-blk"
         assert env.hook_decide(worker_agent, "task-web-bg", "exa_search", {"query": "q"}, op_id=op_blk).allowed
-        env.give(worker_subj, TargetKind.TOOL, "http:exa", lifetime=GrantLifetime.UNTIL_REVOKED, grant_kind=GrantKind.BLOCK)
+        env.give(
+            worker_subj, TargetKind.TOOL, "http:exa", lifetime=GrantLifetime.UNTIL_REVOKED, grant_kind=GrantKind.BLOCK
+        )
         blk_res = _exa_search(op_id=op_blk)
         assert not blk_res.allowed and blk_res.reason_code == REASON_ACCESS_DENIED
         assert "blocked" in blk_res.message.lower()
@@ -1504,7 +1525,12 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
         assert env.repo.get(g_setup.grant_id).uses_remaining == 1
         # Other agent still has 1 remaining use on AGENT_TYPE grant, so it spends fresh instead of claiming op_setup.
         setup_other = env.check(
-            "tool_setup", "status", {"tool_ids": ["http:exa"]}, lead_ctx, op_id=op_setup, agent_id="agent-TeamArchitect-other"
+            "tool_setup",
+            "status",
+            {"tool_ids": ["http:exa"]},
+            lead_ctx,
+            op_id=op_setup,
+            agent_id="agent-TeamArchitect-other",
         )
         assert setup_other.allowed and env.repo.get(g_setup.grant_id).uses_remaining == 0
         assert env.claimed_at(g_setup.grant_id, op_setup) is None
@@ -1628,7 +1654,9 @@ def test_person_one_time_grant_broker_claim_once_and_agent_binding_across_web_se
             assert env.repo.get(g_other.grant_id).uses_remaining == 1
             rows = env.use_rows(g_bound.grant_id)
             assert len(rows) == 1
-            assert (rows[0]["tool_id"], rows[0]["operation"]) == expected_tool_op and rows[0]["broker_claimed_at"] is None
+            assert (rows[0]["tool_id"], rows[0]["operation"]) == expected_tool_op and rows[0][
+                "broker_claimed_at"
+            ] is None
             broker = env.check(broker_provider, broker_action, broker_params, ctx, op_id=op_id)
             assert broker.allowed, (broker.reason_code, broker.message)
             assert env.repo.get(g_bound.grant_id).uses_remaining == 1 and env.consumed(g_bound.grant_id) == 1
@@ -1674,10 +1702,18 @@ def test_person_one_time_grant_broker_claim_once_and_agent_binding_across_web_se
         assert env.hook_decide(worker, "task-comb-1", "exa_search", {"query": "second"}, op_id=op_web_2).allowed
         assert env.repo.get(g_web_worker.grant_id).uses_remaining == 0
         assert env.check(
-            WEB_REQUEST_PROVIDER, WEB_REQUEST_ACTION, {"method": "POST", "url": EXA_SEARCH_URL}, worker_ctx, op_id=op_web_2
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            worker_ctx,
+            op_id=op_web_2,
         ).allowed
         replay_web = env.check(
-            WEB_REQUEST_PROVIDER, WEB_REQUEST_ACTION, {"method": "POST", "url": EXA_SEARCH_URL}, worker_ctx, op_id=op_web_2
+            WEB_REQUEST_PROVIDER,
+            WEB_REQUEST_ACTION,
+            {"method": "POST", "url": EXA_SEARCH_URL},
+            worker_ctx,
+            op_id=op_web_2,
         )
         assert not replay_web.allowed and replay_web.reason_code == REASON_ACCESS_DENIED
         assert env.repo.get(g_web_other.grant_id).uses_remaining == 1
@@ -1726,7 +1762,11 @@ def test_person_one_time_grant_broker_claim_once_and_agent_binding_across_web_se
             offset_seconds=40,
         )
         hook_denied_ssh = env.hook_decide(
-            worker, "task-comb-1", "open_execution_ssh_session", {"session_id": "s-deny"}, op_id="tool_call:comb-ssh-deny"
+            worker,
+            "task-comb-1",
+            "open_execution_ssh_session",
+            {"session_id": "s-deny"},
+            op_id="tool_call:comb-ssh-deny",
         )
         assert hook_denied_ssh is not None and not hook_denied_ssh.allowed
         broker_denied_ssh = env.check(

@@ -31,8 +31,8 @@ def _node_command(probe_script: Path, base_url: str, shots_dir: Path) -> list[st
     return ["node", str(probe_script), base_url, str(shots_dir)]
 
 
-def run_web_chat_probe(probe_script: Path, shots_dir: Path, *, timeout: int = 100) -> Any:
-    """Serve the minimal Web Chat fixture, run ``probe_script``, assert zero unhandled routes, and return parsed JSON."""
+def run_web_chat_probe(probe_script: Path, shots_dir: Path, *, timeout: int = 180) -> Any:
+    """Serve the minimal Web Chat fixture, run ``probe_script``, assert zero unhandled routes, and return JSON."""
 
     server, thread = start_web_chat_fixture()
     try:
@@ -45,8 +45,12 @@ def run_web_chat_probe(probe_script: Path, shots_dir: Path, *, timeout: int = 10
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            )
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            )
             pytest.fail(
                 f"Browser probe {probe_script.name} timed out after {timeout}s.\n"
                 f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"

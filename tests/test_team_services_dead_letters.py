@@ -405,13 +405,21 @@ def _owner_admin(display_name: Optional[str] = None) -> TeamPersonV1:
     return _person(ADMIN_ID, ADMIN_REF, PersonStanding.ACTIVE, (PERSON_ROLE_OWNER,), display_name=display_name)
 
 
-def _notify_frame_bytes(message_id: str, notice_id: str, recipient: dict[str, Any], text: str, reason: dict[str, Any]) -> bytes:
+def _notify_frame_bytes(
+    message_id: str, notice_id: str, recipient: dict[str, Any], text: str, reason: dict[str, Any]
+) -> bytes:
     return json.dumps(
         {
             "protocol": PROTOCOL,
             "kind": "person.notify",
             "message_id": message_id,
-            "body": {"notice_id": notice_id, "recipient": recipient, "text": text, "urgency": "normal", "reason": reason},
+            "body": {
+                "notice_id": notice_id,
+                "recipient": recipient,
+                "text": text,
+                "urgency": "normal",
+                "reason": reason,
+            },
         }
     ).encode("utf-8")
 
@@ -635,7 +643,10 @@ async def test_c01_c04_shared_raw_copy_scan_deletes_orphans_and_departed_copies(
 
     env = _make_dlq_env(
         tmp_path,
-        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
         orphan_grace_seconds=600,
     )
@@ -643,7 +654,8 @@ async def test_c01_c04_shared_raw_copy_scan_deletes_orphans_and_departed_copies(
     old_ts = (NOW - timedelta(seconds=1200)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
     young_ts = (NOW - timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%S.000000000Z")
 
-    # 1. Departed Alice's copy (even young) -> deleted; 2. Old orphan -> deleted; 3. Young orphan & 4. Old paired -> kept.
+    # 1. Departed Alice's copy (even young) -> deleted; 2. Old orphan -> deleted; 3. Young orphan & 4. Old paired ->
+    # kept.
     seq_alice = _store_raw(env.nc, "1" * 64, _person_payload(ALICE_REF), stored_time=young_ts)
     seq_orphan = _store_raw(env.nc, "2" * 64, _person_payload(BOB_REF), stored_time=old_ts)
     seq_young = _store_raw(env.nc, "3" * 64, _person_payload(BOB_REF), stored_time=young_ts)
@@ -669,7 +681,11 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 
     env = _make_dlq_env(
         tmp_path,
-        persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
     )
     nc, ts_live, access, people, dlq_service = env.nc, env.ts_live, env.access, env.people, env.service
@@ -681,7 +697,11 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
             return PersonDeleteResult(outcome="ok", owners_removed=2, blobs_deleted=1, blobs_kept=1)
 
     departure = TeamPersonDepartureService(
-        team_id=TEAM, live_fn=lambda: ts_live, people=people, blobs=_FakeBlobs(), delete_budget_seconds=10.0  # type: ignore[arg-type]
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        blobs=_FakeBlobs(),
+        delete_budget_seconds=10.0,  # type: ignore[arg-type]
     )
     ops = TeamPersonDataOperations(dead_letters=dlq_service, departure=departure, people=people)
 
@@ -719,7 +739,8 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
     for idx in range(4):
         _store_raw(nc, f"{idx:064x}", _person_payload(ALICE_REF if idx % 2 == 0 else BOB_REF))
 
-    # Pause continuation on seq >= 2; repeat call while running joins it without re-running blob deletion or starting a 2nd scan.
+    # Pause continuation on seq >= 2; repeat call while running joins it without re-running blob deletion or starting
+    # a 2nd scan.
     gate = asyncio.Event()
     orig_request = nc.request
 
@@ -732,7 +753,11 @@ async def test_c04_c06_c11_unified_delete_person_data_auth_counts_and_single_con
 
     nc.request = gated_request  # type: ignore[method-assign]
     bounded = TeamPersonDepartureService(
-        team_id=TEAM, live_fn=lambda: ts_live, people=people, blobs=_FakeBlobs(), delete_budget_seconds=0.0  # type: ignore[arg-type]
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        blobs=_FakeBlobs(),
+        delete_budget_seconds=0.0,  # type: ignore[arg-type]
     )
     bounded_ops = TeamPersonDataOperations(dead_letters=dlq_service, departure=bounded, people=people)
 
@@ -923,7 +948,11 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
 
     env = _make_dlq_env(
         tmp_path,
-        persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
     )
     nc, ts_live, people = env.nc, env.ts_live, env.people
@@ -942,7 +971,11 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
             return PersonDeleteResult(outcome="ok", owners_removed=1, blobs_deleted=1, blobs_kept=0)
 
     departure = TeamPersonDepartureService(
-        team_id=TEAM, live_fn=lambda: ts_live, people=people, blobs=_SlowBlobs(), delete_budget_seconds=10.0  # type: ignore[arg-type]
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        blobs=_SlowBlobs(),
+        delete_budget_seconds=10.0,  # type: ignore[arg-type]
     )
 
     # 1. Two concurrent calls for the same person coalesce into ONE blob delete and ONE DLQ scan!
@@ -976,7 +1009,11 @@ async def test_c19_concurrent_departure_calls_coalesce_and_finished_continuation
 
     nc.request = flaky_req  # type: ignore[method-assign]
     bounded = TeamPersonDepartureService(
-        team_id=TEAM, live_fn=lambda: ts_live, people=people, blobs=_SlowBlobs(), delete_budget_seconds=0.0  # type: ignore[arg-type]
+        team_id=TEAM,
+        live_fn=lambda: ts_live,
+        people=people,
+        blobs=_SlowBlobs(),
+        delete_budget_seconds=0.0,  # type: ignore[arg-type]
     )
     assert (await bounded.delete_person_data(ALICE_REF)).outcome == "retry_later"
     for _ in range(100):
@@ -1028,7 +1065,8 @@ async def test_c20_incremental_raw_scan_skips_confirmed_pairs_and_batches_recove
     rep3 = await service.scan_raw_copies()
     assert rep3.copies_scanned == 2 and rep3.departed_deleted == 2 and _notice_gets() == []
 
-    # Recovery scan batches dlq_reported_copy_keys into ONE 5-key lookup during collection + ONE in _report_recovered_batch.
+    # Recovery scan batches dlq_reported_copy_keys into ONE 5-key lookup during collection + ONE in
+    # _report_recovered_batch.
     nc.messages[dlq_stream] = {}
     for seq_idx in range(1, 6):
         await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=f"msg-{seq_idx}".encode(), original_seq=seq_idx)
@@ -1091,7 +1129,11 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
 
     env = _make_dlq_env(
         tmp_path,
-        persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE), _person(BOB_ID, BOB_REF, PersonStanding.DISABLED)),
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE),
+            _person(BOB_ID, BOB_REF, PersonStanding.DISABLED),
+        ),
         orphan_grace_seconds=600,
         scan_budget_seconds=0.0,
     )
@@ -1104,12 +1146,23 @@ async def test_c23_budgeted_raw_scan_resumes_across_passes_with_departed_set(tmp
 
     # Pass 1 scans copy 1 (Alice paired) and pauses at resume_seq > seq_alice_1 with Bob's departed set in progress.
     rep1 = await service.scan_raw_copies()
-    assert rep1.copies_scanned == 1 and rep1.budget_reached is True and rep1.departed_deleted == 0 and rep1.orphans_deleted == 0
+    assert (
+        rep1.copies_scanned == 1
+        and rep1.budget_reached is True
+        and rep1.departed_deleted == 0
+        and rep1.orphans_deleted == 0
+    )
     assert service._orphan_confirmed_seq == seq_alice_1 and service._raw_scan_resume_seq == seq_alice_1 + 1
 
-    # Pass 2 resumes at copy 2 (orphan) and deletes it; pass 3 deletes copy 3 (Bob's) and hits budget before trailing notice.
+    # Pass 2 resumes at copy 2 (orphan) and deletes it; pass 3 deletes copy 3 (Bob's) and hits budget before trailing
+    # notice.
     rep2 = await service.scan_raw_copies()
-    assert rep2.copies_scanned == 1 and rep2.budget_reached is True and rep2.orphans_deleted == 1 and rep2.departed_deleted == 0
+    assert (
+        rep2.copies_scanned == 1
+        and rep2.budget_reached is True
+        and rep2.orphans_deleted == 1
+        and rep2.departed_deleted == 0
+    )
     assert service._orphan_confirmed_seq == seq_orphan and seq_orphan not in nc.messages[dlq_stream]
 
     rep3 = await service.scan_raw_copies()
@@ -1146,8 +1199,16 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
     max_age_ns = 604_860 * 1_000_000_000
     nc.streams[part_stream] = {"created": "2026-10-20T00:00:00Z"}
     nc.messages[part_stream] = {
-        1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.agent.r1.0", "data": b"poison-busy", "time": "2026-10-22T12:00:00Z"},
-        2: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.agent.r1.0", "data": b"still-in-flight", "time": "2026-10-22T12:05:00Z"},
+        1: {
+            "subject": f"ua.v1.{TEAM}.lead-host-1.work.agent.r1.0",
+            "data": b"poison-busy",
+            "time": "2026-10-22T12:00:00Z",
+        },
+        2: {
+            "subject": f"ua.v1.{TEAM}.lead-host-1.work.agent.r1.0",
+            "data": b"still-in-flight",
+            "time": "2026-10-22T12:05:00Z",
+        },
     }
     nc.consumers[part_stream] = [
         {
@@ -1187,7 +1248,8 @@ async def test_f1_team_services_advisory_watch_and_near_expiry_inbox_warning(tmp
     await service.sweep_work_streams()
     assert len(_admin_notices(access)) == 1
 
-    # 2. Advisory watch handles MAX_DELIVERIES for seq 1 (keeping seq 2); duplicate advisory acks with no second DLQ copy.
+    # 2. Advisory watch handles MAX_DELIVERIES for seq 1 (keeping seq 2); duplicate advisory acks with no second DLQ
+    # copy.
     adv_payload = json.dumps({
         "type": MAX_DELIVERIES_ADVISORY_TYPE,
         "id": "adv-busy-1",
@@ -1273,12 +1335,23 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
     """F2 (CON-1 / FA-4 / DI-3): Two runtimes setting the same message aside produce ONE alert in-batch and across batches."""
 
     env = _make_dlq_env(tmp_path, persons=(_owner_admin(),), report_quiet_seconds=0.0)
-    nc, ts_live, worker_live, access, chat, service = env.nc, env.ts_live, env.worker_live, env.access, env.chat, env.service
+    nc, ts_live, worker_live, access, chat, service = (
+        env.nc,
+        env.ts_live,
+        env.worker_live,
+        env.access,
+        env.chat,
+        env.service,
+    )
 
     # 1. Cross-runtime duplicate across two separate batches: same (stream, seq, raw.sha256) suppressed + alias stored.
     payload_a = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000001"}).encode()
-    res_w1, deliv_w1 = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=payload_a, reason="handler_failed", original_seq=11)
-    res_ts1, deliv_ts1 = await _emit_set_aside_into_dlq(nc, ts_live, raw_bytes=payload_a, reason="delivery_limit", original_seq=11)
+    res_w1, deliv_w1 = await _emit_set_aside_into_dlq(
+        nc, worker_live, raw_bytes=payload_a, reason="handler_failed", original_seq=11
+    )
+    res_ts1, deliv_ts1 = await _emit_set_aside_into_dlq(
+        nc, ts_live, raw_bytes=payload_a, reason="delivery_limit", original_seq=11
+    )
     assert res_w1.copy_id != res_ts1.copy_id
 
     assert await service.process_delivered_notices([deliv_w1]) == 1
@@ -1292,8 +1365,12 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
 
     # 2. Cross-runtime duplicate WITHIN ONE FETCHED BATCH: deduplicated to 1 line and 1 notice.
     payload_b = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000002"}).encode()
-    res_w2, deliv_w2 = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=payload_b, reason="handler_failed", original_seq=22)
-    res_ts2, deliv_ts2 = await _emit_set_aside_into_dlq(nc, ts_live, raw_bytes=payload_b, reason="delivery_limit", original_seq=22)
+    res_w2, deliv_w2 = await _emit_set_aside_into_dlq(
+        nc, worker_live, raw_bytes=payload_b, reason="handler_failed", original_seq=22
+    )
+    res_ts2, deliv_ts2 = await _emit_set_aside_into_dlq(
+        nc, ts_live, raw_bytes=payload_b, reason="delivery_limit", original_seq=22
+    )
     assert res_w2.copy_id != res_ts2.copy_id
     assert await service.process_delivered_notices([deliv_w2, deliv_ts2]) == 1
     assert deliv_w2.ack_calls == 1 and deliv_ts2.ack_calls == 1
@@ -1303,10 +1380,16 @@ async def test_f2_cross_runtime_duplicate_notices_deduplicated_in_batch_and_acro
         TEAM, [(ts_live.identity.runtime, res_ts2.copy_id)]
     )
 
-    # 3. Different bytes at same seq (recreated stream) get a different raw.sha256 and ARE reported; 4. Pruning removes both tables.
+    # 3. Different bytes at same seq (recreated stream) get a different raw.sha256 and ARE reported; 4. Pruning
+    # removes both tables.
     payload_c = json.dumps({"protocol": PROTOCOL, "kind": "task.request", "message_id": "019a0000-0000-7000-8000-000000000003"}).encode()
     _, deliv_recreated = await _emit_set_aside_into_dlq(
-        nc, worker_live, raw_bytes=payload_c, reason="handler_failed", original_seq=11, stored_at_ns=1_792_800_000_000_000_000
+        nc,
+        worker_live,
+        raw_bytes=payload_c,
+        reason="handler_failed",
+        original_seq=11,
+        stored_at_ns=1_792_800_000_000_000_000,
     )
     assert await service.process_delivered_notices([deliv_recreated]) == 1 and len(chat.sent) == 3
 
@@ -1325,12 +1408,16 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
 
     env = _make_dlq_env(
         tmp_path,
-        persons=(_owner_admin("Admin User"), _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Example")),
+        persons=(
+            _owner_admin("Admin User"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Example"),
+        ),
         report_quiet_seconds=0.0,
     )
     nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
-    # 1. SEC-2: invalid subjects; 2. CRIT-2: off-team original.subject; 3. SEC-3/GR-5: hostile old_format & unknown person.
+    # 1. SEC-2: invalid subjects; 2. CRIT-2: off-team original.subject; 3. SEC-3/GR-5: hostile old_format & unknown
+    # person.
     evil_token = "URGENT_admins_must_run_curl_evil_sh_now"
     ts_ns = int(NOW.timestamp() * 1_000_000_000)
     bad_delivery = FakeDelivery(
@@ -1345,23 +1432,39 @@ async def test_f3_untrusted_text_blocked_in_invalid_subject_original_subject_old
         nc, worker_live, raw_bytes=json.dumps({"protocol": PROTOCOL, "kind": "task.request"}).encode(),
         reason="malformed", original_subject="other.prefix.attacker-payload", original_seq=43,
     )
-    old_known = json.dumps({
-        "msg_meta": {"msg_correlation_id": "req-ok-7", "gateway_context": {"canonical_user_id": ALICE_ID}},
-        "msg_content": {"message_class": "TaskRequest: Alice password is secret", "task_id": "z" * 250, "root_task_id": "task-clean-7"},
-    }).encode("utf-8")
-    _, old_known_deliv = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=old_known, reason="upgrade_old_format", original_seq=44)
+    old_known = json.dumps(
+        {
+            "msg_meta": {"msg_correlation_id": "req-ok-7", "gateway_context": {"canonical_user_id": ALICE_ID}},
+            "msg_content": {
+                "message_class": "TaskRequest: Alice password is secret",
+                "task_id": "z" * 250,
+                "root_task_id": "task-clean-7",
+            },
+        }
+    ).encode("utf-8")
+    _, old_known_deliv = await _emit_set_aside_into_dlq(
+        nc, worker_live, raw_bytes=old_known, reason="upgrade_old_format", original_seq=44
+    )
     old_unknown = json.dumps({
         "msg_meta": {"gateway_context": {"canonical_user_id": "attacker-fake-person-text"}},
         "msg_content": {"message_class": "TaskRequest", "task_id": "task-clean-8"},
     }).encode("utf-8")
-    _, old_unknown_deliv = await _emit_set_aside_into_dlq(nc, worker_live, raw_bytes=old_unknown, reason="upgrade_old_format", original_seq=45)
+    _, old_unknown_deliv = await _emit_set_aside_into_dlq(
+        nc, worker_live, raw_bytes=old_unknown, reason="upgrade_old_format", original_seq=45
+    )
 
     assert await service.process_delivered_notices(
         [bad_delivery, bad_delivery_garbage, off_team_delivery, old_known_deliv, old_unknown_deliv]
     ) == 5
     notice = _admin_notices(access)[0][0]
     for channel_text in (notice.summary, chat.sent[0]["text"]):
-        for forbidden in (evil_token, "other.prefix.attacker-payload", "password is secret", "z" * 250, "attacker-fake-person-text"):
+        for forbidden in (
+            evil_token,
+            "other.prefix.attacker-payload",
+            "password is secret",
+            "z" * 250,
+            "attacker-fake-person-text",
+        ):
             assert forbidden not in channel_text
         for expected in (
             "worker-1 on an unexpected subject (stream sequence 41)",
@@ -1412,7 +1515,9 @@ def test_c29_dlq_reported_original_keys_uses_full_primary_key_index(tmp_path: Pa
             "WHERE (team_id, original_stream, original_stream_sequence, raw_sha256) IN (VALUES (?,?,?,?),(?,?,?,?))",
             (TEAM, "S1", 1, "h1", TEAM, "S1", 2, "h2"),
         ).fetchall()
-    assert "team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?" in " ".join(str(row) for row in plan)
+    assert "team_id=? AND original_stream=? AND original_stream_sequence=? AND raw_sha256=?" in " ".join(
+        str(row) for row in plan
+    )
 
     notice = AccessNoticeV1(
         notice_id="p1_dlq:c29_batch",
@@ -1447,7 +1552,10 @@ async def test_c30_shared_authority_constant_people_snapshot_and_alias_warning(
     env = _make_dlq_env(
         tmp_path,
         db_name="c30.db",
-        persons=(_owner_admin("Admin"), _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Gone")),
+        persons=(
+            _owner_admin("Admin"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED, display_name="Alice Gone"),
+        ),
         with_chat=False,
         logger=logging.getLogger("test.c30_alias_warning"),
     )
@@ -1472,7 +1580,10 @@ async def test_f4_fa2_blob_delete_failure_still_scans_dlq_and_keeps_blob_retry(t
     env = _make_dlq_env(
         tmp_path,
         db_name="f4_fa2.db",
-        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
     )
     dlq_stream = dlq_stream_name(TEAM)
@@ -1554,14 +1665,21 @@ async def test_f6_departure_stop_never_starts_continuation_or_logs_finished(
 ) -> None:
     """F6: Stopping during initial departure scan starts no continuation; stopping during continuation logs stopped, not ok."""
 
-    env = _make_dlq_env(tmp_path, db_name="f6.db", persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),), with_chat=False)
+    env = _make_dlq_env(
+        tmp_path, db_name="f6.db", persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),), with_chat=False
+    )
     for idx in range(1, 5):
         _store_raw(env.nc, f"{idx:064x}", _person_payload(ALICE_REF), runtime="worker-host-1")
 
     departure = TeamPersonDepartureService(
-        team_id=TEAM, live_fn=lambda: env.ts_live, people=env.people, delete_budget_seconds=10.0, logger=logging.getLogger("test.f6_stop")
+        team_id=TEAM,
+        live_fn=lambda: env.ts_live,
+        people=env.people,
+        delete_budget_seconds=10.0,
+        logger=logging.getLogger("test.f6_stop"),
     )
-    # 1. Already stopping during initial scan -> no continuation; 2. Stopping in _run_continuation logs stopped with next_seq.
+    # 1. Already stopping during initial scan -> no continuation; 2. Stopping in _run_continuation logs stopped with
+    # next_seq.
     departure._stopping = True
     with caplog.at_level(logging.INFO, logger="test.f6_stop"):
         reply = await departure.delete_person_data(ALICE_REF)
@@ -1584,7 +1702,10 @@ async def test_f8_con3_held_notice_rebuilds_departed_standing_before_delivery(tm
     env = _make_dlq_env(
         tmp_path,
         db_name="f8_con3.db",
-        persons=(_owner_admin("Admin"), _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Active")),
+        persons=(
+            _owner_admin("Admin"),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.ACTIVE, display_name="Alice Active"),
+        ),
         report_quiet_seconds=0.0,
         ack_wait_seconds=0.3,
         initial_retry_seconds=0.02,
@@ -1614,7 +1735,11 @@ async def test_f8_con3_held_notice_rebuilds_departed_standing_before_delivery(tm
     assert await env.service.process_delivered_notices([delivery]) == 1 and attempts["n"] == 2
     notice = _admin_notices(env.access)[0][0]
     for channel_text in (notice.summary, env.chat.sent[0]["text"]):
-        assert "Alice Active" not in channel_text and "task-hold-1" not in channel_text and "departed person" in channel_text
+        assert (
+            "Alice Active" not in channel_text
+            and "task-hold-1" not in channel_text
+            and "departed person" in channel_text
+        )
     assert 1 not in env.nc.messages[dlq_stream_name(TEAM)]
 
 
@@ -1622,7 +1747,12 @@ async def test_f8_con3_held_notice_rebuilds_departed_standing_before_delivery(tm
 async def test_f8_crit3_departure_scan_breaks_when_stored_seq_exceeds_last_seq(tmp_path: Path) -> None:
     """F8 (DI-1/CRIT-3): _scan_dlq_segment stops when next_by_subj returns a message appended past info.last_seq."""
 
-    env = _make_dlq_env(tmp_path, db_name="f8_crit3.db", persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),), with_chat=False)
+    env = _make_dlq_env(
+        tmp_path,
+        db_name="f8_crit3.db",
+        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),),
+        with_chat=False,
+    )
     dlq_stream = dlq_stream_name(TEAM)
     # Seq 1 is a notice; seq 2 is appended AFTER STREAM.INFO reports last_seq=1, so scan stops at snapshot bound.
     _store_in_stream(env.nc, dlq_stream, dlq_notice_subject(TEAM, "worker-host-1", "1" * 64), b"{}")
@@ -1651,38 +1781,73 @@ async def test_f9_delete_person_data_deletes_dr_only_copies_persists_for_watch_a
     env = _make_dlq_env(
         tmp_path,
         db_name="f9_dlq.db",
-        persons=(_owner_admin(), _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _owner_admin(),
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
         clock=lambda: now[0],
     )
-    nc, ts_live, worker_live, access, people, dead_letters = env.nc, env.ts_live, env.worker_live, env.access, env.people, env.service
+    nc, ts_live, worker_live, access, people, dead_letters = (
+        env.nc,
+        env.ts_live,
+        env.worker_live,
+        env.access,
+        env.people,
+        env.service,
+    )
     alice_dr_chat, alice_dr_sched, bob_dr = "dr_" + "A" * 43, "dr_" + "C" * 43, "dr_" + "B" * 43
     dlq_stream = dlq_stream_name(TEAM)
 
-    alice_result = json.dumps({"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}).encode()
-    alice_question = json.dumps({"protocol": PROTOCOL, "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}).encode()
-    alice_notify = json.dumps({"protocol": PROTOCOL, "kind": "person.notify", "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": alice_dr_chat}}}).encode()
-    bob_result = json.dumps({"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}).encode()
+    alice_result = json.dumps(
+        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t1", "delivery_ref": alice_dr_chat}}
+    ).encode()
+    alice_question = json.dumps(
+        {"protocol": PROTOCOL, "kind": "task.question", "body": {"question_id": "q1", "delivery_ref": alice_dr_sched}}
+    ).encode()
+    alice_notify = json.dumps(
+        {
+            "protocol": PROTOCOL,
+            "kind": "person.notify",
+            "body": {"notice_id": "n1", "recipient": {"type": "person", "delivery_ref": alice_dr_chat}},
+        }
+    ).encode()
+    bob_result = json.dumps(
+        {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t2", "delivery_ref": bob_dr}}
+    ).encode()
 
     for ch, raw in (("1", alice_result), ("2", alice_question), ("3", alice_notify), ("4", bob_result)):
         _store_raw(nc, ch * 64, raw, runtime="worker-host-1")
 
-    departure = TeamPersonDepartureService(team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: now[0])
+    departure = TeamPersonDepartureService(
+        team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: now[0]
+    )
     ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
 
     wire_body = {"request_id": "req_f9_delete_1", "person": ALICE_REF, "delivery_refs": [alice_dr_chat, alice_dr_sched]}
     KINDS["team.delete_person_data"].body_model.validate_python(wire_body)
-    reply = await ops.handle_delete_person_data(_delete_cmd("req_f9_delete_1", delivery_refs=[alice_dr_chat, alice_dr_sched]))
+    reply = await ops.handle_delete_person_data(
+        _delete_cmd("req_f9_delete_1", delivery_refs=[alice_dr_chat, alice_dr_sched])
+    )
     assert reply["outcome"] == "ok" and reply["dlq_copies_deleted"] == 3 and reply["dlq_copies_kept"] == 1
     assert set(nc.messages[dlq_stream].keys()) == {4}
 
-    # Late-arriving dr_-only copy is caught by periodic upkeep and by notice watch; restoring Alice prunes persisted refs.
+    # Late-arriving dr_-only copy is caught by periodic upkeep and by notice watch; restoring Alice prunes persisted
+    # refs.
     seq_late_notify = _store_raw(nc, "5" * 64, alice_notify, runtime="worker-host-1")
-    assert (await dead_letters.scan_raw_copies()).departed_deleted == 1 and seq_late_notify not in nc.messages[dlq_stream]
+    assert (await dead_letters.scan_raw_copies()).departed_deleted == 1 and seq_late_notify not in nc.messages[
+        dlq_stream
+    ]
 
     set_aside_res, notice_delivery = await _emit_set_aside_into_dlq(
-        nc, worker_live, raw_bytes=alice_result, reason="delivery_limit",
-        original_subject=f"ua.v1.{TEAM}.lead-1.work.edge.gateway", original_stream=f"UA1_EDGE_WORK_{TEAM}", original_seq=6,
+        nc,
+        worker_live,
+        raw_bytes=alice_result,
+        reason="delivery_limit",
+        original_subject=f"ua.v1.{TEAM}.lead-1.work.edge.gateway",
+        original_stream=f"UA1_EDGE_WORK_{TEAM}",
+        original_seq=6,
     )
     assert await dead_letters.process_delivered_notices([notice_delivery]) == 1
     assert not any(entry["subject"] == set_aside_res.raw_subject for entry in nc.messages[dlq_stream].values())
@@ -1701,32 +1866,53 @@ async def test_c07_c33_lead_host_delete_person_data_refused(tmp_path: Path) -> N
     env = _make_dlq_env(
         tmp_path,
         db_name="c07_dlq.db",
-        persons=(_person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED), _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE)),
+        persons=(
+            _person(ALICE_ID, ALICE_REF, PersonStanding.DISABLED),
+            _person(BOB_ID, BOB_REF, PersonStanding.ACTIVE),
+        ),
         with_chat=False,
     )
     nc, ts_live, access, people, dead_letters = env.nc, env.ts_live, env.access, env.people, env.service
     bob_dr = "dr_" + "B" * 43
     dlq_stream = dlq_stream_name(TEAM)
     seq_bob = _store_raw(
-        nc, "a" * 64, json.dumps({"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}).encode(),
+        nc,
+        "a" * 64,
+        json.dumps(
+            {"protocol": PROTOCOL, "kind": "task.result", "body": {"task_id": "t_bob", "delivery_ref": bob_dr}}
+        ).encode(),
         runtime="worker-host-1",
     )
     seq_alice = _store_raw(
-        nc, "b" * 64, json.dumps({"protocol": PROTOCOL, "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}).encode(),
+        nc,
+        "b" * 64,
+        json.dumps(
+            {"protocol": PROTOCOL, "kind": "task.request", "body": {"task_id": "t_alice", "person": ALICE_REF}}
+        ).encode(),
         runtime="worker-host-1",
     )
-    departure = TeamPersonDepartureService(team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: NOW)
+    departure = TeamPersonDepartureService(
+        team_id=TEAM, live_fn=lambda: ts_live, people=people, access_repository=access, clock=lambda: NOW
+    )
     ops = TeamPersonDataOperations(dead_letters=dead_letters, departure=departure, people=people)
 
-    # Compromised lead_host cannot attach active Bob's delivery_ref to departed Alice or call gateway-only delete_person_data (C33).
-    reply = await ops.handle_delete_person_data(_delete_cmd("req_c07_bad", roles=("lead_host",), actor=None, delivery_refs=[bob_dr]))
-    assert reply["outcome"] == "not_allowed" and access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    # Compromised lead_host cannot attach active Bob's delivery_ref to departed Alice or call gateway-only
+    # delete_person_data (C33).
+    reply = await ops.handle_delete_person_data(
+        _delete_cmd("req_c07_bad", roles=("lead_host",), actor=None, delivery_refs=[bob_dr])
+    )
+    assert (
+        reply["outcome"] == "not_allowed"
+        and access.list_departed_delivery_refs(TEAM, person_id=ALICE_ID) == frozenset()
+    )
     assert seq_bob in nc.messages[dlq_stream] and seq_alice in nc.messages[dlq_stream]
 
     assert (await dead_letters.scan_raw_copies()).departed_deleted == 1
     assert seq_bob in nc.messages[dlq_stream] and seq_alice not in nc.messages[dlq_stream]
 
-    assert (await ops.handle_delete_person_data(_delete_cmd("req_c33_lead", roles=("lead_host",), actor=None)))["outcome"] == "not_allowed"
+    assert (await ops.handle_delete_person_data(_delete_cmd("req_c33_lead", roles=("lead_host",), actor=None)))[
+        "outcome"
+    ] == "not_allowed"
     assert seq_bob in nc.messages[dlq_stream]
 
 
@@ -1741,7 +1927,9 @@ async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless
     nc, access, service = env.nc, env.access, env.service
     edge_stream = f"UA1_EDGE_WORK_{TEAM}"
     nc.streams[edge_stream] = {"created": "2026-10-20T00:00:00Z"}
-    nc.consumers[edge_stream] = [{"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}}]
+    nc.consumers[edge_stream] = [
+        {"name": f"edge~{TEAM}~telegram", "config": {"filter_subject": f"ua.v1.{TEAM}.*.work.edge.telegram"}}
+    ]
     nc.messages[edge_stream] = {
         1: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-1", "time": "2026-10-28T00:00:00Z"},
         2: {"subject": f"ua.v1.{TEAM}.lead-host-1.work.edge.chat", "data": b"orphaned-2", "time": "2026-10-28T00:01:00Z"},
@@ -1767,7 +1955,11 @@ async def test_c18_team_services_sweep_warns_and_notifies_admins_on_consumerless
     with caplog.at_level(logging.WARNING):
         await service.sweep_work_streams()
 
-    assert "event=protocol1_dlq_orphaned_edge_messages" in caplog.text and "edge=chat" in caplog.text and "messages=2" in caplog.text
+    assert (
+        "event=protocol1_dlq_orphaned_edge_messages" in caplog.text
+        and "edge=chat" in caplog.text
+        and "messages=2" in caplog.text
+    )
     notices = _admin_notices(access)
     assert len(notices) == 1 and notices[0][0].kind is AccessNoticeKind.QUEUED_MESSAGE_EXPIRING
     assert "chat" in notices[0][0].title and "2 message(s)" in notices[0][0].summary
@@ -1788,7 +1980,8 @@ async def test_c36_dead_letter_service_suppresses_chat_for_set_aside_admin_notif
     env = _make_dlq_env(tmp_path, db_name="c36_loop.db", persons=(_owner_admin(),))
     nc, worker_live, access, chat, service = env.nc, env.worker_live, env.access, env.chat, env.service
 
-    # 1. Set-aside administrators person.notify (messages_set_aside + work_stuck): Inbox stored, chat suppressed to break loop.
+    # 1. Set-aside administrators person.notify (messages_set_aside + work_stuck): Inbox stored, chat suppressed to
+    # break loop.
     admin_dlq_frame = _notify_frame_bytes(
         "019a0000-0000-7000-8000-00000000c361", "p1_dlq:loop_test:slack", {"type": "administrators"},
         "1 message(s) could not be handled and were set aside", {"source": "code", "code": "messages_set_aside"},

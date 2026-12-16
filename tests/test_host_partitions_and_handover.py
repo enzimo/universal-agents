@@ -1305,7 +1305,9 @@ async def test_c36_host_epoch_bump_at_same_assigned_at_reruns_step3(tmp_path: Pa
 
     await _apply_owner(cluster, process.partitions, 0, state=OWNED, host_epoch=1, sequence=100)
     t0 = cluster.now
-    await _apply_owner(cluster, process.partitions, 1, state=RELEASED, host_epoch=1, assigned_at=t0, reason="operator", sequence=101)
+    await _apply_owner(
+        cluster, process.partitions, 1, state=RELEASED, host_epoch=1, assigned_at=t0, reason="operator", sequence=101
+    )
     assert process._is_renewal_paused() is True
 
     # First step-3 completes for (t0, host_epoch=1).
@@ -1314,7 +1316,9 @@ async def test_c36_host_epoch_bump_at_same_assigned_at_reruns_step3(tmp_path: Pa
     assert process._completed_handovers[1] == (t0, 1) and process._is_renewal_paused() is False
 
     # Post-write Dekker sweep bumps RELEASED.host_epoch from 1 -> 2 at the exact same assigned_at=t0.
-    await _apply_owner(cluster, process.partitions, 1, state=RELEASED, host_epoch=2, assigned_at=t0, reason="operator", sequence=102)
+    await _apply_owner(
+        cluster, process.partitions, 1, state=RELEASED, host_epoch=2, assigned_at=t0, reason="operator", sequence=102
+    )
     assert process._is_renewal_paused() is True
 
     # Coordinator clears (t0, 1), runs a fresh step-3 renewal, and records (t0, 2).
@@ -1420,7 +1424,13 @@ async def test_a3_c03_renew_for_partitions_handles_ownership_race_escalation_and
             assert await process._renew_for_partitions(frozenset({0, 2}), rotate_nats_key=False) is False
 
     race_logs = [r for r in caplog.records if "event=agent_host_partition_renew_ownership_race" in r.getMessage()]
-    assert [r.levelno for r in race_logs] == [logging.INFO, logging.WARNING, logging.WARNING, logging.WARNING, logging.ERROR]
+    assert [r.levelno for r in race_logs] == [
+        logging.INFO,
+        logging.WARNING,
+        logging.WARNING,
+        logging.WARNING,
+        logging.ERROR,
+    ]
     assert all(r.exc_info is None for r in race_logs[:4]) and race_logs[4].exc_info is not None
 
     # 2. Ownership change resets consecutive counter back to INFO (count=1).
@@ -2023,7 +2033,11 @@ async def test_handover_and_shrinking_renewals_stop_gone_lead_drains_before_key_
     lead_p3 = draw_agent_id(TEAM, [3], PARTITIONS, prefix="lead")
     bridge = _RecordingBridge()
     _attach_hosted(
-        process, SimpleNamespace(id=lead_p3, _protocol1_work_bridge=bridge), "TeamArchitect", session="s-lead", work_bridge=bridge
+        process,
+        SimpleNamespace(id=lead_p3, _protocol1_work_bridge=bridge),
+        "TeamArchitect",
+        session="s-lead",
+        work_bridge=bridge,
     )
 
     # 1. C06(iii): Partition 1 is released -> handover stops & unsubscribes drain on p1 BEFORE host.renew(rotate=True)!

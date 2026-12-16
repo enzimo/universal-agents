@@ -843,7 +843,14 @@ async def test_website_app_user_bound_durable_events_filter_by_owner(
     app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
     for text, session_key, user_id, conv_id, sched_id, corr_id in (
         ("Owned scheduled reply", "website:web-chat:owned", "user_alpha", "conv_owned", "sched_owned", "corr_owned"),
-        ("Other user's scheduled reply", "website:web-chat:other", "user_beta", "conv_other", "sched_other", "corr_other"),
+        (
+            "Other user's scheduled reply",
+            "website:web-chat:other",
+            "user_beta",
+            "conv_other",
+            "sched_other",
+            "corr_other",
+        ),
     ):
         await app.application.operations.emit_delivery_event(
             GatewayDeliveryEvent(

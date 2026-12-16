@@ -3012,7 +3012,10 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         {"question_id": "q_owner_pause_1", "task_id": "task_owner_root_1", "text": "Resume", "decision": "resume"},
         authority=owner_token,
     )
-    assert await bridge.handle_inbox_delivery(_agent_delivery(gw_valid, "lead", lead_id.runtime, "lead")) is ReplayStatus.NEW
+    assert (
+        await bridge.handle_inbox_delivery(_agent_delivery(gw_valid, "lead", lead_id.runtime, "lead"))
+        is ReplayStatus.NEW
+    )
     assert admitted_count["n"] == 1
     gw_admitted = next(m for m in deferred_inbox.messages if m.msg_header.message_id == gw_valid.message_id)
     assert gw_admitted.msg_meta.requester_type == RequesterType.USER_REQUESTER
@@ -3041,10 +3044,15 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     )
 
     wrong_q_ans = _sign_answer(
-        lead_id, "researcher-2", {"question_id": "q_unknown_999", "task_id": "task_sub_1", "text": "Wrong q"}, agent="lead"
+        lead_id,
+        "researcher-2",
+        {"question_id": "q_unknown_999", "task_id": "task_sub_1", "text": "Wrong q"},
+        agent="lead",
     )
     with pytest.raises(DeliveryRefused) as exc_a1:
-        await worker_bridge.handle_inbox_delivery(_agent_delivery(wrong_q_ans, "researcher-2", worker_id.runtime, "worker"))
+        await worker_bridge.handle_inbox_delivery(
+            _agent_delivery(wrong_q_ans, "researcher-2", worker_id.runtime, "worker")
+        )
     assert exc_a1.value.reason == "not_holder"
 
     valid_agent_ans = _sign_answer(

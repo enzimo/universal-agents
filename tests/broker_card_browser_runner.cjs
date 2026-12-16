@@ -189,6 +189,7 @@ async function focusedInFrame(page, card) {
 // One access proposal waiting in the Inbox panel; approving it opens one credential form (F2).
 function inboxRoutes(page, followUp) {
   let decided = false;
+  let decidedReview = null;
   const review = {
     request_id: "req-proposal", title: "TeamLead proposes adding Portainer", agent_type: "TeamLead",
     recipient: "TeamLead", target: "http:portainer", target_name: "Portainer", level: "read",
@@ -205,17 +206,21 @@ function inboxRoutes(page, followUp) {
         notices_all_total: 0, unread_notices: 0,
       }});
     }
+    if (url.pathname.endsWith("/requests/req-proposal") && route.request().method() === "GET") {
+      return route.fulfill({json: {status: "ok", review: decidedReview || review}});
+    }
     if (url.pathname.endsWith("/requests/req-proposal/decision")) {
       decided = true;
       const frameUrl = new URL(followUp);
       frameUrl.searchParams.set("view", "card");
-      return route.fulfill({json: {status: "ok", review: {
+      decidedReview = {
         ...review, status: "granted", can_decide: false, choices: [],
         follow_up_links: [{
           label: "Choose the credential for Portainer", url: followUp, frame_url: frameUrl.href,
           expires_at_utc: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
         }],
-      }}});
+      };
+      return route.fulfill({json: {status: "ok", review: decidedReview}});
     }
     return route.continue();
   });

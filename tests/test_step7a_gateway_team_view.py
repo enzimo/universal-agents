@@ -718,7 +718,9 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
                 clock,
                 env["lead_id"],
                 "task.result",
-                _task_result_body("task_alice_root", alice_ref, alice_sess.conversation_id, sequence=4, text="Late dup"),
+                _task_result_body(
+                    "task_alice_root", alice_ref, alice_sess.conversation_id, sequence=4, text="Late dup"
+                ),
                 agent="lead",
             )
         assert exc_post.value.reason == "not_holder"
@@ -726,7 +728,11 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         # 8. team_services edge-failure task.result bypasses agent holder check:
         #    (a) For already-completed task_alice_root, it bypasses holder refusal and is
         #        deduplicated cleanly by durable terminal-result tracking without overwriting step 6.
-        ts_failure = {"state": "failed", "custody_token": 1, "failure": {"category": "error", "message": "custody timeout"}}
+        ts_failure = {
+            "state": "failed",
+            "custody_token": 1,
+            "failure": {"category": "error", "message": "custody timeout"},
+        }
         _, ts_fail_status = await _deliver_edge(
             env,
             clock,
@@ -1286,7 +1292,12 @@ def test_f9_team_view_catchup_never_tombstones_concurrent_lookup_task(tmp_path: 
                 return await self._inner.read_report(record, k, now=now)
 
             async def watch(
-                self, record: str, pattern: str, *, team: Optional[str] = None, caught_up: Optional[asyncio.Event] = None
+                self,
+                record: str,
+                pattern: str,
+                *,
+                team: Optional[str] = None,
+                caught_up: Optional[asyncio.Event] = None,
             ):
                 _ = (record, pattern, team)
                 watch_entered.set()

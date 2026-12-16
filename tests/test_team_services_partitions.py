@@ -742,7 +742,9 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
 
     # Step 3: lead-1 renews with a new NATS key, but revocation not confirmed yet -> still waiting!
     cluster.advance(5)
-    cluster.renew_worker_key("lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
+    cluster.renew_worker_key(
+        "lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher")
+    )
     cluster.heartbeat("lead-1", "lead-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "lead-1")
@@ -982,7 +984,8 @@ async def test_stranded_placements_after_step4_crash_or_cas_failure_reconcile_on
     cluster.records.before_put_hook = None
     assert first_cas_failed
 
-    # One agent moved, the conflicted one is still stranded; next reconcile moves the remaining agent and ends lead-1's session.
+    # One agent moved, the conflicted one is still stranded; next reconcile moves the remaining agent and ends
+    # lead-1's session.
     await partitions_restarted.reconcile()
     for ag in (lead_agent, worker_agent):
         pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
@@ -1048,7 +1051,8 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
     await partitions.reconcile()
     assert (await cluster.owners())[p1] == (OWNED, "worker-2") and (await cluster.owners())[p2] == (OWNED, "worker-1")
 
-    # p2 still carries host_epoch=1 while active cert is epoch 2 (K2, issued_at > now); release p2 while K2 is unrevoked.
+    # p2 still carries host_epoch=1 while active cert is epoch 2 (K2, issued_at > now); release p2 while K2 is
+    # unrevoked.
     assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
@@ -1086,7 +1090,9 @@ async def test_unowned_occupied_partition_from_cr4_refusal_checks_requirements_a
     opened = await sessions.open(cluster.open_frame("lead-1", lead_agent, MANAGER_AGENT_TYPE))
     assert opened["outcome"] == "ok"
 
-    assert (await sessions.close(cluster.close_frame("lead-1", opened["session"]["body"]["session"], "handed_over")))["outcome"] == "ok"
+    assert (await sessions.close(cluster.close_frame("lead-1", opened["session"]["body"]["session"], "handed_over")))[
+        "outcome"
+    ] == "ok"
     assert await partitions.release_partition(p_lead, reason="operator", target_host="lead-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p_lead] == (OWNED, "lead-2")
@@ -1225,7 +1231,9 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     cluster = _ClusterFixture(tmp_path)
     cluster.add_workers("worker-1", "worker-2")
 
-    svc_kw = dict(credentials_enforced=True, credential_lifetime_seconds=3600, cut_off_grace_seconds=1.0, instant_revocation=True)
+    svc_kw = dict(
+        credentials_enforced=True, credential_lifetime_seconds=3600, cut_off_grace_seconds=1.0, instant_revocation=True
+    )
     _sessions, partitions = cluster.make_services(**svc_kw)
     await partitions.reconcile()
     p1, p2 = (await cluster.parts_of("worker-1"))[:2]
@@ -1308,7 +1316,8 @@ async def test_forged_expired_host_record_from_another_host_cannot_bypass_livene
     assert len(w1_parts) == 2
 
     # worker-2 signs a host record for key "worker-1" with past expires_at so TrustStore raises FrameRefused("expired")
-    # before checking document.key == signer.runtime; worker-1 keeps partitions until now == prev_expires + CLOCK_SKEW_SECONDS.
+    # before checking document.key == signer.runtime; worker-1 keeps partitions until now == prev_expires +
+    # CLOCK_SKEW_SECONDS.
     w2_epoch = cluster.host_epochs["worker-2"]
     w2_cert = cluster.trust.store.host_certificate(INSTALLATION, "worker-2", w2_epoch)
     assert w2_cert is not None
@@ -1413,7 +1422,9 @@ async def test_other_contract_host_releases_empty_partitions_but_keeps_occupied_
     owners_draining = await cluster.owners()
     assert owners_draining[empty_p] == (OWNED, "worker-2") and owners_draining[occupied_p] == (OWNED, "worker-1")
 
-    closed = await sessions.close(cluster.close_frame("worker-1", opened["session"]["body"]["session"], reason="exited"))
+    closed = await sessions.close(
+        cluster.close_frame("worker-1", opened["session"]["body"]["session"], reason="exited")
+    )
     assert closed["outcome"] == "ok"
     await partitions.reconcile()
     assert (await cluster.owners())[occupied_p] == (OWNED, "worker-2")
@@ -1457,7 +1468,9 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     await enforced.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
     cluster.advance(2)
-    cluster.renew_worker_key("lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,), revoke_old=True)
+    cluster.renew_worker_key(
+        "lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,), revoke_old=True
+    )
     cluster.write_liveness("lead", state="accepting")
     _s3, restarted = cluster.make_services(**enforced_kw)
     await restarted.reconcile()
@@ -1600,7 +1613,9 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
        or escalated to host_lost; it safely falls back to the credential lifetime + skew wait (both under
        LifetimeWaitRevoker and OperatorModeRevoker), while issued_at > released_at + skew still completes instantly."""
 
-    svc_kw = dict(credentials_enforced=True, credential_lifetime_seconds=300, handover_seconds=60, instant_revocation=True)
+    svc_kw = dict(
+        credentials_enforced=True, credential_lifetime_seconds=300, handover_seconds=60, instant_revocation=True
+    )
 
     # --- Part 1: Dekker sweep persists swept host_epoch across team_services restart ---
     cluster1 = _ClusterFixture(tmp_path / "sweep", partitions=2)
@@ -1658,7 +1673,9 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     await restarted2.reconcile()
     owners_mid = await cluster2.owners()
     assert owners_mid[p_move] == (RELEASED, "worker-1") and owners_mid[p_keep] == (OWNED, "worker-1")
-    rec_mid = await cluster2.records.read_report(PARTITION_OWNER, partition_owner_key(TEAM, p_move, 4), now=cluster2.now)
+    rec_mid = await cluster2.records.read_report(
+        PARTITION_OWNER, partition_owner_key(TEAM, p_move, 4), now=cluster2.now
+    )
     assert rec_mid is not None and rec_mid.record.body.reason == "operator"
 
     cluster2.heartbeat("worker-1", "worker-2", advance=300 + CLOCK_SKEW_SECONDS - 70)
@@ -1787,7 +1804,12 @@ async def test_startup_settle_window_spreads_staggered_hosts_without_handovers_a
     cluster.add_workers("agent-m", session_limit=8)
     cluster.heartbeat("agent-a", "agent-z")
     await partitions.reconcile()
-    assert await cluster.owners() == {0: (OWNED, "agent-a"), 1: (OWNED, "agent-z"), 2: (OWNED, "agent-m"), 9: (OWNED, "agent-z")}
+    assert await cluster.owners() == {
+        0: (OWNED, "agent-a"),
+        1: (OWNED, "agent-z"),
+        2: (OWNED, "agent-m"),
+        9: (OWNED, "agent-z"),
+    }
 
     # t=11 (still inside quiet window): still settling, no rebalance handovers.
     cluster.advance(4)
@@ -1962,7 +1984,8 @@ async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_re
     cluster = _ClusterFixture(tmp_path / "c08-occupied", partitions=2)
     cluster.add_workers("worker-1")
 
-    # Seed occupied placement in partition 1 requiring offline lead_host; starter partition 0 assigns, then settle closes.
+    # Seed occupied placement in partition 1 requiring offline lead_host; starter partition 0 assigns, then settle
+    # closes.
     lead_agent = cluster.agent_in_partition(1, prefix="leadc08")
     p_key = placement_key(TEAM, lead_agent)
     doc = cluster.records.signed(
@@ -2025,10 +2048,28 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
     ]
     assert len(summary_warnings) == 1
     summary_msg = summary_warnings[0].getMessage()
-    for token in (f"team={TEAM}", "host=worker-lost", "count=4", "partitions=0,1,2,3", "host_epochs=1,2", "reason=host_lost"):
+    for token in (
+        f"team={TEAM}",
+        "host=worker-lost",
+        "count=4",
+        "partitions=0,1,2,3",
+        "host_epochs=1,2",
+        "reason=host_lost",
+    ):
         assert token in summary_msg
-    assert not [r for r in caplog.records if r.levelno == logging.WARNING and "event=partition_released_host_lost" in r.getMessage()]
-    assert sum(1 for r in caplog.records if r.levelno == logging.DEBUG and "event=partition_released_host_lost" in r.getMessage()) == 4
+    assert not [
+        r
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "event=partition_released_host_lost" in r.getMessage()
+    ]
+    assert (
+        sum(
+            1
+            for r in caplog.records
+            if r.levelno == logging.DEBUG and "event=partition_released_host_lost" in r.getMessage()
+        )
+        == 4
+    )
 
     caplog.clear()
     with caplog.at_level(logging.WARNING):

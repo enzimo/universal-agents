@@ -1685,7 +1685,11 @@ async def test_dot_leading_paths_truncated_secret_transcript_and_repr_hiding(
         tmp_path,
         repository,
         ConfiguredSSHCredentialMaterialProvider(
-            {"trunc_binding": SSHCredentialMaterial(identity_file=identity, known_hosts_file=known_hosts, touched_secrets=(secret_pw,))}
+            {
+                "trunc_binding": SSHCredentialMaterial(
+                    identity_file=identity, known_hosts_file=known_hosts, touched_secrets=(secret_pw,)
+                )
+            }
         ),
         broker_id="broker-trunc",
         ssh_executable=str(trunc_ssh),

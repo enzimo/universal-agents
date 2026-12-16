@@ -660,96 +660,142 @@ async def test_layer2_blocks_disallowed_worker_edges_and_allows_valid_hub_and_sp
         problem_statement="Do this for me",
     )
 
-    disallowed_calls = (
-        worker_bridge.send_task_result(task=delegated_task, reply_edge="web", delivery_ref=ALICE_REF),
-        worker_bridge.send_person_notify(
-            notification=UserNotification(text="Direct ping from delegated worker", source_task_id="sub_1"),
-            reply_edge="web",
-            delivery_ref=ALICE_REF,
-            authority=auth,
+    # Disallowed worker edges: worker -> person on delegated work (5 kinds) and worker -> worker sideways (5 kinds).
+    # Use callables (not pre-built coroutines) so a failure names the exact leaking case without unawaited coroutines.
+    disallowed_calls: tuple[tuple[str, Any], ...] = (
+        (
+            "worker->person task.result",
+            lambda: worker_bridge.send_task_result(task=delegated_task, reply_edge="web", delivery_ref=ALICE_REF),
         ),
-        worker_bridge.send_task_question(
-            query=TaskQuery(
-                task_query_id="q_person_1",
-                parent_task_id="sub_1",
-                query_type=MessageMetaType.REQUEST,
-                message="Need person input",
+        (
+            "worker->person person.notify",
+            lambda: worker_bridge.send_person_notify(
+                notification=UserNotification(text="Direct ping from delegated worker", source_task_id="sub_1"),
+                reply_edge="web",
+                delivery_ref=ALICE_REF,
+                authority=auth,
             ),
-            reply_edge="web",
-            delivery_ref=ALICE_REF,
-            task_id="sub_1",
         ),
-        worker_bridge.send_credential_form_request(
-            request=SecureCredentialCollectionRequest(
-                credential_request_id="form_1",
-                parent_task_id="sub_1",
-                service_name="Acme",
-                credential_key="acme.key",
-                purpose="API token",
-                fields=[SecureCredentialFieldSpec(name="token", label="Token", kind="secret")],
+        (
+            "worker->person task.question",
+            lambda: worker_bridge.send_task_question(
+                query=TaskQuery(
+                    task_query_id="q_person_1",
+                    parent_task_id="sub_1",
+                    query_type=MessageMetaType.REQUEST,
+                    message="Need person input",
+                ),
+                reply_edge="web",
+                delivery_ref=ALICE_REF,
+                task_id="sub_1",
             ),
-            reply_edge="web",
-            delivery_ref=ALICE_REF,
-            authority=auth,
-            task_id="sub_1",
         ),
-        worker_bridge.send_tool_setup_request(
-            request=ToolSetupRequestV1(
-                setup_request_id="setup_1",
-                parent_task_id="sub_1",
-                tool_id="github",
-                kind="sign_in",
-                owner="person",
-                reason="Sign in to GitHub",
+        (
+            "worker->person credential.form.request",
+            lambda: worker_bridge.send_credential_form_request(
+                request=SecureCredentialCollectionRequest(
+                    credential_request_id="form_1",
+                    parent_task_id="sub_1",
+                    service_name="Acme",
+                    credential_key="acme.key",
+                    purpose="API token",
+                    fields=[SecureCredentialFieldSpec(name="token", label="Token", kind="secret")],
+                ),
+                reply_edge="web",
+                delivery_ref=ALICE_REF,
+                authority=auth,
+                task_id="sub_1",
             ),
-            reply_edge="web",
-            delivery_ref=ALICE_REF,
-            authority=auth,
-            task_id="sub_1",
         ),
-        worker_bridge.send_delegated_task_request(
-            task=sideways_req,
-            target_kind="agent",
-            target_id="worker_2",
-            root_task_id="root_1",
-            origin="delegation",
-            reply_target="agent",
-            reply_id="worker_1",
-            authority=auth,
-        ),
-        worker_bridge.send_task_answer(
-            recipient_agent_id="worker_2",
-            question_id="q_sideways",
-            task_id="sub_1",
-            text="Sideways answer",
-            authority=auth,
-        ),
-        worker_bridge.send_agent_task_question(
-            recipient_agent_id="worker_2",
-            query=TaskQuery(
-                task_query_id="q_sideways_2",
-                parent_task_id="sub_1",
-                query_type=MessageMetaType.REQUEST,
-                message="Sideways question",
+        (
+            "worker->person tool.setup.request",
+            lambda: worker_bridge.send_tool_setup_request(
+                request=ToolSetupRequestV1(
+                    setup_request_id="setup_1",
+                    parent_task_id="sub_1",
+                    tool_id="github",
+                    kind="sign_in",
+                    owner="person",
+                    reason="Sign in to GitHub",
+                ),
+                reply_edge="web",
+                delivery_ref=ALICE_REF,
+                authority=auth,
+                task_id="sub_1",
             ),
-            task_id="sub_1",
         ),
-        worker_bridge.send_task_steer(
-            holder_agent_id="worker_2", task_id="sub_1", steer_id="st_sideways", action_type="hold"
+        (
+            "worker->worker task.request (sideways)",
+            lambda: worker_bridge.send_delegated_task_request(
+                task=sideways_req,
+                target_kind="agent",
+                target_id="worker_2",
+                root_task_id="root_1",
+                origin="delegation",
+                reply_target="agent",
+                reply_id="worker_1",
+                authority=auth,
+            ),
         ),
-        worker_bridge.send_task_stop(holder_agent_id="worker_2", task_id="sub_1", stop_id="stop_sideways"),
+        (
+            "worker->worker task.answer (sideways)",
+            lambda: worker_bridge.send_task_answer(
+                recipient_agent_id="worker_2",
+                question_id="q_sideways",
+                task_id="sub_1",
+                text="Sideways answer",
+                authority=auth,
+            ),
+        ),
+        (
+            "worker->worker task.question (sideways)",
+            lambda: worker_bridge.send_agent_task_question(
+                recipient_agent_id="worker_2",
+                query=TaskQuery(
+                    task_query_id="q_sideways_2",
+                    parent_task_id="sub_1",
+                    query_type=MessageMetaType.REQUEST,
+                    message="Sideways question",
+                ),
+                task_id="sub_1",
+            ),
+        ),
+        (
+            "worker->worker task.steer (sideways)",
+            lambda: worker_bridge.send_task_steer(
+                holder_agent_id="worker_2", task_id="sub_1", steer_id="st_sideways", action_type="hold"
+            ),
+        ),
+        (
+            "worker->worker task.stop (sideways)",
+            lambda: worker_bridge.send_task_stop(
+                holder_agent_id="worker_2", task_id="sub_1", stop_id="stop_sideways"
+            ),
+        ),
     )
-    for coro in disallowed_calls:
-        with pytest.raises(TopologyEdgeNotAllowedError):
-            await coro
+    for case_name, call in disallowed_calls:
+        try:
+            await call()
+        except TopologyEdgeNotAllowedError:
+            pass
+        else:
+            pytest.fail(f"Expected TopologyEdgeNotAllowedError for disallowed edge: {case_name}")
 
-    for body, aud in (
-        ({"task_id": "out_1"}, EDGE_WEB_AUD),
-        ({"task_id": "out_2"}, _agent_aud("lead_other", team="other-team")),
+    # Disallowed worker -> outside (edge task.request and cross-team task.request).
+    for case_name, body, aud in (
+        ("worker->edge task.request", {"task_id": "out_1"}, EDGE_WEB_AUD),
+        ("worker->other-team task.request", {"task_id": "out_2"}, _agent_aud("lead_other", team="other-team")),
     ):
-        with pytest.raises(TopologyEdgeNotAllowedError):
-            worker_bridge._enforce_outbound_before_publish(kind="task.request", body=body, audience=aud, agent="worker_1")
+        try:
+            worker_bridge._enforce_outbound_before_publish(
+                kind="task.request", body=body, audience=aud, agent="worker_1"
+            )
+        except TopologyEdgeNotAllowedError:
+            pass
+        else:
+            pytest.fail(f"Expected TopologyEdgeNotAllowedError for disallowed edge: {case_name}")
 
+    # Zero frames leaked to the outbox or NATS across all 12 refused calls.
     assert worker_js.published == []
     assert worker_outbox_repo.count_pending(owner_scope=f"agent:{TEAM}:worker_1") == 0
 
@@ -973,7 +1019,8 @@ async def test_layer3_agent_refuses_forged_sideways_and_defers_unknown_sender_ro
             },
         }
 
-    # Forged worker_2 -> worker_1 task.request, task.stop, and worker_2 -> lead_1 task.request.
+    # Layer 3 defense-in-depth refuses spoofed worker_2 -> worker_1 task.request/task.stop
+    # and worker_2 -> lead_1 task.request with edge_not_allowed even on synthetic verified frames.
     for signed, receiver, scope, handler in (
         (
             sign_durable_frame(
@@ -1156,7 +1203,9 @@ async def test_layer3_gateway_enforces_worker_direct_schedule_vs_delegated_and_c
 
     # 1. Delegated worker task.result -> edge_not_allowed.
     await _assert_refused(
-        _check_gw(_w1_edge_frame("task.result", _result_body("sub_gw_1", ALICE_REF, "Hijack")), "task.result", "sub_gw_1")
+        _check_gw(
+            _w1_edge_frame("task.result", _result_body("sub_gw_1", ALICE_REF, "Hijack")), "task.result", "sub_gw_1"
+        )
     )
 
     # 2. Direct schedule_run worker task.result and person.notify -> ALLOWED (given_by_person=True, C04).
@@ -1720,7 +1769,10 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
                 protocol1_origin=origin,
                 protocol1_root_task_id=root_tid,
             )
-            for child_tid, stmt in ((step_tid, f"Local plan step ({suffix})"), (rec_tid, f"Isolated recovery ({suffix})")):
+            for child_tid, stmt in (
+                (step_tid, f"Local plan step ({suffix})"),
+                (rec_tid, f"Isolated recovery ({suffix})"),
+            ):
                 assert tm.add_task(
                     Task(task_id=child_tid, task_type=MessageMetaType.REQUEST, problem_statement=stmt),
                     MessageHeader(from_agent_id="worker_1", to_routing_path="worker_1"),

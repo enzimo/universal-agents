@@ -319,7 +319,10 @@ def _make_decoded_req(task_id: str, *, problem_statement: str = "do work") -> An
     return DecodedProtocol1TaskRequest(
         envelope=MessageEnvelope(
             msg_content=Task(
-                task_id=task_id, parent_task_id="root_1", task_type=MessageMetaType.REQUEST, problem_statement=problem_statement
+                task_id=task_id,
+                parent_task_id="root_1",
+                task_type=MessageMetaType.REQUEST,
+                problem_statement=problem_statement,
             ),
             msg_header=MessageHeader(from_agent_id="lead_1", response_routing_key="lead_1"),
             msg_meta=MessageMeta(),
@@ -1033,7 +1036,10 @@ async def test_f15_escalation_cancels_custody_via_authorized_stop_not_task_resul
         holder_agent_id: Any = None,
     ) -> bool:
         stop_calls.append({"task_id": task_id, "stop_id": stop_id, "reason": reason})
-        assert _stop_copy(repo, "team_f15", task_id, f"stop_{task_id}", now=NOW + timedelta(seconds=6)).action == "withdrawn"
+        assert (
+            _stop_copy(repo, "team_f15", task_id, f"stop_{task_id}", now=NOW + timedelta(seconds=6)).action
+            == "withdrawn"
+        )
         return True
 
     async def _fake_outbound(_ag: Any, *, message: MessageEnvelope, routing_key: str) -> None:
@@ -1445,7 +1451,12 @@ def test_sec5_sec6_hardening_invariants(tmp_path: Path) -> None:
         _req(team_id="team_sec6", task_id="t_bind", root_task_id="root_real")
     )
     bad_stop = _stop_copy(
-        repo, "team_sec6", "t_bind", "stop_bad_bind", now=NOW + timedelta(seconds=1), authority_root_task_id="root_wrong"
+        repo,
+        "team_sec6",
+        "t_bind",
+        "stop_bad_bind",
+        now=NOW + timedelta(seconds=1),
+        authority_root_task_id="root_wrong",
     )
     assert bad_stop.action == "refused" and bad_stop.refusal_code == "not_holder"
 
@@ -1495,7 +1506,9 @@ async def test_f16_scheduled_redispatch_defers_occurrence_takeover_until_confirm
 
     settings = _sqlite(tmp_path, "f16.db")
     store = ScheduleStore(storage_settings=settings)
-    _insert_occ(store, _make_occ("occ_f16_1", "team_f16", "sched_f16", "t_sched_f16", digest_char="d", claim_token="ct_f16_1"))
+    _insert_occ(
+        store, _make_occ("occ_f16_1", "team_f16", "sched_f16", "t_sched_f16", digest_char="d", claim_token="ct_f16_1")
+    )
 
     tm_loser = _make_tm(settings, "worker_loser", "Loser", "team_f16")
     tm_winner = _make_tm(settings, "worker_winner", "Winner", "team_f16")
@@ -1643,7 +1656,9 @@ async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
         task_manager=tm,
         _schedule_store=store,
         _worker_launch=None,
-        _protocol1_work_bridge=SimpleNamespace(send_delegated_task_result=_send_delegated_result, custody_coordinator=fake_coord),
+        _protocol1_work_bridge=SimpleNamespace(
+            send_delegated_task_result=_send_delegated_result, custody_coordinator=fake_coord
+        ),
         _protocol1_custody_coordinator=fake_coord,
         _logger=logging.getLogger("test.c54"),
     )
@@ -1771,7 +1786,9 @@ async def test_c55_holds_work_does_not_restart_wind_down_for_deferred_result_or_
         stop_pool_receiver=AsyncMock(return_value=True),
         send_task_handback=AsyncMock(return_value=SimpleNamespace(published=True)),
     )
-    agent = _make_draining_agent("startup_c55", "SW", "team_c55", tm, bridge, deferred_inbox=inbox, logger_name="test.c55")
+    agent = _make_draining_agent(
+        "startup_c55", "SW", "team_c55", tm, bridge, deferred_inbox=inbox, logger_name="test.c55"
+    )
 
     dummy_state = lease_loss_wind_down.LeaseLossWindDown(
         evidence=WorkerLeaseLossEvidenceV1(
@@ -2635,7 +2652,14 @@ def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_age
     )
     _insert_occ(
         store,
-        _make_occ("occ_restarted", "team_f16s", "sched_restarted", "t_restarted_1", digest_char="c", claim_token="ct_restarted"),
+        _make_occ(
+            "occ_restarted",
+            "team_f16s",
+            "sched_restarted",
+            "t_restarted_1",
+            digest_char="c",
+            claim_token="ct_restarted",
+        ),
     )
 
     repo = TeamCustodyRepository(settings)
@@ -2680,7 +2704,9 @@ def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_age
             reassignment_handback_id="hb_1",
         )
     )
-    claim2 = _claim(repo, "team_f16s", "t_restarted_1", holder="worker_2", runtime="rt_2", now=NOW + timedelta(seconds=3))
+    claim2 = _claim(
+        repo, "team_f16s", "t_restarted_1", holder="worker_2", runtime="rt_2", now=NOW + timedelta(seconds=3)
+    )
     assert claim2.record is not None and claim2.record.custody_token == 2
     repo.record_task_handback_copy(
         team_id="team_f16s",
@@ -2752,7 +2778,9 @@ async def test_c57_f23_runtime_handback_lock_serializes_concurrent_processing(
     settings = _sqlite(tmp_path, "c57_f23_lock.db")
     tm = _make_tm(settings, "lead_1", "Lead", "team_f23_lock", "TeamArchitect")
     repo = WorkerHandbackRepository(settings)
-    hb = _make_hb_record("hb_lock_overlap", "team_f23_lock", "t_lock_1", disposition=HANDBACK_NOT_STARTED, prior_state="accepted")
+    hb = _make_hb_record(
+        "hb_lock_overlap", "team_f23_lock", "t_lock_1", disposition=HANDBACK_NOT_STARTED, prior_state="accepted"
+    )
     repo.record(hb)
 
     entered = asyncio.Event()

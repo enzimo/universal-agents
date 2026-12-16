@@ -1854,7 +1854,8 @@ async def test_cp6_wait_rules_fifo_holdback_sibling_grant_c02_and_reconciliation
     assert loop_res["outcome"] == "would_loop" and loop_res["reason"] == "loop"
     assert loop_res["holding"] == ["file:team/dir/"] and loop_res["holding_total"] == 1
 
-    # Release req_a's claim -> req_a2 gets ONE claim on file:team/dir/, BOTH w_a2_dir and w_a2_sub get wait.ended(claim_granted)
+    # Release req_a's claim -> req_a2 gets ONE claim on file:team/dir/, BOTH w_a2_dir and w_a2_sub get
+    # wait.ended(claim_granted)
     # with the SAME claim_id, and Bob's w_b_other stays waiting!
     assert _release(ops, "task_a", clm_dir["claim"]["claim_id"], "rel_dir", agent_id="agent_a1")["outcome"] == "ok"
     flush1 = await ops.flush_pending_wait_ends()

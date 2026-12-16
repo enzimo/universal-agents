@@ -428,9 +428,14 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
     # 1. Pool Task(REQUEST) -> proactive catalog rejoin + pool dispatch with Decision 43 token.
     pool_env = MessageEnvelope(
         msg_content=Task(
-            task_id="sub_pool_1", parent_task_id="root_4c", task_type=MessageMetaType.REQUEST, problem_statement="Research"
+            task_id="sub_pool_1",
+            parent_task_id="root_4c",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Research",
         ),
-        msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path=f"{TEAM}_Researcher", response_routing_key="lead_1"),
+        msg_header=MessageHeader(
+            from_agent_id="lead_1", to_routing_path=f"{TEAM}_Researcher", response_routing_key="lead_1"
+        ),
         msg_meta=MessageMeta(
             to_named_agent_type="Researcher",
             requester_type=RequesterType.AGENT_REQUESTER,
@@ -475,14 +480,19 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
     )
     permit_env = MessageEnvelope(
         msg_content=Task(
-            task_id="sub_bad_permit", parent_task_id="root_4c", task_type=MessageMetaType.REQUEST, problem_statement="Bad"
+            task_id="sub_bad_permit",
+            parent_task_id="root_4c",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Bad",
         ),
         msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="worker_9", response_routing_key="lead_1"),
         msg_meta=MessageMeta(
             requester_type=RequesterType.AGENT_REQUESTER,
             gateway_context=GatewayContext(
                 canonical_user_id="usr_alice",
-                schedule_run=ScheduleRunIdentityV1(context_id="schedule_run_abc", started_at_utc=clock.now, permit=permit),
+                schedule_run=ScheduleRunIdentityV1(
+                    context_id="schedule_run_abc", started_at_utc=clock.now, permit=permit
+                ),
             ),
         ),
     )
@@ -532,7 +542,10 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
     lead_route = f"{TEAM}_TeamArchitect"
     wr_env = MessageEnvelope(
         msg_content=Task(
-            task_id="worker_report_1", parent_task_id="sub_w1", task_type=MessageMetaType.REQUEST, problem_statement="Audit summary"
+            task_id="worker_report_1",
+            parent_task_id="sub_w1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Audit summary",
         ),
         msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=lead_route),
         msg_meta=MessageMeta(
@@ -549,7 +562,10 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
 
     esc_env = MessageEnvelope(
         msg_content=Task(
-            task_id="esc_block_1", parent_task_id="sub_w1", task_type=MessageMetaType.REQUEST, problem_statement="Need help"
+            task_id="esc_block_1",
+            parent_task_id="sub_w1",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Need help",
         ),
         msg_header=MessageHeader(from_agent_id="worker_1", to_routing_path=lead_route),
         msg_meta=MessageMeta(
@@ -568,12 +584,19 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
 
     for content, frm, to_id in (
         (
-            AfterActionReport(report_id="aar_1", source_task_id="sub_w1", parent_task_id="root_4c", summary="Lesson learned"),
+            AfterActionReport(
+                report_id="aar_1", source_task_id="sub_w1", parent_task_id="root_4c", summary="Lesson learned"
+            ),
             "worker_1",
             "lead_1",
         ),
         (
-            TaskQuery(task_query_id="query_1", query_type=MessageMetaType.REQUEST, parent_task_id="sub_w1", message="Which env?"),
+            TaskQuery(
+                task_query_id="query_1",
+                query_type=MessageMetaType.REQUEST,
+                parent_task_id="sub_w1",
+                message="Which env?",
+            ),
             "worker_1",
             "lead_1",
         ),
@@ -951,6 +974,7 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
         schedule_id=SCHEDULE_ID,
         issued=datetime.now(timezone.utc),
     )
+    # 1. _verify_signed_reply rejects a token whose bound_to.id disagrees with expected_root_task_id.
     reply = {"outcome": "ok", "system_work": False, "authority": tok}
     assert (
         _verify_signed_reply(
@@ -990,6 +1014,7 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
             ),
         }
 
+    # 2. sign_system_run_async(require_wire_token=True) skips standing permit and passes root_task_id.
     monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
     sys_meta = MessageMeta(conversation_id="conv_sys")
     sys_agent = SimpleNamespace(
@@ -1007,6 +1032,7 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
     assert sys_meta.gateway_context.task_context.bound_to.id == "task_ii_wire_1"
     assert asked[-1]["body"]["root_task_id"] == "task_ii_wire_1"
 
+    # 3. sign_memory_review_for_protocol1 uses claim_purpose='lead_memory_review' without claim_token.
     _add_system_schedule(
         world,
         schedule_id="sched_mem_review_ann",
@@ -1110,9 +1136,16 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
         _ensure_request_timezone=lambda meta, **_kw: meta,
     )
 
-    # (a) System-work regular permit & (b) User standing permit must both refuse without calling svc.scheduler.
+    # (a) System-work regular permit must NOT escalate via lead_owner_escalation;
+    # (b) User standing permit must NOT fall back to memory-review schedule signing (zero scheduler calls).
     for meta, sched_id, person_id, task_id, parent_id in (
-        (MessageMeta(gateway_context=GatewayContext(scheduled_job_id=maint_sched_id)), maint_sched_id, None, "sub_sys_1", "root_sys_1"),
+        (
+            MessageMeta(gateway_context=GatewayContext(scheduled_job_id=maint_sched_id)),
+            maint_sched_id,
+            None,
+            "sub_sys_1",
+            "root_sys_1",
+        ),
         (
             MessageMeta(gateway_context=GatewayContext(canonical_user_id=ANN, scheduled_job_id=user_sched_id)),
             user_sched_id,
@@ -1125,7 +1158,12 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
         with pytest.raises(RuntimeError, match="standing schedule permit"):
             await _resolve_delegated_task_authority(
                 lead_agent,
-                task=Task(task_id=task_id, parent_task_id=parent_id, task_type=MessageMetaType.REQUEST, problem_statement="Sub"),
+                task=Task(
+                    task_id=task_id,
+                    parent_task_id=parent_id,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement="Sub",
+                ),
                 meta=meta,
             )
         assert scheduler_calls == []
@@ -1139,7 +1177,10 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
         meta=owner_permit_meta,
     )
     assert owner_auth is not None and owner_auth["schedule_id"] == maint_sched_id
-    assert owner_auth["person"] == broker_person_ref(ANN) and (owner_root, owner_origin) == ("root_owner_1", "delegation")
+    assert owner_auth["person"] == broker_person_ref(ANN) and (owner_root, owner_origin) == (
+        "root_owner_1",
+        "delegation",
+    )
     assert scheduler_calls[-1]["body"]["claim_purpose"] == "lead_owner_escalation"
 
     # (d) Normal TeamLead scheduled run via _enqueue_owner_run asks svc.scheduler first and reuses root_task token.
@@ -1147,7 +1188,9 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
     claimed = claim(world, schedule_id=user_sched_id)
     enqueued_tasks: list[tuple[Task, MessageMeta]] = []
 
-    async def _fake_queue_fired(_agent: Any, _sid: Any, _smsg: Any, fired_task: Task, _hdr: Any, fired_meta: MessageMeta, **_kw: Any) -> bool:
+    async def _fake_queue_fired(
+        _agent: Any, _sid: Any, _smsg: Any, fired_task: Task, _hdr: Any, fired_meta: MessageMeta, **_kw: Any
+    ) -> bool:
         enqueued_tasks.append((fired_task, fired_meta))
         return True
 
@@ -1180,7 +1223,8 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
     assert del_auth is not None and del_auth["schedule_id"] == user_sched_id
     assert (del_root, del_origin) == (fired_task.task_id, "delegation")
 
-    # (e) prefer_wire_token falls back to standing permit ONLY when svc.scheduler is unavailable, never on schedule_stopped.
+    # (e) prefer_wire_token falls back to standing permit ONLY when svc.scheduler is unavailable, never on
+    # schedule_stopped.
     for mode, conv_id, task_id, expected_ok, expect_permit in (
         ("unavailable", "conv_fb", "t_fb", True, True),
         ("stopped", "conv_stop", "t_stop", False, False),
@@ -1190,7 +1234,14 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
         res = await sign_scheduled_run(
             lead_agent,
             meta,
-            ScheduledRun(user_sched, claimed["claim_token"], user_sched_id, world.people.person(ANN), root_task_id=task_id, prefer_wire_token=True),
+            ScheduledRun(
+                user_sched,
+                claimed["claim_token"],
+                user_sched_id,
+                world.people.person(ANN),
+                root_task_id=task_id,
+                prefer_wire_token=True,
+            ),
         )
         assert res is expected_ok
         assert (meta.gateway_context.schedule_run is not None) is expect_permit
@@ -1258,7 +1309,9 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
     )
     lead_bridge._outbox._clock = lambda: clock.now
     lead_agent._protocol1_work_bridge = lead_bridge
-    monkeypatch.setattr(lead_bridge, "send_task_claimed", AsyncMock(side_effect=lambda **kw: outbound_claims.append(kw)))
+    monkeypatch.setattr(
+        lead_bridge, "send_task_claimed", AsyncMock(side_effect=lambda **kw: outbound_claims.append(kw))
+    )
     monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
     monkeypatch.setattr("custom_agents.task_message_runtime.check_queue_pressure", AsyncMock())
     monkeypatch.setattr(
@@ -1493,7 +1546,10 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
     )
 
     cred_req = SecureCredentialCollectionRequest(
-        service_name="Example API", credential_key="example_api_key", purpose="Call Example API", parent_task_id="sub_c32"
+        service_name="Example API",
+        credential_key="example_api_key",
+        purpose="Call Example API",
+        parent_task_id="sub_c32",
     )
     assert cred_req.credential_request_id.startswith("cred_req_")
     sent_setup_bodies: list[dict[str, Any]] = []
@@ -1942,7 +1998,10 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
 
     state = LeaseLossWindDown(
         evidence=WorkerLeaseLossEvidenceV1(
-            launch_id="launch_reg_1", cause=WIND_DOWN_LEASE_LOST, reason="stale_launch_lease", lease_lost_at_utc=clock.now
+            launch_id="launch_reg_1",
+            cause=WIND_DOWN_LEASE_LOST,
+            reason="stale_launch_lease",
+            lease_lost_at_utc=clock.now,
         ),
         deadline=datetime.now(timezone.utc) + timedelta(minutes=5),
     )
@@ -2012,7 +2071,9 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         conversations=None,
         outbox_repository=outbox_repo,
         replay_ledger=replay_ledger,
-        custody=SimpleNamespace(handle_delivery_receipt_cleanup=AsyncMock(side_effect=lambda tid: cleaned_tasks.append(tid))),
+        custody=SimpleNamespace(
+            handle_delivery_receipt_cleanup=AsyncMock(side_effect=lambda tid: cleaned_tasks.append(tid))
+        ),
         outbox=None,
         refresh_trust_fn=None,
         owner_scope=f"team_services:{TEAM}",
@@ -2144,11 +2205,21 @@ async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_m
     w1_recv = _agent_receiver("worker_1", w1_id.runtime, role="worker")
     subj, raw_bytes, hdrs = published[0]
     verified_ans = verify_frame(
-        raw_bytes, arrived_on=subj, receiver=w1_recv, trust=trust, now=clock.now, replay=lambda _k: None, headers=hdrs, stored_at=clock.now
+        raw_bytes,
+        arrived_on=subj,
+        receiver=w1_recv,
+        trust=trust,
+        now=clock.now,
+        replay=lambda _k: None,
+        headers=hdrs,
+        stored_at=clock.now,
     )
-    assert verified_ans.frame.kind == "task.answer" and verified_ans.raw["body"]["text"] == "Escalation ended (cancelled)."
+    assert (
+        verified_ans.frame.kind == "task.answer" and verified_ans.raw["body"]["text"] == "Escalation ended (cancelled)."
+    )
 
-    # F28 (DI-8): replied_message and scheduled_job_id preserved across decode, confirm_protocol1_custody, and _handed_back.
+    # F28 (DI-8): replied_message and scheduled_job_id preserved across decode, confirm_protocol1_custody, and
+    # _handed_back.
     published.clear()
     sched_auth = root_task_token(
         gw_id, team=TEAM, person_ref=ALICE_REF, root_task_id="task_di8_1", request_id="req_di8_1", issued=clock.now
@@ -2199,7 +2270,12 @@ async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_m
     worker_tm = TaskManager(storage_settings=_sqlite(tmp_path, "di8_worker.db"))
     worker_tm.set_owner_identity("worker_1", "Worker 1", TEAM, "Researcher")
     worker_tm.add_task(
-        Task(task_id="pool_di8_sched", parent_task_id="root_di8", task_type=MessageMetaType.REQUEST, problem_statement="Run scheduled job"),
+        Task(
+            task_id="pool_di8_sched",
+            parent_task_id="root_di8",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Run scheduled job",
+        ),
         MessageHeader(from_agent_id=lead_agent, to_routing_path="worker_1", response_routing_key=lead_agent),
         MessageMeta(from_agent_name=lead_agent),
         owner_person_id=None,

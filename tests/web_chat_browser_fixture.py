@@ -172,16 +172,26 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
     form_open_until = (now + timedelta(minutes=15)).isoformat()
     offsite = [
         ("user", "Can you find three venues within two hours of the office for 20 people in March?", 1500),
-        ("assistant", "Five venues fit; three are within budget: **Lakeside Lodge**, The Old Mill and Pine Hollow.", 1490),
+        (
+            "assistant",
+            "Five venues fit; three are within budget: **Lakeside Lodge**, The Old Mill and Pine Hollow.",
+            1490,
+        ),
         ("system", "Status: idle", 1485),
         ("user", "Yes, and keep the shortlist somewhere the team can see it.", 1480),
-        ("assistant", "I saved the venue shortlist to `team/offsite.md`. Lakeside Lodge and The Old Mill have the 14th free.", 1470),
+        (
+            "assistant",
+            "I saved the venue shortlist to `team/offsite.md`. Lakeside Lodge and The Old Mill have the 14th free.",
+            1470,
+        ),
     ]
     return [
         _ThreadSample(
             _record("website:web-chat:approval", "Approve deployment script"),
-            [("user", "Roll out the staging nginx config update.", 3),
-             ("assistant", "Deploy Agent needs your approval to apply the staging nginx config.", 1)],
+            [
+                ("user", "Roll out the staging nginx config update.", 3),
+                ("assistant", "Deploy Agent needs your approval to apply the staging nginx config.", 1),
+            ],
             requests=[_agents("DeployAgent")],
             busy=True,
             needs_you=NeedsYouReason.APPROVAL,
@@ -194,14 +204,18 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
                 running_request_status=REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
                 credential_form_expiries=(form_open_until,),
             ),
-            [("user", "Can you check which Portainer stacks are unhealthy?", 2),
-             ("assistant", "I need a Portainer API token to read your stacks. I've asked for one below.", 1)],
+            [
+                ("user", "Can you check which Portainer stacks are unhealthy?", 2),
+                ("assistant", "I need a Portainer API token to read your stacks. I've asked for one below.", 1),
+            ],
             requests=[_agents("NetworkAgent")],
         ),
         _ThreadSample(
             _record("website:web-chat:github", "Finish the GitHub sign-in", has_waiting_setup=True),
-            [("user", "Open a pull request for the docs fix.", 6),
-             ("assistant", "GitHub needs you to sign in first; the setup page is below.", 4)],
+            [
+                ("user", "Open a pull request for the docs fix.", 6),
+                ("assistant", "GitHub needs you to sign in first; the setup page is below.", 4),
+            ],
             requests=[_agents("DocsWriterAgent"), _agents(), _agents("NetworkAgent")],
         ),
         _ThreadSample(
@@ -218,8 +232,10 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
         ),
         _ThreadSample(
             _record("website:web-chat:tls", "Renew the TLS certificate", hidden_as=ThreadHiddenAs.SNOOZED.value),
-            [("user", "Remind me about the staging certificate.", 300),
-             ("assistant", "The staging certificate expires Friday.", 5)],
+            [
+                ("user", "Remind me about the staging certificate.", 300),
+                ("assistant", "The staging certificate expires Friday.", 5),
+            ],
         ),
         _ThreadSample(
             _record("website:web-chat:onboarding", "Draft onboarding email for new hires"),
@@ -228,8 +244,10 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
         ),
         _ThreadSample(
             _record("website:web-chat:backup", "Fix flaky backup job"),
-            [("assistant", "The backup now retries twice before it reports a failure.", 190),
-             ("user", "Thanks, that did it.", 180)],
+            [
+                ("assistant", "The backup now retries twice before it reports a failure.", 190),
+                ("user", "Thanks, that did it.", 180),
+            ],
             requests=[_agents("InternalImprovementAgent"), _agents()],
         ),
         _ThreadSample(
@@ -248,7 +266,9 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
             [("assistant", "The draft budget is ready for your review.", 600)],
         ),
         _ThreadSample(
-            _record("website:web-chat:newsletter", "Read the security newsletter", hidden_as=ThreadHiddenAs.SNOOZED.value),
+            _record(
+                "website:web-chat:newsletter", "Read the security newsletter", hidden_as=ThreadHiddenAs.SNOOZED.value
+            ),
             [("assistant", "Three advisories this week; none affect your hosts.", 900)],
         ),
         _ThreadSample(
@@ -263,7 +283,11 @@ def _default_samples(now: datetime) -> list[_ThreadSample]:
 
 
 def _ordinary(role: str, content: str) -> bool:
-    return role != "system" and not (role == "user" and content.lstrip(" \t\n\r").startswith("/")) and bool(content.strip())
+    return (
+        role != "system"
+        and not (role == "user" and content.lstrip(" \t\n\r").startswith("/"))
+        and bool(content.strip())
+    )
 
 
 class FixtureThreads:
@@ -275,7 +299,9 @@ class FixtureThreads:
         self._samples = {s.record.session_key: s for s in _default_samples(now)}
         for sample in self._samples.values():
             trail = (
-                encode_thread_trail(thread_trail(list(reversed(sample.requests[-TRAIL_REQUESTS_READ:])), sample.requests))
+                encode_thread_trail(
+                    thread_trail(list(reversed(sample.requests[-TRAIL_REQUESTS_READ:])), sample.requests)
+                )
                 if sample.requests
                 else None
             )
@@ -374,6 +400,13 @@ class FixtureThreads:
     def archive(self, session_key: str) -> bool:
         return self._samples.pop(session_key, None) is not None
 
+    def rename(self, session_key: str, alias: str) -> bool:
+        sample = self._samples.get(session_key)
+        if sample is None:
+            return False
+        sample.record = replace(sample.record, session_alias=alias)
+        return True
+
     def place(self, session_key: str, payload: dict[str, object], now: datetime) -> str | None:
         sample = self._samples.get(session_key)
         if sample is None:
@@ -453,6 +486,8 @@ class FixtureThreads:
 class WebChatFixtureServer(ThreadingHTTPServer):
     """ThreadingHTTPServer that tracks unexpected unhandled requests for teardown assertions."""
 
+    daemon_threads = True
+
     def __init__(self, server_address: tuple[str, int], handler_class: type[WebChatFixtureHandler]) -> None:
         self.unhandled_requests: list[tuple[str, str]] = []
         self._unhandled_lock = threading.Lock()
@@ -497,7 +532,10 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
 
     def _require_session(self) -> bool:
         if not self._session_valid():
-            self._write_json({"status": "error", "message": "Web Chat session is invalid or expired."}, status=HTTPStatus.UNAUTHORIZED)
+            self._write_json(
+                {"status": "error", "message": "Web Chat session is invalid or expired."},
+                status=HTTPStatus.UNAUTHORIZED,
+            )
             return False
         return True
 
@@ -524,8 +562,24 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         now = datetime.now(timezone.utc).isoformat()
         idle = {"key": "available", "label": "Available", "tone": "success"}
         return [
-            {"agent_id": "preview-manager", "name": "Ava", "named_agent_type": "TeamArchitect", "is_team_lead": True, "status": idle, "available_skills": ["delegation"], "last_seen_at": now},
-            {"agent_id": "preview-researcher", "name": "Atlas", "named_agent_type": "WebResearchAgent", "is_team_lead": False, "status": idle, "available_skills": ["web-research"], "last_seen_at": now},
+            {
+                "agent_id": "preview-manager",
+                "name": "Ava",
+                "named_agent_type": "TeamArchitect",
+                "is_team_lead": True,
+                "status": idle,
+                "available_skills": ["delegation"],
+                "last_seen_at": now,
+            },
+            {
+                "agent_id": "preview-researcher",
+                "name": "Atlas",
+                "named_agent_type": "WebResearchAgent",
+                "is_team_lead": False,
+                "status": idle,
+                "available_skills": ["web-research"],
+                "last_seen_at": now,
+            },
         ]
 
     def _session_payload(self) -> dict[str, object]:
@@ -571,7 +625,12 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._write_json({"status": "error", "message": "Invalid JSON"}, status=HTTPStatus.BAD_REQUEST)
             return None
-        return data if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            self._write_json(
+                {"status": "error", "message": "JSON payload must be an object"}, status=HTTPStatus.BAD_REQUEST
+            )
+            return None
+        return data
 
     def _handle_appearance(self, method: str) -> None:
         if not self._require_session():
@@ -580,8 +639,13 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
             self.server.preview_appearance = None
         elif method == "PUT":
             payload = self._read_json()
-            if payload is None or not isinstance(payload.get("appearance"), dict):
-                self._write_json({"status": "error", "message": "appearance must be a JSON object."}, status=HTTPStatus.BAD_REQUEST)
+            if payload is None:
+                return
+            if not isinstance(payload.get("appearance"), dict):
+                self._write_json(
+                    {"status": "error", "message": "appearance must be a JSON object."},
+                    status=HTTPStatus.BAD_REQUEST,
+                )
                 return
             try:
                 normalized = OnboardingAppearanceSettings.model_validate(payload["appearance"])
@@ -600,7 +664,11 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         try:
             while True:
                 msgs = self.server.web_chat_preview_messages
-                pos = int(cursor.removeprefix("preview-stream:")) if cursor.startswith("preview-stream:") and cursor.removeprefix("preview-stream:").isdigit() else 0
+                pos = (
+                    int(cursor.removeprefix("preview-stream:"))
+                    if cursor.startswith("preview-stream:") and cursor.removeprefix("preview-stream:").isdigit()
+                    else 0
+                )
                 page = {
                     "status": "ok",
                     "messages": msgs[min(len(msgs), pos) :],
@@ -621,24 +689,84 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         now_iso = datetime.now(timezone.utc).isoformat()
         if sample_key == "website:web-chat:vectors":
             steps = [
-                {"id": "preview-step-1", "kind": "thinking", "activity_type": "thinking", "stage": "running", "summary": "Comparing candidate vector stores.", "created_at": now_iso},
-                {"id": "preview-step-2", "kind": "step", "activity_type": "tool_phase", "stage": "running", "summary": "Inspecting saved benchmark notes.", "created_at": now_iso},
-                {"id": "preview-step-3", "kind": "delegation", "activity_type": "delegated", "stage": "delegating", "summary": "Delegated workload profiling to 3 specialists.", "created_at": now_iso},
-                {"id": "preview-step-4", "kind": "thinking", "activity_type": "thinking", "stage": "waiting", "summary": "Reviewing the first benchmark report while waiting on the remaining specialists.", "created_at": now_iso},
-                {"id": "preview-step-5", "kind": "step", "activity_type": "waiting_on_agent", "stage": "waiting", "summary": "Waiting on specialist agents to finish cost and recall comparisons.", "created_at": now_iso},
-                {"id": "preview-step-6", "kind": "thinking", "activity_type": "thinking", "stage": "waiting", "summary": "Preparing a concise recommendation table once all specialist responses arrive.", "created_at": now_iso},
+                {
+                    "id": "preview-step-1",
+                    "kind": "thinking",
+                    "activity_type": "thinking",
+                    "stage": "running",
+                    "summary": "Comparing candidate vector stores.",
+                    "created_at": now_iso,
+                },
+                {
+                    "id": "preview-step-2",
+                    "kind": "step",
+                    "activity_type": "tool_phase",
+                    "stage": "running",
+                    "summary": "Inspecting saved benchmark notes.",
+                    "created_at": now_iso,
+                },
+                {
+                    "id": "preview-step-3",
+                    "kind": "delegation",
+                    "activity_type": "delegated",
+                    "stage": "delegating",
+                    "summary": "Delegated workload profiling to 3 specialists.",
+                    "created_at": now_iso,
+                },
+                {
+                    "id": "preview-step-4",
+                    "kind": "thinking",
+                    "activity_type": "thinking",
+                    "stage": "waiting",
+                    "summary": "Reviewing the first benchmark report while waiting on the remaining specialists.",
+                    "created_at": now_iso,
+                },
+                {
+                    "id": "preview-step-5",
+                    "kind": "step",
+                    "activity_type": "waiting_on_agent",
+                    "stage": "waiting",
+                    "summary": "Waiting on specialist agents to finish cost and recall comparisons.",
+                    "created_at": now_iso,
+                },
+                {
+                    "id": "preview-step-6",
+                    "kind": "thinking",
+                    "activity_type": "thinking",
+                    "stage": "waiting",
+                    "summary": "Preparing a concise recommendation table once all specialist responses arrive.",
+                    "created_at": now_iso,
+                },
             ]
-            self._write_json({
-                "status": "ok", "active": True, "session_key": sample_key, "conversation_id": "conv-vectors",
-                "top_level_task_id": "task-vectors-root", "stage": "waiting", "delegated_total": 3,
-                "delegated_responded": 1, "source": "merged", "steps": steps,
-            })
+            self._write_json(
+                {
+                    "status": "ok",
+                    "active": True,
+                    "session_key": sample_key,
+                    "conversation_id": "conv-vectors",
+                    "top_level_task_id": "task-vectors-root",
+                    "stage": "waiting",
+                    "delegated_total": 3,
+                    "delegated_responded": 1,
+                    "source": "merged",
+                    "steps": steps,
+                }
+            )
             return
-        self._write_json({
-            "status": "ok", "active": False, "session_key": sample_key, "conversation_id": None,
-            "top_level_task_id": None, "stage": None, "delegated_total": 0,
-            "delegated_responded": 0, "source": "idle", "steps": [],
-        })
+        self._write_json(
+            {
+                "status": "ok",
+                "active": False,
+                "session_key": sample_key,
+                "conversation_id": None,
+                "top_level_task_id": None,
+                "stage": None,
+                "delegated_total": 0,
+                "delegated_responded": 0,
+                "source": "idle",
+                "steps": [],
+            }
+        )
 
     def do_GET(self) -> None:  # noqa: N802
         route = urllib_parse.urlparse(self.path).path
@@ -651,12 +779,14 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
         if route == "/api/web-chat/settings":
-            self._write_json({
-                "assistant_name": "Ava",
-                "version": PUBLIC_VERSION,
-                "appearance": self._default_appearance(),
-                "commands": build_web_chat_command_guide_payload(),
-            })
+            self._write_json(
+                {
+                    "assistant_name": "Ava",
+                    "version": PUBLIC_VERSION,
+                    "appearance": self._default_appearance(),
+                    "commands": build_web_chat_command_guide_payload(),
+                }
+            )
             return
         if route == WEB_CHAT_APPEARANCE_ROUTE:
             self._handle_appearance("GET")
@@ -696,10 +826,17 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
                     ),
                     read=False,
                 )
-                self._write_json({
-                    "status": "ok", "reviews": [], "notices": [notice],
-                    "notices_offset": 0, "notices_total": 1, "notices_all_total": 1, "unread_notices": 1,
-                })
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "reviews": [],
+                        "notices": [notice],
+                        "notices_offset": 0,
+                        "notices_total": 1,
+                        "notices_all_total": 1,
+                        "unread_notices": 1,
+                    }
+                )
             return
         if route == "/api/web-chat/events/stream":
             if self._require_session():
@@ -715,12 +852,14 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
                     "title": "Development Preview",
                     "updated_at": now.isoformat(),
                 }
-                self._write_json({
-                    "status": "ok",
-                    "sessions": [dev, *self._threads().rows(now)],
-                    "event_cursor": self._event_cursor(),
-                    "threads_revision": self._threads().revision(now),
-                })
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "sessions": [dev, *self._threads().rows(now)],
+                        "event_cursor": self._event_cursor(),
+                        "threads_revision": self._threads().revision(now),
+                    }
+                )
             return
         if route.startswith("/api/web-chat/sessions/") and route.endswith("/live-progress"):
             if self._require_session():
@@ -739,13 +878,15 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
                     )
                     self._write_json({**(page or {}), "event_cursor": self._event_cursor()})
                     return
-                self._write_json({
-                    "status": "ok",
-                    "messages": self.server.web_chat_preview_messages,
-                    "before_cursor": None,
-                    "has_more": False,
-                    "event_cursor": self._event_cursor(),
-                })
+                self._write_json(
+                    {
+                        "status": "ok",
+                        "messages": self.server.web_chat_preview_messages,
+                        "before_cursor": None,
+                        "has_more": False,
+                        "event_cursor": self._event_cursor(),
+                    }
+                )
             return
         asset_path = Path(self.translate_path(self.path))
         if asset_path.is_file():
@@ -758,12 +899,22 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         route = urllib_parse.urlparse(self.path).path
         if route == "/api/web-chat/auth":
             payload = self._read_json()
-            if payload is None or not str(payload.get("token") or "").strip():
-                self._write_json({"status": "error", "message": "Enter a Web Chat authentication token."}, status=HTTPStatus.UNAUTHORIZED)
+            if payload is None:
+                return
+            if not str(payload.get("token") or "").strip():
+                self._write_json(
+                    {"status": "error", "message": "Enter a Web Chat authentication token."},
+                    status=HTTPStatus.UNAUTHORIZED,
+                )
                 return
             self._write_json(
                 self._session_payload(),
-                headers={"Set-Cookie": f"{WEB_CHAT_SESSION_COOKIE}={WEB_CHAT_PREVIEW_SESSION}; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict"},
+                headers={
+                    "Set-Cookie": (
+                        f"{WEB_CHAT_SESSION_COOKIE}={WEB_CHAT_PREVIEW_SESSION}; "
+                        "Path=/; Max-Age=43200; HttpOnly; SameSite=Strict"
+                    )
+                },
             )
             return
         if route == "/api/web-chat/logout":
@@ -775,14 +926,20 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
         if route == "/api/web-chat/sessions":
             if self._require_session():
                 self._write_json(
-                    {"status": "ok", "session": self._threads().new_thread(datetime.now(timezone.utc)), "event_cursor": self._event_cursor()},
+                    {
+                        "status": "ok",
+                        "session": self._threads().new_thread(datetime.now(timezone.utc)),
+                        "event_cursor": self._event_cursor(),
+                    },
                     status=HTTPStatus.CREATED,
                 )
             return
         if route.startswith("/api/web-chat/sessions/") and route.endswith("/archive"):
             if self._require_session():
                 key = urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/").removesuffix("/archive"))
-                self._threads().archive(key)
+                if not self._threads().archive(key):
+                    self._write_json({"status": "error", "message": "Thread not found."}, status=HTTPStatus.NOT_FOUND)
+                    return
                 self._write_json({"status": "ok"})
             return
         if route == "/api/web-chat/chat":
@@ -805,29 +962,50 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
                 seq = len(msgs) + 1
                 existing = [
                     {
-                        "schema_version": 1, "message_id": f"{cid}:user", "client_request_id": cid,
-                        "session_key": WEB_CHAT_PREVIEW_SESSION_KEY, "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
-                        "session_sequence": seq, "event_sequence": seq, "role": "user", "content": message,
-                        "message_type": "user_message", "message_level": "normal", "correlation_id": cid,
-                        "attachments": [], "delivery_status": "delivered", "created_at_utc": now_iso,
+                        "schema_version": 1,
+                        "message_id": f"{cid}:user",
+                        "client_request_id": cid,
+                        "session_key": WEB_CHAT_PREVIEW_SESSION_KEY,
+                        "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
+                        "session_sequence": seq,
+                        "event_sequence": seq,
+                        "role": "user",
+                        "content": message,
+                        "message_type": "user_message",
+                        "message_level": "normal",
+                        "correlation_id": cid,
+                        "attachments": [],
+                        "delivery_status": "delivered",
+                        "created_at_utc": now_iso,
                     },
                     {
-                        "schema_version": 1, "message_id": f"{cid}:reply", "client_request_id": None,
-                        "session_key": WEB_CHAT_PREVIEW_SESSION_KEY, "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
-                        "session_sequence": seq + 1, "event_sequence": seq + 1, "role": role, "content": reply,
+                        "schema_version": 1,
+                        "message_id": f"{cid}:reply",
+                        "client_request_id": None,
+                        "session_key": WEB_CHAT_PREVIEW_SESSION_KEY,
+                        "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
+                        "session_sequence": seq + 1,
+                        "event_sequence": seq + 1,
+                        "role": role,
+                        "content": reply,
                         "message_type": "command" if role == "system" else "assistant_message",
-                        "message_level": "normal", "correlation_id": cid,
-                        "attachments": [], "delivery_status": "delivered", "created_at_utc": now_iso,
+                        "message_level": "normal",
+                        "correlation_id": cid,
+                        "attachments": [],
+                        "delivery_status": "delivered",
+                        "created_at_utc": now_iso,
                     },
                 ]
                 msgs.extend(existing)
-            self._write_json({
-                "status": "ok",
-                "session_key": WEB_CHAT_PREVIEW_SESSION_KEY,
-                "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
-                "messages": existing,
-                "event_cursor": self._event_cursor(),
-            })
+            self._write_json(
+                {
+                    "status": "ok",
+                    "session_key": WEB_CHAT_PREVIEW_SESSION_KEY,
+                    "conversation_id": WEB_CHAT_PREVIEW_CONVERSATION_ID,
+                    "messages": existing,
+                    "event_cursor": self._event_cursor(),
+                }
+            )
             return
         self.server.record_unhandled("POST", route)
         self.send_error(HTTPStatus.NOT_FOUND, f"Unhandled fixture route: POST {route}")
@@ -856,8 +1034,11 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
             payload = self._read_json()
             if payload is None:
                 return
+            key = urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/"))
             if "thread_action" in payload:
-                key = urllib_parse.unquote(route.removeprefix("/api/web-chat/sessions/"))
+                if not self._threads().owns(key):
+                    self._write_json({"status": "error", "message": "Thread not found."}, status=HTTPStatus.NOT_FOUND)
+                    return
                 refusal = self._threads().place(key, payload, datetime.now(timezone.utc))
                 if refusal:
                     self._write_json({"status": "error", "message": refusal}, status=HTTPStatus.BAD_REQUEST)
@@ -866,7 +1047,12 @@ class WebChatFixtureHandler(SimpleHTTPRequestHandler):
                 return
             alias = str(payload.get("session_alias") or payload.get("title") or "").strip()
             if not alias:
-                self._write_json({"status": "error", "message": "Thread name is required."}, status=HTTPStatus.BAD_REQUEST)
+                self._write_json(
+                    {"status": "error", "message": "Thread name is required."}, status=HTTPStatus.BAD_REQUEST
+                )
+                return
+            if not self._threads().rename(key, alias) and key != WEB_CHAT_PREVIEW_SESSION_KEY:
+                self._write_json({"status": "error", "message": "Thread not found."}, status=HTTPStatus.NOT_FOUND)
                 return
             self._write_json({"status": "ok", "session_alias": alias})
             return
@@ -880,7 +1066,9 @@ def build_handler(asset_root: Path = DEFAULT_ASSET_ROOT) -> type[WebChatFixtureH
     return partial(WebChatFixtureHandler, directory=str(asset_root.resolve()))  # type: ignore[return-value]
 
 
-def start_web_chat_fixture(port: int = 0, asset_root: Path = DEFAULT_ASSET_ROOT) -> tuple[WebChatFixtureServer, threading.Thread]:
+def start_web_chat_fixture(
+    port: int = 0, asset_root: Path = DEFAULT_ASSET_ROOT
+) -> tuple[WebChatFixtureServer, threading.Thread]:
     """Start a ``WebChatFixtureServer`` on localhost and return ``(server, thread)``."""
 
     server = WebChatFixtureServer(("127.0.0.1", port), build_handler(asset_root))

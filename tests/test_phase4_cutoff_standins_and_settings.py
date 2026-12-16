@@ -454,7 +454,12 @@ def _make_watchdog_harness(
         for child_id, stmt, _meta, _state in subtasks:
             manager.add_subtask(
                 root_task_id,
-                Task(task_id=child_id, parent_task_id=root_task_id, task_type=MessageMetaType.REQUEST, problem_statement=stmt),
+                Task(
+                    task_id=child_id,
+                    parent_task_id=root_task_id,
+                    task_type=MessageMetaType.REQUEST,
+                    problem_statement=stmt,
+                ),
                 MessageHeader(from_agent_id=lead_id, to_routing_path=f"{team_id}_Worker"),
                 MessageMeta(to_named_agent_type="Worker"),
             )
@@ -854,7 +859,9 @@ async def test_watchdog_standins_digest_and_selective_lead_waking(
     # At +25h while parent's lane is BUSY: overdue saved with wake_owed_reason, wake deferred until lane frees up.
     async with lanes.hold(MAIN_LANE):
         res_busy = await evaluate_subtask_standins(agent, now=T0 + timedelta(hours=25), team_view_reader=offline_roster)
-    assert res_busy.woken_parent_task_ids == () and "sub-overdue" in res_busy.overdue_subtask_ids and resumed_calls == []
+    assert (
+        res_busy.woken_parent_task_ids == () and "sub-overdue" in res_busy.overdue_subtask_ids and resumed_calls == []
+    )
     assert _get_subtask(ledger, "root-1", "sub-overdue").metadata.get("wake_owed_reason")
 
     # Next pass with lane free: parent wakes via wake_parent_for_decision, then returns to WAITING.
@@ -894,7 +901,9 @@ async def test_watchdog_standins_digest_and_selective_lead_waking(
 
     # At +7d: both subtasks reach 7-day abandonment -> wakes lead ONCE even if lane was busy on exact crossing.
     async with lanes.hold(MAIN_LANE):
-        res_ab_busy = await evaluate_subtask_standins(agent, now=T0 + timedelta(days=7), team_view_reader=offline_roster)
+        res_ab_busy = await evaluate_subtask_standins(
+            agent, now=T0 + timedelta(days=7), team_view_reader=offline_roster
+        )
     assert res_ab_busy.woken_parent_task_ids == () and len(resumed_calls) == 2
     assert set(res_ab_busy.abandoned_subtask_ids) == {"sub-offline", "sub-overdue"}
 
@@ -1059,6 +1068,7 @@ def test_late_work_decision_cannot_revert_to_pending_c12(tmp_path: Path) -> None
         now=T0 + timedelta(minutes=5),
     )
 
+    # Redelivered record_standin_late_work must keep status='dropped' (never revert to pending).
     lbl_after_direct = ledger.record_standin_late_work(
         parent_task_id="root-c12",
         subtask_id="sub-c12",
@@ -1071,6 +1081,7 @@ def test_late_work_decision_cannot_revert_to_pending_c12(tmp_path: Path) -> None
     assert lbl_after_direct.metadata["late_work"][0]["status"] == "dropped"
     assert lbl_after_direct.metadata["late_work"][0]["resolution_note"] == "Superseded by worker-2"
 
+    # Redelivered ledger.fact(late_work) must also keep status='dropped' and never reappear in digest.
     _apply_effect(
         ledger,
         "ledger.fact",
@@ -1107,7 +1118,9 @@ def test_reassign_and_claim_reset_progress_sequence_c13(tmp_path: Path) -> None:
         _apply_effect(
             ledger,
             "task.progress",
-            build_task_progress_body(task_id="sub-c13", sequence=seq, custody_token=token, status=status, state="working"),
+            build_task_progress_body(
+                task_id="sub-c13", sequence=seq, custody_token=token, status=status, state="working"
+            ),
             event_id=event_id,
             task_id="root-c13",
             sender_agent_id=sender,
@@ -1126,12 +1139,17 @@ def test_reassign_and_claim_reset_progress_sequence_c13(tmp_path: Path) -> None:
         _apply_effect(
             ledger,
             "ledger.fact",
-            {"fact_id": fact_id, "task_id": "sub-c13", "fact": {"type": "custody_confirmed", "holder": holder, "custody_token": token}},
+            {
+                "fact_id": fact_id,
+                "task_id": "sub-c13",
+                "fact": {"type": "custody_confirmed", "holder": holder, "custody_token": token},
+            },
             event_id=fact_id,
             task_id="root-c13",
             now=T0 + delta,
         )
 
+    # Old holder reaches (token=1, seq=17), then reassigns to worker-2 with custody_token=2.
     _progress(17, 1, "1/17", event_id="p-1-17", sender="worker-1", delta=timedelta())
     ledger.mark_standin_superseded(
         parent_task_id="root-c13",
@@ -1142,6 +1160,7 @@ def test_reassign_and_claim_reset_progress_sequence_c13(tmp_path: Path) -> None:
         now=T0 + timedelta(minutes=5),
     )
 
+    # Stale old-holder progress (1, 18) must be ignored; new holder's first progress (2, 1) must apply.
     _progress(18, 1, "stale 1/18", event_id="p-1-18", sender="worker-1", delta=timedelta(minutes=6))
     m = _get_subtask(ledger, "root-c13", "sub-c13").metadata
     assert (m["custody_token"], m["progress_sequence"], m["last_progress_status"]) == (2, 0, "1/17")
@@ -1256,7 +1275,9 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
 
     ledger = WorkLedger(repository=manager.runtime_state_store, team_id="team-c11", owner_agent_id="lead-c11")
     _seed_standin(ledger, task_id="parent-c11", deadline_at=parent_deadline, deadline_rule="stop")
-    bridge, captured_sends = _make_capture_bridge("team-c11", "lead-c11", manager.runtime_state_store, key_prefix="task.request:c11")
+    bridge, captured_sends = _make_capture_bridge(
+        "team-c11", "lead-c11", manager.runtime_state_store, key_prefix="task.request:c11"
+    )
 
     with (
         patch("custom_agents.strands_agent.Agent"),

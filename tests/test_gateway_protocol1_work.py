@@ -145,7 +145,11 @@ def _setup_e2e_gateway_and_agent(
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.delivery_refs import DeliveryRefs, default_target_session_key, ensure_delivery_ref_key
+    from custom_transport.protocol1.delivery_refs import (
+        DeliveryRefs,
+        default_target_session_key,
+        ensure_delivery_ref_key,
+    )
     from custom_transport.protocol1.durable_receiver import DurableDelivery
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -196,7 +200,9 @@ def _setup_e2e_gateway_and_agent(
         interactive_default_session_key=config.user.default_session_key,
     )
     agent_js = _BindOnlyFakeJetStream()
-    agent_db = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / f"{prefix}_agent.db")))
+    agent_db = StorageSettings(
+        backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / f"{prefix}_agent.db"))
+    )
     agent_outbox = Protocol1DurableOutbox(
         Protocol1DurableOutboxRepository(agent_db),
         agent_js,
@@ -524,10 +530,20 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
         owner_canonical_user_id="owner",
     )
     alice_ref = seed_gateway_session(
-        env, session_key="web:alice:1", channel_name="web", user_id="alice", conversation_id="conv_alice_1", owner_canonical_user_id="alice"
+        env,
+        session_key="web:alice:1",
+        channel_name="web",
+        user_id="alice",
+        conversation_id="conv_alice_1",
+        owner_canonical_user_id="alice",
     )
     seed_gateway_session(
-        env, session_key="web:bob:1", channel_name="web", user_id="bob", conversation_id="conv_bob_1", owner_canonical_user_id="bob"
+        env,
+        session_key="web:bob:1",
+        channel_name="web",
+        user_id="bob",
+        conversation_id="conv_bob_1",
+        owner_canonical_user_id="bob",
     )
     request_service.record(
         correlation_id="corr_bob_1",
@@ -595,7 +611,12 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
     manager_client: GatewayManagerClient = env["manager_client"]
 
     seed_gateway_session(
-        env, session_key="web:alice:late", channel_name="web", user_id="alice", conversation_id="conv_late", owner_canonical_user_id="alice"
+        env,
+        session_key="web:alice:late",
+        channel_name="web",
+        user_id="alice",
+        conversation_id="conv_late",
+        owner_canonical_user_id="alice",
     )
     request_service.record(
         correlation_id="corr_late",
@@ -2761,7 +2782,11 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
                     "task_id": tid,
                     "sequence": 1,
                     "delivery_ref": owner_ref,
-                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
+                    "outcome": {
+                        "state": "completed",
+                        "custody_token": 1,
+                        "answer": {"form": "text", "text": "SPOOFED"},
+                    },
                 },
                 agent="researcher-2",
             )
@@ -2875,7 +2900,8 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         is ReplayStatus.NEW
     )
 
-    # F12d & F12e: worker_host person.notify with Alice's authority token (mismatched task or delegated under hub_and_spoke).
+    # F12d & F12e: worker_host person.notify with Alice's authority token (mismatched task or delegated under
+    # hub_and_spoke).
     alice_authority = root_task_token(
         gw_id,
         team=TEAM,

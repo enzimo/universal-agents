@@ -564,8 +564,9 @@ def test_protocol13_worker_host_task_request_and_authority_wire_refusals(
     )
     receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1", agent_role="lead")
 
-    # 1. Under Protocol 1.3 (registry.yaml:356 allows worker_host as a task.request sender for
-    #    nested delegation), verify_frame accepts the worker_host task.request frame on the wire.
+    # 1. Under Protocol 1.3 (registry.yaml allows worker_host as a task.request sender for
+    #    nested delegation), verify_frame accepts the worker_host task.request frame on the wire,
+    #    and decode_task_request_envelope rejects top-level person requests from non-gateway senders.
     worker_frame = sign_durable_frame(
         identity=worker_id,
         kind="task.request",
@@ -586,6 +587,8 @@ def test_protocol13_worker_host_task_request_and_authority_wire_refusals(
         now=clock.now,
     )
     assert verified_worker.frame.kind == "task.request"
+    with pytest.raises(TaskRequestBindingError, match="gateway-certified sender"):
+        decode_task_request_envelope(verified_worker, receiver_agent_id="lead")
 
     # 2. edge_adapter cannot mint an authority token (Phase 3 blocks with bad_authority)
     from custom_messages.wire.frame import sign_authority_token
@@ -1757,7 +1760,9 @@ def _make_ts_custody_service(
     db_path: Path,
     services_id: Any,
     clock: _FakeClock,
-) -> tuple[StorageSettings, TeamCustodyRepository, Protocol1DurableOutboxRepository, Protocol1DurableOutbox, TeamCustodyService]:
+) -> tuple[
+    StorageSettings, TeamCustodyRepository, Protocol1DurableOutboxRepository, Protocol1DurableOutbox, TeamCustodyService
+]:
     from team_services.team_view import TeamViewTaskWriter
 
     settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
@@ -3131,7 +3136,9 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
         scope=f"lead:{TEAM}",
         clock=clock,
     )
-    bridge = _make_lead_admit_bridge(tmp_path, db_name="lead_f1.db", lead=lead, lead_id=lead_id, outbox=gw_outbox, clock=clock)
+    bridge = _make_lead_admit_bridge(
+        tmp_path, db_name="lead_f1.db", lead=lead, lead_id=lead_id, outbox=gw_outbox, clock=clock
+    )
     with pytest.raises(DeliveryRefused) as refused_exc:
         await bridge._handle_task_request(primary_delivery, from_pool=False)
     assert refused_exc.value.reason == "edge_not_allowed"
@@ -3506,7 +3513,13 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
     lead = _make_lead(tmp_path, team_id=TEAM)
     lead.id = "lead"
     bridge = _make_lead_admit_bridge(
-        tmp_path, db_name="lead_f5.db", lead=lead, lead_id=lead_id, outbox=gw_outbox, clock=clock, emit_claim_on_admit=False
+        tmp_path,
+        db_name="lead_f5.db",
+        lead=lead,
+        lead_id=lead_id,
+        outbox=gw_outbox,
+        clock=clock,
+        emit_claim_on_admit=False,
     )
     lead_receiver = Receiver(INSTALLATION, TEAM, "agent", "lead", "lead-host-1")
     status = await bridge._handle_task_request(

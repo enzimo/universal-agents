@@ -1,13 +1,15 @@
 """Focused regression tests for real-store coordination concurrency, stale-version refusals, and lane bookkeeping.
 
-Replaces the retired Phase 4 coordination benchmark wrapper while preserving
-every unique production concurrency, rollback, stale-version, and lane path.
+Covers multi-connection change-ledger and coordination-claim contention (SQLite and optional live PostgreSQL),
+knowledge-page and memory-fact ``record_busy`` unchanged-version rollback, knowledge-page and schedule
+stale-version refusals, fallback coordination-key derivation, and lead steering / queue backlog recovery.
 """
 
 from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from functools import partial
 import os
@@ -61,6 +63,12 @@ from storage.coordination_repository import (
     lock_team_coordination,
 )
 from storage.knowledge_repository import create_knowledge_repository
+from storage.pinned_memory_changes import (
+    MemoryWriter,
+    fact_coordination_key,
+    pinned_memory_record_digest_values,
+)
+from storage.pinned_memory_repository import create_pinned_memory_repository
 from storage.postgres_connection import connect_postgres
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.sqlite_connection import connect_sqlite
@@ -85,7 +93,7 @@ def test_row_contending_ledger_and_coordination_locks_have_zero_deadlocks(
     tmp_path: Path,
     backend: str,
 ) -> None:
-    """Concurrent multi-connection contention on change_ledger and coordination_repository produces zero deadlocks or errors."""
+    """Multi-connection contention on change_ledger and coordination_repository has zero deadlocks or errors."""
     if backend == "postgres":
         dsn = os.environ.get("LIVE_TEST_POSTGRES_DSN")
         if not dsn:
@@ -143,7 +151,9 @@ def test_row_contending_ledger_and_coordination_locks_have_zero_deadlocks(
                 )
                 try:
                     check_change(conn, dialect, team_id=TEAM_ID, writer=writer, change=change, now=BASE_NOW)
-                    record_change(conn, dialect, team_id=TEAM_ID, writer=writer, change=change, version=f"v{op + 1}", now=BASE_NOW)
+                    record_change(
+                        conn, dialect, team_id=TEAM_ID, writer=writer, change=change, version=f"v{op + 1}", now=BASE_NOW
+                    )
                     succeeded += 1
                 except ChangeRefused as cre:
                     if cre.review is not None:
@@ -196,7 +206,7 @@ def test_row_contending_ledger_and_coordination_locks_have_zero_deadlocks(
 
 
 def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_path: Path) -> None:
-    """Real stores refuse writes under live claims without bumping versions, enforce stale-version checks, and allow non-overlapping retry."""
+    """Real stores refuse busy writes without bumping versions, enforce stale-version checks, and allow retry."""
     db_path = tmp_path / "real_stores.db"
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
     with connect_sqlite(str(db_path)) as conn:
@@ -205,11 +215,13 @@ def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_p
         conn.commit()
 
     kb = create_knowledge_repository(settings)
+    mrepo = create_pinned_memory_repository(settings)
     sched_store = ScheduleStore(str(db_path))
 
     # 1. Seed a knowledge page and check stale base_revision + record_busy rollback + non-overlapping retry.
     key = PageKey(team_id=TEAM_ID, space=KnowledgeSpace.PERSONAL, owner_person_id="alice", slug="coord-page")
     actor_seed = KnowledgeActor(ActorKind.PERSON, "alice", TEAM_ID, work_person_id="alice")
+
     def _page_change(
         *, base_revision: int, title: str, body: str, actor: KnowledgeActor, kind: ChangeKind = ChangeKind.EDIT
     ) -> PageChange:
@@ -292,7 +304,8 @@ def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_p
             == []
         )
 
-    # r1 updates title -> rev 2; r2 tries stale rev 1 -> change_conflict; r2 refreshes & updates body -> rev 3; stale edit without ledger conflict -> CODE_CONFLICT.
+    # r1 updates title -> rev 2; r2 tries stale rev 1 -> change_conflict; r2 refreshes & updates body -> rev 3;
+    # stale edit without ledger conflict -> CODE_CONFLICT.
     p2 = kb.apply_page_change(
         _page_change(base_revision=1, title="Title r1", body="body v1", actor=actor_r1),
         limits=None,
@@ -332,6 +345,52 @@ def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_p
             now=BASE_NOW,
         )
     assert stale_kb.value.code == CODE_CONFLICT
+
+    # 1b. Memory-fact record_busy refusal leaves stored fact text and version digest unchanged.
+    created_fact = mrepo.create_usermem(
+        canonical_user_id="alice",
+        fact_text="initial fact text",
+        tags=["initial"],
+        capacity=50,
+        writer=MemoryWriter.system(TEAM_ID),
+    )
+    assert created_fact.fact is not None
+    mem_id = created_fact.fact.memory_id
+    mem_digest_v1 = pinned_memory_record_digest_values(asdict(created_fact.fact))
+    mem_res_key, _ = fact_coordination_key({"bank": "usermem", "memory_id": str(mem_id), "canonical_user_id": "alice"})
+    mem_now = datetime.now(timezone.utc)
+    with connect_sqlite(str(db_path)) as conn:
+        insert_claim_tx(
+            conn,
+            SQLITE,
+            team_id=TEAM_ID,
+            claim_id="cl_mem_busy",
+            request_id="req_holder",
+            root_task_id="req_holder",
+            person_id="alice",
+            agent_id="lead_conc",
+            task_id="t_holder",
+            reason="hold memory fact",
+            resources=(mem_res_key,),
+            created_at=mem_now,
+            ends_at=mem_now + timedelta(minutes=15),
+        )
+        conn.commit()
+    with pytest.raises(ChangeRefused) as mem_busy_exc:
+        mrepo.replace_usermem(
+            canonical_user_id="alice",
+            memory_id=mem_id,
+            fact_text="blocked fact update",
+            expected_record_digest=mem_digest_v1,
+            writer=MemoryWriter(
+                team_id=TEAM_ID, writer=work_writer(request_id="req_r1", person_id="alice", checked=True)
+            ),
+        )
+    assert mem_busy_exc.value.reason is ChangeRefusal.RECORD_BUSY
+    rows_after_busy = [row for row in mrepo.list_usermem(canonical_user_id="alice") if row.memory_id == mem_id]
+    assert len(rows_after_busy) == 1
+    assert rows_after_busy[0].fact_text == "initial fact text"
+    assert pinned_memory_record_digest_values(asdict(rows_after_busy[0])) == mem_digest_v1
 
     # 2. Exercise change_ledger fallback coordination-key derivation when change.coordination_key is None.
     with connect_sqlite(str(db_path)) as conn:
@@ -401,7 +460,7 @@ def test_real_store_record_busy_atomic_rollback_and_stale_version_refusals(tmp_p
 
 
 def test_steering_coordinator_clear_backlog_recovery_and_empty_lane_pop(tmp_path: Path) -> None:
-    """Cover LeadSteeringTurnCoordinator.clear_for_root, pending_parallel_lanes single-lane path, backlog recovery, and empty lane pop."""
+    """Cover LeadSteeringTurnCoordinator.clear_for_root, single-lane skip, backlog recovery, and empty lane pop."""
     coord = LeadSteeringTurnCoordinator()
     coord.mark_priority_requested("root_1")
     coord.claim_undecided_followup("root_1", "steer_1")

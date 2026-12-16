@@ -1353,7 +1353,12 @@ async def test_c17_host_lost_spares_fast_reassignment_within_clock_skew_window(t
 
     t0 = _DEFAULT_NOW
     env = _setup_worker_authority(
-        tmp_path, "instance", installation="install-c17", now=t0, clock=lambda: t0 + timedelta(seconds=5), seed_cert=False
+        tmp_path,
+        "instance",
+        installation="install-c17",
+        now=t0,
+        clock=lambda: t0 + timedelta(seconds=5),
+        seed_cert=False,
     )
     authority, w_keys = env["authority"], env["w_keys"]
     k1 = NatsSigningKey.generate("user").public_key
