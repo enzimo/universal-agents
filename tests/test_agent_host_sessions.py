@@ -1179,3 +1179,83 @@ async def test_stale_record_delete_runs_normally_when_operator_credentials_not_e
     await process._remove_earlier_records()
     assert process.host.records.removed == [key]  # type: ignore[union-attr]
     assert process._record_cleanup_needed is False
+
+
+@pytest.mark.asyncio
+async def test_ask_scheduler_preserves_raw_signed_authority_and_handles_no_authority_replies() -> None:
+    """ask_scheduler returns the raw signed authority mapping unchanged so newer-minor fields verify."""
+
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import (
+        AuthorityToken,
+        RunContextSignReplyClaimNotHeld,
+        RunContextSignReplyOk,
+    )
+
+    process, _ = _process()
+    process.host.installation_contract = None  # type: ignore[attr-defined]
+    hosted = _hosted("worker_1")
+    hosted.session = "s-worker-1"
+    process.agents["worker_1"] = hosted
+    process.host.live.identity = process.host.live.identity.with_session("worker_1", "s-worker-1")  # type: ignore[union-attr]
+
+    raw_authority = {
+        "token_id": "019a57f1-0000-7000-8000-000000000001",
+        "issuer": {
+            "installation": "install_one",
+            "runtime": "svc-1",
+            "membership_epoch": 1,
+            "key_id": "key-1",
+        },
+        "audience": {"installation": "install_one", "team": TEAM},
+        "bound_to": {"type": "root_task", "id": "task_1", "request_id": "req_1"},
+        "schedule_id": "sched_1",
+        "issued_at": "2026-11-06T09:00:00.000Z",
+        "expires_at": "2026-11-06T10:00:00.000Z",
+        "algorithm": "ed25519",
+        "signature": "A" * 86,
+        "future_minor_field": "kept-for-signature-verification",
+    }
+    pruned_authority = AuthorityToken.model_validate(
+        {k: v for k, v in raw_authority.items() if k != "future_minor_field"}
+    )
+
+    def _reply_frame(body_model: Any, raw_body: dict[str, Any]) -> VerifiedFrame:
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind="run_context.sign.reply"),  # type: ignore[arg-type]
+            body=body_model,
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_one", "svc-1", 1, "msg-1"),
+            frame_digest="digest-1",
+            raw={"kind": "run_context.sign.reply", "body": raw_body},
+        )
+
+    replies = iter(
+        [
+            _reply_frame(
+                RunContextSignReplyOk(outcome="ok", system_work=False, authority=pruned_authority),
+                {"outcome": "ok", "system_work": False, "authority": raw_authority},
+            ),
+            _reply_frame(
+                RunContextSignReplyClaimNotHeld(outcome="claim_not_held", message="expired"),
+                {"outcome": "claim_not_held", "message": "expired"},
+            ),
+        ]
+    )
+
+    async def fake_request(kind: str, body: Any, audience: Any, **kwargs: Any) -> VerifiedFrame:
+        del kind, body, audience, kwargs
+        return next(replies)
+
+    process.host.live.request = fake_request  # type: ignore[attr-defined]
+
+    signed = await process.ask_scheduler("run_context.sign", {"request_id": "r1"}, sender_agent="worker_1")
+    assert signed["outcome"] == "ok"
+    assert signed["system_work"] is False
+    assert signed["authority"] == raw_authority
+
+    refused = await process.ask_scheduler("run_context.sign", {"request_id": "r2"}, sender_agent="worker_1")
+    assert refused == {"outcome": "claim_not_held", "message": "expired"}
+    assert "authority" not in refused

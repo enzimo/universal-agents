@@ -2280,14 +2280,21 @@ _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
         ("runtime_settings.workspace", "custom_agents.external_skills"),
     }
 )
-_RUNTIME_SETTINGS_UPWARD_PREFIXES: tuple[str, ...] = (
-    "access_catalog",
-    "assistant_gateway",
-    "custom_agents",
-    "mcp_control",
-    "runtime_hosting",
-    "storage",
-    "team_transfer",
+# Packages and root modules runtime_settings may import freely; every other
+# project target is treated as upward and must remain in the shrink-only pin above.
+_RUNTIME_SETTINGS_ALLOWED_IMPORT_PREFIXES: frozenset[str] = frozenset(
+    {
+        "runtime_settings",
+        "ua_kernel",
+        "custom_messages",
+        "config_backup_retention",
+        "config_file_updates",
+        "config_loader",
+        "default_values",
+        "env_secrets",
+        "id_generation",
+        "internal_credentials",
+    }
 )
 
 
@@ -2295,8 +2302,13 @@ def _find_runtime_settings_upward_edges(
     graph: dict[str, set[str]],
 ) -> set[tuple[str, str]]:
     found: set[tuple[str, str]] = set()
-    for prefix in _RUNTIME_SETTINGS_UPWARD_PREFIXES:
-        found.update(_find_package_edge_violations(graph, "runtime_settings", forbidden_prefix=prefix))
+    for module_name, targets in graph.items():
+        if module_name != "runtime_settings" and not module_name.startswith("runtime_settings."):
+            continue
+        for target in targets:
+            top = target.split(".", 1)[0]
+            if top not in _RUNTIME_SETTINGS_ALLOWED_IMPORT_PREFIXES:
+                found.add((module_name, target))
     return found
 
 
@@ -2749,25 +2761,28 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     )
     assert len(ua_test_hits) == 7
 
-    # 17. runtime_settings pinned upward-import guard catches new upward edges into higher packages
+    # 17. runtime_settings pinned upward-import guard catches any target outside its allowlist
     planted_rs_upward = {
         "runtime_settings.sneaky": {
+            "ua_kernel.instance_layout",
+            "default_values",
             "assistant_gateway.server",
             "custom_agents.strands_agent",
             "storage.access_repository",
+            "access_control.decisions",
         },
-        "access_catalog.catalog": set(),
+        "ua_kernel.instance_layout": set(),
+        "default_values": set(),
         "assistant_gateway.server": set(),
         "custom_agents.strands_agent": set(),
-        "mcp_control.registry": set(),
-        "runtime_hosting.manifests": set(),
         "storage.access_repository": set(),
-        "team_transfer.runtime_guard": set(),
+        "access_control.decisions": set(),
     }
     assert _find_runtime_settings_upward_edges(planted_rs_upward) == {
         ("runtime_settings.sneaky", "assistant_gateway.server"),
         ("runtime_settings.sneaky", "custom_agents.strands_agent"),
         ("runtime_settings.sneaky", "storage.access_repository"),
+        ("runtime_settings.sneaky", "access_control.decisions"),
     }
 
 
