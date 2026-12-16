@@ -1403,10 +1403,10 @@ def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path
     """R1c + C05: file_write, file_move (existing dest & source), python_env write/delete, and swap rollback."""
 
     from types import SimpleNamespace
-    from access_control import safe_open
+    from ua_kernel import safe_open
     from custom_tools import file_change_ledger, python_env_tool
     from custom_tools.non_interactive_file_tools import file_move, file_write
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import (
         forget_task_context_keys,
         signed_task_token,
@@ -1712,7 +1712,7 @@ def test_c15_file_write_overwrites_2mib_file_and_python_env_deletes_2mib_artifac
     from types import SimpleNamespace
     from custom_tools import python_env_tool
     from custom_tools.non_interactive_file_tools import file_write
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import (
         forget_task_context_keys,
         signed_task_token,
@@ -1946,9 +1946,9 @@ def test_c17_file_write_does_not_hold_sqlite_write_lock_during_disk_copy(
 
     from contextlib import contextmanager
     from types import SimpleNamespace
-    from access_control import safe_open
+    from ua_kernel import safe_open
     from custom_tools import file_change_ledger
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import (
         forget_task_context_keys,
         signed_task_token,
@@ -2341,8 +2341,8 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
     import errno
     import logging
     import os
-    from access_control import safe_open
-    from access_control.safe_open import UnsafePath
+    from ua_kernel import safe_open
+    from ua_kernel.safe_open import UnsafePath
 
     root = tmp_path / "mount"
     root.mkdir()
@@ -2357,7 +2357,7 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
         lock_ran.append(True)
         finalize()
 
-    with caplog.at_level(logging.WARNING, logger="access_control.safe_open"):
+    with caplog.at_level(logging.WARNING, logger="ua_kernel.safe_open"):
         with safe_open.writable_file(root, ("dest.txt",), exclusive=True, around_rename=_around) as writer:
             writer.write(b"payload-from-fallback")
 
@@ -2377,7 +2377,7 @@ def test_f1_file_write_planned_digest_binds_full_sha256_past_4k_and_binary(tmp_p
 
     from types import SimpleNamespace
     from custom_tools import file_change_ledger
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
     from tests.task_work_support import set_agent_ref
 
@@ -2472,10 +2472,10 @@ def test_f7_checked_write_bytes_rejects_concurrent_replacement_before_check_chan
 
     from contextlib import contextmanager
     from types import SimpleNamespace
-    from access_control import safe_open
+    from ua_kernel import safe_open
     from custom_tools import file_change_ledger
     from custom_tools.path_rules import PathPolicyError
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_broker_authority_verifier
     from tests.task_work_support import set_agent_ref
 

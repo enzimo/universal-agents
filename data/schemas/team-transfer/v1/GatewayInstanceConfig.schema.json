@@ -4799,7 +4799,7 @@
       "type": "object"
     },
     "WorkspaceSettings": {
-      "description": "Workspace behavior. Locations are derived from the instance root\n(``runtime_settings.instance_layout``) and are not configurable.",
+      "description": "Workspace behavior. Locations are derived from the instance root\n(``ua_kernel.instance_layout``) and are not configurable.",
       "properties": {
         "external_skill_repositories": {
           "items": {

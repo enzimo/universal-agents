@@ -49,7 +49,7 @@ from team_transfer.format import (
     TransferManifestV1,
     section_member,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 
@@ -240,7 +240,7 @@ class TransferReader:
     """An opened, verified transfer file. Use ``open`` as a context manager.
 
     ``team_ids`` are the ids its records are read under: the export's own unless an import
-    gives the team a new id (``with_team_ids``; ``team_transfer.team_ids``).
+    gives the team a new id (``with_team_ids``; ``ua_kernel.team_ids``).
     """
 
     path: Path

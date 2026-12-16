@@ -54,7 +54,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 from tests.test_message_contract import body_schema_file, validator

@@ -42,7 +42,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_catalog.catalog import load_catalog
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver
@@ -97,7 +97,7 @@ from custom_messages.enums import (
     SystemScheduleKind,
 )
 from custom_messages.wire.frame import COMMAND_BINDING
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
@@ -1952,7 +1952,7 @@ def test_f19_departure_collects_request_question_session_keys_and_refuses_forget
 ) -> None:
     """F19 / DI-6: list_person_session_keys includes gateway_requests & gateway_questions, and forget() refuses to delete sessions when delivery-ref.key.json is unavailable."""
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     _give_work(world, MIA)
     # Record a request and a question under distinct historical session keys whose gateway_sessions rows no longer exist.

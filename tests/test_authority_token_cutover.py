@@ -61,7 +61,7 @@ from custom_transport.protocol1.dead_letters import raw_copy_names_person
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.trust_reader import TrustReader
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.change_ledger import ensure_ledger_tables, record_task_request_state, require_same_request_identity

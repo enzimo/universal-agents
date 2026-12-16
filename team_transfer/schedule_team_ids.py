@@ -1,4 +1,4 @@
-"""The ``schedules`` section's records under a new team id (owner's decision 103, ``team_transfer.team_ids``).
+"""The ``schedules`` section's records under a new team id (owner's decision 103, ``ua_kernel.team_ids``).
 
 Kept apart from ``team_transfer.schedules`` (the records, export and plan) and its writer so each
 file stays focused. ``renamed_schedules`` is the rename the section registers in
@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from team_transfer.errors import TransferError
 from team_transfer.schedule_records import ScheduleRecordKind
 from team_transfer.sections import SectionRecords
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
     from custom_messages.contracts.schedule_v1 import ScheduledMessage

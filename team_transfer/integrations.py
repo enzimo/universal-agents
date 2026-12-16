@@ -24,7 +24,7 @@ handler's descriptor and input-schema digests match this build (the same rule
 ``InstalledPermissionService.invoke`` applies), so a definition whose handler
 changed is refused and listed rather than carried as dead weight.
 
-Under a new team id (owner's decision 103, ``team_transfer.team_ids``): a
+Under a new team id (owner's decision 103, ``ua_kernel.team_ids``): a
 connection's ``descriptor.team_id``, a hosted server definition's ``team_id``
 and a procedure definition's ``team_id`` name the team. Each document's digest
 covers that field, so it is computed again with the owning model's own
@@ -59,7 +59,7 @@ from team_transfer.sections import (
     SectionFiles,
     SectionRecords,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 

@@ -14,14 +14,14 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional, Protocol, Sequence, cast
 
-from assistant_gateway.domain.delivery import (
+from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from assistant_gateway.domain.agent_trail import trail_agent
-from assistant_gateway.domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
-from assistant_gateway.domain.identity import (
+from ua_kernel.gateway_domain.agent_trail import trail_agent
+from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
+from ua_kernel.gateway_domain.identity import (
     GatewayPersonRecordsDeleted,
     GatewayTeamPersonRecord,
     GatewayUserAppearanceRecord,
@@ -35,7 +35,7 @@ from assistant_gateway.domain.identity import (
     PendingDepartureRefsRecord,
     TeamRoleHolderRequired,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     RUN_STATE_FINISHED,
     RUN_STATE_RUNNING,
     TOOL_SETUP_STATUS_WAITING,
@@ -50,7 +50,7 @@ from assistant_gateway.domain.request_state import (
     ThreadRequestRunning,
     ToolSetupRecord,
 )
-from assistant_gateway.domain.sessions import (
+from ua_kernel.gateway_domain.sessions import (
     ParallelSettingOutcome,
     SessionConversationListRecord,
     SessionConversationRecord,
@@ -63,7 +63,7 @@ from assistant_gateway.domain.sessions import (
     ThreadHiddenAs,
     ThreadPlacementRecord,
 )
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SCHEMA_VERSION,
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     GatewayTranscriptMessage,
@@ -71,7 +71,7 @@ from assistant_gateway.domain.transcript import (
     TranscriptAttachmentReference,
     TranscriptStreamState,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     CredentialCollectionRepository,
     DeliveryRepository,
     DeliveryUnitOfWork,
@@ -1300,7 +1300,7 @@ class _RelationalGatewayStateRepository:
             )
             ensure_column(conn, "gateway_requests", "active_task_id", "TEXT", logger=self._logger)
             ensure_column(conn, "gateway_requests", "run_state", "TEXT", logger=self._logger)
-            # The agent types that worked on the request, first recorded first (assistant_gateway.domain.agent_trail).
+            # The agent types that worked on the request, first recorded first (ua_kernel.gateway_domain.agent_trail).
             ensure_column(conn, "gateway_requests", "agent_types_json", "TEXT", logger=self._logger)
             # When its first agent was recorded: orders the trail, never rewritten (continuations rewrite created_at).
             ensure_column(conn, "gateway_requests", "first_agent_at", "TEXT", logger=self._logger)

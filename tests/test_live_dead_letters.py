@@ -62,7 +62,7 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from team_services.dead_letters import (

@@ -53,7 +53,7 @@ from access_control.requests import AccessRequests
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge, GatewayTaskAnswerDispatch
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.conversation_store import ConversationStore
@@ -101,7 +101,7 @@ from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

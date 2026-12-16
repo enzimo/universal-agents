@@ -715,7 +715,7 @@ def _workspace_read(
     also refuses other people's folders by path; this is the rule it asks.
     """
 
-    from runtime_settings.instance_layout import TEAM_DIRNAME, USERS_DIRNAME, person_folder_name
+    from ua_kernel.instance_layout import TEAM_DIRNAME, USERS_DIRNAME, person_folder_name
 
     if not (person_id and team_id and role_set):
         return _denied("team_member_required", person_id, RESOURCE_FILE_PATH, resource_id, WORKSPACE_FILE_READ)

@@ -142,7 +142,7 @@ def _import(args: argparse.Namespace) -> None:
                 "Open `assistant_cli team review` first, then import with --review pointing to its folder."
             )
         else:
-            from runtime_settings.instance_layout import InstanceLayout
+            from ua_kernel.instance_layout import InstanceLayout
             from team_transfer.team_id_choice import target_team_ids
 
             ids = target_team_ids(opened.manifest, InstanceLayout.at(args.instance_root), args.new_team_id)

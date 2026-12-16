@@ -675,7 +675,7 @@ class ProposalCompiler:
                 assert provider is not None
                 base = provider()
             else:
-                from runtime_settings.instance_layout import InstanceLayout
+                from ua_kernel.instance_layout import InstanceLayout
 
                 base = FolderRoots.for_layout(InstanceLayout.at(self.instance_root))
         else:
@@ -1539,7 +1539,7 @@ class ProposalApplier:
         records = recovery.effects.get("removed_tool_files", ())
         if not records:
             return True
-        from runtime_settings.instance_layout import InstanceLayout
+        from ua_kernel.instance_layout import InstanceLayout
 
         directory = InstanceLayout.at(self.instance_root).instance_tools_dir
         removed = [RemovedFile.model_validate(record) for record in records]
@@ -1584,7 +1584,7 @@ class ProposalApplier:
             self._discard_removed_staging(recovery, raise_on_error=True)
             return current
         effects = recovery.effects
-        from runtime_settings.instance_layout import InstanceLayout
+        from ua_kernel.instance_layout import InstanceLayout
 
         directory = InstanceLayout.at(self.instance_root).instance_tools_dir
         written = [OwnedFile.model_validate(record) for record in effects["tool_files"]]

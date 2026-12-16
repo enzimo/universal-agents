@@ -1021,7 +1021,7 @@ def person_area_parts(canonical_user_id: str | None) -> tuple[str, ...]:
 
     ``("users", <person folder>)`` for a person, ``("agents",)`` for work for
     no person. Trusted code opens paths below ``workspaces/`` one component at
-    a time (``access_control.safe_open``), so it needs the parts, not a path.
+    a time (``ua_kernel.safe_open``), so it needs the parts, not a path.
     """
 
     person = str(canonical_user_id or "").strip()

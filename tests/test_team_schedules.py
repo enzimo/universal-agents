@@ -52,7 +52,7 @@ from assistant_gateway.application.session_service import GatewaySessionRoute, G
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.application.website_application import WebScheduleControlRequestV1
 from assistant_gateway.application.website_services import WebsiteOperationsApplication
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.runtime_ports import (
     MembershipRoleIdentityAuthorizer,
     OwnershipPrivateResourceAuthorizer,
@@ -68,7 +68,7 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.people import CommandPerson
 from team_services.schedules import ScheduleOperations
 from tests.people_directory_support import access_store_at

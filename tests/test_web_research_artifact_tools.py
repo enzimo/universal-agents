@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.task_work_support import bind_task, set_agent_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 class _FakeTaskManager:

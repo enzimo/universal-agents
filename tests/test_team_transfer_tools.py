@@ -53,7 +53,7 @@ def _old_instance(tmp_path: Path) -> Path:
 
 
 def test_team_tools_arrive_with_their_programs_and_changed_programs_are_refused(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     config_path = _old_instance(tmp_path)
     out = tmp_path / "team.uatransfer"

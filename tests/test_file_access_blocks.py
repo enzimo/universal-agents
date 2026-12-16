@@ -60,7 +60,7 @@ from custom_tools.non_interactive_file_tools import file_read, file_write
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.providers import access as access_tools
 from custom_tools.workspace_scope import current_workspace_scope
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
     forget_task_context_keys,

@@ -29,7 +29,7 @@ from custom_agents.agent_host import (
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 from tests.test_gateway_team_view import _bound_handlers
 from tests.test_live_agent_controls import stand_in

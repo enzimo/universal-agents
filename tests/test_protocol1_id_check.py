@@ -38,13 +38,13 @@ from assistant_cli import _collect_onboarding_answers, build_parser
 from assistant_gateway.config import GatewayInstanceConfig, migrate_instance_config_file
 from assistant_gateway.onboarding_engine import OnboardingTemplate, normalize_onboarding_answers
 from custom_messages.wire.ids import AGENT_ID, AGENT_TYPE, TEAM_ID
-from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
 from instance_upgrades.protocol1_ids import (
     check_due,
     check_ids_before_upgrade,
     load_saved_for_check,
     stored_agent_ids_over_cap,
 )
+from team_transfer.id_caps import Protocol1IdCheckFailed
 from storage.config import StorageSettings, resolve_storage_settings
 
 TEAM = "team_ids"

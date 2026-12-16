@@ -40,7 +40,7 @@ from custom_tools.providers.runtime_control import (
     plan_runtime_restart,
     get_runtime_restart_status,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.providers.changes import apply_change
 from custom_tools.providers.runtime_settings import (
     list_runtime_settings_options,

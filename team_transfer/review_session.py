@@ -37,7 +37,7 @@ from typing import Any, Callable
 
 from pydantic import Field
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from team_transfer.errors import TransferError
 from team_transfer.format import TransferModel
 from team_transfer.review import ReviewFiles, ReviewRecordV1, text_digest
@@ -250,7 +250,7 @@ class ReviewSession:
                     "The review changed. Validate the selected records again before importing."
                 )
             arguments = self._arguments(snapshot)
-            from runtime_settings.instance_layout import InstanceLayout
+            from ua_kernel.instance_layout import InstanceLayout
             from team_transfer.batches import previous_records
             from team_transfer.sections import ImportContext
 

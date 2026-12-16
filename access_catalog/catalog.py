@@ -40,7 +40,7 @@ from access_catalog.cli_tables import (
 )
 from access_catalog.http_routes import METHOD_DEFAULT_LEVELS, classify_http_request
 from default_values import WEB_SERVICES_DEFAULTS
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.services import CRAWL4AI_URL_SETTING
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

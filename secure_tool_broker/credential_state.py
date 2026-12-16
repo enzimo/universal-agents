@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, Mapping, MutableMapping
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from secure_tool_broker.defaults import (
     DEFAULT_CREDENTIALS_DIR_NAME,
     DEFAULT_CREDENTIAL_STATE_FALLBACK_TO_FILES,

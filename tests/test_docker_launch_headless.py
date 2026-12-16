@@ -602,7 +602,7 @@ def _supervised_with_message_services(tmp_path: Path, monkeypatch, *, restart_te
     """
 
     from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     events: list[str] = []
     handlers: dict = {}

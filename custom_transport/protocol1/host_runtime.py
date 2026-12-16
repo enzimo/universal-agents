@@ -104,7 +104,7 @@ from custom_transport.protocol1.live import LiveHost, RequestRefused, utc_now
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence, require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from release_version import release_version
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 # How often a host writes its liveness record, and how long each record lasts (module docstring).
 LIVENESS_INTERVAL = timedelta(seconds=10)

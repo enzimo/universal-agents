@@ -28,7 +28,7 @@ from custom_agents.access_runtime import request_id_of, verified_context_id
 from custom_agents.control_runtime import stop_task_execution
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_messages.enums import ProgressState
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._user_scope import _private_user_scope
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from id_generation import new_id

@@ -232,7 +232,7 @@ class GatewayWorkspaceFileContent:
 class GatewayWorkspaceFileDownload:
     """An opened, link-safe workspace file ready for chunked streaming.
 
-    Holds the already-opened descriptor from ``access_control.safe_open.opened_file``
+    Holds the already-opened descriptor from ``ua_kernel.safe_open.opened_file``
     so chunk reads use ``os.pread`` directly against the validated inode without
     buffering the whole file in memory. A lock serializes ``read_at`` and
     ``close`` across worker threads so cancellation cannot race ``os.close``

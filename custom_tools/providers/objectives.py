@@ -75,7 +75,7 @@ from custom_messages.enums import (
     SystemScheduleKind,
 )
 from custom_tools.action_inputs import actions, input_refusal
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_tools.providers.objective_work import (
     objective_work_profiles,

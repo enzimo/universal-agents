@@ -47,7 +47,7 @@ from custom_agents.verified_sender import (
 from custom_agents.token_estimation import count_text_tokens
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
-from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task

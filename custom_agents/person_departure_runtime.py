@@ -68,7 +68,7 @@ from access_control.held_person_folders import (
 )
 from access_control.people import PERSON_ROLE_ADMIN, team_work_owner
 from access_control.people_directory import PeopleDirectory, PersonNow
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
 from custom_agents.schedule_management import (
     ScheduleMutationAuthorityMode,
@@ -92,7 +92,7 @@ from custom_tools.openshell_sandboxes import (
 )
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import StorageSettings
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import (

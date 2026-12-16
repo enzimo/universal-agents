@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from rotating_log import append_rotating_log, prepare_rotating_log
 
 

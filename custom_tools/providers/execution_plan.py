@@ -5,7 +5,7 @@ this provider groups the ones every agent uses for its own task, apart from
 the team lead's objectives (``fn:objectives``).
 """
 
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers.objectives import (
     record_plan_action,
     set_execution_plan,

@@ -62,7 +62,7 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     AdminNotifyNoTarget,
     GatewayAccessResolvedDispatch,
@@ -75,10 +75,10 @@ from assistant_gateway.domain.protocol1_ports import (
     TargetWorkerEndedError,
     deterministic_access_decision_id,
 )
-from assistant_gateway.domain.request_state import RequestRecord
+from ua_kernel.gateway_domain.request_state import RequestRecord
 from assistant_gateway.application.request_service import GatewayRequestService, request_task_ended
 from assistant_gateway.message_host import GatewayHostUnavailable
-from assistant_gateway.ports.repositories import ToolSetupRepository
+from ua_kernel.gateway_domain.repositories import ToolSetupRepository
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks, VerifiedTeamViewTask
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.credentials_v1 import (

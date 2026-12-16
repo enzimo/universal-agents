@@ -60,7 +60,7 @@ from custom_tools.task_uploads import (
 )
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.blobs import BlobDeleted
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, _admit, _answer, _lead, _payload

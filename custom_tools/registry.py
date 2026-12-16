@@ -20,7 +20,7 @@ from custom_tools.non_interactive_file_tools import (
     workspace_file_link,
 )
 from custom_tools.non_interactive_shell import shell
-from custom_tools.provider_contract import ToolProvider, dedupe_tools, tool_name
+from ua_kernel.provider_contract import ToolProvider, dedupe_tools, tool_name
 from custom_tools.tool_lookup import register_trusted_tools
 from custom_tools.providers.access import PROVIDER as ACCESS_PROVIDER
 from custom_tools.providers.access_proposals import PROVIDER as ACCESS_PROPOSALS_PROVIDER

@@ -32,8 +32,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from assistant_gateway.store import GatewayStateStore
-from assistant_gateway.domain.transcript import TranscriptAppendRequest
-from assistant_gateway.adapter_host.domain import (
+from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
+from ua_kernel.adapter_host.domain import (
     AdapterInboxRecord,
     AdapterRegistrationRecord,
 )

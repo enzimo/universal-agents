@@ -40,7 +40,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
     utc_now,
     worker_digest,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 
 _logger = logging.getLogger(__name__)
 

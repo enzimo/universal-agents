@@ -4289,7 +4289,7 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
         SSHDisabledError,
         SSHSettingsUnusableError,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource, classify_ssh_error
 
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -4706,7 +4706,7 @@ async def test_c85_plan_unusable_config_startup_delete_and_start_disabled_enable
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource
 
     use_signed_contexts(monkeypatch)
@@ -4834,7 +4834,7 @@ async def test_c86_execution_control_enabled_false_disables_broker_ssh_live_and_
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig, ExecutionSSHSettingsSource
 
     use_signed_contexts(monkeypatch)

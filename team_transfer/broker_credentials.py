@@ -18,7 +18,7 @@ naming the owner who exported the team (owner's decision 2026-10-05). The
 notice id is derived from the export, so running the import again does not
 repeat it.
 
-Under a new team id (owner's decision 103, ``team_transfer.team_ids``): the
+Under a new team id (owner's decision 103, ``ua_kernel.team_ids``): the
 credentials are stored after the first import, so their team id is the one
 that import recorded in its receipt, whichever way the file is opened. The
 broker, which alone decrypts the records, files the export's team-owned
@@ -56,7 +56,7 @@ from team_transfer.sections import (
     encrypted_member,
 )
 from team_transfer.team_id_choice import recorded_team_ids
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 

@@ -115,7 +115,7 @@ from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

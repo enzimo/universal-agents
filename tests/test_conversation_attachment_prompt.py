@@ -51,7 +51,7 @@ from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import TaskSteeringType
 from custom_tools.user_attachment_tools import inspect_user_attachment
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import (
     ANN,

@@ -44,7 +44,7 @@ from team_transfer.format import (
 from team_transfer.private_files import write_private_json
 from team_transfer.protocol1_ids import require_protocol1_ids
 from team_transfer.runtime_guard import import_writer, require_finished_import
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 from team_transfer.sections import (
     DestinationChoices,
     ExportSource,
@@ -59,7 +59,7 @@ from team_transfer.sections import (
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +234,7 @@ def _export_section(
 class ImportPlan:
     manifest: TransferManifestV1
     target_root: Path
-    # The export's team id and the one the import writes (``team_transfer.team_ids``).
+    # The export's team id and the one the import writes (``ua_kernel.team_ids``).
     team_ids: TeamIds
     records: list[PlannedRecord] = field(default_factory=list)
     # Sections in the file this version does not know, and known sections the file lacks.
@@ -323,7 +323,7 @@ def _plan_records(section, records, context):
 
 
 def _import_context(reader, target_root, sections, allow_existing):
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(target_root)
     context = ImportContext(

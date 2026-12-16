@@ -123,7 +123,7 @@ from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.team_agents import TeamAgent
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository

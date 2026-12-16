@@ -29,7 +29,7 @@ from custom_agents.internal_improvement_runtime import (
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.execution_contracts import ArtifactKind
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.execution_control_repository import SqliteExecutionControlRepository

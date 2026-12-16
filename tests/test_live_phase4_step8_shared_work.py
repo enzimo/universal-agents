@@ -469,7 +469,7 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
 
         # 3. Phase D `claims_seen` pre-check over live NATS (remote host check path).
         from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-        from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+        from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
         loop = asyncio.get_running_loop()
         live_check_calls: list[list[str]] = []

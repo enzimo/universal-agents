@@ -62,7 +62,7 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker, RevocationOutcome
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from team_services.lock import SingleInstanceLock
 from team_services.partitions import PartitionService

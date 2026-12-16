@@ -61,11 +61,11 @@ from assistant_gateway.application.secure_results import (
     SecureResultPublisher,
 )
 from assistant_gateway.application.tool_setup import GatewayToolSetups
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayToolSetupResultDispatch,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     RUN_STATE_RUNNING,
     TOOL_SETUP_STATUS_WAITING,
@@ -120,7 +120,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import SqliteStorageSettings, StorageSettings

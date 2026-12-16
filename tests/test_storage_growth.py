@@ -49,7 +49,7 @@ from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from knowledge_base.records import HighRevisionPage, KnowledgeActor, KnowledgeBaseStats
 from knowledge_base.service import DraftInput, KnowledgeService
 from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE

@@ -53,7 +53,7 @@ if __package__ in (None, ""):
 
 from access_catalog.catalog import ToolCatalog, load_catalog, mcp_tool_id
 from custom_agents.tool_loading import SKILL_TOOLS_METADATA_KEY
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 
 SKILL_FILE = "SKILL.md"
 MAX_DECLARED_GROUPS = 6

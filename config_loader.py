@@ -18,7 +18,7 @@ from runtime_settings.resolution import (
     validate_agent_tool_lists,
     validate_memory_configurations,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
     present_removed_location_settings,
@@ -1306,7 +1306,7 @@ def resolve_agent_type_settings(
     instance_root = resolve_instance_root(agent_cfg.get("instance_root"))
     layout = InstanceLayout.at(instance_root)
     # Agents work under workspaces/; the per-task folder inside it is chosen
-    # from the person the task runs for (runtime_settings.instance_layout).
+    # from the person the task runs for (ua_kernel.instance_layout).
     workspace_dir = str(layout.workspaces_dir)
     sqlite_cfg = _mapping_or_empty(storage_cfg.get("sqlite"))
     configured_sqlite_path = sqlite_cfg.get("path")

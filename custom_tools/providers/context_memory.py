@@ -22,7 +22,7 @@ from custom_tools.call_arg_rules import (
     lookup_pending_aar_review_for_lesson,
     parse_after_action_report_review_status,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._runtime import (
     _new_conversation_id,
 )

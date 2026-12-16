@@ -25,7 +25,7 @@ from assistant_gateway.attachment_media import (
     attachment_kind_for_content_type,
     resolve_attachment_content_type,
 )
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     ACCESS_REVIEW_MESSAGE_TYPE,
     ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
     AUTH_COMMAND_MESSAGE_TYPE,
@@ -40,9 +40,9 @@ from assistant_gateway.domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.request_state import HeldGuidanceRecord
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.request_state import HeldGuidanceRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_CHANNEL_WEBSITE,
     TRANSCRIPT_CHAT_WEB,
     TRANSCRIPT_ROLE_ASSISTANT,
@@ -58,7 +58,7 @@ from assistant_gateway.domain.transcript import (
     TranscriptAttachmentReference,
     TranscriptStreamState,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     DeliveryRepository,
     SessionRepository,
     TranscriptRepository,

@@ -38,7 +38,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
 )
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository, AccessStoreConflict
 
 logger = logging.getLogger(__name__)

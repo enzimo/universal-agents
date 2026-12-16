@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayToolSetupResultDispatch,
 )
@@ -765,7 +765,7 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     #     a later setup page after the clarification wait closes reuses corr_root_1 so one
     #     task's setup pages never split across two correlations (and ToolSetupHandoffs
     #     rejects the late page under root_record's lineage instead of opening a new wait).
-    from assistant_gateway.domain.request_state import ToolSetupRecord
+    from ua_kernel.gateway_domain.request_state import ToolSetupRecord
 
     stack["state_repo"].record_tool_setup(
         ToolSetupRecord(

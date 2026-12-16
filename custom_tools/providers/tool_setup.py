@@ -57,7 +57,7 @@ from access_control.identity import IdentityRejected
 from access_control.people import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
 from custom_tools.call_arg_rules import normalize_tool_setup_ids, parse_tool_setup_level
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 
 logger = logging.getLogger(__name__)

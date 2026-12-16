@@ -485,7 +485,7 @@ def open_all_postgres_stores(
     for mod_name, attr in explicit_calls:
         if mod_name == "storage.adapter_host_repository":
             try:
-                importlib.import_module("assistant_gateway.adapter_host.domain")
+                importlib.import_module("ua_kernel.adapter_host.domain")
             except ModuleNotFoundError:
                 pass
         try:

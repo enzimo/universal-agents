@@ -84,7 +84,7 @@ from custom_tools.providers.heartbeat import get_task_history_window
 from custom_transport.protocol1.blob_errors import BlobNotFound
 from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,

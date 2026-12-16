@@ -115,14 +115,14 @@ from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.attachments import stage_verified_blob_attachment
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayDeliveryReceiptDispatch,
     GatewayTaskAnswerDispatch,
     GatewayTaskRequestDispatch,
     GatewayToolSetupResultDispatch,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     RUN_STATE_RUNNING,
 )
@@ -221,7 +221,7 @@ from instance_upgrades.gateway_work import (
     upgrade_gateway_work,
 )
 from instance_upgrades.protocol1_ids import check_ids_before_upgrade
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.security import reject_removed_signing_key_env_vars
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from storage.access_repository import AccessRepository

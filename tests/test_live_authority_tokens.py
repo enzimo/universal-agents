@@ -82,7 +82,7 @@ from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority, revocations_key
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile

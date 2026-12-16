@@ -53,7 +53,7 @@ from installation_authority.expected_hosts import ExpectedHost, write_expected_h
 from installation_authority.process import credential_rotation_tick_seconds
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 needs_nats_server = pytest.mark.skipif(
     shutil.which("nats-server") is None,

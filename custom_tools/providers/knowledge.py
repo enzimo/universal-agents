@@ -19,7 +19,7 @@ from strands import tool
 
 from custom_agents.change_writers import verified_work
 from custom_agents.knowledge_publish_access import may_publish
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.tool_results import failed
 from knowledge_base.milestones import NoticeSender

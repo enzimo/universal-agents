@@ -27,7 +27,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     CredentialCollectionRecord,
     CredentialCollectionWaiterRecord,
 )

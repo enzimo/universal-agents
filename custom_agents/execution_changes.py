@@ -84,7 +84,7 @@ from runtime_hosting.ssh_network import (
     SSHNetworkPolicy,
     validate_ssh_host,
 )
-from runtime_settings.instance_layout import RUNTIME_DIRNAME
+from ua_kernel.instance_layout import RUNTIME_DIRNAME
 from secure_tool_broker.credential_catalog import read_credential_metadata_readonly
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 

@@ -32,7 +32,7 @@ from assistant_gateway.attachments import (
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayTaskAnswerDispatch,
     GatewayTaskRequestDispatch,
 )
@@ -1566,7 +1566,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayThreadGuidance,
         GatewayThreadGuidanceSettings,
     )
-    from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+    from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
     from assistant_gateway.inbound_attachments import store_inbound_attachment_bytes
     from custom_agents import task_steering_runtime
     from custom_messages.contracts.envelope_v1 import MessageEnvelope

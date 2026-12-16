@@ -23,7 +23,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
-from runtime_settings.instance_layout import person_folder_name
+from ua_kernel.instance_layout import person_folder_name
 from storage.access_repository import AccessRepository
 from team_transfer.access import AccessSection
 from team_transfer.container import TransferReader

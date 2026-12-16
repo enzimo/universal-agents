@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover - psycopg is installed in runtime enviro
 
 from access_catalog.catalog import FUNCTION_BACKING_BROKER_TOOLS, ToolCatalog
 from access_catalog.http_routes import classify_http_request
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
@@ -104,7 +104,7 @@ from access_control.decisions import (
     OperationCheck,
 )
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from assistant_gateway.attachments import extract_attachment_paths
 from config_loader import get_config
 from custom_agents.tool_setup_runs import run_id_for
@@ -187,7 +187,7 @@ from runtime_hosting.execution_contracts import (
 )
 from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_operations import validate_sudo_call_args
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
     PERSON_UPLOADS_DIRNAME,

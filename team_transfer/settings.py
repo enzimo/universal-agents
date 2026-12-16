@@ -59,7 +59,7 @@ from team_transfer.sections import (
     SectionRecords,
     read_section_records,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
@@ -513,7 +513,7 @@ def _later_storage_problem(setting, base, context) -> str:
 def _refresh_unchanged_model_defaults(context, config):
     """A later model setting must not lose to unchanged bootstrap overrides."""
     from assistant_gateway.bootstrap import render_bootstrap_control_file
-    from runtime_settings.instance_layout import LLM_OVERRIDES_FILENAME
+    from ua_kernel.instance_layout import LLM_OVERRIDES_FILENAME
 
     path = context.layout.llm_overrides_path
     original = context.scratch["settings.original_config"]

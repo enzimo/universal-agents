@@ -57,7 +57,7 @@ from custom_transport.protocol1.nats_operator import (
     write_trust_reader_nats_credential,
 )
 from docker.nats_service import write_local_nats_server_config
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import (
     present_removed_nats_auth_env_vars,
     reject_removed_nats_auth_env_vars,

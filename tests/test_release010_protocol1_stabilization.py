@@ -1750,7 +1750,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
@@ -2029,7 +2029,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
     from runtime_settings.agents import ScheduleWorkersConfig
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from team_services.process import team_services_profile
     from tests.operator_nats_support import operator_nats_installation
@@ -2802,7 +2802,7 @@ async def test_f7_agent_process_host_cleanup_wake_runs_immediately_after_session
 
     from custom_agents import agent_host as agent_host_mod
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     monkeypatch.setattr(agent_host_mod, "SESSION_CLEANUP_SECONDS", 60.0)
     layout = InstanceLayout.at(tmp_path / "inst_f7")

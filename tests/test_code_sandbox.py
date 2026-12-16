@@ -30,7 +30,7 @@ from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.change_approval_support import use_signed_contexts
 from tests.test_workspace_scope_policy import task_agent
 

@@ -172,7 +172,7 @@ from custom_transport.protocol1.blob_errors import (
     sha256_unpadded,
     validate_sha256,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
 logger = logging.getLogger(__name__)

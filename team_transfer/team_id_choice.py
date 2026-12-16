@@ -1,6 +1,6 @@
 """Where the team id an import writes comes from (owner's decision 103, 2026-11-18).
 
-``team_transfer.team_ids`` holds the mapping (``TeamIds``) and its one rename rule; this
+``ua_kernel.team_ids`` holds the mapping (``TeamIds``) and its one rename rule; this
 module decides the mapping:
 
 - For a first import into a fresh root, onboarding's Import page and ``--new-team-id`` choose
@@ -25,10 +25,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from team_transfer.errors import NewTeamIdRefused, TransferError
-from team_transfer.team_ids import RECEIPT_TEAM_ID, TeamIds
+from ua_kernel.team_ids import RECEIPT_TEAM_ID, TeamIds
 
 if TYPE_CHECKING:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.format import TransferManifestV1
 
 

@@ -92,7 +92,7 @@ from installation_authority.expected_hosts import (
     read_expected_hosts,
     write_expected_hosts,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres

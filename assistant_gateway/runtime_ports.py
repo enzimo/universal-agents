@@ -18,7 +18,7 @@ from access_control.people import (
     status_change_refusal,
 )
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX
+from ua_kernel.gateway_domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX
 from id_generation import new_id
 
 OutputSink = Callable[[str], Awaitable[None] | None]

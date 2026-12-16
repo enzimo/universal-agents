@@ -27,7 +27,7 @@ from aiohttp.test_utils import TestServer
 
 from access_control.caller_tokens import CALLER_GATEWAY, derive_caller_token
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository
 from storage.gateway_state_repository import create_gateway_state_repository

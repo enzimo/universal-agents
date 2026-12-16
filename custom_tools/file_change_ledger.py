@@ -42,9 +42,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import FolderRoots
-from access_control.safe_open import REASON_TOO_LARGE, UnsafePath
+from ua_kernel.safe_open import REASON_TOO_LARGE, UnsafePath
 from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import ChangeRecordKind
 from custom_tools import file_access

@@ -62,7 +62,7 @@ from installation_authority.queues import (
     StreamStorageRefused,
 )
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from tests.nats_operator_support import OperatorAccount
 from tests.own_nats_server import own_nats_server

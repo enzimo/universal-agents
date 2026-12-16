@@ -31,7 +31,7 @@ Why these choices:
 - **Clean-up.** After a successful import the copied export and its review
   folder are deleted; the original stays wherever it was exported.
 - **A team id this version cannot carry** (owner's decision 103;
-  ``team_transfer.team_id_choice`` chooses the id, ``team_transfer.team_ids``
+  ``team_transfer.team_id_choice`` chooses the id, ``ua_kernel.team_ids``
   maps it). Opening such an export prepares no review: the
   reply carries a question (why the id does not fit, and a suggested new id),
   and ``POST /api/team-import/team-id`` prepares the review under the id the
@@ -73,7 +73,7 @@ from pydantic import Field, ValidationError
 
 from assistant_gateway.onboarding_web.extensions import OnboardingExtensionContext
 from custom_messages.wire.ids import TEAM_ID
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
 from team_transfer.container import TransferFileError, TransferReader
 from team_transfer.crypto import TransferKeyError

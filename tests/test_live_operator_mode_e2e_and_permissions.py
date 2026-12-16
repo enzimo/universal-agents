@@ -96,7 +96,7 @@ from docker import message_hosts
 from docker.nats_service import contract_server_settings
 from installation_authority.revocation import AccountBaseClaims, LifetimeWaitRevoker, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from storage.config import SqliteStorageSettings, StorageSettings
 from team_services.lock import SingleInstanceLock

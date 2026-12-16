@@ -33,7 +33,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker import credential_capture, credential_catalog
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.credential_capture import (

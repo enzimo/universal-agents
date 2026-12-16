@@ -358,7 +358,7 @@ async def test_gateway_b13_fixed_reminder_routing_and_sender_enforcement(tmp_pat
         async def handle_response(self, envelope: Any) -> None:
             delivered_envelopes.append(envelope)
 
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
 
     session_rec = SessionRecord(
         session_key="webchat:alice",
@@ -1183,7 +1183,7 @@ async def test_c38_crash_before_update_after_fire_deduplicates_at_gateway_by_not
         async def handle_response(self, envelope: Any) -> None:
             delivered_envelopes.append(envelope)
 
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
 
     session_rec = SessionRecord(
         session_key="webchat:alice",

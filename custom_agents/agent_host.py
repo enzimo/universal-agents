@@ -147,7 +147,7 @@ from custom_agents.agent_requests import (
 )
 from custom_transport.protocol1.team_agents import TeamAgents
 from release_version import release_version
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 # The team lead's process: the lead and the workers it starts as threads.
 LEAD_HOST_RUNTIME = "lead"

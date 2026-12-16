@@ -79,11 +79,11 @@ from assistant_gateway.application.unsolicited_delivery import (
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayDeliveryReceiptDispatch,
     GatewayTaskRequestDispatch,
 )
-from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_agents.conversation_store import ConversationStore
@@ -137,7 +137,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from storage.access_repository import AccessRepository

@@ -35,7 +35,7 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import REASON_ACCESS_DENIED, BrokerAccessGate
 from secure_tool_broker.executors import execute_validated_action
 from secure_tool_broker.google_workspace import GoogleNotReady
@@ -1411,7 +1411,7 @@ async def test_output_path_authorizes_before_probing_existing_directory(layout, 
 
         monkeypatch.setattr("secure_tool_broker.executors.subprocess.run", fake_run)
 
-        from access_control import safe_open as real_safe_open
+        from ua_kernel import safe_open as real_safe_open
 
         real_entry_status = real_safe_open.entry_status
         probed_parts: list[tuple[str, ...]] = []

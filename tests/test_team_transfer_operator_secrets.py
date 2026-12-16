@@ -375,9 +375,9 @@ def test_legacy_carried_nats_user_and_password_records_are_refused_with_operator
 ) -> None:
     """An older 0.9 export carrying NATS_USER/NATS_PASSWORD is refused on import with clear steps."""
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.sections import ImportContext
-    from team_transfer.team_ids import TeamIds
+    from ua_kernel.team_ids import TeamIds
 
     target = _new_root(tmp_path, "")
     context = ImportContext(

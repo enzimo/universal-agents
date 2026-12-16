@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping
 
-from runtime_settings.instance_layout import resolve_instance_path
+from ua_kernel.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import normalize_api_request_user_agent
 from runtime_settings.transport import (

@@ -12,7 +12,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
-from assistant_gateway.adapter_host.domain import (
+from ua_kernel.adapter_host.domain import (
     AdapterHostHealthSnapshot,
     AdapterInboxRecord,
     AdapterOutboxRecord,
@@ -20,7 +20,7 @@ from assistant_gateway.adapter_host.domain import (
     AdapterStreamRecord,
     AdapterUploadRecord,
 )
-from assistant_gateway.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
+from ua_kernel.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (

@@ -41,7 +41,7 @@ from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.ids import new_message_id
 from installation_authority.queues import QueueTopology
 from installation_authority.service import AUTHORITY_RUNTIME
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

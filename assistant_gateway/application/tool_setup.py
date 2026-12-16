@@ -137,18 +137,18 @@ from assistant_gateway.application.transient_presentation import (
     TOOL_SETUP_ACTION_KIND,
     GatewayTransientAction,
 )
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
     TOOL_SETUP_RESULT_MESSAGE_TYPE,
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     TOOL_SETUP_RESULT_SENT,
     TOOL_SETUP_RESULT_UNSENDABLE,
     TOOL_SETUP_STATUS_WAITING,
     ToolSetupRecord,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from access_control.tool_setup_states import (
     HOW_OWN_LINK,
     HOW_SIGNED_IN,
@@ -160,7 +160,7 @@ from access_control.tool_setup_states import (
     ToolSetupStates,
     safely,
 )
-from assistant_gateway.ports.repositories import SessionRepository, ToolSetupRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository, ToolSetupRepository
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,

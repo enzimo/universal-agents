@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     TOOL_SETUP_RESULT_SENT,
     TOOL_SETUP_RESULT_UNSENDABLE,
     TOOL_SETUP_RESULT_UNSENT,

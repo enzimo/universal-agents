@@ -232,7 +232,7 @@ def test_import_applies_writes_a_report_and_clears_its_marker(tmp_path: Path) ->
 
 
 def test_a_failed_import_blocks_the_runtime_and_a_retry_into_the_same_root(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     class Failing(NotesSection):
         def apply(self, records, plan, context) -> None:

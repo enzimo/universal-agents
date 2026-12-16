@@ -1,6 +1,6 @@
 """A first import may give a 0.9 team whose id does not fit protocol 1 a new team id (owner's decision 103).
 
-``team_transfer.team_ids`` holds the mapping and its one rename rule; ``sections.read_section_records``
+``ua_kernel.team_ids`` holds the mapping and its one rename rule; ``sections.read_section_records``
 applies each section's registered rename; the service checks the id the import writes, records it
 in the receipt and names both ids in the report. These tests cover the mapping, the suggestion and
 its explanation, the checks on a requested id, where later batches take the id from, and an import
@@ -18,7 +18,7 @@ import pytest
 
 from assistant_gateway.onboarding_engine import shortened_team_id, team_id_answer
 from custom_messages.wire.ids import TEAM_ID
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.pinned_memory_repository import COREMEM_BANK, create_pinned_memory_repository
 from team_transfer.container import TransferFileError, TransferReader
 from team_transfer.crypto import new_key_derivation
@@ -35,7 +35,7 @@ from team_transfer.team_id_choice import (
     target_team_ids,
     team_id_explanation,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.pinned_memory_support import new_instance
 

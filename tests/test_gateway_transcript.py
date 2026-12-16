@@ -26,7 +26,7 @@ from assistant_gateway.application.website_application import (
     WebTranscriptHistoryPageV1,
     WebTranscriptMessageV1,
 )
-from assistant_gateway.domain.transcript import TranscriptAppendRequest
+from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     UuidGatewayIdGenerator,

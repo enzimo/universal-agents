@@ -473,7 +473,7 @@ class WorkspaceDefaultValues:
     instance_root: DefaultValue[str] = default_value(
         ".",
         "Instance root. control/, dbs/, state/ and workspaces/ are derived from it "
-        "(runtime_settings.instance_layout).",
+        "(ua_kernel.instance_layout).",
         onboarding_overridable=True,
     )
     objective_execution_enabled: DefaultValue[bool] = default_value(

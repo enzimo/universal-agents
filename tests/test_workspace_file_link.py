@@ -15,7 +15,7 @@ from custom_messages.contracts.access_v2 import AccessLevel
 from custom_tools import file_access
 from custom_tools.non_interactive_file_tools import workspace_file_link
 from custom_tools.path_policy import PERSON_WORKSPACE_DENIED, PROTECTED_RUNTIME_CONTROL_DENIED
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (

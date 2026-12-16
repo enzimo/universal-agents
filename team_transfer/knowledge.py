@@ -28,7 +28,7 @@ Why these choices:
   converters, so a value this version would refuse (an unknown space or
   status) is listed, not written.
 - When the import gives the team a new team id (owner's decision 103,
-  ``team_transfer.team_ids``), a row whose ``team_id`` is the export's id gets
+  ``ua_kernel.team_ids``), a row whose ``team_id`` is the export's id gets
   the new one as it is read, so record keys (a redirect's includes the team id)
   are the new ones everywhere. The export reads every row of each table, so a
   store two teams shared holds rows of another team: they keep their id. If
@@ -62,7 +62,7 @@ from team_transfer.sections import (
     SectionFiles,
     SectionRecords,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 

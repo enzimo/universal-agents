@@ -302,7 +302,7 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
 
     from custom_agents.agent_host import AgentProcessHost
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     class _AssertingMessageHost:
         def __init__(self, nc: Any) -> None:

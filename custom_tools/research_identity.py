@@ -29,7 +29,7 @@ from typing import Any
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from id_generation import RANDOM_ID_SUFFIX_LENGTH, new_id_suffix
-from runtime_settings.instance_layout import PERSON_RESEARCH_DIRNAME
+from ua_kernel.instance_layout import PERSON_RESEARCH_DIRNAME
 
 NO_ACTIVE_TASK = "no_active_task"
 SLUG_MAX_LEN = 48

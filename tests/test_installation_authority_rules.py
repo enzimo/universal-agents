@@ -48,7 +48,7 @@ from installation_authority.service import (
     _denial,
     _renewal_refusal,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings, TransportSettings
 from custom_transport.protocol1.contract_files import transport
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
@@ -2622,7 +2622,7 @@ def test_c06_launch_headless_message_hosts_to_approve_sets_explicit_gateway_edge
 
     from assistant_gateway.message_host import GATEWAY_RUNTIME
     from docker.launch_headless import message_hosts_to_approve
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "inst")
     fake_config = SimpleNamespace(

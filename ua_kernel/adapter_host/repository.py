@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from assistant_gateway.adapter_host.domain import (
+from ua_kernel.adapter_host.domain import (
     AdapterHostHealthSnapshot,
     AdapterInboxRecord,
     AdapterOutboxRecord,

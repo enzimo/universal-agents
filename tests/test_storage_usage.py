@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.transcript import TranscriptAppendRequest
+from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.storage_usage import (
     StorageUsageNotices,

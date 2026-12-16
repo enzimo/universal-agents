@@ -2284,7 +2284,7 @@ def test_f4_gateway_work_upgrade_and_protocol1_repositories_postgres(
         # Verify newly added PostgreSQL repository methods directly on real PostgreSQL!
         # 1. GatewayStateRepository: gateway_scheduled_targets backfill + tool_setup step_id + pending departure refs.
         gw_repo = create_gateway_state_repository(pg_settings)
-        from assistant_gateway.domain.request_state import ToolSetupRecord
+        from ua_kernel.gateway_domain.request_state import ToolSetupRecord
 
         gw_repo.record_tool_setup(
             ToolSetupRecord(

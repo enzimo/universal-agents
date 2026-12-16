@@ -64,8 +64,8 @@ from assistant_gateway.application.ports import (
     GatewaySecureBroker,
     GatewaySecureBrokerRefusal,
 )
-from assistant_gateway.domain.message_types import LINK_RESULT_MESSAGE_TYPE
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.message_types import LINK_RESULT_MESSAGE_TYPE
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from secure_tools.auth_methods import SIGN_IN_STATUS_COMMAND
 from secure_tools.broker_pages import (
     SIGN_IN_FINAL_STATUSES,

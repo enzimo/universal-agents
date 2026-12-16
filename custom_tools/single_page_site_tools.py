@@ -49,7 +49,7 @@ from urllib.parse import urlparse
 
 from strands import tool
 
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_tools import file_access
 from custom_tools.call_arg_rules import is_report_site_kind, normalize_site_kind
 from custom_tools.path_policy import PathPolicyError

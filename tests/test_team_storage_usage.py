@@ -31,7 +31,7 @@ from custom_messages.contracts.status_v1 import StatusSeverity
 from knowledge_base.records import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
 from knowledge_base.vocabulary import ActorKind
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
 from storage.backends import STORAGE_BACKEND_POSTGRES

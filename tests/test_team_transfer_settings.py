@@ -954,11 +954,11 @@ def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_de
     a settings/29 export without backoff keys takes defaults (10.0 / 600.0); settings/30 carries choices."""
 
     from assistant_gateway.config import GatewayInstanceConfig
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.format import SectionDocumentV1
     from team_transfer.sections import ImportContext, upgrade_records
     from team_transfer.settings import _upgraded_settings, planned_config
-    from team_transfer.team_ids import TeamIds
+    from ua_kernel.team_ids import TeamIds
 
     v9_records = [
         SettingV1(path=("agent", "max_wait_minutes_without_approval"), value=45).model_dump(mode="json"),

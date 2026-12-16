@@ -50,7 +50,7 @@ from assistant_gateway.application.manager_client import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.domain.protocol1_ports import GatewayTaskRequestDispatch
+from ua_kernel.gateway_domain.protocol1_ports import GatewayTaskRequestDispatch
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
@@ -121,7 +121,7 @@ from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository

@@ -15,7 +15,7 @@ chat messages:
    plus a ``NOTE`` finding listing high-revision pages (>= 20 revisions,
    anonymizing personal pages by opaque ``page_id``).
 3. **``exports/`` + ``import/`` combined size (>= 5 GB):** measured via
-   symlink-safe ``access_control.safe_open.folder_bytes`` without ever deleting
+   symlink-safe ``ua_kernel.safe_open.folder_bytes`` without ever deleting
    user archive files.
 4. **SQLite free-page bloat:** any SQLite database still in ``auto_vacuum=NONE``
    with ``freelist_count / page_count > 0.30`` and file size > 10 MB, with
@@ -42,13 +42,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Final, Generic, Iterable, Protocol, Sequence, TypeVar
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from assistant_gateway.storage_usage import GIGABYTE, readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from knowledge_base.milestones import public_page_label
 from knowledge_base.records import KnowledgeBaseStats
 from knowledge_base.vocabulary import LOWEST_REVISION_MILESTONE
-from runtime_settings.instance_layout import EXPORTS_DIRNAME, IMPORT_DIRNAME, InstanceLayout
+from ua_kernel.instance_layout import EXPORTS_DIRNAME, IMPORT_DIRNAME, InstanceLayout
 from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository

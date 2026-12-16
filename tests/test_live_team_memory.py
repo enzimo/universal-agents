@@ -43,7 +43,7 @@ ADA = "p-AdaAdaAdaAdaAdaAdaAdaA"
 
 async def started_team(stack: AsyncExitStack, url: str, tmp_path: Path, stop: asyncio.Event) -> MessageHostTeamServices:
     layout_root = tmp_path / "instance"
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(layout_root)
     await installation(stack, url, layout, team_services_profile(TEAM), gateway_profile(TEAM))

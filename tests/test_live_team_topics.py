@@ -16,7 +16,7 @@ from assistant_gateway.team_services_client import MessageHostTeamServices
 from custom_agents.conversation_store import ConversationStore
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 from team_services.topics import TopicOperations
 from tests.people_directory_support import access_store_at

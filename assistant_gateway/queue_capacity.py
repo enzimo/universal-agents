@@ -46,7 +46,7 @@ from assistant_gateway.storage_usage import readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_transport.nats_adapter import JetStreamStreamUsage
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from runtime_settings.instance_layout import INSTANCE_CONFIG_FILENAME
+from ua_kernel.instance_layout import INSTANCE_CONFIG_FILENAME
 
 if TYPE_CHECKING:
     from custom_messages.wire.queues import QueueStream

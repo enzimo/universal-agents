@@ -48,7 +48,7 @@ from access_control.account_sharing import TeamAccountSharing
 from access_control.person_settings import PersonSettings
 from access_control.tool_setup_states import HOW_SIGNED_IN, ToolSetupStates
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
+from ua_kernel.gateway_domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
 from custom_messages.contracts.access_v2 import (
     MODEL_KEYS_SHARING_SUBJECT,
     AccountMode,

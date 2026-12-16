@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     PendingQueryStatus,
     REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
     RUN_STATE_RUNNING,

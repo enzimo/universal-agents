@@ -106,7 +106,7 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_agents.runtime_paths import resolve_runtime_instance_root
 from custom_agents.skill_repository import verify_sha256
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 if TYPE_CHECKING:
     from custom_transport.protocol1.team_agents import TeamAgent

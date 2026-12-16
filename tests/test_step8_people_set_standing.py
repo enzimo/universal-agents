@@ -57,7 +57,7 @@ from custom_messages.enums import (
 from custom_messages.records.objectives import ObjectiveScheduleLink
 from custom_messages.wire.refusals import FrameRefused
 from docker.launch_headless import build_team_services_env
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository

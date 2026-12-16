@@ -24,7 +24,7 @@ from assistant_gateway.application.operational_control import GatewayStopControl
 from assistant_gateway.application.task_progress import GatewayTaskProgressRequest
 from assistant_gateway.application.team_commands import TeamCommandRefused, TeamServicesUnavailable
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import PersonStanding
@@ -1115,7 +1115,7 @@ async def test_f23_and_f24_departure_command_order_and_locked_restore_rollback(
     assert lock_held_inside_restore_user == [True]
     assert not alice_folder.exists()
     hold_after_failed_restore = dep_repo.hold_of(TEAM, ALICE_ID)
-    from runtime_settings.instance_layout import person_folder_name
+    from ua_kernel.instance_layout import person_folder_name
 
     assert hold_after_failed_restore is not None and hold_after_failed_restore.restored_at is None
     held_dir = gateway.config.layout.held_people_dir / person_folder_name(ALICE_ID)

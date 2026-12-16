@@ -1,7 +1,7 @@
 """Each section's records follow a new team id, and another team's records keep theirs (owner's decision 103).
 
 ``sections.read_section_records`` applies the rename each section registers in
-``TEAM_ID_RENAMES`` right after the version step (``team_transfer.team_ids``). These tests run
+``TEAM_ID_RENAMES`` right after the version step (``ua_kernel.team_ids``). These tests run
 the renames on the previous release's records (every real file for this feature is a 0.9
 export), on records naming every place a section holds the team id, and through imports under
 a new id. The team here is ``team_a``, which fits, so ``TeamIds`` is built directly: a new id is
@@ -24,7 +24,7 @@ from team_transfer.errors import NewTeamIdRefused
 from team_transfer.format import SectionDocumentV1
 from team_transfer.registry import TRANSFER_SECTIONS
 from team_transfer.sections import ImportContext, RecordOutcome, renamed_records, upgrade_records
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 OLD, NEW, OTHER = "team_a", "team_new", "team_other"
 IDS = TeamIds(OLD, NEW)
@@ -202,7 +202,7 @@ def test_a_new_id_another_teams_knowledge_already_has_is_refused() -> None:
 
 
 def test_objectives_follow_the_new_id_and_another_teams_objective_is_still_refused(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.objectives import ObjectivesSection
     from tests.test_team_transfer_objectives import _objective, _policy, _profile
 
@@ -710,7 +710,7 @@ def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tm
         reconcile_instance_mcp_connections,
         resolve_mcp_connection_paths,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.integrations import McpSection, ProceduresSection
     from team_transfer.settings import SettingsSection
     from tests.pinned_memory_support import new_instance
@@ -985,7 +985,7 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     from assistant_gateway.config import GatewayInstanceConfig
     from custom_messages.endpoints import EndpointKind
     from internal_credentials import parse_env_file
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
     from secure_tool_broker.model_keys import TEAM_SCOPE, ModelKeyStore, StoredModelKey

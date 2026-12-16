@@ -544,7 +544,7 @@ def test_startup_host_ids_are_bounded_and_distinguish_replica_labels():
 def test_production_host_factory_uses_the_launchers_limit_and_the_current_catalog(tmp_path, monkeypatch):
     from custom_agents.agent_host import process_host_for, startup_agent_host_profile
     from custom_agents import agent_catalog
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from docker.message_hosts import expected_host
     from installation_authority.expected_hosts import write_expected_hosts
 
@@ -608,7 +608,7 @@ def _make_pending_sign_host_env(tmp_path: Any) -> SimpleNamespace:
 
     from custom_transport.protocol1.host_keys import HostKeys
     from custom_transport.protocol1.identity import HostIdentity
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.runtime_state_repository import create_runtime_state_repository
     from tests import message_contract_support as fixtures

@@ -15,7 +15,7 @@ from custom_tools.path_policy import (
     ensure_allowed_path,
 )
 from tests.task_work_support import set_agent_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 CONTROL_FILE_DENIAL = "Team control files cannot be opened through generic tools"
 DATABASE_DENIAL = "The runtime databases cannot be opened through agent tools"

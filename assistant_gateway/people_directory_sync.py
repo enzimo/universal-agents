@@ -63,7 +63,7 @@ from access_control.people import effective_roles, person_standing
 from assistant_gateway.application.ports import GatewayClock
 from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.ports.repositories import IdentityRepository
+from ua_kernel.gateway_domain.repositories import IdentityRepository
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
 from storage.access_repository import AccessRepository
 

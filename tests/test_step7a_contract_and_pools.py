@@ -44,7 +44,7 @@ from custom_transport.protocol1.durable_receiver import (
 from installation_authority.expected_hosts import ExpectedHost
 from installation_authority.queues import QueueTopology
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from tests.message_contract_support import CONTRACT, EXAMPLES, NOW, private_key, trust_store

@@ -30,7 +30,7 @@ from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.access_workflows_page import GatewayAccessWorkflowPage
 from assistant_gateway.application.access_workflows import WorkflowDecisionsV2
 from custom_agents.access_workflows import AccessWorkflowService, WorkflowRequester, WorkflowRequestWatcher
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
 )

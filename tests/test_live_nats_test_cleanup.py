@@ -35,7 +35,7 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.queues import team_queue_streams
 from custom_transport.nats_adapter import NatsTransportConfig
 from custom_transport.protocol1.contract_files import transport
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import team_services_profile
 from tests import live_nats_support
 from tests.live_nats_client import nats_connect_options, nats_transport_config_from_env
@@ -377,7 +377,7 @@ async def test_the_cleanup_logs_in_as_the_live_transport_does_and_names_a_refuse
     from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
     from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
     from docker.nats_service import write_local_nats_server_config
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     op_keys, signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
     conf_path = write_local_nats_server_config(

@@ -78,17 +78,21 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Final, Sequence
 
-from custom_messages.wire.ids import AGENT_ID, AGENT_TYPE, TEAM_ID
-from custom_messages.wire.protocol1_id_checks import (
+from custom_messages.wire.ids import (
+    AGENT_ID,
+    AGENT_TYPE,
+    TEAM_ID,
     IdOverCap,
-    Protocol1IdCheckFailed,
-    RENAME_AGENT_TYPE_GUIDANCE,
     agent_types_over_cap,
-    format_where,
-    roster_agent_types_from_yaml,
     team_id_over_cap,
 )
-from runtime_settings.instance_layout import CONTROL_DIRNAME, TEAM_COMPOSITION_FILENAME
+from team_transfer.id_caps import (
+    Protocol1IdCheckFailed,
+    RENAME_AGENT_TYPE_GUIDANCE,
+    format_where,
+    roster_agent_types_from_yaml,
+)
+from ua_kernel.instance_layout import CONTROL_DIRNAME, TEAM_COMPOSITION_FILENAME
 from storage.config import StorageSettings
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.worker_handback_repository import HANDBACK_STATUS_RECEIVED
@@ -104,7 +108,7 @@ STARTUP_TYPES_REFUSED_EVENT: Final = "protocol1_startup_agent_types_over_cap"
 # The check could not read the settings, the catalog or a store; the start stops (both launchers).
 CHECK_FAILED_EVENT: Final = "protocol1_ids_check_failed"
 # How a team whose id does not fit moves to this version (owner's decision 103): its id cannot change in
-# place, but an import into a fresh instance gives it a new one (team_transfer.team_ids).
+# place, but an import into a fresh instance gives it a new one (ua_kernel.team_ids).
 _MOVE_UNDER_A_NEW_TEAM_ID: Final = (
     "An instance keeps its team id, so this instance cannot run 0.10, but its team can move to a fresh 0.10 "
     "instance under a new team id: start 0.9.x again, update it to the latest 0.9.x release and export the team "

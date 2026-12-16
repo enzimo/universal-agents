@@ -52,7 +52,7 @@ from custom_transport.protocol1.nats_operator import (
 )
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 _LOGGER = logging.getLogger(__name__)
 _WATCH_RETRY_SECONDS = 5.0

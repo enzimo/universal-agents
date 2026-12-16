@@ -322,7 +322,7 @@ async def test_f8_poll_session_retires_permanently_unencodable_and_missing_sessi
 ) -> None:
     """F8 / FA-3 / DI-3: poll_session retires unsendable wire-error or missing-session collection rows instead of looping."""
 
-    from assistant_gateway.domain.request_state import CredentialCollectionRecord
+    from ua_kernel.gateway_domain.request_state import CredentialCollectionRecord
     from tests.protocol1_work_support import attach_gateway_protocol1_work
 
     config = _config(tmp_path)

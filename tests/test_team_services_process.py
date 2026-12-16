@@ -88,7 +88,7 @@ async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, ca
     )
     monkeypatch.setattr(process, "team_operations", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(process, "serve_team", serve_team)
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)
@@ -734,7 +734,7 @@ async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_co
     monkeypatch.setattr(process, "serve_team", serve_team)
     # The forced-exit watchdog would call os._exit in the test process after the grace.
     monkeypatch.setattr(process, "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS", 0.0)
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)

@@ -5,7 +5,7 @@ import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from secure_tool_broker import credential_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_templates import (
@@ -500,7 +500,7 @@ def test_f3_and_f5_credential_transfer_refuses_symlinks_and_non_enoent_root_erro
 ) -> None:
     """F3 & F5: credential_transfer refuses symlinks/non-regular targets and surfaces non-ENOENT root errors."""
 
-    from access_control import safe_open
+    from ua_kernel import safe_open
     from secure_tool_broker import credential_transfer
 
     instance_root = tmp_path / "instance"

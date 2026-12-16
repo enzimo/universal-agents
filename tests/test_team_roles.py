@@ -23,7 +23,7 @@ from access_control.people import (
     is_administrator,
 )
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
-from assistant_gateway.domain.identity import TeamRoleHolderRequired
+from ua_kernel.gateway_domain.identity import TeamRoleHolderRequired
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from tests.people_directory_support import people_directory

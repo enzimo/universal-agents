@@ -45,7 +45,7 @@ from custom_agents.memory_review_runtime import (
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS, PinnedMemoryCommand
 from custom_messages.enums import ChangeRefusal
 from custom_tools.action_inputs import actions, input_problem
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._user_scope import (
     _conversation_owner_denial,
     _conversation_store_for_agent,

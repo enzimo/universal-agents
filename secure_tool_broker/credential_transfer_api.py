@@ -56,7 +56,7 @@ class CredentialExportResultV1(_Model):
 
 class CredentialImportRequestV1(_Model):
     team_id: str = Field(min_length=1, max_length=120)
-    # The export's team id when the import gave the team a new one (``team_transfer.team_ids``):
+    # The export's team id when the import gave the team a new one (``ua_kernel.team_ids``):
     # the export's team-owned records are then stored under ``team_id``. None: the export's is ``team_id``.
     source_team_id: str | None = Field(default=None, min_length=1, max_length=240)
     encryption_key_b64: str = Field(min_length=1, max_length=200, repr=False)
@@ -100,7 +100,7 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
     from team_transfer.crypto import decrypt_with_key
     from team_transfer.format import SectionDocumentV1
     from team_transfer.sections import upgrade_records
-    from team_transfer.team_ids import TeamIds
+    from ua_kernel.team_ids import TeamIds
 
     plaintext = decrypt_with_key(base64.b64decode(request.ciphertext_b64, validate=True), _key(request.encryption_key_b64))
     document = SectionDocumentV1.model_validate_json(plaintext)

@@ -36,7 +36,7 @@ from installation_authority.service import (
     CertificateRequest,
     InstallationAuthority,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.protocol_features import (
     FEDERATION_INACTIVE_MESSAGE,
     REMOTE_HOSTS_INACTIVE_MESSAGE,

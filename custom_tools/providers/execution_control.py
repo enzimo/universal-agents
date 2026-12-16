@@ -20,7 +20,7 @@ from typing import Any
 from strands import tool
 
 from custom_agents.execution_changes import ManagedServiceChangeService
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._execution_ssh import (
     SSH_TOOLS,
     _error_payload,

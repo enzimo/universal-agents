@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from typing import Any, Protocol, Sequence, runtime_checkable
 
-from assistant_gateway.domain.delivery import (
+from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from assistant_gateway.domain.identity import (
+from ua_kernel.gateway_domain.identity import (
     GatewayTeamPersonRecord,
     GatewayUserAppearanceRecord,
     GatewayUserChannelBindingRecord,
@@ -20,7 +20,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     CredentialCollectionRecord,
     CredentialCollectionWaiterRecord,
     PendingQueryAdded,
@@ -29,7 +29,7 @@ from assistant_gateway.domain.request_state import (
     RequestRecord,
     ToolSetupRecord,
 )
-from assistant_gateway.domain.sessions import (
+from ua_kernel.gateway_domain.sessions import (
     ParallelSettingOutcome,
     SessionConversationListRecord,
     SessionConversationRecord,
@@ -40,7 +40,7 @@ from assistant_gateway.domain.sessions import (
     ThreadPlacementRecord,
     SessionSearchRecord,
 )
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.transcript import (
     GatewayTranscriptMessage,
     TranscriptAppendRequest,
     TranscriptStreamState,

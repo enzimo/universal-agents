@@ -32,7 +32,7 @@ from custom_transport.protocol1.live import utc_now
 from docker import message_hosts
 from installation_authority.expected_hosts import write_expected_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services import process as team_services_process
 from team_services.lock import lock_key
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile

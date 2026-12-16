@@ -13,28 +13,28 @@ _LAZY_EXPORTS = {
     "SqliteStorageSettings": ("storage.config", "SqliteStorageSettings"),
     "StorageSettings": ("storage.config", "StorageSettings"),
     "resolve_storage_settings": ("storage.config", "resolve_storage_settings"),
-    "DeliveryRecord": ("assistant_gateway.domain.delivery", "DeliveryRecord"),
+    "DeliveryRecord": ("ua_kernel.gateway_domain.delivery", "DeliveryRecord"),
     "PendingQueryRecord": (
-        "assistant_gateway.domain.request_state",
+        "ua_kernel.gateway_domain.request_state",
         "PendingQueryRecord",
     ),
-    "RequestRecord": ("assistant_gateway.domain.request_state", "RequestRecord"),
+    "RequestRecord": ("ua_kernel.gateway_domain.request_state", "RequestRecord"),
     "ScheduledTargetRecord": (
-        "assistant_gateway.domain.delivery",
+        "ua_kernel.gateway_domain.delivery",
         "ScheduledTargetRecord",
     ),
     "SessionConversationListRecord": (
-        "assistant_gateway.domain.sessions",
+        "ua_kernel.gateway_domain.sessions",
         "SessionConversationListRecord",
     ),
     "SessionConversationRecord": (
-        "assistant_gateway.domain.sessions",
+        "ua_kernel.gateway_domain.sessions",
         "SessionConversationRecord",
     ),
-    "SessionListRecord": ("assistant_gateway.domain.sessions", "SessionListRecord"),
-    "SessionRecord": ("assistant_gateway.domain.sessions", "SessionRecord"),
+    "SessionListRecord": ("ua_kernel.gateway_domain.sessions", "SessionListRecord"),
+    "SessionRecord": ("ua_kernel.gateway_domain.sessions", "SessionRecord"),
     "SessionSearchRecord": (
-        "assistant_gateway.domain.sessions",
+        "ua_kernel.gateway_domain.sessions",
         "SessionSearchRecord",
     ),
     "AfterActionReportRepository": (

@@ -35,7 +35,7 @@ from custom_tools.path_rules import (
     plan_folder_checks,
     plan_folder_checks_detailed,
 )
-from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
 
 def test_parse_bool_arg_handles_string_and_numeric_values() -> None:

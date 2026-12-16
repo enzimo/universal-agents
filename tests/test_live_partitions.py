@@ -47,7 +47,7 @@ from custom_transport.protocol1.nats_jwt import NatsSigningKey, decode_jwt_paylo
 from docker import message_hosts
 from installation_authority.revocation import LifetimeWaitRevoker, OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.partitions import PartitionService
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 from team_services.service import TeamServices

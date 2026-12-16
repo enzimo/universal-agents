@@ -212,7 +212,7 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     GatewayTeamServices,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     DeliveryRepository,
     IdentityRepository,
     RequestRepository,

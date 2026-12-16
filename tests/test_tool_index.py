@@ -32,7 +32,7 @@ from custom_agents.tool_index import (
 )
 from custom_agents.tool_loading import OnRequestToolHook, loaded_tools
 from custom_agents.tool_presentation import on_request_groups, presentation
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.providers import tool_loading
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings

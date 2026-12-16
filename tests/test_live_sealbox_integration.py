@@ -1292,7 +1292,7 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
         ToolDefinitionV1,
         ToolKind,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker import janitor
     from secure_tool_broker.access_gate import BrokerAccessGate
     from secure_tool_broker.credential_capture import NOTICE_STATUS_SENT

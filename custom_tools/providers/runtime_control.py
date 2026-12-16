@@ -7,7 +7,7 @@ from strands import tool
 
 from custom_messages.contracts.runtime_v1 import RESTART_SCOPE_MANAGER
 from custom_agents.runtime_restart_service import RuntimeRestartService
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 
 logger = logging.getLogger(__name__)

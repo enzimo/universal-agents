@@ -41,7 +41,7 @@ from pydantic import (
     model_validator,
 )
 
-from runtime_settings.instance_layout import SKILLS_DIRNAME
+from ua_kernel.instance_layout import SKILLS_DIRNAME
 from team_transfer.container import TransferFileError, check_member_name, iter_files
 from team_transfer.errors import TransferError
 from team_transfer.format import TransferModel

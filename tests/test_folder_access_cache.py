@@ -36,7 +36,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_tools import file_access
 from custom_tools.non_interactive_file_tools import file_read, file_write
 from custom_tools.path_policy import PathPolicyError
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.task_work_support import set_agent_ref
 from tests.test_workspace_scope_policy import TEAM, task_agent
 from tests.test_workspace_scope_policy import layout as _scope_layout

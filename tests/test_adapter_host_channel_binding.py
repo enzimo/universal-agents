@@ -14,7 +14,7 @@ from aiohttp import ClientSession, UnixConnector
 
 from assistant_gateway.adapter_host.client_state import AdapterHostClientStateStore
 from assistant_gateway.adapter_host.composition import build_adapter_host_policy
-from assistant_gateway.adapter_host.domain import AdapterInboxRecord
+from ua_kernel.adapter_host.domain import AdapterInboxRecord
 from assistant_gateway.adapter_host.gateway_application import (
     GatewayAdapterRequestHandler,
 )

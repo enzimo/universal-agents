@@ -38,7 +38,7 @@ from docker import message_hosts
 from installation_authority.expected_hosts import write_expected_hosts
 from installation_authority.revocation import OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import team_services_profile
 from tests.live_nats_support import flush_fully
 from tests.own_nats_server import own_nats_server

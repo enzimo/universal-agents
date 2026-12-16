@@ -18,9 +18,9 @@ from typing import Any, ClassVar, Literal, Mapping, Optional
 from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 import yaml
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.changes import ChangeApproval
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from old_file_cleanup import (
     FOLDER_FLAGS,
     SKIPPED_CANNOT_REMOVE,
@@ -68,7 +68,7 @@ from custom_agents.skill_repository import (
     verify_sha256,
 )
 from id_generation import new_id, new_id_suffix
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.skill_assessment import SkillSemanticReviewSettings
 from custom_agents.skill_semantic_review import (
     assess_skill,

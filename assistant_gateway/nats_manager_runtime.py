@@ -241,7 +241,7 @@ class NatsGatewayManagerRuntime:
                     load_nats_account_signing_keys,
                     sign_cli_inspector_jwt,
                 )
-                from runtime_settings.instance_layout import InstanceLayout
+                from ua_kernel.instance_layout import InstanceLayout
 
                 layout = InstanceLayout.at(self.settings.layout_root)
                 if account_signing_keys_path(layout).exists():

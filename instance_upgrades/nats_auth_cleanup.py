@@ -47,7 +47,7 @@ from docker.nats_service import (
 )
 from instance_upgrades.protocol1_ids import load_saved_for_check
 from internal_credentials import remove_env_file_keys
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import resolve_launch_env_file_path
 from runtime_settings.transport import (
     REMOVED_NATS_AUTH_ENV_VARS,

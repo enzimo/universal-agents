@@ -55,7 +55,7 @@ from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, RequesterType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
 from tests.broker_access_support import (

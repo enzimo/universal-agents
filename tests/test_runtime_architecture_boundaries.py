@@ -464,7 +464,6 @@ _FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
         "team_transfer.format",
         "team_transfer.private_files",
         "team_transfer.sections",
-        "team_transfer.team_ids",
         "team_transfer.titles",
     }
 )
@@ -587,12 +586,10 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
 _FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
     {
         ("secure_tool_broker/credential_transfer.py", "team_transfer.crypto"),
-        ("secure_tool_broker/credential_transfer.py", "team_transfer.team_ids"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.container"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.crypto"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.format"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.team_ids"),
         ("secure_tool_broker/team_export_page.py", "team_transfer.crypto"),
         ("secure_tool_broker/team_export_page.py", "team_transfer.export_requests"),
         ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
@@ -872,8 +869,7 @@ def test_public_application_contracts_remain_typed_and_persistence_neutral() -> 
         REPO_ROOT / "custom_messages/contracts/installed_permissions_v1.py",
     )
     forbidden_import_prefixes = (
-        "assistant_gateway.domain",
-        "assistant_gateway.ports.repositories",
+        "ua_kernel.gateway_domain",
         "assistant_gateway.store",
         "storage",
     )
@@ -1365,10 +1361,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 25
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 28
-MAX_ALL_IMPORT_PKG_SCC = 29
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 36
+MAX_TOP_LEVEL_PKG_SCC = 22
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 25
+MAX_ALL_IMPORT_PKG_SCC = 26
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 33
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2041,6 +2037,30 @@ def test_os_process_execution_module_ratchet() -> None:
         mod for mod, path in _production_module_map().items() if _uses_os_process_execution(_parsed_ast(path))
     }
     _assert_shrink_only_set(exec_mods, FROZEN_OS_PROCESS_EXEC_MODULES, label="OS process execution module")
+
+
+def test_ua_kernel_has_zero_upward_project_imports() -> None:
+    """DK invariant: ua_kernel/ may import only stdlib, third-party packages, and ua_kernel.*."""
+    graph = _runtime_module_graph()
+    violations: list[tuple[str, str]] = []
+    for mod, targets in sorted(graph.items()):
+        if mod == "ua_kernel" or mod.startswith("ua_kernel."):
+            for dst in sorted(targets):
+                if dst != "ua_kernel" and not dst.startswith("ua_kernel."):
+                    violations.append((mod, dst))
+    assert violations == [], f"ua_kernel has upward project import(s): {violations}"
+
+
+def test_storage_does_not_import_assistant_gateway() -> None:
+    """DS < DP1 invariant: storage/ must have zero imports from assistant_gateway."""
+    graph = _runtime_module_graph()
+    violations: list[tuple[str, str]] = []
+    for mod, targets in sorted(graph.items()):
+        if mod == "storage" or mod.startswith("storage."):
+            for dst in sorted(targets):
+                if dst == "assistant_gateway" or dst.startswith("assistant_gateway."):
+                    violations.append((mod, dst))
+    assert violations == [], f"storage imports assistant_gateway: {violations}"
 
 
 # Ratchet 11: Planted-violation self-tests proving every new ratchet actually catches regressions.

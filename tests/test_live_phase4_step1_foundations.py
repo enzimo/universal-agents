@@ -78,7 +78,7 @@ from assistant_gateway.application.task_progress import (
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.delivery_receipts import build_protocol1_delivery_receipt_dispatch
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_services_client import MessageHostTeamServices
@@ -131,7 +131,7 @@ from custom_transport.protocol1.nats_operator import (
 from docker import message_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings

@@ -27,7 +27,7 @@ Why these choices:
 - An objective that was being deleted is refused: its deletion would not
   finish in the new instance.
 - When the import gives the team a new team id (owner's decision 103,
-  ``team_transfer.team_ids``), an objective's ``team_id`` and the team lead's
+  ``ua_kernel.team_ids``), an objective's ``team_id`` and the team lead's
   scope in every record (``manager_scope:<team>:<agent type>``) follow it as
   the records are read, so the review and the plan show what is written. A
   record of another team keeps its id and is refused as before.
@@ -56,7 +56,7 @@ from team_transfer.sections import (
     SectionFiles,
     SectionRecords,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 

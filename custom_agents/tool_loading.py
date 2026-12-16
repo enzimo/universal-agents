@@ -78,7 +78,7 @@ from access_catalog.tool_functions import functions_of_tools
 from custom_agents.model_runtime_profile import DEFAULT_MAX_TOOLS_PER_REQUEST
 from custom_agents.tool_presentation import index_enabled, on_request_groups, withheld_functions
 from custom_agents.tool_signatures import append_signature_hint_on_error
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.tool_script_context import in_tool_script
 
 logger = logging.getLogger(__name__)

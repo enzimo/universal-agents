@@ -2,7 +2,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any

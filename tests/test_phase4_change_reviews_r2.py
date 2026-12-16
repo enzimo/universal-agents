@@ -51,9 +51,9 @@ from assistant_gateway.application.thread_guidance import (
     GatewayThreadGuidance,
     GatewayThreadGuidanceSettings,
 )
-from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
-from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
+from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ChangeRecordKind, TaskSteeringType
 from custom_messages.wire.encoding import format_timestamp

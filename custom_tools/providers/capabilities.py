@@ -36,7 +36,7 @@ from custom_agents.installed_permissions import InstalledPermissionService
 from custom_agents.skill_installation import SkillInstallationService
 from custom_agents.skill_uninstallation import SkillUninstallationService
 from custom_tools.action_inputs import actions, input_refusal
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
     get_agent_ref,
 )

@@ -13,7 +13,7 @@ ready, belongs to this team and names this agent type, ``agent.yaml`` still
 has the SHA-256 that was approved, and its default tools are the approved
 ones. The approval reference inside the record is kept as it is; nothing at
 runtime looks it up in the Inbox. When the import gives the team a new team id
-(owner's decision 103, ``team_transfer.team_ids``), the record is the one
+(owner's decision 103, ``ua_kernel.team_ids``), the record is the one
 control file that names the team: it is written naming the new id, the way the
 provisioning service writes it, and checked with the runtime's rule as
 rewritten. Its ``plan_digest`` stays: it is the digest of the plan people
@@ -43,7 +43,7 @@ from typing import Any, Callable, ClassVar, Final
 import yaml
 from pydantic import BaseModel, Field
 
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     ACCESS_DIRNAME,
     AGENT_BUNDLES_DIRNAME,
     AGENT_DEFINITIONS_DIRNAME,
@@ -57,7 +57,7 @@ from runtime_settings.instance_layout import (
 )
 from team_transfer.container import TransferFileError, TransferReader, iter_files
 from team_transfer.format import TransferModel, section_files_prefix
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -295,7 +295,7 @@ def defined_agent_types(reader: TransferReader) -> list[tuple[str, str]]:
     """
 
     from custom_agents.agent_catalog import load_agent_catalog
-    from custom_messages.wire.protocol1_id_checks import roster_agent_types_from_yaml
+    from team_transfer.id_caps import roster_agent_types_from_yaml
 
     # Agent types do not depend on the team id, so the export's own records are read.
     records = read_section_records(

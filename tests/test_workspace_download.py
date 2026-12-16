@@ -19,7 +19,7 @@ from assistant_gateway.application.workspace_browser import (
 from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
     build_content_disposition,
 )
-from runtime_settings.instance_layout import person_folder_name
+from ua_kernel.instance_layout import person_folder_name
 from tests.test_gateway_website_app import (
     InternalWebsiteInteractiveApp,
     _UserTokenFakeGateway,

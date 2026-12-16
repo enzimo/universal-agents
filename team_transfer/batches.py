@@ -12,10 +12,10 @@ from team_transfer.errors import TransferError
 from team_transfer.format import TransferManifestV1
 from team_transfer.sections import ExportSource, ImportContext
 from team_transfer.selection import keyed_records
-from team_transfer.team_ids import RECEIPT_TEAM_ID
+from ua_kernel.team_ids import RECEIPT_TEAM_ID
 
 if TYPE_CHECKING:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
 
 def import_receipt(layout: "InstanceLayout", manifest: TransferManifestV1) -> dict[str, Any]:

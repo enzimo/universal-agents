@@ -15,8 +15,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, ClassVar, Optional
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from custom_agents.context_engine.base import AssembledContext, ContextAssemblyRequest
 from old_file_cleanup import (
     FOLDER_FLAGS,

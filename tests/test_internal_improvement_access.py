@@ -63,7 +63,7 @@ from custom_tools.providers.schedules import (
 )
 from tests.task_work_support import acting_as, set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import (

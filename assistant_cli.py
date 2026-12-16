@@ -6166,7 +6166,7 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     """Read instance layout and partition count without mutating an unmigrated 0.9 instance_config.yaml (F5-02)."""
 
     from default_values import TRANSPORT_DEFAULTS
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     config_path = Path(config_arg).expanduser().resolve()
     if not config_path.exists():

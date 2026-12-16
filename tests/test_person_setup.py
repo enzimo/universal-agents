@@ -33,7 +33,7 @@ from assistant_gateway.personal_setup import GatewayPersonalSetup, PersonalSetup
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import AccountSharing
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 

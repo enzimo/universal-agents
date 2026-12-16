@@ -657,8 +657,8 @@ def test_manual_compact_conversation_context_uses_after_turn_index_and_compact_m
 def test_summary_trimmed_notification_routes_as_system_notice_and_protocol1_code() -> None:
     from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
     from assistant_gateway.application.transcript_service import GatewayTranscriptService
-    from assistant_gateway.domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
-    from assistant_gateway.domain.transcript import TRANSCRIPT_ROLE_SYSTEM
+    from ua_kernel.gateway_domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
+    from ua_kernel.gateway_domain.transcript import TRANSCRIPT_ROLE_SYSTEM
     from custom_agents.protocol1_work import (
         PROTOCOL1_NOTIFY_REASON_CODES,
         build_person_notify_body,

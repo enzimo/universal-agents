@@ -55,7 +55,7 @@ from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.joining import HostProfile
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
@@ -2591,7 +2591,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     from unittest.mock import AsyncMock
 
     from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
         return None
@@ -3203,7 +3203,7 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
     from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
     from custom_transport.protocol1.live import LiveHost
     from nats.js.errors import APIError
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
 
@@ -3692,7 +3692,7 @@ async def test_f14_c77_agent_host_work_upkeep_prunes_departed_worker_replay_rows
     """F14 / C77: AgentProcessHost._run_work_upkeep reclaims expired replay-ledger rows of departed ephemeral workers and pre-F8 leads without touching unexpired or other-team rows."""
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_transport.protocol1.live import utc_now
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     now = utc_now()

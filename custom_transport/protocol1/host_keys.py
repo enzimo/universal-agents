@@ -32,7 +32,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from custom_messages.wire.encoding import b64url, b64url_decode
 from custom_transport.protocol1 import nkeys
 from custom_transport.protocol1.private_files import NotAPrivateFile, read_private_file, write_private_file
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 HOST_KEYS_FILENAME = "keys.json"
 AUTHORITY_KEY_FILENAME = "authority-key.json"

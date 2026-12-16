@@ -45,9 +45,9 @@ from assistant_gateway.application.request_service import (
 from assistant_gateway.application.tool_setup import SETUP_STATUS_WAITING
 from assistant_gateway.application.transcript_service import GatewayTranscriptService
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
-from assistant_gateway.ports.repositories import SessionRepository
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.domain.request_state import RequestRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.request_state import RequestRecord
 from custom_messages.contracts.credentials_v1 import TOOL_SETUP_EXTERNAL_STEP, ToolSetupRequestV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 

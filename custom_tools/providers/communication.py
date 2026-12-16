@@ -24,7 +24,7 @@ from custom_messages.contracts.routing_v1 import (
 from custom_messages.contracts.schedule_v1 import ScheduleTaskMemory
 from custom_messages.enums import RequesterType, TaskHistoryImportance, TaskHistoryType
 from custom_tools import file_access
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
     active_task_context as _active_task_context,
 )

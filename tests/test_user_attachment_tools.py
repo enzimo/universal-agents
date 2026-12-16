@@ -104,7 +104,7 @@ def _set_person_agent(
 
 
 def test_upload_is_copied_into_the_persons_folder_for_processing(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()

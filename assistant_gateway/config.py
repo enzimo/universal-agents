@@ -54,7 +54,7 @@ from storage.config import (
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     InstanceLayout,
     resolve_instance_path as _resolve_instance_path,
 )
@@ -179,7 +179,7 @@ def _migrate_instance_to_layout(migrated: Dict[str, Any]) -> None:
     """Schema 10: every location is derived from ``instance_root``.
 
     The old single ``<root>/workspace`` folder is replaced by ``control/``,
-    ``dbs/``, ``state/`` and ``workspaces/`` (runtime_settings.instance_layout).
+    ``dbs/``, ``state/`` and ``workspaces/`` (ua_kernel.instance_layout).
     Settings that held the default locations are dropped; a customized location
     stops the upgrade, because its files must be moved by hand. Files are never
     moved here: startup refuses while old-layout files remain and prints the

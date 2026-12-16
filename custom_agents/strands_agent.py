@@ -582,7 +582,7 @@ class UniversalAgent(BaseModel):
         default=None,
         description=(
             "Instance root. Control files, databases, runtime records and the agents' "
-            "workspaces/ area are derived from it (runtime_settings.instance_layout)."
+            "workspaces/ area are derived from it (ua_kernel.instance_layout)."
         ),
     )
     workspace_dir: Optional[str] = Field(

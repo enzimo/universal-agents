@@ -61,7 +61,7 @@ from aiohttp import web
 from pydantic import ValidationError
 
 from access_control.people import team_export_refusal
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.auth_pages import (
     SECRET_INPUT_TOGGLE_SCRIPT,
     CARD_OUTCOME_DECLINED,

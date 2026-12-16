@@ -58,7 +58,7 @@ from custom_transport.protocol1.host_keys import load_authority_keys, load_host_
 from custom_transport.protocol1.knowledge_blobs import TEXT_PLAIN_MEDIA_TYPE, ClientBlobStore
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository, BlobOwnerConflict, BlobSizeMismatch
 from storage.config import StorageSettings, resolve_storage_settings

@@ -29,7 +29,7 @@ from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.protocol1.bucket_reads import list_keys
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 
 # Through the tests package, as tests/conftest.py imports it: the recorder state lives in that

@@ -38,7 +38,7 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout, resolve_instance_path
+from ua_kernel.instance_layout import InstanceLayout, resolve_instance_path
 from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
@@ -295,8 +295,8 @@ def protocol1_id_check_refusal(
     store that cannot be found, refuses the start as well.
     """
 
-    from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
     from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, check_ids_before_upgrade
+    from team_transfer.id_caps import Protocol1IdCheckFailed
     from team_transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
 
@@ -329,12 +329,12 @@ def check_protocol1_ids(
     (``docker.run_bundle``), so its record exists and this returns at once.
     """
 
-    from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
     from instance_upgrades.protocol1_ids import (
         CHECK_FAILED_EVENT,
         check_due,
         load_saved_for_check,
     )
+    from team_transfer.id_caps import Protocol1IdCheckFailed
     from team_transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
 
@@ -589,7 +589,7 @@ def build_instance_env_defaults(
             config.instance_root_path / "runtime" / "restart_requests"
         ),
         # The agents' area (workspaces/); every other location is derived
-        # from TEAM_INSTANCE_ROOT by runtime_settings.instance_layout.
+        # from TEAM_INSTANCE_ROOT by ua_kernel.instance_layout.
         "AGENT_WORKSPACE_DIR": str(config.workspace_path),
         "TRANSPORT_TYPE": config.transport.type,
         "NATS_URL": config.transport.nats_url,

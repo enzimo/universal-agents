@@ -54,7 +54,7 @@ from runtime_hosting.ssh_credentials import (
     is_short_secret,
 )
 from runtime_hosting.ssh_network import ValidatedSSHHost, ssh_host_key_alias
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker import credential_catalog, credential_sources
 from secure_tool_broker.credential_catalog import (
     CatalogCredential,

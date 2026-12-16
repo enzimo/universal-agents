@@ -31,7 +31,7 @@ from custom_transport.protocol1.nats_operator import (
 from docker import message_hosts
 from docker.launch_headless import terminate_process
 from env_secrets import PROCESS_INSTALLATION_AUTHORITY, PROCESS_TEAM_SERVICES, environment_for
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.lock import LEASE, LOCKS_BUCKET, lock_key
 from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
 from team_services.serving import serving_process

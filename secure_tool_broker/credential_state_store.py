@@ -28,7 +28,7 @@ from secure_tool_broker.bitwarden_cli import ensure_bitwarden_server_configured_
 from secure_tool_broker.credential_sources.vault import (
     _default_mount as _vault_default_mount,
 )
-from access_control import safe_open
+from ua_kernel import safe_open
 from custom_messages.contracts.access_v2 import SignInService
 from secure_tool_broker.credential_catalog import delete_sealbox_item
 from secure_tool_broker.credential_state import (

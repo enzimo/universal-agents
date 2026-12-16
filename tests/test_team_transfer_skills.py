@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_transfer.container import TransferFileError, TransferReader, TransferWriter
 from team_transfer.control import ControlSection
 from team_transfer.crypto import derive_keys, new_key_derivation
@@ -37,7 +37,7 @@ from team_transfer.service import (
 )
 from team_transfer.settings import SettingsSection
 from team_transfer.skills import SkillFileV1, SkillKind, SkillUnitV1, SkillsSection
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 from tests.pinned_memory_support import new_instance
 
 PASSPHRASE = "correct horse battery staple"
@@ -107,7 +107,7 @@ def _export_import(tmp_path: Path, *, dry_run: bool = False):
 
 def test_skills_arrive_with_scripts_runnable_and_attestations_rewritten(tmp_path: Path) -> None:
     from custom_agents.skill_installation import verify_managed_skill_attestation_paths
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     plan, target = _export_import(tmp_path)
 

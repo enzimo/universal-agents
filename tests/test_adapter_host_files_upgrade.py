@@ -89,7 +89,7 @@ from instance_upgrades.adapter_host_files import (
     NamedElsewhere,
     upgrade_adapter_host_files,
 )
-from assistant_gateway.adapter_host.domain import AdapterInboxRecord, AdapterUploadRecord
+from ua_kernel.adapter_host.domain import AdapterInboxRecord, AdapterUploadRecord
 from assistant_gateway.adapter_host.service import AdapterHostApplicationService
 from assistant_gateway.contracts.adapter_host_v1 import (
     ADAPTER_HOST_PROTOCOL_VERSION,
@@ -97,7 +97,7 @@ from assistant_gateway.contracts.adapter_host_v1 import (
     ChannelInboundMessageV1,
     encode_adapter_host_message_v1,
 )
-from assistant_gateway.domain.request_state import HeldGuidanceRecord
+from ua_kernel.gateway_domain.request_state import HeldGuidanceRecord
 from custom_agents.conversation_attachments import (
     UNRECORDED_TURNS_NOTE,
     TaskAttachments,
@@ -107,7 +107,7 @@ from custom_agents.conversation_store import ConversationStore
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.interactive_apps import AdapterHostSettings
 from storage.adapter_host_repository import create_adapter_host_repository
 from storage.config import StorageSettings, resolve_storage_settings

@@ -168,7 +168,7 @@ from installation_authority.queues import QueueTopology
 from installation_authority.refusals import AuthorityStartRefused
 from installation_authority.revocation import LifetimeWaitRevoker, NatsRevoker, RevocationOutcome
 from release_version import release_version
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.protocol_features import (
     FEDERATION_INACTIVE_MESSAGE,
     REMOTE_HOSTS_INACTIVE_MESSAGE,

@@ -36,7 +36,7 @@ from custom_transport.protocol1.nats_operator import (
 from docker import message_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import serve_team, team_services_profile
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc

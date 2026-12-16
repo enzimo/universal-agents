@@ -40,7 +40,7 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

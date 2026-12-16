@@ -624,7 +624,7 @@ def test_c12_assign_partition_agent_id_keeps_persisted_id_when_usable_partitions
 
     from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c12.db"))
     persisted_id = "lead_persisted_c12"
@@ -1014,7 +1014,7 @@ def test_c17_assign_partition_agent_id_runs_lost_reassignment_when_usable_wait_e
 
     from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c17.db"))
     persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="leadc17")
@@ -1087,7 +1087,7 @@ def test_c24_assign_partition_agent_id_honors_should_exit_while_waiting_for_join
 
     from custom_agents.agent_host import AgentProcessHost, assign_partition_agent_id
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "c24.db"))
     persisted_id = draw_agent_id(TEAM, {1}, 8, prefix="leadc24")
@@ -1502,7 +1502,7 @@ def test_f8_close_earlier_session_rearms_cleanup_when_hosted_session_is_none(tmp
 
     from custom_agents.agent_host import AgentProcessHost
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     host = AgentProcessHost(
         InstanceLayout(tmp_path / "inst_f8"),

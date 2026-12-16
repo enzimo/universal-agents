@@ -35,7 +35,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from access_control.safe_open import REASON_NOT_FOUND, UnsafePath
+from ua_kernel.safe_open import REASON_NOT_FOUND, UnsafePath
 from custom_agents.conversation_attachments import (
     INVENTORY_LIMIT,
     UNRECORDED_TURNS_NOTE,

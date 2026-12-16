@@ -93,7 +93,7 @@ from runtime_hosting.execution_contracts import (
     SSHDelegationBoundsV1,
     ssh_interaction_resource_digest,
 )
-from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.execution_control_repository import create_execution_control_repository

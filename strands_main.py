@@ -56,7 +56,7 @@ from config_loader import (
     resolve_agent_type_settings,
     set_config,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_agents.agent_host import process_host_for
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
@@ -352,7 +352,7 @@ def _operator_authority_verifier(context: OperatorContext) -> Any:
         return existing
     if context.instance_root is None:
         return AuthorityTokenVerifier(None, people=AccessRepository(context.storage_settings))
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(context.instance_root)
     if not layout.trust_bootstrap_path.exists():

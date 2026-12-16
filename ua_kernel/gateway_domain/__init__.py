@@ -1,11 +1,11 @@
 """Gateway-owned domain records."""
 
-from assistant_gateway.domain.delivery import (
+from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from assistant_gateway.domain.identity import (
+from ua_kernel.gateway_domain.identity import (
     GatewayUserAppearanceRecord,
     GatewayUserChannelBindingRecord,
     GatewayUserLinkCodeRecord,
@@ -14,12 +14,12 @@ from assistant_gateway.domain.identity import (
     GatewayUserWebInviteRecord,
     GatewayUserWebTokenRecord,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
     RequestRecord,
 )
-from assistant_gateway.domain.sessions import (
+from ua_kernel.gateway_domain.sessions import (
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,

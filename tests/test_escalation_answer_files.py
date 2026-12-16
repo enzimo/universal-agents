@@ -80,7 +80,7 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType,
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys
 from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.task_work_support import use_agent
@@ -900,7 +900,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
         certificate_key,
         revocations_key,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from team_services.sessions import SESSION_LIFETIME, session_key

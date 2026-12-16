@@ -45,7 +45,7 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository

@@ -26,9 +26,9 @@ from custom_messages.enums import ControlType
 from custom_tools.agent_catalog_port import lookup_agent_type
 from custom_tools import file_access
 from custom_tools.path_policy import PathPolicyError
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.agent_team_port import current_agent_type_map
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._configuration import (
     _resolve_notify_user_instance_config_path,
 )

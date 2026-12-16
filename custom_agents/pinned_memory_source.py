@@ -24,7 +24,7 @@ Design notes, so a later reader can map the structure to its reasons:
   a relative path (default ``dbs/task_history.db``) sits under
   ``agent.workspace_dir``, which defaulted to ``<instance_root>/workspace``. The
   current layout keeps it under the instance root instead
-  (``runtime_settings.instance_layout``), so both places are checked. In a
+  (``ua_kernel.instance_layout``), so both places are checked. In a
   ``config.yaml`` the database sits under ``agent.workspace_dir`` (now
   ``agent.instance_root``), and the environment overrides the earlier version
   applied (``STORAGE_BACKEND``, ``TASK_HISTORY_DB_PATH``, ``SQLITE_DB_PATH``,
@@ -73,7 +73,7 @@ from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from default_values import STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
-from runtime_settings.instance_layout import LEGACY_WORKSPACE_DIRNAME
+from ua_kernel.instance_layout import LEGACY_WORKSPACE_DIRNAME
 from runtime_settings.values import deep_merge_dicts
 from storage.backends import (
     STORAGE_BACKEND_POSTGRES,

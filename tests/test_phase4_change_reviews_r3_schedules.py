@@ -34,7 +34,7 @@ from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInbo
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_reviews import CHANGE_REVIEW_CHOICES
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
 from custom_agents import access_runtime
 from custom_agents.change_writers import agent_change_writer, verified_work
 from custom_messages.contracts.access_v2 import SCHEDULE_RUN_ID_PREFIX, ScheduleRunIdentityV1

@@ -59,7 +59,7 @@ from internal_credentials import (
     merge_env_file,
     parse_env_file,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import (
     SECRETS_SOURCE_ENV_FILE,
     SECRETS_SOURCE_ENVIRONMENT,

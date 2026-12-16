@@ -13,8 +13,8 @@ from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_READ,
     RESOURCE_GATEWAY_SESSION,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 
 
 @dataclass(frozen=True)

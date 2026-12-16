@@ -86,7 +86,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_agents.pending_work_runtime import wake_scheduler
 from custom_tools.call_arg_rules import parse_bool_arg

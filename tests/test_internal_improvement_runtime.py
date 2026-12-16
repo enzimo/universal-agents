@@ -266,7 +266,7 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     import os
     from datetime import datetime, timedelta, timezone
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()

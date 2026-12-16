@@ -92,8 +92,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Iterator, Mapping
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from custom_agents.scratch_retention import person_area_folders
 from custom_tools.research_identity import is_result_folder_name
 from default_values import TOOL_POLICY_DEFAULTS
@@ -111,7 +111,7 @@ from old_file_cleanup import (
     retention_cutoff,
 )
 from runtime_hosting.builds import BUILD_LOCK_FILENAME
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     EXECUTION_DIRNAME,
     EXECUTION_RUST_BUILDS_DIRNAME,

@@ -47,7 +47,7 @@ from custom_tools.workspace_scope import (
     current_workspace_scope,
 )
 from python_env_lifecycle import LAST_USED_FIELD, REQUEST_DEFAULT_FIELD, environment_lock
-from runtime_settings.instance_layout import PERSON_PYTHON_ENVS_DIRNAME
+from ua_kernel.instance_layout import PERSON_PYTHON_ENVS_DIRNAME
 
 
 logger = logging.getLogger(__name__)

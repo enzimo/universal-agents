@@ -17,10 +17,10 @@ from urllib.parse import quote
 
 from strands import tool
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.entities import AGENT_ROLE_SYSTEM
 from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ, private_access
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, is_sensitive_path
 from custom_tools import file_access
 from custom_tools.file_change_ledger import (
@@ -33,7 +33,7 @@ from storage.change_ledger import ChangeRefused
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.single_page_site_tools import website_base_url
 from custom_tools.workspace_scope import current_workspace_scope
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     TEAM_DIRNAME,
     USERS_DIRNAME,

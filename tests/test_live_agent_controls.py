@@ -35,7 +35,7 @@ from custom_messages.contracts.control_v1 import AgentStatus, AgentStatusMap
 from custom_messages.enums import MessageMetaType
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.live import RequestRefused
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
 

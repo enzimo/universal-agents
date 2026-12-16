@@ -20,7 +20,7 @@ import pytest
 
 from access_control import folders
 from access_control import proposals as proposals_mod
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.account_sharing import TeamAccountSharing
 from access_control.data_folders import protected_locations
 from access_control.decisions import HandDownRefused
@@ -71,7 +71,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from tests.data_folder_support import store_data_folder
 from tests.folder_spelling_support import SimulatedFS, install_simulated_fs

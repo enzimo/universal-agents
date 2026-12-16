@@ -27,7 +27,7 @@ from default_values import (
     TOOL_POLICY_DEFAULTS,
     TRANSPORT_DEFAULTS,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.timed_waits import TimedWaitLimits
 from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.agent_instantiation_skill import (
@@ -48,7 +48,7 @@ from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_agents.team_config_helpers import (
     HIDDEN_WITHOUT_AUTHORIZATION,
     build_system_prompt,

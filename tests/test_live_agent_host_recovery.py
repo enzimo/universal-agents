@@ -24,7 +24,7 @@ from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
 from custom_messages.wire.trust import kept_for
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.live import RequestRefused
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
 from team_services.relays import Relays

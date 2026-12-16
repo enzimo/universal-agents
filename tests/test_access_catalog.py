@@ -23,7 +23,7 @@ from custom_messages.contracts.access_v2 import (
     ToolDefinitionV1,
     ToolKind,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import TOOL_PROVIDERS
 from secure_tools.registry import get_provider, list_providers
 

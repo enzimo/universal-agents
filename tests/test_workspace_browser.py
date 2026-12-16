@@ -80,7 +80,7 @@ def test_workspace_browser_shows_each_person_their_own_folder_and_team(
 ) -> None:
     """Members browse users/<me>/ and team/; administrators also see agents/."""
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()

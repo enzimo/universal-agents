@@ -5,12 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     COMMAND_REPLY_MESSAGE_TYPES,
     LINK_RESULT_MESSAGE_TYPE,
     TASK_PROGRESS_STATUS_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.transcript import TRANSCRIPT_SOURCE_GUIDANCE_ANSWER
+from ua_kernel.gateway_domain.transcript import TRANSCRIPT_SOURCE_GUIDANCE_ANSWER
 
 
 class ParallelSettingOutcome(StrEnum):
@@ -207,7 +207,7 @@ class WebChatThreadRecord:
     # Whether the team posted after a snoozed thread's ``hidden_at_sequence``
     # (``SNOOZE_SILENT_*`` say what does not count); read only for snoozed threads.
     team_posted_after_hiding: bool = False
-    # Web Chat's agent trail: the thread's stored copy (``assistant_gateway.domain.agent_trail``), and the task of
+    # Web Chat's agent trail: the thread's stored copy (``ua_kernel.gateway_domain.agent_trail``), and the task of
     # the request running in its current conversation, which agents name in their records.
     agent_trail_json: str | None = None
     running_task_id: str | None = None

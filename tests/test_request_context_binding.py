@@ -96,7 +96,7 @@ from custom_transport.protocol1.durable_receiver import (
     DeliveryRefused,
     DurableDelivery,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
@@ -3432,7 +3432,7 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
 ) -> None:
     """F5: gateway-signed autonomous cron submission (origin='schedule_run') uses task_request_access and is admitted; tampered text is refused."""
     from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)

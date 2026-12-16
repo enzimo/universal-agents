@@ -197,7 +197,7 @@ class ActivityCollectorService:
     def _retention_paths(self) -> tuple[Path | None, Path | None]:
         """Resolve retention run record and manager grace paths via InstanceLayout (F13)."""
 
-        from runtime_settings.instance_layout import row_retention_record_filename
+        from ua_kernel.instance_layout import row_retention_record_filename
 
         record_path = self.config.retention_record_path
         grace_path = self.config.retention_grace_state_path

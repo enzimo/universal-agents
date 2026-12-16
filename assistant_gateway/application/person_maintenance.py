@@ -38,8 +38,8 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import IdentityRepository, SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import IdentityRepository, SessionRepository
 from custom_messages.contracts.access_v2 import PersonStanding
 
 PERSON_MAINTENANCE_SESSION_PREFIX = "person_maintenance:"

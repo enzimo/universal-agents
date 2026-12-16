@@ -35,7 +35,7 @@ from assistant_gateway.application.ports import (
     GatewayIdentitySecrets,
     GatewayPeopleDirectory,
 )
-from assistant_gateway.domain.identity import (
+from ua_kernel.gateway_domain.identity import (
     GatewayUserChannelBindingRecord,
     GatewayUserRecord,
     GatewayUserTeamMembershipRecord,
@@ -43,7 +43,7 @@ from assistant_gateway.domain.identity import (
     GatewayUserWebTokenRecord,
     TeamRoleHolderRequired,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     IdentityRepository,
     IdentityUnitOfWorkFactory,
 )

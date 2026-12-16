@@ -34,9 +34,9 @@ from assistant_gateway.application.website_application import (
     web_chat_threads_revision,
 )
 from assistant_gateway.application.website_services import WebsiteSessionApplication
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import WebChatThreadRecord
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import WebChatThreadRecord
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     TranscriptAppendRequest,
     TranscriptAttachmentReference,

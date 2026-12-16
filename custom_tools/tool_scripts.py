@@ -17,7 +17,7 @@ from typing import Any
 from strands import tool
 from strands.types.tools import ToolContext
 
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_stop import tracked_tool_call
 

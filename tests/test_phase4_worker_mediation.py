@@ -43,7 +43,7 @@ class _AgentRefScope:
 
 class _FakeToolRegistry:
     def __init__(self, initial: list[Any] | None = None) -> None:
-        from custom_tools.provider_contract import tool_name
+        from ua_kernel.provider_contract import tool_name
 
         self.registry: dict[str, Any] = {}
         self.dynamic_tools: dict[str, Any] = {}
@@ -51,7 +51,7 @@ class _FakeToolRegistry:
             self.registry[tool_name(item)] = item
 
     def register_dynamic_tool(self, tool_obj: Any) -> None:
-        from custom_tools.provider_contract import tool_name
+        from ua_kernel.provider_contract import tool_name
 
         name = tool_name(tool_obj)
         self.dynamic_tools[name] = tool_obj

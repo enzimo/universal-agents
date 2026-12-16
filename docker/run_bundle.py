@@ -56,12 +56,12 @@ from runtime_settings.transport import (
     reject_removed_nats_auth_env_vars,
     validate_nats_endpoints_tls_policy,
 )
-from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
 from instance_upgrades.protocol1_ids import (
     CHECK_FAILED_EVENT,
     check_due,
     load_saved_for_check,
 )
+from team_transfer.id_caps import Protocol1IdCheckFailed
 from storage.config import PostgresStorageSettings, StorageSettings
 from storage.postgres_connection import (
     BUNDLED_POSTGRES_ADDRESS_ENV,

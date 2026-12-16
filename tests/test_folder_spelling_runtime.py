@@ -49,7 +49,7 @@ from custom_tools.non_interactive_file_tools import file_read, file_write
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.workspace_scope import configured_data_folders, current_workspace_scope
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.task_files import TaskFileRejected, TaskFileStage
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import signed_task_token

@@ -35,7 +35,7 @@ from custom_transport.protocol1.host_partitions import (
 from custom_transport.protocol1.host_runtime import RenewalOutcome
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 INSTALLATION = "inst_host_part"
 TEAM = "team_alpha"

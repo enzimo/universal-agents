@@ -50,7 +50,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 from id_generation import new_id
 

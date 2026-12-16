@@ -49,7 +49,7 @@ from assistant_gateway.onboarding_web.extensions import (
     OnboardingExtensionFactory,
     OnboardingWebExtension,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
 from custom_agents.agent_catalog import (
     get_onboarding_agent_catalog,

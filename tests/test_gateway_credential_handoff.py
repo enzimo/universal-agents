@@ -20,7 +20,7 @@ from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.application.ports import GatewaySecureBrokerRefusal
 from assistant_gateway.application.request_service import request_task_ended
 from assistant_gateway.application.tool_setup import PageEnding
-from assistant_gateway.domain.request_state import RequestRecord
+from ua_kernel.gateway_domain.request_state import RequestRecord
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

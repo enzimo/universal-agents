@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.people import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
@@ -49,7 +49,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
     TargetKind,
 )
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     TEAM_DIRNAME,
     USERS_DIRNAME,
@@ -746,7 +746,7 @@ def check_exact_spelling(
     """Verify every existing component of ``root/parts`` matches its on-disk name.
 
     Walks from ``root`` one directory descriptor at a time without following
-    links (matching ``access_control.safe_open``). Stops as soon as a component
+    links (matching ``ua_kernel.safe_open``). Stops as soon as a component
     does not exist on disk so newly created files and future targets are
     accepted as typed. Raises ``PathSpellingError`` when any existing component
     differs in letter case or Unicode normalization from its directory entry,

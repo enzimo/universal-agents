@@ -45,7 +45,7 @@ from custom_tools.providers.objective_work import (
     propose_objective_work_profile,
 )
 from tests.task_work_support import bind_task, set_agent_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json, tool_yaml

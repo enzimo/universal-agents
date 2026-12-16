@@ -10,7 +10,7 @@ from aiohttp import web
 from config_backup_retention import prune_config_backups
 from config_file_updates import ConfigFileConflict, config_revision, replace_config_file
 from assistant_gateway.config import GatewayInstanceConfig
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from assistant_gateway.interactive_apps.host_ports import (
     InternalWebsiteHostEnvironment,
 )

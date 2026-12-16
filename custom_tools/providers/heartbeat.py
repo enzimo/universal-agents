@@ -23,7 +23,7 @@ from custom_agents.heartbeat_store import (
 from custom_agents.change_followups import after_saved_change
 from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import TaskHistorySource
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_tools.runtime_context import (
     bound_task_id,

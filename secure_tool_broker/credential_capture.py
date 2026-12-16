@@ -29,9 +29,9 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from pydantic import ValidationError
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import FolderIdError
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import (
     CREDENTIAL_KEY_PATTERN,
     AccessLevel,

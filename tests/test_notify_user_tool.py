@@ -128,7 +128,7 @@ def _fake_agent(
         authorization_config={"enabled": False},
         memory_config=memory_config if memory_config is not None else {},
         instance_config_path=str(config_path),
-        # Agents work in their instance's workspaces/ (runtime_settings.instance_layout).
+        # Agents work in their instance's workspaces/ (ua_kernel.instance_layout).
         instance_root=str(config_path.parent),
         workspace_dir=str(config_path.parent / "workspaces"),
         task_manager=task_manager,

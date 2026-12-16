@@ -113,8 +113,8 @@ from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 from assistant_gateway.application.tool_setup import PageEnding
 from assistant_gateway.application.web_chat_threads import WaitingApproval
-from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
     GatewayProtocol1WorkPort,
@@ -141,7 +141,7 @@ from assistant_gateway.file_sharing import FILE_DELIVERY_KIND, GatewayFileSharin
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.tool_setup_states import ToolSetupStates
 from mcp_control.registry import MCPConnectionStore, resolve_mcp_connection_paths
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.services import web_service_urls
 from id_generation import new_id
 from storage.access_repository import AccessRepository

@@ -50,7 +50,7 @@ from installation_authority.joins import (
     public_key_fingerprint_sha256,
 )
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 import logging
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any

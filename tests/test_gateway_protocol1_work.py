@@ -46,7 +46,7 @@ from assistant_gateway.application.unsolicited_delivery import (
 )
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
 from assistant_gateway.delivery_receipts import is_receiptable_delivery
-from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
     GatewayDeliveryReceiptDispatch,
@@ -66,7 +66,7 @@ from custom_messages.wire.frame import HEADER_KIND, HEADER_MSG_ID, Receiver, ver
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -2170,12 +2170,12 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     from assistant_gateway.application.clarification import WORKER_ENDED_TEXT
     from assistant_gateway.application.interactive_submission import GatewayInteractiveSubmissionRequest
     from assistant_gateway.application.request_context import GatewayRequestRoute
-    from assistant_gateway.domain.request_state import PendingQueryStatus
+    from ua_kernel.gateway_domain.request_state import PendingQueryStatus
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.test_gateway_phase1 import _build_test_config
 
     config = _build_test_config(tmp_path / "live_gw")
@@ -2325,7 +2325,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from custom_tools.runtime_context import _agent_ctx
     from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.task_work_support import set_agent_ref
@@ -2696,7 +2696,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         ensure_delivery_ref_key,
     )
     from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.task_work_support import set_agent_ref
@@ -3780,7 +3780,7 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
     from nats.js.errors import NotFoundError
     from assistant_gateway.message_host import GatewayMessageHost
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("edge_a", "edge_b"))
@@ -4419,7 +4419,7 @@ def test_send_access_resolved_signs_verifies_and_respects_outbox_backoff_c07(tmp
 
     from nats.errors import TimeoutError as NatsTimeoutError
 
-    from assistant_gateway.domain.protocol1_ports import (
+    from ua_kernel.gateway_domain.protocol1_ports import (
         GatewayAccessResolvedDispatch,
         deterministic_access_decision_id,
     )
@@ -4550,7 +4550,7 @@ def test_send_access_resolved_rolls_over_expired_outbox_entry_after_outage_c09(t
 
     from nats.errors import TimeoutError as NatsTimeoutError
 
-    from assistant_gateway.domain.protocol1_ports import (
+    from ua_kernel.gateway_domain.protocol1_ports import (
         GatewayAccessResolvedDispatch,
         deterministic_access_decision_id,
     )

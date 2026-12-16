@@ -27,7 +27,7 @@ from custom_messages.enums import (
     PlanActionType,
     TaskHistoryImportance,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._runtime import _named_task_refusal
 from custom_tools.runtime_context import (
     bound_task_id,
