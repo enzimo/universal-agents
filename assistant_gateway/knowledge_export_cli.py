@@ -1,6 +1,9 @@
 """Command-line interface for offline Knowledge Base exports.
 
 Shared by ``assistant_cli knowledge export`` and ``scripts/export_knowledge.py``.
+It lives in the gateway package because it reads ``instance_config.yaml`` with
+the gateway's configuration loader; ``knowledge_base`` receives only the
+resolved storage settings and team, so it never imports the gateway.
 """
 
 from __future__ import annotations
@@ -11,12 +14,38 @@ import sys
 from typing import Any
 
 from knowledge_base.export_offline import ExportResult, export_knowledge_offline
+from storage.config import StorageSettings
 from knowledge_base.exporter import (
     ExportFormat,
     ExportOptions,
     ExportSpace,
     KnowledgeExportError,
 )
+
+
+def load_knowledge_export_source(config_path: str | Path, team_id: str | None = None) -> tuple[StorageSettings, str]:
+    """Read ``instance_config.yaml`` and return the manager storage settings and the team to export."""
+
+    from assistant_gateway.config import GatewayInstanceConfig, inspect_instance_config_version
+
+    resolved = Path(config_path).expanduser()
+    if not resolved.is_file():
+        raise KnowledgeExportError(f"Instance configuration file not found: {resolved}")
+    try:
+        version_status = inspect_instance_config_version(resolved)
+    except ValueError as exc:
+        raise KnowledgeExportError(f"Cannot read instance configuration {resolved}: {exc}") from exc
+    if version_status.needs_migration:
+        raise KnowledgeExportError(
+            f"Instance configuration {resolved} uses older schema version {version_status.detected_version} "
+            f"(current version is {version_status.latest_version}). "
+            "Start the instance once or run 'assistant_cli migrate-config' before exporting."
+        )
+    try:
+        config = GatewayInstanceConfig.load_for_process(resolved)
+    except Exception as exc:
+        raise KnowledgeExportError(f"Failed to load instance configuration {resolved}: {exc}") from exc
+    return config.manager_storage_settings, (team_id or "").strip() or config.gateway.team_id
 
 
 def _parse_max_size_mb(raw_value: str) -> int:
@@ -181,12 +210,13 @@ def run_export_cli_args(args: argparse.Namespace) -> ExportResult:
         max_uncompressed_bytes=max_bytes,
     )
     try:
+        storage_settings, team_id = load_knowledge_export_source(args.config, args.team_id)
         result = export_knowledge_offline(
-            config_path=args.config,
+            storage_settings=storage_settings,
+            team_id=team_id,
             output_path=args.output,
             options=options,
             person_id=str(args.person_id or ""),
-            team_id=args.team_id,
             as_zip=bool(args.zip),
             overwrite=bool(args.overwrite),
         )

@@ -1769,8 +1769,9 @@ knowledge base), plus task history:
   An open-format exporter (`knowledge_base/exporter.py` for pure bundle models,
   Markdown vault and static HTML rendering, and deterministic ZIP building;
   `knowledge_base/export_offline.py` for read-only store collection and safe
-  atomic folder/ZIP writes; `knowledge_base/export_cli.py` for
-  `assistant_cli knowledge export` and `scripts/export_knowledge.py`) runs in
+  atomic folder/ZIP writes; `assistant_gateway/knowledge_export_cli.py` for
+  `assistant_cli knowledge export` and `scripts/export_knowledge.py`, which
+  reads `instance_config.yaml` so `knowledge_base` never imports the gateway) runs in
   two modes over one shared renderer: offline CLI exports call
   `KnowledgeRepository.export_snapshot` inside a single read-only transaction
   under `storage.read_only.read_only_repositories()` (never creating or mutating

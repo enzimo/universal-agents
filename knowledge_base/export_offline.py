@@ -251,52 +251,6 @@ def collect_export_bundle_from_storage(
     )
 
 
-def collect_offline_export_bundle(
-    config_path: str | Path,
-    *,
-    team_id: str | None = None,
-    space: ExportSpace = ExportSpace.TEAM,
-    person_id: str = "",
-    include_archived: bool = False,
-    include_notes: bool = True,
-    include_history: bool = False,
-    exported_at_utc: str | None = None,
-) -> ExportBundle:
-    """Locate the manager database via ``instance_config.yaml`` and collect an offline export bundle."""
-
-    from assistant_gateway.config import GatewayInstanceConfig, inspect_instance_config_version
-
-    resolved = Path(config_path).expanduser()
-    if not resolved.is_file():
-        raise KnowledgeExportError(f"Instance configuration file not found: {resolved}")
-    try:
-        version_status = inspect_instance_config_version(resolved)
-    except ValueError as exc:
-        raise KnowledgeExportError(f"Cannot read instance configuration {resolved}: {exc}") from exc
-    if version_status.needs_migration:
-        raise KnowledgeExportError(
-            f"Instance configuration {resolved} uses older schema version {version_status.detected_version} "
-            f"(current version is {version_status.latest_version}). "
-            "Start the instance once or run 'assistant_cli migrate-config' before exporting."
-        )
-    try:
-        config = GatewayInstanceConfig.load_for_process(resolved)
-    except Exception as exc:
-        raise KnowledgeExportError(f"Failed to load instance configuration {resolved}: {exc}") from exc
-
-    effective_team = (team_id or "").strip() or config.gateway.team_id
-    return collect_export_bundle_from_storage(
-        config.manager_storage_settings,
-        team_id=effective_team,
-        space=space,
-        person_id=person_id,
-        include_archived=include_archived,
-        include_notes=include_notes,
-        include_history=include_history,
-        exported_at_utc=exported_at_utc,
-    )
-
-
 def _read_existing_export_marker_files(output_dir: Path) -> set[str]:
     try:
         raw = safe_open.read_bytes(output_dir, (EXPORT_MARKER_FILENAME,), max_bytes=_MAX_MARKER_BYTES)
@@ -685,16 +639,21 @@ def _format_empty_export_error(
 
 def export_knowledge_offline(
     *,
-    config_path: str | Path,
+    storage_settings: StorageSettings,
+    team_id: str,
     output_path: str | Path,
     options: ExportOptions,
     person_id: str = "",
-    team_id: str | None = None,
     as_zip: bool = False,
     overwrite: bool = False,
     allow_empty: bool = False,
 ) -> ExportResult:
-    """End-to-end offline export from ``instance_config.yaml`` to directory or ZIP."""
+    """End-to-end offline export from the manager database to a directory or ZIP.
+
+    The caller resolves ``storage_settings`` and ``team_id`` from the instance
+    configuration (``assistant_gateway.knowledge_export_cli``), so this package
+    never imports the gateway's configuration code.
+    """
 
     # Pre-check the destination before reading the database so refused targets fail fast (C27).
     target = Path(output_path).expanduser()
@@ -703,8 +662,8 @@ def export_knowledge_offline(
     else:
         _check_directory_target(target, overwrite=overwrite)
 
-    bundle = collect_offline_export_bundle(
-        config_path,
+    bundle = collect_export_bundle_from_storage(
+        storage_settings,
         team_id=team_id,
         space=options.space,
         person_id=person_id,

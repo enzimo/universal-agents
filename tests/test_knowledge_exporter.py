@@ -21,10 +21,10 @@ import yaml
 from assistant_gateway.config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
 from knowledge_base.export_html import is_safe_export_url, render_markdown_to_static_html
 from knowledge_base.export_links import MarkdownBlockLayout, extract_wikilinks, protect_table_wikilinks
+from assistant_gateway.knowledge_export_cli import load_knowledge_export_source
 from knowledge_base.export_offline import (
     EXPORT_MARKER_FILENAME,
     collect_export_bundle_from_storage,
-    collect_offline_export_bundle,
     export_knowledge_offline,
     write_export_directory,
     write_export_zip_file,
@@ -735,7 +735,7 @@ def test_offline_exporter_refuses_older_config_and_older_database_schema(tmp_pat
     old_root = tmp_path / "old_config_instance"
     old_cfg = _write_instance_config(old_root, schema_version=1)
     with pytest.raises(KnowledgeExportError, match="older schema version"):
-        collect_offline_export_bundle(old_cfg)
+        load_knowledge_export_source(old_cfg)
 
     # Database with an outdated knowledge_pages table (missing columns) -> plain upgrade error, no mutation.
     stale_db = tmp_path / "stale.db"
@@ -1451,12 +1451,13 @@ def test_cli_failure_paths_plain_oserror_empty_match_and_max_size_mb(
     (busy_dir / "keep.txt").write_text("data", encoding="utf-8")
     monkeypatch.setattr(
         offline_mod,
-        "collect_offline_export_bundle",
+        "collect_export_bundle_from_storage",
         lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should fail before reading DB")),
     )
     with pytest.raises(KnowledgeExportError, match="not empty"):
         export_knowledge_offline(
-            config_path=config_path,
+            storage_settings=load_knowledge_export_source(config_path)[0],
+            team_id="team-1",
             output_path=busy_dir,
             options=ExportOptions(),
             overwrite=False,

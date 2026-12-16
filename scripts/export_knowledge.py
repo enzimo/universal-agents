@@ -12,7 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def main(argv: list[str] | None = None) -> int:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from knowledge_base.export_cli import run_export_cli
+    from assistant_gateway.knowledge_export_cli import run_export_cli
 
     return run_export_cli(argv)
 

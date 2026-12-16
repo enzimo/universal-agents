@@ -4,7 +4,7 @@ This module stays free of database, filesystem, and CLI imports so the gateway
 can import ``build_export_zip_bytes`` and ``format_editor_label`` without
 pulling in offline storage or argparse dependencies. Offline store collection
 and directory writing live in ``knowledge_base.export_offline``; the command
-line lives in ``knowledge_base.export_cli``.
+line lives in ``assistant_gateway.knowledge_export_cli``.
 """
 
 from __future__ import annotations
