@@ -396,12 +396,18 @@ each. They run in parallel on as many workers as the team allows:
   blocks: when an idle connection is available for the DSN it is reused (LIFO)
   after verifying idle TTL (45s), local health (`closed`/`broken`/IDLE
   transaction status), and a `SELECT 1` + rollback ping when idle at least 5s
-  (closing and transparently replacing stale connections on failure); otherwise
-  a fresh connection is opened immediately. On clean release, healthy IDLE
-  `psycopg.Connection` instances reset `read_only=False` and park up to 2 idle
-  connections per DSN and 8 total across all DSNs (evicting the globally oldest
-  idle connection when the total cap is reached); excess, dirty, exception-exit,
-  or non-psycopg test double connections are closed immediately. A daemon timer
+  or when a zero-timeout socket readability poll detects pending server input /
+  EOF (closing and transparently replacing stale connections on failure);
+  otherwise a fresh connection is opened immediately with
+  `prepare_threshold=None` so pooled sessions do not accumulate server-side
+  prepared statements. On clean release, healthy IDLE `psycopg.Connection`
+  instances reset `read_only=None` (restoring the server/DSN default) and park
+  up to 1 idle connection per DSN and 4 total across all DSNs (evicting the
+  globally oldest idle connection when the total cap is reached); excess,
+  dirty, exception-exit, or non-psycopg test double connections are closed
+  immediately. Bundled PostgreSQL starts with `-c max_connections=200` in
+  `docker/run_bundle.py`, and `validate_postgres_connection` uses `pooled=False`
+  so startup health checks never park an idle connection. A daemon timer
   closes expired idle connections after 45s even when a process goes quiet (and
   stops once the pool is empty). Forked children reset the pool lock-free
   (`os.register_at_fork`) without closing parent sockets, `atexit` and

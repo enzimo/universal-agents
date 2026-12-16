@@ -349,6 +349,7 @@ class InteractiveCliConsole:
         self._active_prompt = prompt
 
     async def read_input(self, prompt: Optional[str] = None) -> str:
+        _enable_interactive_readline()
         active_prompt = prompt or self.default_prompt
         self._input_active = True
         self._active_prompt = active_prompt
@@ -3187,7 +3188,13 @@ def _ensure_instance_config_ready(config_path: str | None) -> str:
     return resolved
 
 
+def _enable_interactive_readline() -> None:
+    """Load readline on demand for interactive prompts so arrow keys and input history work."""
+    _lazy("readline")
+
+
 def _prompt_text(prompt: str, *, default: Optional[str] = None) -> str:
+    _enable_interactive_readline()
     suffix = f" [{default}]" if default not in (None, "") else ""
     raw = input(f"{prompt}{suffix}: ").strip()
     if raw:
@@ -3206,6 +3213,7 @@ def _prompt_team_id(*, default: str, assistant_name: str) -> str:
 
 
 def _prompt_bool(prompt: str, *, default: bool) -> bool:
+    _enable_interactive_readline()
     label = "Y/n" if default else "y/N"
     raw = input(f"{prompt} [{label}]: ").strip().lower()
     if not raw:
@@ -3216,6 +3224,7 @@ def _prompt_bool(prompt: str, *, default: bool) -> bool:
 def _prompt_int(
     prompt: str, *, default: int, minimum: int = 0, maximum: int = 10_000
 ) -> int:
+    _enable_interactive_readline()
     while True:
         raw = input(f"{prompt} [{default}]: ").strip()
         if not raw:
@@ -3234,6 +3243,7 @@ def _prompt_int(
 def _prompt_float(
     prompt: str, *, default: float, minimum: float = 0.0, maximum: float = 10_000.0
 ) -> float:
+    _enable_interactive_readline()
     while True:
         raw = input(f"{prompt} [{default:g}]: ").strip()
         if not raw:
@@ -5646,6 +5656,8 @@ def _migrate_config(config_path: str, *, assume_yes: bool) -> None:
 
 
 def _onboard(args: argparse.Namespace) -> None:
+    if not getattr(args, "non_interactive", False):
+        _enable_interactive_readline()
     _load_cli_env_file(getattr(args, "env", None))
     _lazy("reject_removed_public_url_env_vars")()
     seed = _resolve_onboarding_seed(args)

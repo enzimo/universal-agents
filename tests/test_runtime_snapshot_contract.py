@@ -758,3 +758,92 @@ def test_single_task_save_partial_takeover_keeps_owned_task_and_rejects_taken_ov
     stored_final = decode_runtime_snapshot(repo.load_task_runtime_by_owner(owner)[0].runtime_state_json)
     assert [t.task_id for t in stored_final.tasks] == ["small"]
     assert stored_final.tasks[0].custody_sequence == 3
+
+
+def test_single_task_save_partial_takeover_does_not_resurrect_adopted_link_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """F2: On TeamArchitect (plans_enabled=True, objectives_enabled=True), adopting task B away
+    and then saving task A via save_task_runtime_task must NOT resurrect B's task_plan_links,
+    task_objective_links, or plan_objective_links in storage."""
+    from dataclasses import replace
+
+    from custom_agents.runtime_snapshot_codec import extract_remaining_snapshot
+
+    manager = _make_single_task_test_manager(tmp_path)
+    owner = manager.identity.owner_agent_id
+    assert owner
+    manager.set_owner_identity(owner, "TeamArchitect", manager.identity.team_id, "TeamArchitect")
+    assert manager.runtime_snapshot_coordinator.operations.plans_enabled() is True
+    assert manager.runtime_snapshot_coordinator.operations.objectives_enabled() is True
+
+    manager.plan_state.task_to_plan_id["small"] = "plan_a"
+    manager.plan_state.task_to_plan_id["large"] = "plan_b"
+    manager.objective_state.task_to_objective_id["small"] = "obj_a"
+    manager.objective_state.task_to_objective_id["large"] = "obj_b"
+    manager.objective_state.plan_to_objective_id["plan_a"] = "obj_a"
+    manager.objective_state.plan_to_objective_id["plan_b"] = "obj_b"
+    manager._persist_runtime_state()
+
+    repo = manager.runtime_state_store._repository
+    source_row = repo.load_task_runtime_by_owner(owner)[0]
+    remaining_snap = extract_remaining_snapshot(
+        decode_runtime_snapshot(source_row.runtime_state_json),
+        removed_task_ids={"large"},
+        plans_enabled=True,
+        objectives_enabled=True,
+    )
+    assert remaining_snap is not None
+    assert remaining_snap.task_to_plan_id == {"small": "plan_a"}
+    assert remaining_snap.task_to_objective_id == {"small": "obj_a"}
+    assert remaining_snap.plan_to_objective_id == {"plan_a": "obj_a"}
+
+    repo.commit_incremental_task_adoption(
+        source=source_row,
+        remaining_source=replace(
+            source_row,
+            runtime_state_json=json.dumps(remaining_snap.model_dump(mode="json")),
+        ),
+        replacement=None,
+        adopted_task_ids=("large",),
+        expect_replacement_existing=False,
+    )
+
+    single_calls = 0
+    full_calls = 0
+    orig_single = repo.save_task_runtime_task
+    orig_full = repo.save_task_runtime
+
+    def _spy_single(*args, **kwargs):
+        nonlocal single_calls
+        single_calls += 1
+        return orig_single(*args, **kwargs)
+
+    def _spy_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "save_task_runtime_task", _spy_single)
+    monkeypatch.setattr(repo, "save_task_runtime", _spy_full)
+
+    # Manager's in-memory dicts still carry stale link entries for "large" until it touches "large".
+    # Trigger a single-task save for "small" (with UA_VERIFY_SINGLE_TASK_SAVES=1 active in conftest).
+    manager.set_task_plan("small", task_plan="Focused plan after partial takeover", log_history=False)
+    assert single_calls == 1
+    assert full_calls == 0
+
+    stored_after_a = decode_runtime_snapshot(repo.load_task_runtime_by_owner(owner)[0].runtime_state_json)
+    assert [t.task_id for t in stored_after_a.tasks] == ["small"]
+    assert stored_after_a.task_to_plan_id == {"small": "plan_a"}
+    assert stored_after_a.task_to_objective_id == {"small": "obj_a"}
+    assert stored_after_a.plan_to_objective_id == {"plan_a": "obj_a"}
+
+    # Even if a second single-task write happens on "small", B's links remain absent.
+    manager.set_task_plan("small", task_plan="Second focused plan after partial takeover", log_history=False)
+    assert single_calls == 2
+    assert full_calls == 0
+    stored_final = decode_runtime_snapshot(repo.load_task_runtime_by_owner(owner)[0].runtime_state_json)
+    assert stored_final.task_to_plan_id == {"small": "plan_a"}
+    assert stored_final.task_to_objective_id == {"small": "obj_a"}
+    assert stored_final.plan_to_objective_id == {"plan_a": "obj_a"}

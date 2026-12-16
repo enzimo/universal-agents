@@ -2546,6 +2546,17 @@ class GatewayInstanceConfig(BaseModel):
                     "launch.env_file_path must live outside workspaces/."
                 )
             self.launch.env_file_path = str(resolved_env_path)
+        for tls_field in ("ca_cert_path", "client_cert_path", "client_key_path"):
+            raw_tls_path = getattr(self.transport.tls, tls_field)
+            if raw_tls_path:
+                setattr(
+                    self.transport.tls,
+                    tls_field,
+                    _resolve_instance_path(
+                        raw_tls_path,
+                        instance_root_path=self.instance_root_path,
+                    ),
+                )
         # The broker always runs, so its credential folder must always stay
         # out of the agents' area.
         if _is_path_within(self.workspace_path, self.broker_credentials_path):

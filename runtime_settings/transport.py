@@ -180,11 +180,16 @@ def validate_nats_endpoints_tls_policy(
                 "nats-py does not accept nats+tls://; switch to tls:// "
                 "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA)."
             )
+        if scheme == "nats":
+            raise ValueError(
+                f"Plaintext NATS endpoint ({scheme}:// host {host!r}){where} is refused for non-loopback connections: "
+                "switch external NATS URLs to tls:// before starting "
+                "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA). "
+                "Loopback endpoints (127.0.0.1, localhost, ::1) remain allowed on nats://."
+            )
         raise ValueError(
-            f"Plaintext NATS endpoint ({scheme}:// host {host!r}){where} is refused for non-loopback connections: "
-            "switch external NATS URLs to tls:// before starting "
-            "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA). "
-            "Loopback endpoints (127.0.0.1, localhost, ::1) remain allowed on nats://."
+            f"Unsupported NATS endpoint scheme ({scheme}:// host {host!r}){where}: "
+            "use tls:// for external NATS servers (or nats:// for loopback 127.0.0.1, localhost, ::1)."
         )
     if has_tls and has_plaintext:
         raise ValueError(

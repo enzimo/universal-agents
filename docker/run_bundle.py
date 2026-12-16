@@ -695,6 +695,8 @@ def start_postgres() -> subprocess.Popen[bytes]:
                 str(INTERNAL_POSTGRES_PORT),
                 "-k",
                 "/tmp",
+                "-c",
+                "max_connections=200",
             )
         ),
     ]

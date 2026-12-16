@@ -923,3 +923,73 @@ def test_unsupported_nats_plus_tls_removed_from_code_and_docs(tmp_path: Path) ->
     ):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert "nats+tls://" not in text, f"Unsupported nats+tls:// still present in {rel}"
+
+
+def test_relative_tls_paths_in_config_and_env_resolve_against_instance_root_regardless_of_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F7: Relative transport.tls.* paths resolve against instance_root, not process CWD."""
+    inst_root = tmp_path / "my_instance"
+    certs_dir = inst_root / "certs"
+    certs_dir.mkdir(parents=True)
+    ca_file = _write_self_signed_ca(certs_dir, name="ca.pem")
+    client_cert = certs_dir / "client.pem"
+    client_key = certs_dir / "client.key"
+    client_cert.write_text("cert", encoding="utf-8")
+    client_key.write_text("key", encoding="utf-8")
+
+    other_cwd = tmp_path / "unrelated_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+
+    cfg_path = inst_root / "instance_config.yaml"
+    cfg_path.write_text(
+        f"schema_version: {INSTANCE_CONFIG_SCHEMA_VERSION}\n"
+        "instance_name: rel_tls\n"
+        f"instance_root: {inst_root}\n"
+        "gateway:\n"
+        "  team_id: team_rel\n"
+        "transport:\n"
+        "  nats_url: tls://nats.example.test:4222\n"
+        "  nats_servers: ['tls://nats.example.test:4222']\n"
+        "  tls:\n"
+        "    ca_cert_path: certs/ca.pem\n"
+        "    client_cert_path: certs/client.pem\n"
+        "    client_key_path: certs/client.key\n",
+        encoding="utf-8",
+    )
+    loaded = GatewayInstanceConfig.load_saved(cfg_path)
+    assert loaded.transport.tls.ca_cert_path == str(ca_file.resolve())
+    assert loaded.transport.tls.client_cert_path == str(client_cert.resolve())
+    assert loaded.transport.tls.client_key_path == str(client_key.resolve())
+
+    # Env overrides with relative paths also resolve against config.instance_root_path.
+    env_cfg = GatewayInstanceConfig.create(
+        instance_name="rel_tls_env",
+        instance_root=str(inst_root),
+        team_id="team_rel",
+        timezone="UTC",
+    )
+    apply_deployment_environment(
+        env_cfg,
+        {
+            "NATS_URL": "tls://nats.example.test:4222",
+            "NATS_TLS_CA_CERT": "certs/ca.pem",
+            "NATS_TLS_CLIENT_CERT": "certs/client.pem",
+            "NATS_TLS_CLIENT_KEY": "certs/client.key",
+        },
+    )
+    assert env_cfg.transport.tls.ca_cert_path == str(ca_file.resolve())
+    assert env_cfg.transport.tls.client_cert_path == str(client_cert.resolve())
+    assert env_cfg.transport.tls.client_key_path == str(client_key.resolve())
+
+
+def test_unsupported_non_nats_scheme_reports_unsupported_scheme_not_plaintext() -> None:
+    """F11: Non-nats schemes like wss:// or http:// report Unsupported scheme, not Plaintext."""
+    for bad in ("wss://nats.example.test:443", "http://nats.example.test:4222"):
+        with pytest.raises(ValueError, match="Unsupported NATS endpoint scheme") as exc_info:
+            require_tls_for_remote_nats_endpoints([bad])
+        assert "Plaintext" not in str(exc_info.value)
+
+    with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
+        require_tls_for_remote_nats_endpoints(["nats://nats.example.test:4222"])

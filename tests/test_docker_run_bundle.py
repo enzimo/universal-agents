@@ -980,3 +980,37 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
         "close_pools",
         "terminate:postgres",
     ]
+
+
+def test_start_postgres_passes_max_connections_200(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4: Bundled PostgreSQL raises max_connections to 200 for pooled multi-process workloads."""
+    from types import SimpleNamespace
+    import docker.run_bundle as run_bundle_module
+
+    captured: dict[str, object] = {}
+
+    class _FakeProc:
+        def poll(self) -> int | None:
+            return None
+
+    fake_paths = SimpleNamespace(postgres_data=tmp_path / "pgdata")
+    monkeypatch.setattr(run_bundle_module, "initialize_postgres_data_dir", lambda: None)
+    monkeypatch.setattr(run_bundle_module, "_bundle_paths", lambda: fake_paths)
+    monkeypatch.setattr(run_bundle_module, "_resolve_postgres_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(run_bundle_module, "_postgres_environment", lambda: {"PATH": "/usr/bin"})
+    monkeypatch.setattr(run_bundle_module, "_wait_for_postgres_pm_ready", lambda **_kw: None)
+    monkeypatch.setattr(run_bundle_module, "_wait_for_ready", lambda *_a, **_kw: None)
+
+    def _fake_popen(command: list[str], **_kw: object) -> _FakeProc:
+        captured["command"] = command
+        return _FakeProc()
+
+    monkeypatch.setattr(run_bundle_module.subprocess, "Popen", _fake_popen)
+    run_bundle_module.start_postgres()
+
+    command = captured["command"]
+    assert isinstance(command, list)
+    shell_cmd = command[-1]
+    assert "-c max_connections=200" in shell_cmd

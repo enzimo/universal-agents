@@ -1722,8 +1722,9 @@ class TaskManager(
     # every unsaved change since the previous save belongs to ``tasks[task_id]``,
     # ``terminalization_records[task_id]``, or newly inserted/updated entries in
     # ``task_to_plan_id`` / ``task_to_objective_id`` / ``plan_to_objective_id``.
-    # Any change to the storage header, another task, or another map section
-    # requires a full save (and is caught by the coordinator's digest guard).
+    # The coordinator's digest guard checks the storage header and all 18
+    # ``MAP_SECTIONS``; mutations to other tasks also require a full save and
+    # are checked in tests via ``UA_VERIFY_SINGLE_TASK_SAVES``.
     def _persist_runtime_state(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,

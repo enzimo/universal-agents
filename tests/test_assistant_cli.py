@@ -335,3 +335,33 @@ def test_assistant_cli_lazy_symbols_honor_monkeypatch_and_validate_table(
     assert bare_offenders == [], f"Bare runtime loads of lazy symbols in assistant_cli.py: {bare_offenders}"
     assert bad_lazy_calls == [], f"Invalid or unknown _lazy(...) calls in assistant_cli.py: {bad_lazy_calls}"
     assert lazy_call_count >= 140
+
+
+def test_interactive_prompts_load_readline_lazily_while_help_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1: Interactive readline hooks load on interactive input paths, never during --help."""
+    loaded: list[str] = []
+    real_lazy = assistant_cli._lazy
+
+    def _spy_lazy(name: str):
+        loaded.append(name)
+        return real_lazy(name)
+
+    monkeypatch.setattr(assistant_cli, "_lazy", _spy_lazy)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": "hello")
+
+    import asyncio
+
+    console = assistant_cli.InteractiveCliConsole()
+    assert asyncio.run(console.read_input("> ")) == "hello"
+    assert "readline" in loaded
+
+    loaded.clear()
+    assert assistant_cli._prompt_text("Name", default="alice") == "hello"
+    assert "readline" in loaded
+
+    loaded.clear()
+    parser = assistant_cli.build_parser()
+    assert parser is not None
+    assert "readline" not in loaded

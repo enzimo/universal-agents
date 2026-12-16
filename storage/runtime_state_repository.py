@@ -1694,11 +1694,6 @@ class _RelationalRuntimeStateRepository:
         """
         bind = self._dialect.bind
         records = {("tasks", task.task_id): canonical_json(task.model_dump(mode="json"))}
-        for section, links in (
-            ("task_to_plan_id", task_plan_links), ("task_to_objective_id", task_objective_links),
-            ("plan_to_objective_id", plan_objective_links),
-        ):
-            records.update({(section, key): canonical_json(value) for key, value in links.items()})
         if terminalization_record is not None:
             if terminalization_record.task_id != task.task_id:
                 raise ValueError(
@@ -1717,7 +1712,8 @@ class _RelationalRuntimeStateRepository:
                 ).fetchone()
                 if row is None:
                     raise RuntimeCustodyLost(owner_agent_id, CustodyStore.TASK_RUNTIME)
-                if task.task_id not in parse_storage_header(row[0])["task_order"]:
+                owned_task_ids = set(parse_storage_header(row[0])["task_order"])
+                if task.task_id not in owned_task_ids:
                     row_team_id = row[1]
                     is_delegated_subtask = (
                         conn.execute(
@@ -1747,6 +1743,30 @@ class _RelationalRuntimeStateRepository:
                                 lost_task_ids=moved,
                             )
                     raise RuntimeRecoveryConflict("Task history requires existing durable task custody")
+                # Filter link upserts against the locked row's task_order so a partial takeover
+                # of another task never has its removed plan/objective links resurrected.
+                kept_task_plan_links = {
+                    tid: plan_id
+                    for tid, plan_id in task_plan_links.items()
+                    if tid in owned_task_ids
+                }
+                kept_task_objective_links = {
+                    tid: obj_id
+                    for tid, obj_id in task_objective_links.items()
+                    if tid in owned_task_ids
+                }
+                kept_plan_ids = set(kept_task_plan_links.values())
+                kept_plan_objective_links = {
+                    plan_id: obj_id
+                    for plan_id, obj_id in plan_objective_links.items()
+                    if plan_id in kept_plan_ids
+                }
+                for section, links in (
+                    ("task_to_plan_id", kept_task_plan_links),
+                    ("task_to_objective_id", kept_task_objective_links),
+                    ("plan_to_objective_id", kept_plan_objective_links),
+                ):
+                    records.update({(section, key): canonical_json(value) for key, value in links.items()})
                 if deferred_message_id is not None:
                     check_deferred_message(
                         conn, self._dialect, DeferredMessageClaim(owner_agent_id, deferred_message_id),

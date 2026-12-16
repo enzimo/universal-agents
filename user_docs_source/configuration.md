@@ -1052,11 +1052,12 @@ Separate instance folders do not isolate records kept in the same schema.
 Storage can be SQLite or Postgres. Postgres-backed instances should keep DSNs in
 `team.env` or process env instead of `instance_config.yaml`.
 
-Each active Universal Agents process keeps at most 2 idle PostgreSQL connections
-per configured DSN (and at most 8 idle connections total across all DSNs), and
-closes idle connections automatically after 45 seconds without use. When sizing
-`max_connections` on an external PostgreSQL server, budget up to 2 idle
-connections per active process per distinct DSN plus peak concurrent bursts.
+Each active Universal Agents process keeps at most 1 idle PostgreSQL connection
+per configured DSN (and at most 4 idle connections total across all DSNs), and
+closes idle connections automatically after 45 seconds without use. The bundled
+PostgreSQL server starts with `max_connections=200`. When sizing
+`max_connections` on an external PostgreSQL server, budget up to 1 idle
+connection per active process per distinct DSN plus peak concurrent bursts.
 
 Check:
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import socket
 import threading
 import time
 from types import SimpleNamespace
@@ -79,10 +80,19 @@ class _FakePsycopgConn(psycopg.Connection):  # type: ignore[type-arg]
         self.close_calls = 0
         self.fail_ping = False
         self.fail_read_only_set = False
-        self._read_only = False
+        self.fail_rollback = False
+        self.fail_commit_exc: BaseException | None = None
+        self._read_only: bool | None = None
+        self._prepared = SimpleNamespace(prepare_threshold=5)
+        self._sock: socket.socket | None = None
 
     def __del__(self) -> None:
         return None
+
+    def fileno(self) -> int:
+        if self._sock is None:
+            return -1
+        return self._sock.fileno()
 
     @property
     def closed(self) -> bool:
@@ -105,25 +115,29 @@ class _FakePsycopgConn(psycopg.Connection):  # type: ignore[type-arg]
         return self._info
 
     @property
-    def read_only(self) -> bool:
+    def read_only(self) -> bool | None:
         return self._read_only
 
     @read_only.setter
-    def read_only(self, value: bool) -> None:
+    def read_only(self, value: bool | None) -> None:
         if self.fail_read_only_set:
             raise RuntimeError("cannot set read_only on dead socket")
         if self._info.transaction_status != 0:
             raise RuntimeError("cannot change read_only while INTRANS")
-        self._read_only = bool(value)
+        self._read_only = None if value is None else bool(value)
 
     def cursor(self, **_kwargs: Any) -> _FakeCursor:
         return _FakeCursor(self)
 
     def commit(self) -> None:
+        if self.fail_commit_exc is not None:
+            raise self.fail_commit_exc
         self.commits += 1
         self._info.transaction_status = 0
 
     def rollback(self) -> None:
+        if self.fail_rollback:
+            raise RuntimeError("rollback failed on dead socket")
         self.rollbacks += 1
         self._info.transaction_status = 0
 
@@ -481,7 +495,7 @@ def test_read_only_mode_resets_before_parking_and_on_next_checkout(fake_pool: An
         with pg_mod.connect_postgres(dsn) as c1:
             raw1 = c1._conn
             assert raw1.read_only is True
-    assert raw1.read_only is False
+    assert raw1.read_only is None
     assert fake_pool.pool.idle_count(dsn) == 1
 
     raw1.fail_read_only_set = True
@@ -573,6 +587,88 @@ def test_pool_is_thread_safe_under_concurrent_load(fake_pool: Any) -> None:
     assert fake_pool.pool.idle_count() == 0
     assert _actual_bucket_count(fake_pool.pool) == 0
     assert all(raw.closed for raw in fake_pool.created)
+
+
+def test_pool_defaults_and_prepare_threshold_disabled_on_pooled_connections(fake_pool: Any) -> None:
+    """F3/F4: Pool defaults cap 1 idle per DSN / 4 total, and pooled connections disable prepared statements."""
+    assert pg_mod.DEFAULT_MAX_IDLE_PER_DSN == 1
+    assert pg_mod.DEFAULT_MAX_IDLE_TOTAL == 4
+
+    dsn = "postgresql://user:pw@localhost/db_prep"
+    with pg_mod.connect_postgres(dsn) as pooled_conn:
+        assert pooled_conn._conn.prepare_threshold is None
+
+    with pg_mod.connect_postgres(dsn, pooled=False) as unpooled_conn:
+        assert unpooled_conn._conn.prepare_threshold == 5
+
+
+def test_readable_eof_socket_triggers_ping_and_replacement_below_ping_threshold(fake_pool: Any) -> None:
+    """F3: Server-side close/EOF arriving within <5s idle window is caught via zero-timeout readability poll."""
+    dsn = "postgresql://user:pw@localhost/db_eof"
+    client_sock, peer_sock = socket.socketpair()
+    try:
+        with pg_mod.connect_postgres(dsn) as c1:
+            raw1 = c1._conn
+            raw1._sock = client_sock
+            c1.execute("SELECT 10")
+        assert fake_pool.pool.idle_count(dsn) == 1
+
+        # Peer closes socket -> client_sock becomes immediately readable (EOF) after only 1s (< 5s ping window).
+        peer_sock.close()
+        raw1.fail_ping = True
+        fake_pool.clock.advance(1.0)
+
+        with pg_mod.connect_postgres(dsn) as c2:
+            assert c2._conn is not raw1
+            assert raw1.closed
+            assert any(q == "SELECT 1" for q, _ in raw1.queries)
+            assert not c2._conn.closed
+        assert len(fake_pool.created) == 2
+    finally:
+        client_sock.close()
+        peer_sock.close()
+
+
+def test_broken_socket_exit_preserves_original_exception_and_base_exception_closes(fake_pool: Any) -> None:
+    """F3: Broken/errored rollback in __exit__ never masks original exception, and BaseException on commit closes."""
+    dsn = "postgresql://user:pw@localhost/db_exit"
+
+    # 1. Socket already marked broken when original exception exits the context manager.
+    with pytest.raises(RuntimeError, match="original_query_error"):
+        with pg_mod.connect_postgres(dsn) as c1:
+            raw1 = c1._conn
+            raw1.broken = True
+            raw1.fail_rollback = True
+            raise RuntimeError("original_query_error")
+    assert raw1.rollbacks == 0
+    assert raw1.closed
+    assert fake_pool.pool.idle_count(dsn) == 0
+
+    # 2. Socket not yet flagged broken, but rollback() itself fails -> original exception still wins.
+    with pytest.raises(ValueError, match="original_app_error"):
+        with pg_mod.connect_postgres(dsn) as c2:
+            raw2 = c2._conn
+            raw2.fail_rollback = True
+            raise ValueError("original_app_error")
+    assert raw2.closed
+    assert fake_pool.pool.idle_count(dsn) == 0
+
+    # 3. BaseException (e.g. KeyboardInterrupt / CancelledError) during commit closes connection instead of pooling.
+    with pytest.raises(KeyboardInterrupt):
+        with pg_mod.connect_postgres(dsn) as c3:
+            raw3 = c3._conn
+            raw3.fail_commit_exc = KeyboardInterrupt()
+    assert raw3.closed
+    assert fake_pool.pool.idle_count(dsn) == 0
+
+
+def test_validate_postgres_connection_uses_unpooled_connection(fake_pool: Any) -> None:
+    """F3: Startup validation uses pooled=False so it never parks an idle connection."""
+    dsn = "postgresql://user:pw@localhost/db_validate"
+    pg_mod.validate_postgres_connection(dsn)
+    assert len(fake_pool.created) == 1
+    assert fake_pool.created[0].closed
+    assert fake_pool.pool.idle_count(dsn) == 0
 
 
 @pytest.mark.live

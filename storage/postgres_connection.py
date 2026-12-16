@@ -9,6 +9,7 @@ import atexit
 import logging
 import os
 from pathlib import Path
+import select
 import sys
 import threading
 import time
@@ -20,12 +21,12 @@ from .sql_dialect import POSTGRES
 
 _LOGGER = logging.getLogger(__name__)
 
-# Process-local bounded idle connection pool defaults (Phase 1.6b / C09).
+# Process-local bounded idle connection pool defaults.
 # Checkout never blocks: these cap only idle connections kept warm for reuse.
 # Concurrent checkouts beyond idle supply open fresh connections immediately
 # and close excess ones on release.
-DEFAULT_MAX_IDLE_PER_DSN = 2
-DEFAULT_MAX_IDLE_TOTAL = 8
+DEFAULT_MAX_IDLE_PER_DSN = 1
+DEFAULT_MAX_IDLE_TOTAL = 4
 DEFAULT_IDLE_TTL_SECONDS = 45.0
 DEFAULT_PING_AFTER_IDLE_SECONDS = 5.0
 
@@ -257,6 +258,38 @@ def _close_quietly(raw_conn: Any) -> None:
         )
 
 
+def _socket_has_pending_input(raw_conn: Any) -> bool:
+    """Return True when an idle connection's socket is immediately readable (EOF, HUP, or server error)."""
+    fileno_fn = getattr(raw_conn, "fileno", None)
+    if not callable(fileno_fn):
+        return False
+    try:
+        fd = fileno_fn()
+    except Exception as exc:
+        _LOGGER.debug(
+            "Unable to inspect pooled PostgreSQL socket fd; forcing ping. "
+            "event=postgres_pool_fd_inspect_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+    if not isinstance(fd, int) or fd < 0:
+        return False
+    try:
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            return bool(poller.poll(0))
+        readable, _, _ = select.select([fd], [], [], 0.0)
+        return bool(readable)
+    except Exception as exc:
+        _LOGGER.debug(
+            "Polling pooled PostgreSQL socket failed; forcing ping. "
+            "event=postgres_pool_fd_poll_failed error_type=%s",
+            type(exc).__name__,
+        )
+        return True
+
+
 def _ping_connection(raw_conn: Any) -> bool:
     """Verify an idle connection still answers ``SELECT 1`` and leave it IDLE."""
     try:
@@ -480,7 +513,8 @@ class _PostgresConnectionPool:
                 _close_quietly(entry.conn)
                 continue
             idle_age = now - entry.returned_at
-            if idle_age >= self._ping_after_idle_seconds and not _ping_connection(entry.conn):
+            needs_ping = idle_age >= self._ping_after_idle_seconds or _socket_has_pending_input(entry.conn)
+            if needs_ping and not _ping_connection(entry.conn):
                 _close_quietly(entry.conn)
                 continue
             return entry.conn, True
@@ -495,9 +529,9 @@ class _PostgresConnectionPool:
         ):
             _close_quietly(raw_conn)
             return
-        if bool(getattr(raw_conn, "read_only", False)):
+        if getattr(raw_conn, "read_only", None) is not None:
             try:
-                raw_conn.read_only = False
+                raw_conn.read_only = None
             except Exception:
                 _close_quietly(raw_conn)
                 return
@@ -592,6 +626,10 @@ class PostgresConnection:
         self._released = False
         if self._pooled:
             raw_conn, from_pool = _POSTGRES_POOL.acquire(dsn, _connect_psycopg)
+            if not from_pool and _is_poolable_connection(raw_conn):
+                # Disable psycopg's automatic server-side prepared statements on pooled
+                # connections so pooled sessions carry no accumulated prepared-statement state.
+                raw_conn.prepare_threshold = None
         else:
             raw_conn, from_pool = _connect_psycopg(dsn), False
         from storage.read_only import repositories_are_read_only
@@ -606,6 +644,8 @@ class PostgresConnection:
                     self._conn = _CLOSED_CONNECTION
                     raise
                 raw_conn = _connect_psycopg(dsn)
+                if _is_poolable_connection(raw_conn):
+                    raw_conn.prepare_threshold = None
                 try:
                     raw_conn.read_only = True
                 except Exception:
@@ -636,10 +676,23 @@ class PostgresConnection:
         try:
             if not self._released:
                 if exc_type is not None:
-                    self._conn.rollback()
+                    if not bool(getattr(self._conn, "closed", False)) and not bool(
+                        getattr(self._conn, "broken", False)
+                    ):
+                        try:
+                            self._conn.rollback()
+                        except Exception as rollback_exc:
+                            healthy = False
+                            _LOGGER.debug(
+                                "Ignoring rollback failure on errored PostgreSQL connection to preserve "
+                                "original exception. event=postgres_exit_rollback_failed error_type=%s",
+                                type(rollback_exc).__name__,
+                            )
+                    else:
+                        healthy = False
                 else:
                     self._conn.commit()
-        except Exception:
+        except BaseException:
             healthy = False
             raise
         finally:
@@ -695,7 +748,7 @@ def connect_postgres(
 
 
 def validate_postgres_connection(dsn: str) -> None:
-    with connect_postgres(dsn) as conn:
+    with connect_postgres(dsn, pooled=False) as conn:
         conn.execute("SELECT 1").fetchone()
 
 

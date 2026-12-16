@@ -481,6 +481,18 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
             strict=True,
         )
     assert errors_upg == []
+    missing_tables = sorted(set(fresh_state.tables_cols) - set(upgraded_state.tables_cols))
+    assert missing_tables == [], (
+        f"Upgraded 0.9->0.10 PostgreSQL schema is missing fresh 0.10 tables: {missing_tables}"
+    )
+    missing_fresh_cols = {
+        table: sorted(fresh_state.tables_cols[table] - upgraded_state.tables_cols[table])
+        for table in sorted(fresh_state.tables_cols)
+        if not (fresh_state.tables_cols[table] <= upgraded_state.tables_cols[table])
+    }
+    assert missing_fresh_cols == {}, (
+        f"Upgraded 0.9->0.10 PostgreSQL schema is missing fresh 0.10 columns: {missing_fresh_cols}"
+    )
     shared_tables = sorted(fixture_tables & set(fresh_state.tables_cols))
     assert len(shared_tables) >= 125
     mismatches: dict[str, tuple[set[str], set[str]]] = {}
@@ -576,6 +588,18 @@ def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
         upg_cols = _schema_columns(upgraded_schema)
         fresh_cols = _schema_columns(fresh_schema)
         assert "changed_fields" in upg_cols.get("change_ledger", set())
+        missing_tables = sorted(set(fresh_cols) - set(upg_cols))
+        assert missing_tables == [], (
+            f"Live PostgreSQL upgraded schema is missing fresh 0.10 tables: {missing_tables}"
+        )
+        missing_fresh_cols = {
+            t: sorted(fresh_cols[t] - upg_cols[t])
+            for t in sorted(fresh_cols)
+            if not (fresh_cols[t] <= upg_cols[t])
+        }
+        assert missing_fresh_cols == {}, (
+            f"Live PostgreSQL upgraded schema is missing fresh 0.10 columns: {missing_fresh_cols}"
+        )
         shared = sorted(set(upg_cols) & set(fresh_cols))
         assert len(shared) >= 125
         mismatches = {
