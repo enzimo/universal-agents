@@ -4483,9 +4483,9 @@ async def _run_adapter_host_service(
 async def _run_activity_collector_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
-    import signal
     from runtime_hosting.manifest_rendering import (
         render_activity_collector_runtime_manifest,
+        write_runtime_manifest,
     )
     from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
 
@@ -4497,25 +4497,23 @@ async def _run_activity_collector_service(
 
     manifest = render_activity_collector_runtime_manifest(config)
     manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
-    manifests_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"]
-    tmp_path = manifest_path.with_suffix(f"{manifest_path.suffix}.tmp.{os.getpid()}")
-    tmp_path.write_text(
-        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    manifest_path = write_runtime_manifest(
+        manifest,
+        manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"],
     )
-    tmp_path.replace(manifest_path)
 
     child_env = dict(os.environ)
     child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
     inject_collector_postgres_dsn(config, child_env, source_env=child_env)
 
-    # C69: Replace the Python wrapper directly on POSIX so SIGTERM/SIGINT, PID, and exit code
-    # belong to ua-telemetry with no orphaned child holding the port.
-    if hasattr(os, "execve"):
+    # C69 / C77(3): Replace the Python wrapper directly on POSIX so SIGTERM/SIGINT, PID, and exit
+    # code belong to ua-telemetry with no orphaned child holding the port.
+    if os.name == "posix":
         sys.stdout.flush()
         sys.stderr.flush()
         os.execve(command[0], command, child_env)
+
+    import signal
 
     proc = await asyncio.create_subprocess_exec(*command, env=child_env)
     try:

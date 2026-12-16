@@ -1910,6 +1910,7 @@ def build_activity_collector_restart_refresher(
     from activity_collector.binary import inject_collector_postgres_dsn
     from runtime_hosting.manifest_rendering import (
         render_activity_collector_runtime_manifest,
+        write_runtime_manifest,
     )
     from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
 
@@ -1917,16 +1918,7 @@ def build_activity_collector_restart_refresher(
         try:
             refreshed_config = GatewayInstanceConfig.load_for_process(config_path)
             manifest = render_activity_collector_runtime_manifest(refreshed_config)
-            manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = manifest_path.with_suffix(
-                f"{manifest_path.suffix}.tmp.{os.getpid()}"
-            )
-            temporary.write_text(
-                json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
-                + "\n",
-                encoding="utf-8",
-            )
-            temporary.replace(manifest_path)
+            write_runtime_manifest(manifest, manifest_path)
             collector_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
             if not collector_dsn_from_operator_env:
                 collector_env.pop(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV, None)
@@ -3117,6 +3109,15 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # C71 / C77(1): Locate the Rust ua-telemetry binary before upgrading instance_config.yaml,
+    # cleaning team.env, preparing databases, or writing manifests so a missing binary refuses
+    # cleanly without mutating any instance files on disk.
+    try:
+        activity_collector_command = build_activity_collector_command(config_path)
+    except FileNotFoundError as exc:
+        LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
+        return 2
+
     # Classify bundled vs external NATS before any disk mutation: external NATS refuses
     # removed shared NATS auth vars/settings fail-closed here; bundled NATS cleans team.env
     # and 0.9 config fields after protocol1_ids passes and strips ambient legacy vars.
@@ -3177,13 +3178,6 @@ def main() -> int:
         validate_runtime_layout(config)
     except RuntimeLayoutError as exc:
         LOGGER.error("Headless launch refused. %s", exc)
-        return 2
-    # C71 / C08(4): Locate the Rust ua-telemetry binary before preparing databases, writing
-    # manifests, or modifying team.env so missing-binary failures refuse cleanly without mutations.
-    try:
-        activity_collector_command = build_activity_collector_command(config_path)
-    except FileNotFoundError as exc:
-        LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
         return 2
     # Before anything starts: holding the run lock proves that no agent process
     # of an earlier run is alive, so their unfinished worker starts can be

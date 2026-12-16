@@ -186,9 +186,10 @@ impl PostgresSslMode {
             "require" => Ok(Self::Require),
             "verify-ca" => Ok(Self::VerifyCa),
             "verify-full" => Ok(Self::VerifyFull),
-            other => Err(StorageError::InvalidArgument(format!(
-                "Unsupported PostgreSQL sslmode '{other}'. Expected one of: disable, allow, prefer, require, verify-ca, verify-full."
-            ))),
+            // C76(b): Never echo the supplied sslmode value in error messages.
+            _ => Err(StorageError::InvalidArgument(
+                "Unsupported PostgreSQL sslmode. Expected one of: disable, allow, prefer, require, verify-ca, verify-full.".into(),
+            )),
         }
     }
 }
@@ -239,9 +240,13 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
         .or_else(|| trimmed.strip_prefix("postgres://"))
     {
         parse_uri_into_params(rest, &mut params)?;
-    } else if trimmed.contains("://") {
-        // C68: Never pass a mistyped URI scheme into the keyword parser where the password could
-        // be treated as a setting name.
+    } else if trimmed
+        .split_once('=')
+        .map_or(trimmed, |(before_eq, _)| before_eq)
+        .contains("://")
+    {
+        // C68 / C76(c): Refuse unsupported URI schemes (checked only before the first '=' so a
+        // valid keyword-form password containing '://' is still parsed normally).
         return Err(StorageError::InvalidArgument(
             "Unsupported PostgreSQL DSN URI scheme; expected 'postgres://' or 'postgresql://'."
                 .into(),
@@ -565,14 +570,54 @@ fn parse_uri_into_params(
     Ok(())
 }
 
+/// C76(a): Only echo a setting name when it is on the fixed list of known libpq parameters
+/// (supported or common unsupported ones); never echo arbitrary text from a malformed DSN.
+const KNOWN_LIBPQ_SETTING_NAMES: &[&str] = &[
+    // Supported by ua-telemetry
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "sslmode",
+    "sslrootcert",
+    "options",
+    "application_name",
+    "connect_timeout",
+    "keepalives_idle",
+    "target_session_attrs",
+    // Common unsupported libpq parameters safe to name in error output
+    "sslcert",
+    "sslkey",
+    "sslpassword",
+    "sslcrl",
+    "sslcrldir",
+    "sslsni",
+    "sslcompression",
+    "ssl_min_protocol_version",
+    "ssl_max_protocol_version",
+    "gssencmode",
+    "gsslib",
+    "krbsrvname",
+    "channel_binding",
+    "keepalives",
+    "keepalives_interval",
+    "keepalives_count",
+    "tcp_user_timeout",
+    "passfile",
+    "service",
+    "load_balance_hosts",
+    "requirepeer",
+    "requiressl",
+    "fallback_application_name",
+    "client_encoding",
+    "replication",
+];
+
 fn format_safe_dsn_key_label(raw: &str) -> String {
     let trimmed = raw.trim();
-    if !trimmed.is_empty()
-        && trimmed.len() <= 32
-        && trimmed
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-    {
+    if KNOWN_LIBPQ_SETTING_NAMES.contains(&trimmed) {
         format!("'{trimmed}'")
     } else {
         "a setting name that is not valid".to_string()
@@ -2912,8 +2957,8 @@ mod tests {
                 .contains(&secret.to_ascii_lowercase())
         );
 
-        // C68: Mistyped URLs (missing colon, SQLAlchemy scheme, quoted URL, unterminated quote)
-        // must NEVER leak passwords in error output (checked case-insensitively).
+        // C68 / C76: Mistyped URLs, unquoted passwords with spaces/'=', unknown query params,
+        // and bad sslmode values must NEVER leak secrets in error output (case-insensitive check).
         let mixed_secret = "S3cretPw99Zz";
         for bad in [
             format!("postgresql//ua:{mixed_secret}@db.example.internal:5432/ua?sslmode=require"),
@@ -2924,6 +2969,9 @@ mod tests {
                 "\"postgresql://ua:{mixed_secret}@db.example.internal:5432/ua?sslmode=require\""
             ),
             format!("postgresql//ua:{mixed_secret}@db:5432/ua='unterminated"),
+            format!("host=db user=ua password=ab {mixed_secret}=cd dbname=ua"),
+            format!("postgresql://ua@db/ua?{mixed_secret}=1"),
+            format!("postgresql://ua@db/ua?sslmode={mixed_secret}"),
         ] {
             let err = parse_postgres_dsn(&bad).unwrap_err();
             let msg = err.to_string();
@@ -2933,6 +2981,13 @@ mod tests {
                 "mistyped DSN error leaked secret: {msg}"
             );
         }
+
+        // C76(c): A valid keyword-form DSN whose password contains '://' must still parse cleanly.
+        let kw_with_scheme =
+            format!("host=127.0.0.1 port=5432 user=ua password=ab://{mixed_secret} dbname=ua");
+        let parsed_kw = parse_postgres_dsn(&kw_with_scheme).unwrap();
+        assert_eq!(parsed_kw.host_display, "127.0.0.1");
+        assert_eq!(parsed_kw.dbname_display, "ua");
     }
 
     const TEST_CA_PEM: &str = "\

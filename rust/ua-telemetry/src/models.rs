@@ -97,18 +97,35 @@ fn sanitize_opt_id(opt: &mut Option<String>) {
     }
 }
 
-fn strip_nul_in_json(value: Value) -> Value {
+fn strip_nul_in_place(text: &mut String) {
+    if text.contains('\0') {
+        text.retain(|c| c != '\0');
+    }
+}
+
+fn strip_nul_in_json_in_place(value: &mut Value) {
     match value {
-        Value::String(s) => Value::String(strip_nul(&s)),
-        Value::Array(items) => Value::Array(items.into_iter().map(strip_nul_in_json).collect()),
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(strip_nul(&k), strip_nul_in_json(v));
+        Value::String(s) => strip_nul_in_place(s),
+        Value::Array(items) => {
+            for item in items {
+                strip_nul_in_json_in_place(item);
             }
-            Value::Object(out)
         }
-        other => other,
+        Value::Object(map) => {
+            let needs_key_rewrite = map.keys().any(|k| k.contains('\0'));
+            if needs_key_rewrite {
+                let taken = std::mem::take(map);
+                for (k, mut v) in taken {
+                    strip_nul_in_json_in_place(&mut v);
+                    map.insert(strip_nul(&k).into_owned(), v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    strip_nul_in_json_in_place(v);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -491,14 +508,14 @@ impl TaskActivityEvent {
     /// Strip NUL characters (rejected by PostgreSQL TEXT columns) and validate cross-backend
     /// invariants (`activity_event_id`, RFC 3339 `created_at`, 32-bit `sequence`) (C70).
     pub fn sanitize_and_validate(&mut self) -> Result<(), ValidationError> {
-        self.activity_event_id = strip_nul(&self.activity_event_id);
+        strip_nul_in_place(&mut self.activity_event_id);
         if self.activity_event_id.trim().is_empty() {
             return Err(ValidationError(
                 "activity_event_id must not be empty.".into(),
             ));
         }
-        self.message_class = strip_nul(&self.message_class);
-        self.created_at = strip_nul(&self.created_at);
+        strip_nul_in_place(&mut self.message_class);
+        strip_nul_in_place(&mut self.created_at);
         if DateTime::parse_from_rfc3339(self.created_at.trim()).is_err() {
             return Err(ValidationError(
                 "created_at must be a valid RFC 3339 timestamp.".into(),
@@ -529,17 +546,12 @@ impl TaskActivityEvent {
             &mut self.trace_id,
             &mut self.span_id,
         ] {
-            if let Some(val) = field.as_mut()
-                && val.contains('\0')
-            {
-                *val = strip_nul(val);
+            if let Some(val) = field.as_mut() {
+                strip_nul_in_place(val);
             }
         }
-        if self.summary.contains('\0') {
-            self.summary = strip_nul(&self.summary);
-        }
-        let raw_details = std::mem::replace(&mut self.details, Value::Object(Map::new()));
-        self.details = strip_nul_in_json(raw_details);
+        strip_nul_in_place(&mut self.summary);
+        strip_nul_in_json_in_place(&mut self.details);
         Ok(())
     }
 }

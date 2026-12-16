@@ -150,6 +150,18 @@ def render_activity_collector_runtime_manifest(
     config: GatewayInstanceConfig,
 ) -> ActivityCollectorRuntimeManifestV1:
     settings = config.activity_collector
+    if settings.storage.backend == STORAGE_BACKEND_POSTGRES:
+        storage_manifest = RuntimeStorageManifestV1(
+            backend=STORAGE_BACKEND_POSTGRES,
+            postgres_dsn=RuntimeSecretReferenceV1.for_env(
+                ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+            ),
+        )
+    else:
+        storage_manifest = _storage_manifest(
+            config.activity_collector_storage_settings,
+            postgres_dsn_env_var=ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+        )
     payload: dict[str, object] = {
         "schema_version": RUNTIME_MANIFEST_SCHEMA_VERSION,
         "service": "activity_collector",
@@ -162,10 +174,7 @@ def render_activity_collector_runtime_manifest(
         "admin_url_path": settings.admin_url_path,
         "otel_trace_base_url": settings.otel_trace_base_url,
         "batch_max_events": settings.batch_max_events,
-        "storage": _storage_manifest(
-            config.activity_collector_storage_settings,
-            postgres_dsn_env_var=ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
-        ),
+        "storage": storage_manifest,
         "user_token": RuntimeSecretReferenceV1.for_env(
             ACTIVITY_COLLECTOR_USER_TOKEN_ENV
         ),
@@ -297,6 +306,23 @@ def render_runtime_manifests(
     )
 
 
+def write_runtime_manifest(
+    manifest: RuntimeManifestV1,
+    path: str | Path,
+) -> Path:
+    """Atomically write one runtime manifest JSON file (C77)."""
+
+    target = Path(path).expanduser().resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_suffix(f"{target.suffix}.tmp.{os.getpid()}")
+    temporary.write_text(
+        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(target)
+    return target
+
+
 def write_runtime_manifests(
     config: GatewayInstanceConfig,
     output_dir: str | Path,
@@ -308,14 +334,7 @@ def write_runtime_manifests(
     written: list[Path] = []
     for manifest in render_runtime_manifests(config):
         path = destination / RUNTIME_MANIFEST_FILENAMES[manifest.service]
-        temporary = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
-        temporary.write_text(
-            json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
-            + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(path)
-        written.append(path)
+        written.append(write_runtime_manifest(manifest, path))
     return tuple(written)
 
 

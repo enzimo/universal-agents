@@ -616,6 +616,15 @@ impl TelemetryStore {
                 .sanitize_and_validate()
                 .map_err(|err| StorageError::InvalidArgument(err.to_string()))?;
         }
+        self.upsert_sanitized_activity_events(events).await
+    }
+
+    /// Persist events that the HTTP boundary already validated with `sanitize_and_validate`
+    /// without scanning every field a second time (C77(6)).
+    pub(crate) async fn upsert_sanitized_activity_events(
+        &self,
+        events: Vec<TaskActivityEvent>,
+    ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_activity_events(events).await,
             Self::Postgres(store) => store.upsert_activity_events(events).await,

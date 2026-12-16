@@ -10,6 +10,7 @@
 
 use regex::Regex;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 /// Replacement placeholder for redacted secrets and identity numbers.
@@ -184,12 +185,13 @@ fn apply_step(text: &mut String, changed: &mut bool, updated: String) {
     }
 }
 
-/// Remove NUL (`U+0000`) characters that PostgreSQL TEXT columns reject (C70).
-pub fn strip_nul(text: &str) -> String {
+/// Remove NUL (`U+0000`) characters that PostgreSQL TEXT columns reject (C70, C77(6)).
+/// Borrows the input without allocating when no NUL is present.
+pub fn strip_nul(text: &str) -> Cow<'_, str> {
     if text.contains('\0') {
-        text.replace('\0', "")
+        Cow::Owned(text.replace('\0', ""))
     } else {
-        text.to_string()
+        Cow::Borrowed(text)
     }
 }
 
@@ -199,7 +201,7 @@ pub fn redact_sensitive_text(input: &str) -> (String, bool) {
     if input.is_empty() {
         return (String::new(), false);
     }
-    let mut text = strip_nul(input);
+    let mut text = strip_nul(input).into_owned();
     let mut changed = false;
 
     let updated = PRIVATE_KEY_RE
@@ -309,7 +311,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let clean = strip_nul(text);
     let count = clean.chars().count();
     if count <= max_chars {
-        return clean;
+        return clean.into_owned();
     }
     if max_chars == 1 {
         return "…".to_string();

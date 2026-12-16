@@ -332,7 +332,11 @@ async fn handle_single_event(State(state): State<Arc<AppState>>, body: Bytes) ->
         return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
     let should_broadcast = !event.activity_type.is_team_wide_excluded();
-    let inserted = match state.store.upsert_activity_events(vec![event]).await {
+    let inserted = match state
+        .store
+        .upsert_sanitized_activity_events(vec![event])
+        .await
+    {
         Ok(n) => n,
         Err(err) => return storage_err_response(err),
     };
@@ -413,7 +417,7 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
     let should_broadcast = events
         .iter()
         .any(|ev| !ev.activity_type.is_team_wide_excluded());
-    let inserted = match state.store.upsert_activity_events(events).await {
+    let inserted = match state.store.upsert_sanitized_activity_events(events).await {
         Ok(n) => n,
         Err(err) => return storage_err_response(err),
     };
@@ -1146,6 +1150,19 @@ async fn handle_user_conversation_progress(
     State(state): State<Arc<AppState>>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if params
+        .get("conversation_id")
+        .is_some_and(|s| s.contains('\0'))
+        || params
+            .get("top_level_task_id")
+            .is_some_and(|s| s.contains('\0'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Query parameters must not contain NUL characters.",
+        )
+            .into_response();
+    }
     let conversation_id = params
         .get("conversation_id")
         .map(|s| s.trim().to_string())
@@ -2144,6 +2161,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_limit.status(), StatusCode::BAD_REQUEST);
+
+        let bad_nul = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/user/conversation-progress?conversation_id=%00")
+                    .header("authorization", "Bearer user-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_nul.status(), StatusCode::BAD_REQUEST);
 
         let prog_resp = app
             .clone()

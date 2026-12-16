@@ -1073,8 +1073,8 @@ async def test_activity_collector_postgres_binary_end_to_end_and_dedicated_dsn(
 
     import json
     import os
-    from urllib.parse import quote
     from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
     from storage.postgres_connection import connect_postgres
     from tests.telemetry_support import run_telemetry_retention
 
@@ -1106,8 +1106,7 @@ async def test_activity_collector_postgres_binary_end_to_end_and_dedicated_dsn(
     monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "pg-admin-token")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "pg-ingest-token")
 
-    sep = "&" if "?" in base_dsn else "?"
-    schema_dsn = f"{base_dsn}{sep}options={quote(f'-c search_path={schema}', safe='')}"
+    schema_dsn = make_conninfo(base_dsn, options=f"-c search_path={schema}")
 
     config = GatewayInstanceConfig.create(
         instance_name="collector-pg-e2e",
@@ -1169,3 +1168,15 @@ async def test_activity_collector_postgres_binary_end_to_end_and_dedicated_dsn(
         with connect_postgres(base_dsn) as conn:
             conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
             conn.commit()
+
+
+def test_resolve_cargo_target_directory_honors_cargo_target_dir(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C75: Test binary helper queries cargo metadata so CARGO_TARGET_DIR is always respected."""
+
+    from tests.telemetry_support import resolve_cargo_target_directory
+
+    custom_target = tmp_path / "custom-cargo-target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
+    assert resolve_cargo_target_directory() == custom_target.resolve()

@@ -7,6 +7,7 @@ the binary from ambient ``PATH``; build it with ``cargo build --locked -p ua-tel
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import signal
 import socket
@@ -26,22 +27,64 @@ from activity_collector.binary import (
 from assistant_gateway.config import GatewayInstanceConfig
 from runtime_hosting.manifest_rendering import (
     render_activity_collector_runtime_manifest,
+    write_runtime_manifest,
 )
 
 ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES = 1_048_576
 _BUILD_LOCK = threading.Lock()
-_BUILT_TEST_BINARY: Path | None = None
+_BUILT_TEST_BINARIES: dict[Path, Path] = {}
+
+
+def resolve_cargo_target_directory() -> Path:
+    """Return Cargo's active target directory, honoring CARGO_TARGET_DIR and cargo config (C75)."""
+
+    metadata = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if metadata.returncode != 0:
+        raise RuntimeError(
+            f"Failed to query cargo metadata (exit {metadata.returncode}):\n"
+            f"{metadata.stderr}\n{metadata.stdout}"
+        )
+    parsed = json.loads(metadata.stdout)
+    target_dir = str(parsed.get("target_directory") or "").strip()
+    if not target_dir:
+        raise RuntimeError("cargo metadata returned an empty target_directory.")
+    return Path(target_dir).expanduser().resolve()
+
+
+def _extract_built_executable(cargo_json_stdout: str) -> Path | None:
+    executable: Path | None = None
+    for raw_line in cargo_json_stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") != "compiler-artifact":
+            continue
+        target = message.get("target") or {}
+        if target.get("name") == "ua-telemetry" and "bin" in (target.get("kind") or ()):
+            raw_exec = message.get("executable")
+            if isinstance(raw_exec, str) and raw_exec.strip():
+                executable = Path(raw_exec).expanduser().resolve()
+    return executable
 
 
 def resolve_test_telemetry_binary() -> Path:
-    """Resolve the test ``ua-telemetry`` binary without ambient PATH or stale release binaries (C09(1), C65).
+    """Resolve the test ``ua-telemetry`` binary without ambient PATH or stale binaries (C09(1), C65, C75).
 
     If ``UA_TELEMETRY_BIN`` is explicitly set, uses that executable directly (failing loudly if
-    missing). Otherwise builds ``target/debug/ua-telemetry`` once per test process with
-    ``cargo build --locked -p ua-telemetry`` and returns that exact path.
+    missing). Otherwise runs ``cargo build --locked -p ua-telemetry --message-format=json`` once
+    per active Cargo target directory and returns the exact built executable path.
     """
 
-    global _BUILT_TEST_BINARY
     override = str(os.environ.get(UA_TELEMETRY_BIN_ENV) or "").strip()
     if override:
         candidate = Path(override).expanduser()
@@ -51,11 +94,20 @@ def resolve_test_telemetry_binary() -> Path:
             f"{UA_TELEMETRY_BIN_ENV}={override!r} does not point to an executable ua-telemetry binary."
         )
 
+    target_dir = resolve_cargo_target_directory()
     with _BUILD_LOCK:
-        if _BUILT_TEST_BINARY is not None and _BUILT_TEST_BINARY.is_file():
-            return _BUILT_TEST_BINARY
+        cached = _BUILT_TEST_BINARIES.get(target_dir)
+        if cached is not None and cached.is_file():
+            return cached
         build = subprocess.run(
-            ["cargo", "build", "--locked", "-p", "ua-telemetry"],
+            [
+                "cargo",
+                "build",
+                "--locked",
+                "-p",
+                "ua-telemetry",
+                "--message-format=json",
+            ],
             cwd=REPO_ROOT,
             text=True,
             capture_output=True,
@@ -66,10 +118,12 @@ def resolve_test_telemetry_binary() -> Path:
                 f"Failed to build ua-telemetry for tests (exit {build.returncode}):\n"
                 f"{build.stderr}\n{build.stdout}"
             )
-        target = (REPO_ROOT / "target" / "debug" / "ua-telemetry").resolve()
+        target = _extract_built_executable(build.stdout) or (
+            target_dir / "debug" / "ua-telemetry"
+        ).resolve()
         if not (target.is_file() and os.access(target, os.X_OK)):
             raise FileNotFoundError(f"Expected built binary at {target}")
-        _BUILT_TEST_BINARY = target
+        _BUILT_TEST_BINARIES[target_dir] = target
         return target
 
 
@@ -91,9 +145,7 @@ def write_collector_manifest(
         / "service-manifests"
         / "activity-collector.runtime-manifest.v1.json"
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(manifest.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    return target
+    return write_runtime_manifest(manifest, target)
 
 
 def build_collector_env(

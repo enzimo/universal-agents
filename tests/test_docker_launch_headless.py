@@ -1199,18 +1199,31 @@ def test_activity_collector_command_and_scoped_telemetry_secrets(tmp_path: Path)
 def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C66: An in-app scope='all' restart re-renders the collector manifest before respawning ua-telemetry."""
+    """C66 / C77(4): In-app scope='all' restart refreshes collector manifest and config-sourced Postgres DSN."""
     import json
+    import yaml
     from docker.launch_headless import (
         build_activity_collector_restart_refresher,
         run_supervised,
     )
     from runtime_hosting.manifest_rendering import write_runtime_manifests
+    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+
+    def _write_config_with_dsn(cfg: GatewayInstanceConfig, path: Path) -> None:
+        raw = cfg.to_yaml_dict()
+        if cfg.activity_collector.storage.postgres.dsn:
+            raw.setdefault("activity_collector", {}).setdefault("storage", {}).setdefault(
+                "postgres", {}
+            )["dsn"] = cfg.activity_collector.storage.postgres.dsn
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
 
     config = _make_config(tmp_path)
     config.retention.activity_events_days = 45
+    config.activity_collector.storage.backend = "postgres"
+    config.activity_collector.storage.postgres.dsn = "postgresql://u:first@db:5432/act"
     config_path = tmp_path / "instance" / "instance_config.yaml"
-    config.save(config_path)
+    _write_config_with_dsn(config, config_path)
 
     manifest_paths = write_runtime_manifests(
         config, config.instance_root_path / "runtime" / "service-manifests"
@@ -1222,6 +1235,7 @@ def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
 
     events: list[str] = []
     manifest_days_seen_at_collector_start: list[int] = []
+    dsn_seen_at_collector_start: list[str | None] = []
 
     def fake_popen(command, *, cwd=None, env=None, pass_fds=()):
         del cwd, pass_fds
@@ -1230,6 +1244,9 @@ def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
         if name == "activity":
             payload = json.loads(collector_manifest_path.read_text(encoding="utf-8"))
             manifest_days_seen_at_collector_start.append(payload["activity_events_days"])
+            dsn_seen_at_collector_start.append(
+                (env or {}).get(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV)
+            )
         return _SupervisedProcess(name, events)
 
     restart_delivered = False
@@ -1238,17 +1255,22 @@ def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
         nonlocal restart_delivered
         if not restart_delivered:
             restart_delivered = True
-            # Operator saves a new retention period (45 -> 365) before triggering restart scope='all'.
+            # First restart: update retention (45 -> 365) and config-sourced Postgres DSN.
             updated = GatewayInstanceConfig.load(config_path)
             updated.retention.activity_events_days = 365
-            updated.save(config_path)
-            return {"scope": "all", "reason": "settings changed", "request_path": "req.json"}
+            updated.activity_collector.storage.postgres.dsn = "postgresql://u:second@db:5432/act"
+            _write_config_with_dsn(updated, config_path)
+            return {"scope": "all", "reason": "settings changed", "request_path": "req1.json"}
         return None
 
     monkeypatch.setattr("docker.launch_headless.subprocess.Popen", fake_popen)
     monkeypatch.setattr("docker.launch_headless.time.sleep", lambda _seconds: None)
     monkeypatch.setattr("docker.launch_headless.pop_runtime_restart_request", fake_pop_restart)
 
+    collector_env: dict[str, str] = {
+        "UA_RUNTIME_MANIFEST": str(collector_manifest_path),
+        ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV: "postgresql://u:first@db:5432/act",
+    }
     refresher = build_activity_collector_restart_refresher(
         config_path=config_path,
         manifest_path=collector_manifest_path,
@@ -1261,18 +1283,45 @@ def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
         activity_collector_command=["activity"],
         manager_env={},
         gateway_env={},
-        activity_collector_env={"UA_RUNTIME_MANIFEST": str(collector_manifest_path)},
+        activity_collector_env=collector_env,
         refresh_activity_collector=refresher,
     )
 
     assert manifest_days_seen_at_collector_start == [45, 365]
+    assert dsn_seen_at_collector_start == [
+        "postgresql://u:first@db:5432/act",
+        "postgresql://u:second@db:5432/act",
+    ]
     assert json.loads(collector_manifest_path.read_text())["activity_events_days"] == 365
+
+    # Switching collector back to SQLite clears the injected config-sourced DSN on next refresh.
+    sqlite_cfg = GatewayInstanceConfig.load(config_path)
+    sqlite_cfg.activity_collector.storage.backend = "sqlite"
+    sqlite_cfg.activity_collector.storage.postgres.dsn = ""
+    _write_config_with_dsn(sqlite_cfg, config_path)
+    refresher(collector_env)
+    assert ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV not in collector_env
+    assert json.loads(collector_manifest_path.read_text())["storage"]["backend"] == "sqlite"
+
+    # Operator-provided ACTIVITY_COLLECTOR_POSTGRES_DSN is preserved unchanged across refreshes.
+    op_refresher = build_activity_collector_restart_refresher(
+        config_path=config_path,
+        manifest_path=collector_manifest_path,
+        source_env={},
+        collector_dsn_from_operator_env=True,
+    )
+    op_env = {
+        "UA_RUNTIME_MANIFEST": str(collector_manifest_path),
+        ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV: "postgresql://u:operator@db:5432/act",
+    }
+    op_refresher(op_env)
+    assert op_env[ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV] == "postgresql://u:operator@db:5432/act"
 
 
 def test_missing_telemetry_binary_refuses_launch_before_setup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C71 / C08(4): Missing ua-telemetry refuses cleanly with exit 2 before DB or manifest setup."""
+    """C71 / C77(1): Missing ua-telemetry refuses cleanly with exit 2 before config upgrade, DB, or manifest setup."""
     import docker.launch_headless as lh
 
     config = _make_config(tmp_path)
@@ -1280,7 +1329,12 @@ def test_missing_telemetry_binary_refuses_launch_before_setup(
     config.save(config_path)
 
     setup_called: list[str] = []
-    monkeypatch.setattr(lh, "validate_runtime_layout", lambda _cfg: None)
+    monkeypatch.setattr(
+        lh,
+        "ensure_instance_config_ready_for_headless_launch",
+        lambda *_a, **_kw: setup_called.append("config_upgrade"),
+    )
+    monkeypatch.setattr(lh, "validate_runtime_layout", lambda _cfg: setup_called.append("layout"))
     monkeypatch.setattr(
         lh, "prepare_instance_databases", lambda *_a, **_kw: setup_called.append("db")
     )
@@ -1300,9 +1354,14 @@ def test_missing_telemetry_binary_refuses_launch_before_setup(
 
 
 def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_mode(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C72: Upgraded team.env gains ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN once; environment mode warns cleanly."""
+    """C72 / C74: Upgraded team.env gains ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN once; read-only and environment modes warn cleanly."""
+    from assistant_gateway.instance_secrets import (
+        generate_credentials_command,
+        internal_credential_request,
+    )
+    from instance_upgrades import telemetry_credentials as tc
     from instance_upgrades.telemetry_credentials import ensure_agent_query_token_for_launch
     from internal_credentials import parse_env_file
     from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
@@ -1328,7 +1387,27 @@ def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_m
     assert added_second is False
     assert parse_env_file(env_path)["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"] == token_first
 
-    # Environment-mode installs do not write a file and log one clear warning.
+    # C74: Read-only / unwritable team.env never raises; returns False, leaves env unchanged,
+    # and logs event=telemetry_agent_query_token_missing with the working generate_credentials_command.
+    ro_env_path = tmp_path / "instance" / "readonly.env"
+    ro_env_path.write_text("ACTIVITY_COLLECTOR_USER_TOKEN=acu_ro\n", encoding="utf-8")
+    expected_cmd = generate_credentials_command(internal_credential_request(config, env={}))
+
+    def _raise_perm(*_a, **_kw):
+        raise PermissionError(13, "Permission denied", str(ro_env_path))
+
+    monkeypatch.setattr(tc, "merge_env_file", _raise_perm)
+    caplog.clear()
+    ro_inherited: dict[str, str] = {"ACTIVITY_COLLECTOR_USER_TOKEN": "acu_ro"}
+    with caplog.at_level(logging.WARNING, logger="instance_upgrades.telemetry_credentials"):
+        added_ro = ensure_agent_query_token_for_launch(config, ro_env_path, ro_inherited)
+    assert added_ro is False
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in ro_inherited
+    assert "event=telemetry_agent_query_token_missing" in caplog.text
+    assert expected_cmd in caplog.text
+    assert str(ro_env_path) in caplog.text
+
+    # Environment-mode installs do not write a file and log one clear warning with the exact command.
     caplog.clear()
     config.launch.secrets_source = SECRETS_SOURCE_ENVIRONMENT
     env_only: dict[str, str] = {}
@@ -1337,6 +1416,6 @@ def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_m
     assert added_env_mode is False
     assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in env_only
     assert "event=telemetry_agent_query_token_missing" in caplog.text
-    assert "generate_internal_credentials" in caplog.text
+    assert expected_cmd in caplog.text
 
 

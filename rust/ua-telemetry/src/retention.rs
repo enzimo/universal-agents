@@ -1472,6 +1472,29 @@ mod tests {
             4
         );
 
+        // 2b. Pre-set shutdown stops before deleting any batch and flags more_remaining (C73, C77(4)).
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(true);
+        let _keep_tx = stop_tx;
+        cfg.time_budget = DEFAULT_TIME_BUDGET;
+        let stopped_pass =
+            run_retention_once_at_with_shutdown(&store, &cfg, base_now(), Some(&stop_rx))
+                .await
+                .unwrap();
+        assert!(stopped_pass.succeeded);
+        assert_eq!(stopped_pass.total_rows, 0);
+        assert!(stopped_pass.any_more_remaining);
+        assert_eq!(
+            store
+                .list_recent_events(RecentEventsFilter {
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .len(),
+            4
+        );
+
         // 3. Background loop runs and exits cleanly on shutdown signal.
         let (tx, rx) = tokio::sync::watch::channel(false);
         let loop_store = store.clone();
