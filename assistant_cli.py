@@ -23,6 +23,7 @@ from assistant_gateway.bootstrap import bootstrap_instance, seed_default_gateway
 from activity_collector.binary import (
     build_telemetry_serve_command,
     inject_collector_postgres_dsn,
+    resolve_telemetry_binary,
 )
 from assistant_gateway.channel_bridge import ChannelBridge
 from runtime_settings.common import DEFAULT_TELEGRAM_MANAGER_OFFLINE_POLICY, TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY, TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING
@@ -1823,6 +1824,33 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             p.add_argument("peer_id", help="External peer identifier.")
             p.add_argument("--note", default=None)
+
+    telemetry_parser = subparsers.add_parser(
+        "telemetry",
+        help=(
+            "Inspect telemetry, manage frozen analysis scopes, run doctor checks, "
+            "or back up SQLite storage via the Rust ua-telemetry CLI."
+        ),
+    )
+    telemetry_parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to instance_config.yaml (resolves collector DB, state dir, and team_id).",
+    )
+    telemetry_parser.add_argument(
+        "--env",
+        default=None,
+        help="Optional path to team.env to load before resolving collector storage settings.",
+    )
+    telemetry_parser.add_argument(
+        "telemetry_args",
+        nargs=argparse.REMAINDER,
+        help=(
+            "Subcommand and flags passed to ua-telemetry "
+            "(e.g. summary --json, actions --tool web_search, usage --group-by model, "
+            "observations, traces, trace <id>, scope create --name <name>, doctor --full, backup <dest>)."
+        ),
+    )
 
     return parser
 
@@ -4531,6 +4559,123 @@ async def _run_activity_collector_service(
         raise RuntimeError(f"ua-telemetry serve exited with status {returncode}.")
 
 
+def _extract_wrapper_flag(
+    args: list[str], flag: str
+) -> tuple[str | None, list[str]]:
+    """Extract optional ``--config`` / ``--env`` if placed after the telemetry subcommand."""
+    extracted: str | None = None
+    kept: list[str] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        if token == flag and i + 1 < len(args):
+            extracted = args[i + 1]
+            i += 2
+            continue
+        if token.startswith(f"{flag}="):
+            extracted = token.split("=", 1)[1]
+            i += 1
+            continue
+        kept.append(token)
+        i += 1
+    return extracted, kept
+
+
+def _has_any_flag(args: list[str], names: tuple[str, ...]) -> bool:
+    for token in args:
+        base = token.split("=", 1)[0]
+        if base in names:
+            return True
+    return False
+
+
+def _run_telemetry_cli(
+    config_path: str | None,
+    *,
+    env_path: str | None = None,
+    telemetry_args: list[str] | None = None,
+) -> int:
+    """Invoke the Rust ``ua-telemetry`` operator CLI with config-derived target flags (no CLI secrets)."""
+    import subprocess
+    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+    from storage.backends import STORAGE_BACKEND_POSTGRES
+
+    remaining = list(telemetry_args or [])
+    if remaining and remaining[0] == "--":
+        remaining = remaining[1:]
+
+    trailing_cfg, remaining = _extract_wrapper_flag(remaining, "--config")
+    trailing_env, remaining = _extract_wrapper_flag(remaining, "--env")
+    effective_config = config_path or trailing_cfg
+    effective_env = env_path or trailing_env
+
+    try:
+        binary = resolve_telemetry_binary()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    if not remaining:
+        remaining = ["--help"]
+
+    child_env = dict(os.environ)
+    subcmd = remaining[0]
+    forwarded = list(remaining)
+
+    if effective_config and subcmd not in {"schema", "help", "--help", "-h", "--version", "-V"}:
+        config = _load_gateway_instance_config(
+            _ensure_instance_config_ready(effective_config),
+            env_path=effective_env,
+        )
+        inject_collector_postgres_dsn(config, child_env, source_env=child_env)
+        if subcmd == "retention":
+            if not _has_any_flag(forwarded, ("--manifest",)):
+                from runtime_hosting.manifest_rendering import (
+                    render_activity_collector_runtime_manifest,
+                    write_runtime_manifest,
+                )
+                from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
+
+                manifest = render_activity_collector_runtime_manifest(config)
+                manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
+                manifest_path = write_runtime_manifest(
+                    manifest,
+                    manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"],
+                )
+                child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+        else:
+            if not _has_any_flag(
+                forwarded, ("--db", "--sqlite-path", "--manifest", "--backend")
+            ):
+                if config.activity_collector.storage.backend == STORAGE_BACKEND_POSTGRES:
+                    forwarded.extend(
+                        [
+                            "--backend",
+                            "postgres",
+                            "--postgres-dsn-env",
+                            ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+                        ]
+                    )
+                else:
+                    sqlite_path = config.activity_collector_storage_settings.sqlite_path
+                    forwarded.extend(["--db", str(sqlite_path)])
+            if not _has_any_flag(forwarded, ("--state-dir",)):
+                forwarded.extend(["--state-dir", str(config.layout.state_dir)])
+            if (
+                subcmd != "backup"
+                and not _has_any_flag(forwarded, ("--team", "--team-id"))
+                and getattr(config.manager, "team_id", None)
+            ):
+                forwarded.extend(["--team", str(config.manager.team_id)])
+    elif effective_env:
+        _load_cli_env_file(effective_env)
+        child_env = dict(os.environ)
+
+    proc = subprocess.run([str(binary), *forwarded], env=child_env, check=False)
+    if proc.returncode != 0:
+        raise SystemExit(proc.returncode)
+    return 0
+
+
 async def _run_installation_authority_service(
     config_path: str, *, env_path: str | None = None
 ) -> None:
@@ -6522,6 +6667,13 @@ def main() -> None:
                 _ensure_instance_config_ready(args.config),
                 env_path=args.env,
             )
+        )
+        return
+    if args.command == "telemetry":
+        _run_telemetry_cli(
+            args.config,
+            env_path=args.env,
+            telemetry_args=args.telemetry_args,
         )
         return
     if args.command == "run-installation-authority":

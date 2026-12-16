@@ -2711,19 +2711,31 @@ impl PostgresStore {
         &self,
         table: RetentionTable,
         team_id: Option<String>,
+        since: Option<String>,
     ) -> Result<Option<String>, StorageError> {
         let client = self.get_client().await?;
         let tbl = table.table_name();
         let team = team_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let row = if let Some(tid) = team {
-            let sql = format!("SELECT MIN(created_at) FROM {tbl} WHERE team_id = $1");
-            client.query_one(&sql, &[&tid]).await.map_err(map_pg_err)?
-        } else {
-            let sql = format!("SELECT MIN(created_at) FROM {tbl}");
-            client.query_one(&sql, &[]).await.map_err(map_pg_err)?
-        };
+        let since_clean = since
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut sql = format!("SELECT MIN(created_at) FROM {tbl} WHERE 1=1");
+        let mut params: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
+        let mut idx = 1usize;
+        if let Some(tid) = team {
+            sql.push_str(&format!(" AND team_id = ${idx}"));
+            params.push(Box::new(tid));
+            idx += 1;
+        }
+        if let Some(s) = since_clean {
+            sql.push_str(&format!(" AND created_at >= ${idx}"));
+            params.push(Box::new(s));
+        }
+        let refs: Vec<&(dyn ToSql + Sync)> =
+            params.iter().map(|b| &**b as &(dyn ToSql + Sync)).collect();
+        let row = client.query_one(&sql, &refs).await.map_err(map_pg_err)?;
         row.try_get(0).map_err(map_pg_err)
     }
 
@@ -2772,6 +2784,13 @@ impl PostgresStore {
         let mut params: Vec<Box<dyn ToSql + Sync + Send>> = vec![Box::new(action_ids)];
         let mut p_idx = 2usize;
         apply_pg_visibility_filter(&mut sql, &mut params, &mut p_idx, &filter.visibility);
+        // C102: Enforce team_id on the second query too so colliding action_ids across
+        // teams sharing a database never merge into another team's correlated action.
+        if let Some(tid) = filter.team_id.as_deref().filter(|s| !s.is_empty()) {
+            sql.push_str(&format!(" AND team_id = ${p_idx}"));
+            params.push(Box::new(tid.to_string()));
+            p_idx += 1;
+        }
         if let Some(seq) = filter.through_sequence {
             sql.push_str(&format!(" AND COALESCE(ingest_seq, 0) <= ${p_idx}"));
             params.push(Box::new(seq));
@@ -2899,6 +2918,7 @@ impl PostgresStore {
     pub async fn aggregate_action_outcomes_sql(
         &self,
         filter: TelemetryQueryFilter,
+        include_breakdowns: bool,
     ) -> Result<SqlActionAggregation, StorageError> {
         let client = self.get_client().await?;
         let mut where_clause = String::from(" WHERE 1=1");
@@ -2911,8 +2931,7 @@ impl PostgresStore {
         let cte = format!(
             "WITH filtered AS (
                 SELECT action_id, tool_name, catalog_tool_id, operation_name,
-                       attempt_number, phase, error_kind, task_id,
-                       top_level_task_id, agent_id
+                       attempt_number, phase, error_kind
                 FROM telemetry_actions{where_clause}
              ),
              per_action AS (
@@ -2932,9 +2951,6 @@ impl PostgresStore {
                     MIN(tool_name) AS tool_name,
                     MAX(catalog_tool_id) AS catalog_tool_id,
                     MAX(operation_name) AS operation_name,
-                    MAX(task_id) AS task_id,
-                    MAX(top_level_task_id) AS top_level_task_id,
-                    MAX(agent_id) AS agent_id,
                     CASE
                         WHEN MAX(CASE WHEN phase = 'completed' THEN 1 ELSE 0 END) = 1 THEN 'completed'
                         WHEN MAX(CASE WHEN phase = 'failed' THEN 1 ELSE 0 END) = 1 THEN 'failed'
@@ -2962,8 +2978,13 @@ impl PostgresStore {
         );
         let tool_rows = client.query(&tool_sql, &refs).await.map_err(map_pg_err)?;
         let mut tools = Vec::with_capacity(tool_rows.len());
+        let mut total_actions = 0u64;
+        let mut completed_actions = 0u64;
+        let mut failed_actions = 0u64;
+        let mut denied_actions = 0u64;
+        let mut unresolved_actions = 0u64;
         for row in &tool_rows {
-            tools.push(SqlToolOutcomeRow {
+            let t = SqlToolOutcomeRow {
                 tool_name: row.try_get(0).map_err(map_pg_err)?,
                 catalog_tool_id: row.try_get(1).map_err(map_pg_err)?,
                 calls: row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
@@ -2971,69 +2992,75 @@ impl PostgresStore {
                 failed: row.try_get::<_, i64>(4).map_err(map_pg_err)?.max(0) as u64,
                 denied: row.try_get::<_, i64>(5).map_err(map_pg_err)?.max(0) as u64,
                 unresolved: row.try_get::<_, i64>(6).map_err(map_pg_err)?.max(0) as u64,
-            });
+            };
+            total_actions += t.calls;
+            completed_actions += t.completed;
+            failed_actions += t.failed;
+            denied_actions += t.denied;
+            unresolved_actions += t.unresolved;
+            tools.push(t);
         }
 
-        let totals_sql = format!(
-            "{cte}
-             SELECT COUNT(*)::BIGINT,
-                    COALESCE(SUM(CASE WHEN final_status = 'completed' THEN 1 ELSE 0 END), 0)::BIGINT,
-                    COALESCE(SUM(CASE WHEN final_status = 'failed' THEN 1 ELSE 0 END), 0)::BIGINT,
-                    COALESCE(SUM(CASE WHEN final_status = 'denied' THEN 1 ELSE 0 END), 0)::BIGINT,
-                    COALESCE(SUM(CASE WHEN final_status = 'unresolved' THEN 1 ELSE 0 END), 0)::BIGINT,
-                    COUNT(DISTINCT COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, '')))::BIGINT,
+        // C104: Lightweight distinct-task/distinct-agent query (no redundant 4-CTE scan).
+        let distinct_sql = format!(
+            "SELECT COUNT(DISTINCT COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, '')))::BIGINT,
                     COUNT(DISTINCT NULLIF(agent_id, ''))::BIGINT
-             FROM action_final"
+             FROM telemetry_actions{where_clause}"
         );
-        let t_row = client
-            .query_one(&totals_sql, &refs)
+        let d_row = client
+            .query_one(&distinct_sql, &refs)
             .await
             .map_err(map_pg_err)?;
 
-        let err_sql = format!(
-            "{cte}
-             SELECT tool_name, COALESCE(NULLIF(error_kind, ''), 'unknown_error') AS ek, COUNT(*)::BIGINT
-             FROM action_final
-             WHERE final_status = 'failed'
-             GROUP BY tool_name, ek
-             ORDER BY tool_name ASC, ek ASC"
-        );
-        let err_rows = client.query(&err_sql, &refs).await.map_err(map_pg_err)?;
-        let mut error_kinds = Vec::with_capacity(err_rows.len());
-        for row in &err_rows {
-            error_kinds.push(SqlToolErrorKindRow {
-                tool_name: row.try_get(0).map_err(map_pg_err)?,
-                error_kind: row.try_get(1).map_err(map_pg_err)?,
-                count: row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
-            });
-        }
+        let (error_kinds, denial_ops) = if include_breakdowns {
+            let err_sql = format!(
+                "{cte}
+                 SELECT tool_name, COALESCE(NULLIF(error_kind, ''), 'unknown_error') AS ek, COUNT(*)::BIGINT
+                 FROM action_final
+                 WHERE final_status = 'failed'
+                 GROUP BY tool_name, ek
+                 ORDER BY tool_name ASC, ek ASC"
+            );
+            let err_rows = client.query(&err_sql, &refs).await.map_err(map_pg_err)?;
+            let mut error_kinds = Vec::with_capacity(err_rows.len());
+            for row in &err_rows {
+                error_kinds.push(SqlToolErrorKindRow {
+                    tool_name: row.try_get(0).map_err(map_pg_err)?,
+                    error_kind: row.try_get(1).map_err(map_pg_err)?,
+                    count: row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
+                });
+            }
 
-        let den_sql = format!(
-            "{cte}
-             SELECT tool_name, COALESCE(NULLIF(operation_name, ''), 'unknown') AS op, COUNT(*)::BIGINT
-             FROM action_final
-             WHERE final_status = 'denied' AND operation_name IS NOT NULL AND operation_name != ''
-             GROUP BY tool_name, op
-             ORDER BY tool_name ASC, op ASC"
-        );
-        let den_rows = client.query(&den_sql, &refs).await.map_err(map_pg_err)?;
-        let mut denial_ops = Vec::with_capacity(den_rows.len());
-        for row in &den_rows {
-            denial_ops.push(SqlToolDenialOpRow {
-                tool_name: row.try_get(0).map_err(map_pg_err)?,
-                operation_name: row.try_get(1).map_err(map_pg_err)?,
-                count: row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
-            });
-        }
+            let den_sql = format!(
+                "{cte}
+                 SELECT tool_name, COALESCE(NULLIF(operation_name, ''), 'unknown') AS op, COUNT(*)::BIGINT
+                 FROM action_final
+                 WHERE final_status = 'denied' AND operation_name IS NOT NULL AND operation_name != ''
+                 GROUP BY tool_name, op
+                 ORDER BY tool_name ASC, op ASC"
+            );
+            let den_rows = client.query(&den_sql, &refs).await.map_err(map_pg_err)?;
+            let mut denial_ops = Vec::with_capacity(den_rows.len());
+            for row in &den_rows {
+                denial_ops.push(SqlToolDenialOpRow {
+                    tool_name: row.try_get(0).map_err(map_pg_err)?,
+                    operation_name: row.try_get(1).map_err(map_pg_err)?,
+                    count: row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
+                });
+            }
+            (error_kinds, denial_ops)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         Ok(SqlActionAggregation {
-            total_actions: t_row.try_get::<_, i64>(0).map_err(map_pg_err)?.max(0) as u64,
-            completed_actions: t_row.try_get::<_, i64>(1).map_err(map_pg_err)?.max(0) as u64,
-            failed_actions: t_row.try_get::<_, i64>(2).map_err(map_pg_err)?.max(0) as u64,
-            denied_actions: t_row.try_get::<_, i64>(3).map_err(map_pg_err)?.max(0) as u64,
-            unresolved_actions: t_row.try_get::<_, i64>(4).map_err(map_pg_err)?.max(0) as u64,
-            distinct_tasks: t_row.try_get::<_, i64>(5).map_err(map_pg_err)?.max(0) as u64,
-            distinct_agents: t_row.try_get::<_, i64>(6).map_err(map_pg_err)?.max(0) as u64,
+            total_actions,
+            completed_actions,
+            failed_actions,
+            denied_actions,
+            unresolved_actions,
+            distinct_tasks: d_row.try_get::<_, i64>(0).map_err(map_pg_err)?.max(0) as u64,
+            distinct_agents: d_row.try_get::<_, i64>(1).map_err(map_pg_err)?.max(0) as u64,
             tools,
             error_kinds,
             denial_ops,
@@ -3678,11 +3705,14 @@ fn pg_usage_group_expr(group_by: UsageGroupBy) -> &'static str {
              WHEN provider IS NOT NULL AND provider != '' THEN provider || '/unknown' \
              ELSE 'unknown' END"
         }
+        UsageGroupBy::Provider => "COALESCE(NULLIF(provider, ''), 'unknown')",
         UsageGroupBy::Agent => "COALESCE(NULLIF(agent_name, ''), NULLIF(agent_id, ''), 'unknown')",
         UsageGroupBy::AgentType => "COALESCE(NULLIF(named_agent_type, ''), 'unknown')",
         UsageGroupBy::Task => {
             "COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, ''), 'unknown')"
         }
+        UsageGroupBy::Objective => "COALESCE(NULLIF(objective_id, ''), 'unscoped')",
+        UsageGroupBy::Schedule => "COALESCE(NULLIF(schedule_id, ''), 'unscoped')",
         UsageGroupBy::Day => "SUBSTRING(created_at FROM 1 FOR 10)",
     }
 }
@@ -3818,6 +3848,11 @@ fn append_pg_action_filters(
     }
     if let Some(v) = filter.tool_name.as_deref().filter(|s| !s.is_empty()) {
         sql.push_str(&format!(" AND tool_name = ${}", *idx));
+        params.push(Box::new(v.to_string()));
+        *idx += 1;
+    }
+    if let Some(v) = filter.action_id.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(&format!(" AND action_id = ${}", *idx));
         params.push(Box::new(v.to_string()));
         *idx += 1;
     }

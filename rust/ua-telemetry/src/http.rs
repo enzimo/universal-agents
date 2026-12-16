@@ -2070,6 +2070,7 @@ fn telemetry_req_from_params(
         provider: get("provider"),
         model_id: get("model_id"),
         tool_name: get("tool_name"),
+        action_id: get("action_id"),
         trace_id: get("trace_id"),
         group_by: get("group_by"),
         limit,
@@ -2091,6 +2092,7 @@ fn reject_disallowed_system_params(params: &HashMap<String, String>) -> Result<(
         "task_id",
         "top_level_task_id",
         "trace_id",
+        "action_id",
         "agent_id",
     ] {
         if params.contains_key(forbidden) {
@@ -2405,12 +2407,15 @@ async fn handle_admin_telemetry_scopes_create(
             .into_response();
     }
 
-    // C97: Capture per-table oldest timestamps at scope creation so retention_aged_out triggers
-    // if and only if retention deletes rows that existed in this scope.
-    let lower_bounds = match capture_scope_lower_bounds(&state.store, team_id.as_deref()).await {
-        Ok(bounds) => bounds,
-        Err(err) => return storage_err_response(err),
-    };
+    // C97 & C101: Capture per-table oldest timestamps (>= scope's `since`, if set) at scope
+    // creation so pruning pre-since rows never triggers retention_aged_out.
+    let lower_bounds =
+        match capture_scope_lower_bounds(&state.store, team_id.as_deref(), parsed_since.as_deref())
+            .await
+        {
+            Ok(bounds) => bounds,
+            Err(err) => return storage_err_response(err),
+        };
     filters_map.insert(SCOPE_LOWER_BOUNDS_KEY.into(), Value::Object(lower_bounds));
 
     let scope = TelemetryScope {
@@ -4932,6 +4937,17 @@ mod tests {
                     "task_bob_tl",
                     &ts_bob,
                 ),
+                // C103: Seed a team-scoped action on team_test matching a team activity_events row
+                // so we prove Alice's timeline shows categorical team action metadata while NEVER
+                // leaking the team task's activity summary.
+                mk_act(
+                    "act_team_shared",
+                    "team_test",
+                    crate::models::VisibilityScope::Team,
+                    None,
+                    "task_team_shared",
+                    &ts_bob,
+                ),
                 mk_act(
                     "act_other_team",
                     "team_other",
@@ -4944,8 +4960,9 @@ mod tests {
             .await
             .unwrap();
 
-        // Seed Alice's activity event, Bob's activity event, and 300 NEWER team activity events (C98).
-        let mut activity_batch = Vec::with_capacity(302);
+        // Seed Alice's activity event, Bob's activity event, the shared team task's activity
+        // event, and 300 NEWER team activity events (C98, C103).
+        let mut activity_batch = Vec::with_capacity(303);
         let mut alice_ev = mk_event(
             "evt-alice-1",
             TaskActivityType::Completed,
@@ -4969,6 +4986,18 @@ mod tests {
         bob_ev.task_id = Some("task_bob_tl".into());
         bob_ev.top_level_task_id = Some("task_bob_tl".into());
         activity_batch.push(bob_ev.into_checked().unwrap());
+
+        let mut shared_team_ev = mk_event(
+            "evt-team-shared",
+            TaskActivityType::Completed,
+            TaskActivityStage::Completed,
+            "TEAM_SHARED_ACTIVITY_SUMMARY",
+            &ts_bob,
+            3,
+        );
+        shared_team_ev.task_id = Some("task_team_shared".into());
+        shared_team_ev.top_level_task_id = Some("task_team_shared".into());
+        activity_batch.push(shared_team_ev.into_checked().unwrap());
 
         for i in 0..300 {
             let ts_team = format_utc_iso(base + ChronoDuration::seconds(10 + i as i64));
@@ -5013,6 +5042,18 @@ mod tests {
         assert!(
             alice_tl_body.contains("ALICE_OWN_TIMELINE_SUMMARY"),
             "Alice's own activity event was dropped from her timeline: {alice_tl_body}"
+        );
+        assert!(
+            alice_tl_body.contains("act_team_shared"),
+            "Alice's timeline should include categorical team action metadata: {alice_tl_body}"
+        );
+        assert!(
+            !alice_tl_body.contains("TEAM_SHARED_ACTIVITY_SUMMARY"),
+            "Team task activity summary leaked into Alice's timeline: {alice_tl_body}"
+        );
+        assert!(
+            !alice_tl_body.contains("preview_act_team_shared"),
+            "Team task preview leaked into Alice's timeline: {alice_tl_body}"
         );
         assert!(
             !alice_tl_body.contains("BOB_SECRET_TIMELINE_SUMMARY"),

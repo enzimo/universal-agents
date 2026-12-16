@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use ua_telemetry::cli::run_operator_cli;
 use ua_telemetry::config::{UA_RUNTIME_MANIFEST_ENV, load_runtime_config};
 use ua_telemetry::http::{AppState, serve_http};
 use ua_telemetry::retention::{
@@ -21,8 +22,9 @@ use ua_telemetry::retention::{
 };
 use ua_telemetry::storage::{SqlDialect, TelemetryStore, canonical_schema_sql};
 
-fn init_logging() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+fn init_logging(default_level: &str) {
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
@@ -35,9 +37,22 @@ fn usage() -> &'static str {
   ua-telemetry serve [--manifest <PATH>]
   ua-telemetry retention run [--manifest <PATH>] [--dry-run]
   ua-telemetry schema --dialect <sqlite|postgres>
+  ua-telemetry summary [TARGET] [FILTERS] [--json]
+  ua-telemetry timeline [TARGET] [FILTERS] [--json]
+  ua-telemetry actions [TARGET] [FILTERS] [--action-id <ID>] [--include-debug] [--json]
+  ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]
+  ua-telemetry observations [TARGET] [FILTERS] [--json]
+  ua-telemetry traces [TARGET] [FILTERS] [--json]
+  ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--json]
+  ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]
+  ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]
+  ua-telemetry scope show <SCOPE_ID> [TARGET] [--json]
+  ua-telemetry doctor [TARGET] [--full] [--fast|--exact] [--json]
+  ua-telemetry backup <DEST_PATH> [TARGET] [--json]
   ua-telemetry --version | -V | --help | -h
 
-Secrets are read only from environment variables or *_FILE paths named in UA_RUNTIME_MANIFEST."
+TARGET: --db <SQLITE_PATH> | --manifest <PATH> | --backend postgres [--postgres-dsn-env <ENV_VAR>]
+Secrets are read only from environment variables or *_FILE paths (never CLI arguments)."
 }
 
 fn resolve_manifest_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -242,8 +257,13 @@ fn cmd_schema(args: &[String]) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_logging();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let default_log = if args.first().map(String::as_str) == Some("serve") {
+        "info"
+    } else {
+        "warn"
+    };
+    init_logging(default_log);
     if args.is_empty() || matches!(args[0].as_str(), "--help" | "-h" | "help") {
         println!("{}", usage());
         return ExitCode::SUCCESS;
@@ -282,9 +302,21 @@ async fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
-        other => {
-            eprintln!("Unknown command '{other}'.\n\n{}", usage());
-            ExitCode::from(2)
-        }
+        other => match run_operator_cli(other, &args[1..]).await {
+            Ok(Some(out)) => {
+                if !out.stdout.is_empty() {
+                    println!("{}", out.stdout);
+                }
+                ExitCode::from(out.exit_code)
+            }
+            Ok(None) => {
+                eprintln!("Unknown command '{other}'.\n\n{}", usage());
+                ExitCode::from(2)
+            }
+            Err(msg) => {
+                eprintln!("{msg}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

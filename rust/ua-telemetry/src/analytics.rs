@@ -164,41 +164,55 @@ pub fn parse_usage_group_by(
         None => UsageGroupBy::Model,
         Some(val) => match val.to_ascii_lowercase().as_str() {
             "model" => UsageGroupBy::Model,
+            "provider" => UsageGroupBy::Provider,
             "agent" => UsageGroupBy::Agent,
             "agent_type" | "named_agent_type" => UsageGroupBy::AgentType,
             "task" => UsageGroupBy::Task,
+            "objective" => UsageGroupBy::Objective,
+            "schedule" => UsageGroupBy::Schedule,
             "day" | "date" => UsageGroupBy::Day,
             other => {
                 return Err(AnalyticsError::BadRequest(format!(
-                    "Invalid group_by '{other}'. Expected one of: model, agent, agent_type, task, day."
+                    "Invalid group_by '{other}'. Expected one of: model, provider, agent, agent_type, task, objective, schedule, day."
                 )));
             }
         },
     };
     if matches!(audience, AudienceView::System)
-        && matches!(parsed, UsageGroupBy::Task | UsageGroupBy::Agent)
+        && matches!(
+            parsed,
+            UsageGroupBy::Task
+                | UsageGroupBy::Agent
+                | UsageGroupBy::Objective
+                | UsageGroupBy::Schedule
+        )
     {
         return Err(AnalyticsError::BadRequest(format!(
-            "group_by='{}' is not permitted on system-agent telemetry endpoints; use model, agent_type, or day.",
+            "group_by='{}' is not permitted on system-agent telemetry endpoints; use model, provider, agent_type, or day.",
             parsed.as_str()
         )));
     }
     Ok(parsed)
 }
 
-/// Capture per-table oldest timestamps for `team_id` at scope creation so later queries detect
-/// whether retention has actually aged out rows from that saved scope (C97).
+/// Capture per-table oldest timestamps for `team_id` (optionally conditioned on the scope's
+/// normalized `since` bound) at scope creation so later queries detect whether retention has
+/// actually aged out rows inside that saved scope (C97, C101).
 pub async fn capture_scope_lower_bounds(
     store: &TelemetryStore,
     team_id: Option<&str>,
+    since: Option<&str>,
 ) -> Result<Map<String, Value>, StorageError> {
     let mut bounds = Map::new();
     let team = team_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let since_opt = since
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     for table in RetentionTable::ALL {
         let oldest = store
-            .oldest_row_timestamp_for_team(table, team.clone())
+            .oldest_row_timestamp_for_team(table, team.clone(), since_opt.clone())
             .await?;
         bounds.insert(
             table.table_name().to_string(),
@@ -224,6 +238,7 @@ pub struct AnalyticsRequest {
     pub provider: Option<String>,
     pub model_id: Option<String>,
     pub tool_name: Option<String>,
+    pub action_id: Option<String>,
     pub trace_id: Option<String>,
     pub group_by: Option<String>,
     pub limit: Option<usize>,
@@ -289,6 +304,7 @@ pub async fn resolve_analytics_window(
     let mut provider = clean_opt(req.provider.clone());
     let mut model_id = clean_opt(req.model_id.clone());
     let mut tool_name = clean_opt(req.tool_name.clone());
+    let action_id = clean_opt(req.action_id.clone());
     let trace_id = clean_opt(req.trace_id.clone());
 
     let mut resolved_scope: Option<TelemetryScope> = None;
@@ -363,10 +379,11 @@ pub async fn resolve_analytics_window(
             || top_level_task_id.is_some()
             || agent_id.is_some()
             || trace_id.is_some()
+            || action_id.is_some()
             || conversation_id.is_some())
     {
         return Err(AnalyticsError::BadRequest(
-            "Entity-level filters (task_id, top_level_task_id, agent_id, trace_id, conversation_id) are not permitted for system-agent telemetry queries.".into(),
+            "Entity-level filters (task_id, top_level_task_id, agent_id, trace_id, action_id, conversation_id) are not permitted for system-agent telemetry queries.".into(),
         ));
     }
 
@@ -382,18 +399,19 @@ pub async fn resolve_analytics_window(
         || top_level_task_id.is_some()
         || conversation_id.is_some()
         || trace_id.is_some()
+        || action_id.is_some()
         || resolved_scope.is_some();
     if since.is_none() && !has_specific_entity {
         let default_since = Utc::now() - ChronoDuration::days(DEFAULT_ANALYTICS_WINDOW_DAYS);
         since = Some(default_since.to_rfc3339_opts(SecondsFormat::Micros, false));
     }
 
-    // Per-table oldest retained timestamps scoped to this team (C97).
+    // Per-table oldest retained timestamps scoped to this team and effective `since` (C97, C101).
     let mut current_oldest_by_table: HashMap<&'static str, Option<String>> = HashMap::new();
     let mut oldest_retained: Option<String> = None;
     for table in RetentionTable::ALL {
         let ts_opt = store
-            .oldest_row_timestamp_for_team(table, team_id.clone())
+            .oldest_row_timestamp_for_team(table, team_id.clone(), since.clone())
             .await?;
         if let Some(ref ts) = ts_opt {
             oldest_retained = match oldest_retained {
@@ -405,10 +423,10 @@ pub async fn resolve_analytics_window(
         current_oldest_by_table.insert(table.table_name(), ts_opt);
     }
 
-    // C97: Accurate retention_aged_out detection.
-    // - Saved scope: compare each table's current oldest row against the lower bound recorded at
-    //   scope creation (`_scope_lower_bounds`). Aged out iff a table that had rows at freeze now
-    //   has no rows or a strictly newer oldest row.
+    // C97 & C101: Accurate retention_aged_out detection.
+    // - Saved scope: compare each table's current oldest row (>= effective `since`) against the
+    //   lower bound recorded at scope creation (`_scope_lower_bounds`). Pruning rows older than
+    //   `since` never triggers `retention_aged_out`; deleting rows inside the scope flips it true.
     // - Live window: aged out iff the collector's last live retention cutoff is strictly newer
     //   than `since`. A fresh store where retention never deleted rows always reports `false`.
     let retention_aged_out = if let Some(ref scope) = resolved_scope {
@@ -422,9 +440,14 @@ pub async fn resolve_analytics_window(
                 let Some(recorded) = bounds.get(tbl).and_then(Value::as_str) else {
                     return false;
                 };
+                // If caller narrowed `since` past the recorded bound, ignore pre-since pruning.
+                let effective_recorded = match since.as_deref() {
+                    Some(eff_since) if eff_since > recorded => eff_since,
+                    _ => recorded,
+                };
                 match current_oldest_by_table.get(tbl).and_then(|o| o.as_deref()) {
-                    None => true, // Rows that existed at scope creation are now completely gone.
-                    Some(cur) => cur > recorded,
+                    None => true, // Rows that existed inside the scope are now completely gone.
+                    Some(cur) => cur > effective_recorded,
                 }
             })
         } else {
@@ -463,6 +486,7 @@ pub async fn resolve_analytics_window(
         provider,
         model_id,
         tool_name,
+        action_id,
         trace_id,
         limit: MAX_ANALYTICS_ROWS,
     };
@@ -905,6 +929,12 @@ pub struct UsageBucket {
 
 fn turn_group_key(turn: &TelemetryTurnRecord, group_by: UsageGroupBy) -> String {
     match group_by {
+        UsageGroupBy::Provider => turn
+            .provider
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string(),
         UsageGroupBy::Agent => turn
             .agent_name
             .as_deref()
@@ -924,6 +954,18 @@ fn turn_group_key(turn: &TelemetryTurnRecord, group_by: UsageGroupBy) -> String 
             .filter(|s| !s.is_empty())
             .or(turn.task_id.as_deref().filter(|s| !s.is_empty()))
             .unwrap_or("unknown")
+            .to_string(),
+        UsageGroupBy::Objective => turn
+            .objective_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unscoped")
+            .to_string(),
+        UsageGroupBy::Schedule => turn
+            .schedule_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unscoped")
             .to_string(),
         UsageGroupBy::Day => turn.created_at.get(..10).unwrap_or("unknown").to_string(),
         UsageGroupBy::Model => {
@@ -1471,12 +1513,12 @@ pub async fn query_summary(
 ) -> Result<TelemetrySummaryReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
 
-    // C94: Exact SQL aggregations across the entire window/scope (zero 5,000-row undercounting!).
+    // C94 & C104: Exact SQL aggregations across the entire window/scope (skip error/denial breakdowns for summary).
     let sql_usage = store
         .aggregate_turn_usage_sql(win.filter.clone(), UsageGroupBy::Model)
         .await?;
     let sql_actions = store
-        .aggregate_action_outcomes_sql(win.filter.clone())
+        .aggregate_action_outcomes_sql(win.filter.clone(), false)
         .await?;
     let sql_spans = store.aggregate_span_counts_sql(win.filter.clone()).await?;
 
@@ -1636,12 +1678,12 @@ pub async fn query_observations(
 ) -> Result<ObservationsReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
 
-    // Exact SQL totals for failures, denials, unresolved, failovers, and coverage gaps (C94).
+    // Exact SQL totals for failures, denials, unresolved, failovers, and coverage gaps (C94, C104).
     let sql_usage = store
         .aggregate_turn_usage_sql(win.filter.clone(), UsageGroupBy::Model)
         .await?;
     let sql_actions = store
-        .aggregate_action_outcomes_sql(win.filter.clone())
+        .aggregate_action_outcomes_sql(win.filter.clone(), true)
         .await?;
 
     // Bounded whole-action sample for retries, duration percentiles, and skill candidates.
@@ -2591,7 +2633,7 @@ mod tests {
         assert!(!fresh.scope.retention_aged_out);
 
         // 2. Saved scope recording lower bounds at creation -> FALSE before delete, TRUE after oldest row deleted!
-        let bounds = capture_scope_lower_bounds(&store, Some("team_a"))
+        let bounds = capture_scope_lower_bounds(&store, Some("team_a"), None)
             .await
             .unwrap();
         let mut filters = Map::new();
@@ -2682,5 +2724,125 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_del.counts.turns, 1);
+
+        // 4. C101: Bounded scope with filters.since survives deletion of rows OLDER than since
+        // (retention_aged_out stays FALSE), and flips TRUE only when a row INSIDE the scope is deleted.
+        let t_ancient = format_utc_iso(now - ChronoDuration::days(45));
+        let t_since = (now - ChronoDuration::days(7)).to_rfc3339_opts(SecondsFormat::Micros, false);
+        let t_inside_1 = format_utc_iso(now - ChronoDuration::days(5));
+        let t_inside_2 = format_utc_iso(now - ChronoDuration::days(1));
+        store
+            .upsert_turns(vec![
+                mk_turn(
+                    "t_ancient",
+                    &t_ancient,
+                    "claude-sonnet-4",
+                    UsageStatus::Observed,
+                    Some(10),
+                    Some(5),
+                    Some(100),
+                    false,
+                )
+                .into_checked(512)
+                .unwrap(),
+                mk_turn(
+                    "t_inside_1",
+                    &t_inside_1,
+                    "claude-sonnet-4",
+                    UsageStatus::Observed,
+                    Some(10),
+                    Some(5),
+                    Some(100),
+                    false,
+                )
+                .into_checked(512)
+                .unwrap(),
+                mk_turn(
+                    "t_inside_2",
+                    &t_inside_2,
+                    "claude-sonnet-4",
+                    UsageStatus::Observed,
+                    Some(10),
+                    Some(5),
+                    Some(100),
+                    false,
+                )
+                .into_checked(512)
+                .unwrap(),
+            ])
+            .await
+            .unwrap();
+        let bounded_bounds = capture_scope_lower_bounds(&store, Some("team_a"), Some(&t_since))
+            .await
+            .unwrap();
+        let mut bounded_filters = Map::new();
+        bounded_filters.insert("since".into(), Value::String(t_since.clone()));
+        bounded_filters.insert(SCOPE_LOWER_BOUNDS_KEY.into(), Value::Object(bounded_bounds));
+        let bounded_seq = store.current_max_seq().await.unwrap();
+        let bounded_scope = store
+            .create_scope(TelemetryScope {
+                scope_id: "scope_c101_bounded".into(),
+                name: "C101-bounded".into(),
+                description: None,
+                created_at: format_utc_iso(now),
+                created_by: Some("admin".into()),
+                team_id: Some("team_a".into()),
+                through_sequence: bounded_seq,
+                filters: Value::Object(bounded_filters),
+            })
+            .await
+            .unwrap();
+
+        // Deleting pre-since row `t_ancient` MUST NOT flip retention_aged_out to true!
+        assert_eq!(
+            store
+                .delete_rows_by_pks(RetentionTable::TelemetryTurns, vec!["t_ancient".into()])
+                .await
+                .unwrap(),
+            1
+        );
+        let after_pre_since_del = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &AnalyticsRequest {
+                team_id: Some("team_a".into()),
+                scope_id: Some(bounded_scope.scope_id.clone()),
+                ..AnalyticsRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !after_pre_since_del.scope.retention_aged_out,
+            "pruning rows older than scope.since must not trigger retention_aged_out"
+        );
+
+        // Deleting `t_inside_1` (oldest row INSIDE the bounded scope) MUST flip retention_aged_out to true!
+        assert_eq!(
+            store
+                .delete_rows_by_pks(RetentionTable::TelemetryTurns, vec!["t_inside_1".into()])
+                .await
+                .unwrap(),
+            1
+        );
+        let after_in_scope_del = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &AnalyticsRequest {
+                team_id: Some("team_a".into()),
+                scope_id: Some(bounded_scope.scope_id.clone()),
+                ..AnalyticsRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            after_in_scope_del.scope.retention_aged_out,
+            "deleting oldest row inside bounded scope must flip retention_aged_out=true"
+        );
     }
 }

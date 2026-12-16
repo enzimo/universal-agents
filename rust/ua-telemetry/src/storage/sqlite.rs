@@ -1832,22 +1832,31 @@ impl SqliteStore {
         &self,
         table: RetentionTable,
         team_id: Option<String>,
+        since: Option<String>,
     ) -> Result<Option<String>, StorageError> {
         let team = team_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let since_clean = since
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self.readers
             .with_conn(move |conn| {
                 let tbl = table.table_name();
+                let mut sql = format!("SELECT MIN(created_at) FROM {tbl} WHERE 1=1");
+                let mut params: Vec<SqlValue> = Vec::new();
                 if let Some(tid) = team {
-                    let sql = format!("SELECT MIN(created_at) FROM {tbl} WHERE team_id = ?1");
-                    conn.query_row(&sql, [tid], |row| row.get::<_, Option<String>>(0))
-                        .map_err(map_sql_err)
-                } else {
-                    let sql = format!("SELECT MIN(created_at) FROM {tbl}");
-                    conn.query_row(&sql, [], |row| row.get::<_, Option<String>>(0))
-                        .map_err(map_sql_err)
+                    sql.push_str(" AND team_id = ?");
+                    params.push(SqlValue::Text(tid));
                 }
+                if let Some(s) = since_clean {
+                    sql.push_str(" AND created_at >= ?");
+                    params.push(SqlValue::Text(s));
+                }
+                conn.query_row(&sql, params_from_iter(params), |row| {
+                    row.get::<_, Option<String>>(0)
+                })
+                .map_err(map_sql_err)
             })
             .await
     }
@@ -1895,6 +1904,12 @@ impl SqliteStore {
                 let mut params: Vec<SqlValue> =
                     action_ids.into_iter().map(SqlValue::Text).collect();
                 apply_sqlite_visibility_filter(&mut sql, &mut params, &filter.visibility);
+                // C102: Enforce team_id on the second query too so colliding action_ids across
+                // teams sharing a database never merge into another team's correlated action.
+                if let Some(tid) = filter.team_id.as_deref().filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND team_id = ?");
+                    params.push(SqlValue::Text(tid.to_string()));
+                }
                 if let Some(seq) = filter.through_sequence {
                     sql.push_str(" AND COALESCE(ingest_seq, 0) <= ?");
                     params.push(SqlValue::Integer(seq));
@@ -2029,6 +2044,7 @@ impl SqliteStore {
     pub async fn aggregate_action_outcomes_sql(
         &self,
         filter: TelemetryQueryFilter,
+        include_breakdowns: bool,
     ) -> Result<SqlActionAggregation, StorageError> {
         self.readers
             .with_conn(move |conn| {
@@ -2039,8 +2055,7 @@ impl SqliteStore {
                 let cte = format!(
                     "WITH filtered AS (
                         SELECT action_id, tool_name, catalog_tool_id, operation_name,
-                               attempt_number, phase, error_kind, task_id,
-                               top_level_task_id, agent_id
+                               attempt_number, phase, error_kind
                         FROM telemetry_actions{where_clause}
                      ),
                      per_action AS (
@@ -2060,9 +2075,6 @@ impl SqliteStore {
                             MIN(tool_name) AS tool_name,
                             MAX(catalog_tool_id) AS catalog_tool_id,
                             MAX(operation_name) AS operation_name,
-                            MAX(task_id) AS task_id,
-                            MAX(top_level_task_id) AS top_level_task_id,
-                            MAX(agent_id) AS agent_id,
                             CASE
                                 WHEN MAX(CASE WHEN phase = 'completed' THEN 1 ELSE 0 END) = 1 THEN 'completed'
                                 WHEN MAX(CASE WHEN phase = 'failed' THEN 1 ELSE 0 END) = 1 THEN 'failed'
@@ -2105,87 +2117,85 @@ impl SqliteStore {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(map_sql_err)?;
 
-                let totals_sql = format!(
-                    "{cte}
-                     SELECT COUNT(*),
-                            COALESCE(SUM(CASE WHEN final_status = 'completed' THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN final_status = 'failed' THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN final_status = 'denied' THEN 1 ELSE 0 END), 0),
-                            COALESCE(SUM(CASE WHEN final_status = 'unresolved' THEN 1 ELSE 0 END), 0),
-                            COUNT(DISTINCT COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, ''))),
+                // C104: Sum outcome totals directly from per-tool rows; run only a lightweight
+                // distinct-task/distinct-agent scan instead of repeating the 4-CTE query.
+                let mut total_actions = 0u64;
+                let mut completed_actions = 0u64;
+                let mut failed_actions = 0u64;
+                let mut denied_actions = 0u64;
+                let mut unresolved_actions = 0u64;
+                for t in &tools {
+                    total_actions += t.calls;
+                    completed_actions += t.completed;
+                    failed_actions += t.failed;
+                    denied_actions += t.denied;
+                    unresolved_actions += t.unresolved;
+                }
+
+                let distinct_sql = format!(
+                    "SELECT COUNT(DISTINCT COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, ''))),
                             COUNT(DISTINCT NULLIF(agent_id, ''))
-                     FROM action_final"
+                     FROM telemetry_actions{where_clause}"
                 );
-                let (tot, comp, fail, den, unres, d_tasks, d_agents): (
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                    i64,
-                ) = conn
-                    .query_row(&totals_sql, params_from_iter(params.clone()), |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                        ))
+                let (d_tasks, d_agents): (i64, i64) = conn
+                    .query_row(&distinct_sql, params_from_iter(params.clone()), |row| {
+                        Ok((row.get(0)?, row.get(1)?))
                     })
                     .map_err(map_sql_err)?;
 
-                let err_sql = format!(
-                    "{cte}
-                     SELECT tool_name, COALESCE(NULLIF(error_kind, ''), 'unknown_error') AS ek, COUNT(*)
-                     FROM action_final
-                     WHERE final_status = 'failed'
-                     GROUP BY tool_name, ek
-                     ORDER BY tool_name ASC, ek ASC"
-                );
-                let mut err_stmt = conn.prepare(&err_sql).map_err(map_sql_err)?;
-                let error_kinds = err_stmt
-                    .query_map(params_from_iter(params.clone()), |row| {
-                        Ok(SqlToolErrorKindRow {
-                            tool_name: row.get(0)?,
-                            error_kind: row.get(1)?,
-                            count: row.get::<_, i64>(2)?.max(0) as u64,
+                let (error_kinds, denial_ops) = if include_breakdowns {
+                    let err_sql = format!(
+                        "{cte}
+                         SELECT tool_name, COALESCE(NULLIF(error_kind, ''), 'unknown_error') AS ek, COUNT(*)
+                         FROM action_final
+                         WHERE final_status = 'failed'
+                         GROUP BY tool_name, ek
+                         ORDER BY tool_name ASC, ek ASC"
+                    );
+                    let mut err_stmt = conn.prepare(&err_sql).map_err(map_sql_err)?;
+                    let error_kinds = err_stmt
+                        .query_map(params_from_iter(params.clone()), |row| {
+                            Ok(SqlToolErrorKindRow {
+                                tool_name: row.get(0)?,
+                                error_kind: row.get(1)?,
+                                count: row.get::<_, i64>(2)?.max(0) as u64,
+                            })
                         })
-                    })
-                    .map_err(map_sql_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_sql_err)?;
+                        .map_err(map_sql_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(map_sql_err)?;
 
-                let den_sql = format!(
-                    "{cte}
-                     SELECT tool_name, COALESCE(NULLIF(operation_name, ''), 'unknown') AS op, COUNT(*)
-                     FROM action_final
-                     WHERE final_status = 'denied' AND operation_name IS NOT NULL AND operation_name != ''
-                     GROUP BY tool_name, op
-                     ORDER BY tool_name ASC, op ASC"
-                );
-                let mut den_stmt = conn.prepare(&den_sql).map_err(map_sql_err)?;
-                let denial_ops = den_stmt
-                    .query_map(params_from_iter(params), |row| {
-                        Ok(SqlToolDenialOpRow {
-                            tool_name: row.get(0)?,
-                            operation_name: row.get(1)?,
-                            count: row.get::<_, i64>(2)?.max(0) as u64,
+                    let den_sql = format!(
+                        "{cte}
+                         SELECT tool_name, COALESCE(NULLIF(operation_name, ''), 'unknown') AS op, COUNT(*)
+                         FROM action_final
+                         WHERE final_status = 'denied' AND operation_name IS NOT NULL AND operation_name != ''
+                         GROUP BY tool_name, op
+                         ORDER BY tool_name ASC, op ASC"
+                    );
+                    let mut den_stmt = conn.prepare(&den_sql).map_err(map_sql_err)?;
+                    let denial_ops = den_stmt
+                        .query_map(params_from_iter(params), |row| {
+                            Ok(SqlToolDenialOpRow {
+                                tool_name: row.get(0)?,
+                                operation_name: row.get(1)?,
+                                count: row.get::<_, i64>(2)?.max(0) as u64,
+                            })
                         })
-                    })
-                    .map_err(map_sql_err)?
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_sql_err)?;
+                        .map_err(map_sql_err)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(map_sql_err)?;
+                    (error_kinds, denial_ops)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
 
                 Ok(SqlActionAggregation {
-                    total_actions: tot.max(0) as u64,
-                    completed_actions: comp.max(0) as u64,
-                    failed_actions: fail.max(0) as u64,
-                    denied_actions: den.max(0) as u64,
-                    unresolved_actions: unres.max(0) as u64,
+                    total_actions,
+                    completed_actions,
+                    failed_actions,
+                    denied_actions,
+                    unresolved_actions,
                     distinct_tasks: d_tasks.max(0) as u64,
                     distinct_agents: d_agents.max(0) as u64,
                     tools,
@@ -2687,11 +2697,14 @@ fn sqlite_usage_group_expr(group_by: UsageGroupBy) -> &'static str {
              WHEN provider IS NOT NULL AND provider != '' THEN provider || '/unknown' \
              ELSE 'unknown' END"
         }
+        UsageGroupBy::Provider => "COALESCE(NULLIF(provider, ''), 'unknown')",
         UsageGroupBy::Agent => "COALESCE(NULLIF(agent_name, ''), NULLIF(agent_id, ''), 'unknown')",
         UsageGroupBy::AgentType => "COALESCE(NULLIF(named_agent_type, ''), 'unknown')",
         UsageGroupBy::Task => {
             "COALESCE(NULLIF(top_level_task_id, ''), NULLIF(task_id, ''), 'unknown')"
         }
+        UsageGroupBy::Objective => "COALESCE(NULLIF(objective_id, ''), 'unscoped')",
+        UsageGroupBy::Schedule => "COALESCE(NULLIF(schedule_id, ''), 'unscoped')",
         UsageGroupBy::Day => "SUBSTR(created_at, 1, 10)",
     }
 }
@@ -2804,6 +2817,10 @@ fn append_sqlite_action_filters(
     }
     if let Some(v) = filter.tool_name.as_deref().filter(|s| !s.is_empty()) {
         sql.push_str(" AND tool_name = ?");
+        params.push(SqlValue::Text(v.to_string()));
+    }
+    if let Some(v) = filter.action_id.as_deref().filter(|s| !s.is_empty()) {
+        sql.push_str(" AND action_id = ?");
         params.push(SqlValue::Text(v.to_string()));
     }
     if let Some(v) = filter.trace_id.as_deref().filter(|s| !s.is_empty()) {

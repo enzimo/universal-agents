@@ -1,7 +1,10 @@
 //! Integrity, storage, retention-state, and posture diagnostics for `ua-telemetry doctor` and
 //! `GET /api/admin/telemetry/doctor` (C99).
 
-use crate::config::{COLLECTOR_RECORD_FILENAME, CollectorRuntimeConfig, MANAGER_RECORD_FILENAME};
+use crate::config::{
+    ActivityCollectorRuntimeManifestV1, COLLECTOR_RECORD_FILENAME, CollectorRuntimeConfig,
+    MANAGER_RECORD_FILENAME,
+};
 use crate::retention::{DEFAULT_RETENTION_INTERVAL_SECS, read_retention_record};
 use crate::storage::{
     RetentionTable, SqliteDiagnostics, StorageError, TableRowCounts, TelemetryStore,
@@ -59,7 +62,16 @@ pub fn latest_live_retention_cutoff(
     config: Option<&CollectorRuntimeConfig>,
     state_dir: Option<&Path>,
 ) -> Option<String> {
-    let collector_path = resolve_collector_record_path(config, state_dir)?;
+    latest_live_retention_cutoff_with_manifest(config.map(|c| &c.manifest), state_dir)
+}
+
+/// Manifest-only variant of `latest_live_retention_cutoff` for read-only CLI commands that do not
+/// require HTTP tokens.
+pub fn latest_live_retention_cutoff_with_manifest(
+    manifest: Option<&ActivityCollectorRuntimeManifestV1>,
+    state_dir: Option<&Path>,
+) -> Option<String> {
+    let collector_path = resolve_collector_record_path(manifest, state_dir)?;
     let rec = read_retention_record(&collector_path);
     if rec.is_empty() {
         return None;
@@ -78,28 +90,28 @@ pub fn latest_live_retention_cutoff(
         .get("group_days")
         .and_then(|g| g.get("activity_events"))
         .and_then(Value::as_i64)
-        .or_else(|| config.map(|c| i64::from(c.manifest.activity_events_days)))
+        .or_else(|| manifest.map(|m| i64::from(m.activity_events_days)))
         .unwrap_or(0);
     if days <= 0 {
         return None;
     }
     let cutoff = last_run - ChronoDuration::days(days);
-    Some(crate::retention::format_utc_iso(cutoff))
+    Some(cutoff.to_rfc3339_opts(chrono::SecondsFormat::Micros, false))
 }
 
 fn resolve_collector_record_path(
-    config: Option<&CollectorRuntimeConfig>,
+    manifest: Option<&ActivityCollectorRuntimeManifestV1>,
     state_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    config
-        .and_then(|c| c.manifest.retention_record_path.as_deref())
+    manifest
+        .and_then(|m| m.retention_record_path.as_deref())
         .map(PathBuf::from)
         .or_else(|| {
             state_dir
                 .map(Path::to_path_buf)
                 .or_else(|| {
-                    config
-                        .and_then(|c| c.manifest.state_dir.as_deref())
+                    manifest
+                        .and_then(|m| m.state_dir.as_deref())
                         .map(PathBuf::from)
                 })
                 .map(|dir| dir.join(COLLECTOR_RECORD_FILENAME))
@@ -107,18 +119,18 @@ fn resolve_collector_record_path(
 }
 
 fn resolve_manager_record_path(
-    config: Option<&CollectorRuntimeConfig>,
+    manifest: Option<&ActivityCollectorRuntimeManifestV1>,
     state_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    config
-        .and_then(|c| c.manifest.retention_grace_state_path.as_deref())
+    manifest
+        .and_then(|m| m.retention_grace_state_path.as_deref())
         .map(PathBuf::from)
         .or_else(|| {
             state_dir
                 .map(Path::to_path_buf)
                 .or_else(|| {
-                    config
-                        .and_then(|c| c.manifest.state_dir.as_deref())
+                    manifest
+                        .and_then(|m| m.state_dir.as_deref())
                         .map(PathBuf::from)
                 })
                 .map(|dir| dir.join(MANAGER_RECORD_FILENAME))
@@ -132,6 +144,31 @@ pub async fn run_doctor(
     state_dir: Option<&Path>,
     options: DoctorOptions,
 ) -> Result<DoctorReport, StorageError> {
+    let agent_query_enabled = config.map(|cfg| {
+        cfg.agent_query_token
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    run_doctor_with_manifest(
+        store,
+        config.map(|c| &c.manifest),
+        agent_query_enabled,
+        state_dir,
+        None,
+        options,
+    )
+    .await
+}
+
+/// Manifest-only variant of `run_doctor` usable from read-only CLI commands without HTTP tokens.
+pub async fn run_doctor_with_manifest(
+    store: &TelemetryStore,
+    manifest: Option<&ActivityCollectorRuntimeManifestV1>,
+    agent_query_enabled: Option<bool>,
+    state_dir: Option<&Path>,
+    team_override: Option<&str>,
+    options: DoctorOptions,
+) -> Result<DoctorReport, StorageError> {
     let backend = store.backend_name().to_string();
     let counts = if options.exact_counts {
         store.table_row_counts().await?
@@ -141,12 +178,17 @@ pub async fn run_doctor(
     let sqlite = store.sqlite_diagnostics(options.full_integrity).await?;
 
     let mut oldest_retained_by_table = BTreeMap::new();
-    let team_filter = config
-        .map(|c| c.manifest.team_id.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let team_filter = team_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            manifest
+                .map(|m| m.team_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
     for table in RetentionTable::ALL {
         let oldest = store
-            .oldest_row_timestamp_for_team(table, team_filter.clone())
+            .oldest_row_timestamp_for_team(table, team_filter.clone(), None)
             .await?;
         oldest_retained_by_table.insert(table.table_name().to_string(), oldest);
     }
@@ -253,7 +295,7 @@ pub async fn run_doctor(
         }
     }
 
-    if let Some(collector_path) = resolve_collector_record_path(config, state_dir) {
+    if let Some(collector_path) = resolve_collector_record_path(manifest, state_dir) {
         let rec = read_retention_record(&collector_path);
         if rec.is_empty() {
             checks.push(DoctorCheck {
@@ -269,7 +311,7 @@ pub async fn run_doctor(
                 .and_then(Value::as_str);
             let stale_threshold =
                 ChronoDuration::seconds((DEFAULT_RETENTION_INTERVAL_SECS * 2) as i64);
-            let retention_enabled = config.is_none_or(|c| c.manifest.activity_events_days > 0);
+            let retention_enabled = manifest.is_none_or(|m| m.activity_events_days > 0);
             let is_stale = retention_enabled
                 && ran_at_opt
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -302,7 +344,7 @@ pub async fn run_doctor(
         }
     }
 
-    if let Some(manager_path) = resolve_manager_record_path(config, state_dir) {
+    if let Some(manager_path) = resolve_manager_record_path(manifest, state_dir) {
         let mgr = read_retention_record(&manager_path);
         if !mgr.is_empty() {
             let anchor = mgr
@@ -319,27 +361,22 @@ pub async fn run_doctor(
         }
     }
 
-    if let Some(cfg) = config {
-        let agent_query_enabled = cfg
-            .agent_query_token
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
+    if let Some(m) = manifest {
+        let agent_query_api = agent_query_enabled.unwrap_or(m.agent_query_token.is_some());
         checks.push(DoctorCheck {
             name: "runtime_posture".into(),
             status: "ok".into(),
             message: format!(
                 "otlp_ingest={}, debug_preview={}, agent_query_api={}",
-                cfg.manifest.otlp_ingest_enabled,
-                cfg.manifest.debug_preview_enabled,
-                agent_query_enabled,
+                m.otlp_ingest_enabled, m.debug_preview_enabled, agent_query_api,
             ),
             details: Some(json!({
-                "otlp_ingest_enabled": cfg.manifest.otlp_ingest_enabled,
-                "debug_preview_enabled": cfg.manifest.debug_preview_enabled,
-                "agent_query_enabled": agent_query_enabled,
-                "preview_max_chars": cfg.manifest.preview_max_chars,
-                "debug_preview_max_chars": cfg.manifest.debug_preview_max_chars,
-                "retention_days": cfg.manifest.activity_events_days,
+                "otlp_ingest_enabled": m.otlp_ingest_enabled,
+                "debug_preview_enabled": m.debug_preview_enabled,
+                "agent_query_enabled": agent_query_api,
+                "preview_max_chars": m.preview_max_chars,
+                "debug_preview_max_chars": m.debug_preview_max_chars,
+                "retention_days": m.activity_events_days,
             })),
         });
     }
@@ -424,6 +461,51 @@ mod tests {
                 .checks
                 .iter()
                 .any(|c| c.name == "sqlite_integrity" && c.message.contains("integrity_check"))
+        );
+    }
+
+    #[test]
+    fn c101_latest_live_retention_cutoff_handles_dry_run_and_live_cutoffs() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        // Missing record -> None.
+        assert_eq!(latest_live_retention_cutoff(None, Some(&state_dir)), None);
+
+        // dry_run=true -> None (never marks live queries aged out during grace/dry-run).
+        let run_ts = Utc::now();
+        let run_iso = format_utc_iso(run_ts);
+        std::fs::write(
+            state_dir.join(COLLECTOR_RECORD_FILENAME),
+            format!(
+                r#"{{"record_version":1,"last_run_at":"{run_iso}","dry_run":true,"group_days":{{"activity_events":45}}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(latest_live_retention_cutoff(None, Some(&state_dir)), None);
+
+        // Live run with 45-day retention -> cutoff is last_run - 45 days.
+        std::fs::write(
+            state_dir.join(COLLECTOR_RECORD_FILENAME),
+            format!(
+                r#"{{"record_version":1,"last_run_at":"{run_iso}","dry_run":false,"group_days":{{"activity_events":45}}}}"#
+            ),
+        )
+        .unwrap();
+        let cutoff = latest_live_retention_cutoff(None, Some(&state_dir))
+            .expect("live retention run must produce a cutoff");
+        let since_recent = (run_ts - ChronoDuration::days(7))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+        let since_old = (run_ts - ChronoDuration::days(60))
+            .to_rfc3339_opts(chrono::SecondsFormat::Micros, false);
+        assert!(
+            cutoff < since_recent,
+            "cutoff ({cutoff}) must be older than 7-day window ({since_recent})"
+        );
+        assert!(
+            cutoff > since_old,
+            "cutoff ({cutoff}) must be newer than 60-day window ({since_old})"
         );
     }
 }

@@ -117,6 +117,7 @@ pub struct TelemetryQueryFilter {
     pub provider: Option<String>,
     pub model_id: Option<String>,
     pub tool_name: Option<String>,
+    pub action_id: Option<String>,
     pub trace_id: Option<String>,
     pub limit: usize,
 }
@@ -137,6 +138,7 @@ impl Default for TelemetryQueryFilter {
             provider: None,
             model_id: None,
             tool_name: None,
+            action_id: None,
             trace_id: None,
             limit: 500,
         }
@@ -161,9 +163,12 @@ pub struct TableRowCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UsageGroupBy {
     Model,
+    Provider,
     Agent,
     AgentType,
     Task,
+    Objective,
+    Schedule,
     Day,
 }
 
@@ -171,9 +176,12 @@ impl UsageGroupBy {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Model => "model",
+            Self::Provider => "provider",
             Self::Agent => "agent",
             Self::AgentType => "agent_type",
             Self::Task => "task",
+            Self::Objective => "objective",
+            Self::Schedule => "schedule",
             Self::Day => "day",
         }
     }
@@ -1106,10 +1114,19 @@ impl TelemetryStore {
     pub async fn aggregate_action_outcomes_sql(
         &self,
         filter: TelemetryQueryFilter,
+        include_breakdowns: bool,
     ) -> Result<SqlActionAggregation, StorageError> {
         match self {
-            Self::Sqlite(store) => store.aggregate_action_outcomes_sql(filter).await,
-            Self::Postgres(store) => store.aggregate_action_outcomes_sql(filter).await,
+            Self::Sqlite(store) => {
+                store
+                    .aggregate_action_outcomes_sql(filter, include_breakdowns)
+                    .await
+            }
+            Self::Postgres(store) => {
+                store
+                    .aggregate_action_outcomes_sql(filter, include_breakdowns)
+                    .await
+            }
         }
     }
 
@@ -1127,10 +1144,19 @@ impl TelemetryStore {
         &self,
         table: RetentionTable,
         team_id: Option<String>,
+        since: Option<String>,
     ) -> Result<Option<String>, StorageError> {
         match self {
-            Self::Sqlite(store) => store.oldest_row_timestamp_for_team(table, team_id).await,
-            Self::Postgres(store) => store.oldest_row_timestamp_for_team(table, team_id).await,
+            Self::Sqlite(store) => {
+                store
+                    .oldest_row_timestamp_for_team(table, team_id, since)
+                    .await
+            }
+            Self::Postgres(store) => {
+                store
+                    .oldest_row_timestamp_for_team(table, team_id, since)
+                    .await
+            }
         }
     }
 
@@ -2511,6 +2537,80 @@ pub(crate) mod tests {
         let counts = store.table_row_counts().await.unwrap();
         assert!(counts.telemetry_turns >= 4);
         assert!(counts.current_seq > 0);
+
+        // C102: Colliding action_ids across two teams in the same database MUST stay strictly
+        // isolated in list_actions_grouped (second query enforces team_id).
+        let shared_action_id = format!("colliding_act_{}", uuid::Uuid::new_v4().simple());
+        let team_a = format!("team_a_{}", uuid::Uuid::new_v4().simple());
+        let team_b = format!("team_b_{}", uuid::Uuid::new_v4().simple());
+        let mk_team_act = |team: &str, phase: ActionPhase, preview: &str| {
+            TelemetryActionEvent {
+                action_event_id: String::new(),
+                ingest_seq: None,
+                action_id: shared_action_id.clone(),
+                attempt_number: 1,
+                created_at: "2026-04-22T12:00:00Z".into(),
+                team_id: Some(team.into()),
+                agent_id: Some("worker_1".into()),
+                agent_name: Some("Worker".into()),
+                named_agent_type: Some("Researcher".into()),
+                task_id: Some(format!("task_{team}")),
+                top_level_task_id: Some(format!("root_{team}")),
+                parent_task_id: None,
+                objective_id: None,
+                conversation_id: None,
+                owner_canonical_user_id: Some("alice".into()),
+                visibility_scope: VisibilityScope::Person,
+                trace_id: None,
+                span_id: None,
+                tool_name: "web_search".into(),
+                catalog_tool_id: None,
+                operation_name: Some("search".into()),
+                phase,
+                status: Some(phase.as_str().into()),
+                duration_ms: Some(25),
+                error_kind: None,
+                denial_reason: None,
+                raw_tool_use_id: None,
+                input_fingerprint: None,
+                redacted_input_preview: Some(preview.into()),
+                redacted_output_preview: None,
+                debug_input_preview: None,
+                debug_output_preview: None,
+                input_bytes: Some(10),
+                output_bytes: None,
+                redaction_applied: false,
+                metadata: json!({}),
+            }
+            .into_checked(512, false, 4096)
+            .unwrap()
+        };
+        store
+            .upsert_actions(vec![
+                mk_team_act(&team_a, ActionPhase::Started, "team_a_only_preview"),
+                mk_team_act(&team_b, ActionPhase::Completed, "TEAM_B_SECRET_PREVIEW"),
+            ])
+            .await
+            .unwrap();
+
+        let team_a_events = store
+            .list_actions_grouped(
+                TelemetryQueryFilter {
+                    team_id: Some(team_a.clone()),
+                    visibility: TelemetryVisibilityFilter::All,
+                    ..TelemetryQueryFilter::default()
+                },
+                50,
+            )
+            .await
+            .unwrap();
+        assert_eq!(team_a_events.len(), 1);
+        assert_eq!(team_a_events[0].team_id.as_deref(), Some(team_a.as_str()));
+        assert_eq!(team_a_events[0].phase, ActionPhase::Started);
+        assert_eq!(
+            team_a_events[0].redacted_input_preview.as_deref(),
+            Some("team_a_only_preview")
+        );
     }
 
     #[test]
