@@ -148,6 +148,17 @@ def assert_no_single_task_save_verification_failures() -> Generator[None, None, 
 
 
 @pytest.fixture(autouse=True)
+def close_postgres_pools_between_tests() -> Generator[None, None, None]:
+    """Close any idle pooled PostgreSQL connections after each test (Phase 1.6b / C09)."""
+    try:
+        yield
+    finally:
+        mod = sys.modules.get("storage.postgres_connection")
+        if mod is not None:
+            mod.close_postgres_pools()
+
+
+@pytest.fixture(autouse=True)
 def isolate_agent_context_between_tests():
     """Prevent one test's runtime agent from changing later tool boundaries."""
 

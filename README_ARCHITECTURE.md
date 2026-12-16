@@ -383,6 +383,21 @@ each. They run in parallel on as many workers as the team allows:
   enabled in `tests/conftest.py` (not an operator configuration setting) that reads
   back every single-task save and fails the test on any divergence from a full
   snapshot capture.
+- **PostgreSQL connection pool** (`storage/postgres_connection.py`,
+  `PostgresConnection`, `connect_postgres`, `close_postgres_pools`): `PostgresConnection` reuses native `psycopg.Connection`
+  handles through a process-local, stdlib-backed non-blocking idle pool. Checkout
+  never blocks: when an idle connection is available for the DSN it is reused
+  (LIFO) after verifying idle TTL (45s), local health (`closed`/`broken`/IDLE
+  transaction status), and a `SELECT 1` + rollback ping when idle at least 5s
+  (closing and transparently replacing stale connections on failure); otherwise
+  a fresh connection is opened immediately. On clean release, healthy IDLE
+  `psycopg.Connection` instances reset `read_only=False` and park up to 2 idle
+  connections per DSN and 8 total across all DSNs (evicting the globally oldest
+  idle connection when the total cap is reached); excess, dirty, exception-exit,
+  or non-psycopg test double connections are closed immediately. Forked children
+  drop inherited parent pool entries without closing parent sockets, `atexit`
+  closes idle handles on process exit, and `tests/conftest.py` calls
+  `close_postgres_pools()` after every test.
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and
