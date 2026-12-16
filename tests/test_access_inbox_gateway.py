@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -21,35 +21,50 @@ from typing import Any
 import pytest
 
 from access_catalog.catalog import load_catalog
+from access_catalog.instance_tools import write_instance_tool
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver, schedule_subject
 from access_control.inbox import StoredAccessInbox
+from access_control.proposals import ACCESS_PROPOSAL_KIND, proposal_summary, with_tool_removal_baselines
 from access_control.requests import AccessRequests
 from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
+from assistant_gateway.application.account_links import AccountLinkForm
 from assistant_gateway.domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
 )
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
-    AccessNoticeKind,
-    AccessNoticeV1,
+    AccessProposalV1,
     AccessRequestStatus,
     AccessRequestV1,
     AccessReviewChoice,
+    AccountLinkStatus,
+    AccountLinkV1,
     ChangeProposalV1,
+    CredentialInjectionV1,
+    GrantKind,
     GrantLifetime,
     GrantStatus,
+    HttpRouteV1,
+    InjectionPlacement,
+    LinkOwnerKind,
+    LinkPurpose,
     PersonStanding,
+    ProposedHttpToolV1,
+    ProposedToolRemovalV1,
+    SubjectKind,
+    SubjectRefV1,
     TargetKind,
     TargetRefV1,
     TeamPersonV1,
 )
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
+from tests.access_decision_support import build_grant
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -127,17 +142,26 @@ class Harness:
     person_refs: dict[str, str]
 
 
-@pytest.fixture
-def harness(tmp_path: Path):
+def _build_inbox(
+    tmp_path: Path,
+    *,
+    roles: dict[str, str] | None = None,
+    sessions: dict[str, Any] | None = None,
+    instance_root: Path | None = None,
+    protocol1: FakeProtocol1Work | None = None,
+    person_refs: dict[str, str] | None = None,
+    emit_events: list[Any] | None = None,
+) -> tuple[GatewayAccessInbox, Any, Identity]:
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    identity = Identity({"owner-1": "owner", "member-1": "member"})
-    sessions = {"conv-1": session("owner-1", "conv-1", "s-owner"), "conv-2": session("member-1", "conv-2", "s-member")}
-    protocol1 = FakeProtocol1Work()
-    person_refs = {"owner-1": OWNER_REF, "member-1": MEMBER_REF}
-    emitted: list[Any] = []
+    identity = Identity(roles or {"owner-1": "owner", "member-1": "member"})
+    session_map = sessions or {
+        "conv-1": session("owner-1", "conv-1", "s-owner"),
+        "conv-2": session("member-1", "conv-2", "s-member"),
+    }
 
     async def emit(event: Any) -> None:
-        emitted.append(event)
+        if emit_events is not None:
+            emit_events.append(event)
 
     inbox = GatewayAccessInbox(
         settings=GatewayAccessInboxSettings(
@@ -145,19 +169,22 @@ def harness(tmp_path: Path):
             instance_name="test",
             lead_agent_type=LEAD,
             inbox_url="https://ua.example/webchat",
-            instance_root=None,
+            instance_root=instance_root,
             storage_settings=storage,
             cedar_binary=str(BINARY),
             authorization_enabled=True,
         ),
         memberships=MembershipRoles(identity),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
+        session_repository=SimpleNamespace(get_session_by_conversation_id=session_map.get),
         proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
         emit_delivery_event=emit,
         protocol1_work=protocol1,
-        person_ref_resolver=person_refs.get,
+        person_ref_resolver=person_refs.get if person_refs is not None else None,
     )
-    # The agents' side: its own service on the same store, as in an agent process.
+    return inbox, storage, identity
+
+
+def _build_agents(storage: Any) -> tuple[AccessService, AccessRequests]:
     service = AccessService(
         store=AccessRepository(storage),
         catalog=load_catalog(None),
@@ -165,7 +192,134 @@ def harness(tmp_path: Path):
         team_id=TEAM,
         agent_role_of=agent_role_resolver(LEAD),
     )
-    agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
+    return service, AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
+
+
+def _link_form(
+    session_id: str,
+    tool_display_name: str,
+    *,
+    form_url: str | None = None,
+    status_url: str | None = None,
+    expires_at_utc: str = "2099-01-01T00:15:00+00:00",
+) -> AccountLinkForm:
+    return AccountLinkForm(
+        session_id=session_id,
+        form_url=form_url or f"http://127.0.0.1:18600/account-link/v1.{session_id}.sig",
+        status_url=status_url or f"http://127.0.0.1:18600/account-link/v1.{session_id}.sig/status",
+        expires_at_utc=expires_at_utc,
+        tool_display_name=tool_display_name,
+    )
+
+
+def _gitea_grant(
+    grant_id: str,
+    *,
+    subject: SubjectRefV1,
+    level: AccessLevel,
+    now: datetime,
+    target: TargetRefV1 | None = None,
+    kind: GrantKind = GrantKind.ACCESS,
+    lifetime: GrantLifetime = GrantLifetime.UNTIL_REVOKED,
+    for_person_id: str | None = None,
+    task_id: str | None = None,
+):
+    return build_grant(
+        grant_id=grant_id,
+        team_id=TEAM,
+        kind=kind,
+        subject=subject,
+        target=target or TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
+        level=level,
+        lifetime=lifetime,
+        granted_by=SubjectRefV1(kind=SubjectKind.USER, id="owner-1"),
+        created_at_utc=now,
+        for_person_id=for_person_id,
+        task_id=task_id,
+    )
+
+
+def _gitea_link(
+    link_id: str,
+    *,
+    owner_kind: LinkOwnerKind,
+    owner_id: str,
+    credential_key: str,
+    created_by: str,
+    now: datetime,
+    purpose: LinkPurpose = LinkPurpose.ACCOUNT,
+    injections: tuple[CredentialInjectionV1, ...] = (),
+) -> AccountLinkV1:
+    return AccountLinkV1(
+        link_id=link_id,
+        team_id=TEAM,
+        tool_id="http:gitea",
+        owner_kind=owner_kind,
+        owner_id=owner_id,
+        purpose=purpose,
+        credential_key=credential_key,
+        injections=injections,
+        status=AccountLinkStatus.ACTIVE,
+        created_by=SubjectRefV1(kind=SubjectKind.USER, id=created_by),
+        created_at_utc=now,
+    )
+
+
+def _submit_gitea_removal(
+    inbox: GatewayAccessInbox,
+    instance_root: Path,
+    *,
+    person: PersonPrincipal,
+    change_id: str,
+    reason: str,
+    task_id: str,
+    now: datetime,
+):
+    requests = inbox.requests()
+    proposal = with_tool_removal_baselines(
+        AccessProposalV1(
+            title="Remove Gitea",
+            reason=reason,
+            tool_removals=(ProposedToolRemovalV1(tool_id="http:gitea"),),
+        ),
+        instance_root=instance_root,
+        catalog=requests.service.catalog,
+    )
+    compiled = inbox.proposals.compiler(requests).compile(proposal, person=person, task_id=task_id)
+    requests.service.store.save_plan(
+        TEAM, change_id, ACCESS_PROPOSAL_KIND, compiled.digest, proposal.model_dump(mode="json"), at=now
+    )
+    return requests.submit_change(
+        requester=LEAD_AGENT,
+        person=person,
+        proposal=ChangeProposalV1(
+            kind=ACCESS_PROPOSAL_KIND,
+            change_id=change_id,
+            plan_digest=compiled.digest,
+            title=proposal.title,
+            summary=proposal_summary(compiled.rows),
+            effect=tuple(row.text[:1000] for row in compiled.rows[:40]),
+            items=compiled.rows,
+        ),
+        reason=proposal.reason,
+        task_id=task_id,
+        conversation_id="conv-1",
+    )
+
+
+@pytest.fixture
+def harness(tmp_path: Path):
+    protocol1 = FakeProtocol1Work()
+    person_refs = {"owner-1": OWNER_REF, "member-1": MEMBER_REF}
+    emitted: list[Any] = []
+    inbox, storage, _ = _build_inbox(
+        tmp_path,
+        protocol1=protocol1,
+        person_refs=person_refs,
+        emit_events=emitted,
+    )
+    # The agents' side: its own service on the same store, as in an agent process.
+    service, agents = _build_agents(storage)
     yield Harness(inbox, agents, protocol1, emitted, person_refs)
     inbox.close()
     service.cedar.close()
@@ -414,14 +568,6 @@ def test_notices_are_listed_silently_marked_read_and_offer_a_revoke(harness: Har
     assert harness.agents.service.store.get(handed.grant.grant_id).status is GrantStatus.REVOKED
 
 
-def stored_notice(notice_id: str, minute: int, *, person: str | None = None, roles: tuple[str, ...] = ()) -> AccessNoticeV1:
-    return AccessNoticeV1(
-        notice_id=notice_id, team_id=TEAM, kind=AccessNoticeKind.WORK_STUCK, recipient_person_id=person,
-        recipient_roles=roles, title=f"Notice {notice_id}", summary="Something to check.",
-        created_at_utc=datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc) + timedelta(minutes=minute),
-    )
-
-
 def test_one_time_unconfined_request_says_one_use_covers_one_call_and_all_its_commands(
     harness: Harness,
 ) -> None:
@@ -498,7 +644,6 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     not send the held message meanwhile.
     """
 
-    from assistant_gateway.application.account_links import AccountLinkForm
     from assistant_gateway.proposal_follow_ups import PendingFollowUpLink, form_key, parse_utc
 
     request = ask(harness)
@@ -510,12 +655,11 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
         ) -> None:
             watched.update(request_id=request_id, forms=forms, then=then, on_form_ended=on_form_ended)
 
-    form = AccountLinkForm(
-        session_id="sess-portainer-1",
+    form = _link_form(
+        "sess-portainer-1",
+        "Portainer",
         form_url="https://broker.example/account-link/s1",
         status_url="https://broker.example/status/s1",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Portainer",
     )
 
     async def open_links(person_id: str, finished: Any) -> tuple[list[PendingFollowUpLink], list[Any]]:
@@ -550,30 +694,11 @@ def test_a_decision_with_account_link_forms_wakes_the_agent_after_the_forms_end(
     assert dispatch.hand_on is False
 
 
-def _as_saved_before_work_ids(tmp_path: Path, request_id: str, *, status: str) -> None:
-    """Rewrite a stored request the way v0.6.0 saved one for one task: the agent's task id, no request id."""
-
-    import json
-    import sqlite3
-
-    with sqlite3.connect(tmp_path / "manager.db") as conn:
-        (payload,) = conn.execute("SELECT payload_json FROM access_requests WHERE request_id=?", (request_id,)).fetchone()
-        saved = json.loads(payload)
-        for added_later in ("work_id", "schedule_id", "hand_on"):
-            saved.pop(added_later, None)
-        saved.update(lifetime="task", status=status)
-        conn.execute(
-            "UPDATE access_requests SET payload_json=?, status=? WHERE request_id=?",
-            (json.dumps(saved), status, request_id),
-        )
-
-
 def test_an_approved_proposals_credential_forms_carry_their_card_view_across_decide_review_and_ending(
     harness: Harness,
 ) -> None:
     """Approved proposal forms carry frame_url + expires_at_utc for the approver only across decide/review/ending (C03)."""
 
-    from assistant_gateway.application.account_links import AccountLinkForm
     from assistant_gateway.application.tool_setup import PageEnding
 
     member = PersonPrincipal("member-1", TEAM, ("member",))
@@ -589,20 +714,8 @@ def test_an_approved_proposals_credential_forms_carry_their_card_view_across_dec
     opened: list[dict[str, Any]] = []
     watched: dict[str, Any] = {}
     forms_by_tool = {
-        "http:portainer": AccountLinkForm(
-            session_id="s1",
-            form_url="http://127.0.0.1:18600/account-link/v1.s1.sig",
-            status_url="http://127.0.0.1:18600/account-link/v1.s1.sig/status",
-            expires_at_utc="2099-01-01T00:15:00+00:00",
-            tool_display_name="Portainer",
-        ),
-        "http:gitea": AccountLinkForm(
-            session_id="s2",
-            form_url="http://127.0.0.1:18600/account-link/v1.s2.sig",
-            status_url="http://127.0.0.1:18600/account-link/v1.s2.sig/status",
-            expires_at_utc="2099-01-01T00:20:00+00:00",
-            tool_display_name="Gitea",
-        ),
+        "http:portainer": _link_form("s1", "Portainer", expires_at_utc="2099-01-01T00:15:00+00:00"),
+        "http:gitea": _link_form("s2", "Gitea", expires_at_utc="2099-01-01T00:20:00+00:00"),
     }
 
     class Setups:
@@ -665,25 +778,6 @@ def test_an_approved_proposals_credential_forms_carry_their_card_view_across_dec
 
 
 def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impact(tmp_path: Path) -> None:
-    from access_catalog.instance_tools import write_instance_tool
-    from access_control.proposals import ACCESS_PROPOSAL_KIND, proposal_summary, with_tool_removal_baselines
-    from custom_messages.contracts.access_v2 import (
-        AccessProposalV1,
-        AccountLinkStatus,
-        AccountLinkV1,
-        CredentialInjectionV1,
-        GrantKind,
-        GrantV1,
-        HttpRouteV1,
-        InjectionPlacement,
-        LinkOwnerKind,
-        LinkPurpose,
-        ProposedHttpToolV1,
-        ProposedToolRemovalV1,
-        SubjectKind,
-        SubjectRefV1,
-    )
-
     instance_root = tmp_path / "instance"
     write_instance_tool(
         instance_root,
@@ -696,109 +790,55 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         ),
     )
 
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    identity = Identity({"owner-1": "owner", "member-1": "member"})
-    sessions = {"conv-1": session("owner-1", "conv-1", "s-owner")}
     protocol1 = FakeProtocol1Work()
-    emitted: list[Any] = []
-
-    async def emit(event: Any) -> None:
-        emitted.append(event)
-
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="test",
-            lead_agent_type=LEAD,
-            inbox_url="https://ua.example/webchat",
-            instance_root=instance_root,
-            storage_settings=storage,
-            cedar_binary=str(BINARY),
-            authorization_enabled=True,
-        ),
-        memberships=MembershipRoles(identity),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
-        proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
-        emit_delivery_event=emit,
-        protocol1_work=protocol1,
-        person_ref_resolver={"owner-1": OWNER_REF}.get,
+    inbox, _, _ = _build_inbox(
+        tmp_path,
+        sessions={"conv-1": session("owner-1", "conv-1", "s-owner")},
+        instance_root=instance_root,
+        protocol1=protocol1,
+        person_refs={"owner-1": OWNER_REF},
     )
     try:
-        requests = inbox.requests()
-        store = requests.service.store
+        store = inbox.requests().service.store
         now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
-        owner_ref = SubjectRefV1(kind=SubjectKind.USER, id="owner-1")
+        lead_subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
+        worker_subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker")
         store.create(
-            GrantV1(
-                grant_id="g_tool",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="owner-1",
-            )
+            _gitea_grant("g_tool", subject=lead_subj, level=AccessLevel.WRITE, now=now, for_person_id="owner-1")
         )
         store.create(
-            GrantV1(
-                grant_id="b_op",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker"),
-                target=TargetRefV1(kind=TargetKind.OPERATION, id="http:gitea#route:delete"),
+            _gitea_grant(
+                "b_op",
+                subject=worker_subj,
                 level=AccessLevel.FULL,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
+                now=now,
+                kind=GrantKind.BLOCK,
+                target=TargetRefV1(kind=TargetKind.OPERATION, id="http:gitea#route:delete"),
             )
         )
         store.create_link(
-            AccountLinkV1(
-                link_id="l_gate",
-                team_id=TEAM,
-                tool_id="http:gitea",
+            _gitea_link(
+                "l_gate",
                 owner_kind=LinkOwnerKind.TEAM,
                 owner_id=TEAM,
-                purpose=LinkPurpose.GATE,
                 credential_key="cred_gate",
-                injections=(CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Gate", field="secret"),),
-                status=AccountLinkStatus.ACTIVE,
-                created_by=owner_ref,
-                created_at_utc=now,
+                created_by="owner-1",
+                now=now,
+                purpose=LinkPurpose.GATE,
+                injections=(
+                    CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="X-Gate", field="secret"),
+                ),
             )
         )
 
-        proposal = with_tool_removal_baselines(
-            AccessProposalV1(
-                title="Remove Gitea",
-                reason="Gitea instance retired.",
-                tool_removals=(ProposedToolRemovalV1(tool_id="http:gitea"),),
-            ),
-            instance_root=instance_root,
-            catalog=requests.service.catalog,
-        )
-        compiled = inbox.proposals.compiler(requests).compile(proposal, person=OWNER, task_id="task-1")
-        store.save_plan(TEAM, "chg_rm_1", ACCESS_PROPOSAL_KIND, compiled.digest, proposal.model_dump(mode="json"), at=now)
-        requests.submit_change(
-            requester=LEAD_AGENT,
+        _submit_gitea_removal(
+            inbox,
+            instance_root,
             person=OWNER,
-            proposal=ChangeProposalV1(
-                kind=ACCESS_PROPOSAL_KIND,
-                change_id="chg_rm_1",
-                plan_digest=compiled.digest,
-                title=proposal.title,
-                summary=proposal_summary(compiled.rows),
-                effect=tuple(row.text[:1000] for row in compiled.rows[:40]),
-                items=compiled.rows,
-            ),
-            reason=proposal.reason,
+            change_id="chg_rm_1",
+            reason="Gitea instance retired.",
             task_id="task-1",
-            conversation_id="conv-1",
+            now=now,
         )
 
         [view] = asyncio.run(inbox.inbox("owner-1"))["reviews"]
@@ -827,24 +867,10 @@ def test_tool_removal_proposal_renders_under_tool_removal_section_with_full_impa
         assert any(dispatch.request_id == request_id for dispatch in protocol1.dispatches)
     finally:
         inbox.close()
+
+
 def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(tmp_path: Path) -> None:
     """F3: non-admin member sees overview + own/team rows only; other people's grants, blocks, and links are omitted."""
-
-    from access_catalog.instance_tools import write_instance_tool
-    from access_control.proposals import ACCESS_PROPOSAL_KIND, proposal_summary, with_tool_removal_baselines
-    from custom_messages.contracts.access_v2 import (
-        AccessProposalV1,
-        AccountLinkStatus,
-        AccountLinkV1,
-        GrantKind,
-        GrantV1,
-        LinkOwnerKind,
-        LinkPurpose,
-        ProposedHttpToolV1,
-        ProposedToolRemovalV1,
-        SubjectKind,
-        SubjectRefV1,
-    )
 
     instance_root = tmp_path / "instance"
     write_instance_tool(
@@ -857,111 +883,39 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
         ),
     )
 
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    identity = Identity({"owner-1": "owner", "member-1": "member", "member-2": "member"})
-    sessions = {"conv-1": session("member-1", "conv-1", "s-member")}
-
-    async def emit(_event: Any) -> None:
-        return None
-
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="test",
-            lead_agent_type=LEAD,
-            inbox_url="https://ua.example/webchat",
-            instance_root=instance_root,
-            storage_settings=storage,
-            cedar_binary=str(BINARY),
-            authorization_enabled=True,
-        ),
-        memberships=MembershipRoles(identity),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
-        proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
-        emit_delivery_event=emit,
+    inbox, _, _ = _build_inbox(
+        tmp_path,
+        roles={"owner-1": "owner", "member-1": "member", "member-2": "member"},
+        sessions={"conv-1": session("member-1", "conv-1", "s-member")},
+        instance_root=instance_root,
     )
     try:
-        requests = inbox.requests()
-        store = requests.service.store
+        store = inbox.requests().service.store
         now = datetime(2026, 11, 24, 15, 0, tzinfo=timezone.utc)
-        owner_ref = SubjectRefV1(kind=SubjectKind.USER, id="owner-1")
+        lead_subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}")
+        worker_subj = SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker")
         # Grants: member-1's own, team-wide (for_person_id=None), member-2's private agent grant, member-2's user grant.
         for grant in (
-            GrantV1(
-                grant_id="g_member1",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="member-1",
+            _gitea_grant("g_member1", subject=lead_subj, level=AccessLevel.READ, now=now, for_person_id="member-1"),
+            _gitea_grant("g_teamwide", subject=lead_subj, level=AccessLevel.READ, now=now, for_person_id=None),
+            _gitea_grant(
+                "g_member2_secret", subject=lead_subj, level=AccessLevel.FULL, now=now, for_person_id="member-2"
             ),
-            GrantV1(
-                grant_id="g_teamwide",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id=None,
-            ),
-            GrantV1(
-                grant_id="g_member2_secret",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/{LEAD}"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.FULL,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-                for_person_id="member-2",
-            ),
-            GrantV1(
-                grant_id="g_user_member2",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
+            _gitea_grant(
+                "g_user_member2",
                 subject=SubjectRefV1(kind=SubjectKind.USER, id="member-2"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
                 level=AccessLevel.WRITE,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
+                now=now,
             ),
-            GrantV1(
-                grant_id="b_teamwide",
-                team_id=TEAM,
-                kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
+            _gitea_grant("b_teamwide", subject=worker_subj, level=AccessLevel.FULL, now=now, kind=GrantKind.BLOCK),
+            _gitea_grant(
+                "b_member2_private",
+                subject=worker_subj,
                 level=AccessLevel.FULL,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
-            ),
-            GrantV1(
-                grant_id="b_member2_private",
-                team_id=TEAM,
+                now=now,
                 kind=GrantKind.BLOCK,
-                subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=f"{TEAM}/Worker"),
-                target=TargetRefV1(kind=TargetKind.TOOL, id="http:gitea"),
-                level=AccessLevel.FULL,
                 lifetime=GrantLifetime.TASK,
                 task_id="task-m2",
-                status=GrantStatus.ACTIVE,
-                granted_by=owner_ref,
-                created_at_utc=now,
                 for_person_id="member-2",
             ),
         ):
@@ -969,73 +923,31 @@ def test_tool_removal_inbox_redacts_other_peoples_records_for_non_admin_viewers(
 
         # Links: team account, member-1's personal link, member-2's personal link.
         for link in (
-            AccountLinkV1(
-                link_id="l_team",
-                team_id=TEAM,
-                tool_id="http:gitea",
-                owner_kind=LinkOwnerKind.TEAM,
-                owner_id=TEAM,
-                purpose=LinkPurpose.ACCOUNT,
-                credential_key="cred_team",
-                status=AccountLinkStatus.ACTIVE,
-                created_by=owner_ref,
-                created_at_utc=now,
+            _gitea_link(
+                "l_team", owner_kind=LinkOwnerKind.TEAM, owner_id=TEAM, credential_key="cred_team",
+                created_by="owner-1", now=now,
             ),
-            AccountLinkV1(
-                link_id="l_member1",
-                team_id=TEAM,
-                tool_id="http:gitea",
-                owner_kind=LinkOwnerKind.PERSON,
-                owner_id="member-1",
-                purpose=LinkPurpose.ACCOUNT,
-                credential_key="cred_m1",
-                status=AccountLinkStatus.ACTIVE,
-                created_by=SubjectRefV1(kind=SubjectKind.USER, id="member-1"),
-                created_at_utc=now,
+            _gitea_link(
+                "l_member1", owner_kind=LinkOwnerKind.PERSON, owner_id="member-1", credential_key="cred_m1",
+                created_by="member-1", now=now,
             ),
-            AccountLinkV1(
-                link_id="l_member2_secret",
-                team_id=TEAM,
-                tool_id="http:gitea",
-                owner_kind=LinkOwnerKind.PERSON,
-                owner_id="member-2",
-                purpose=LinkPurpose.ACCOUNT,
-                credential_key="cred_m2",
-                status=AccountLinkStatus.ACTIVE,
-                created_by=SubjectRefV1(kind=SubjectKind.USER, id="member-2"),
-                created_at_utc=now,
+            _gitea_link(
+                "l_member2_secret", owner_kind=LinkOwnerKind.PERSON, owner_id="member-2", credential_key="cred_m2",
+                created_by="member-2", now=now,
             ),
         ):
             store.create_link(link)
 
         member1 = inbox.person("member-1")
         assert member1 is not None
-        proposal = with_tool_removal_baselines(
-            AccessProposalV1(
-                title="Remove Gitea",
-                reason="Retired.",
-                tool_removals=(ProposedToolRemovalV1(tool_id="http:gitea"),),
-            ),
-            instance_root=instance_root,
-            catalog=requests.service.catalog,
-        )
-        compiled = inbox.proposals.compiler(requests).compile(proposal, person=member1, task_id="task-m1")
-        store.save_plan(TEAM, "chg_rm_priv", ACCESS_PROPOSAL_KIND, compiled.digest, proposal.model_dump(mode="json"), at=now)
-        outcome = requests.submit_change(
-            requester=LEAD_AGENT,
+        outcome = _submit_gitea_removal(
+            inbox,
+            instance_root,
             person=member1,
-            proposal=ChangeProposalV1(
-                kind=ACCESS_PROPOSAL_KIND,
-                change_id="chg_rm_priv",
-                plan_digest=compiled.digest,
-                title=proposal.title,
-                summary=proposal_summary(compiled.rows),
-                effect=tuple(row.text[:1000] for row in compiled.rows[:40]),
-                items=compiled.rows,
-            ),
-            reason=proposal.reason,
+            change_id="chg_rm_priv",
+            reason="Retired.",
             task_id="task-m1",
-            conversation_id="conv-1",
+            now=now,
         )
         assert outcome.request is not None
         request_id = outcome.request.request_id
@@ -1206,7 +1118,6 @@ def test_f9_decide_holds_resolution_before_commit_and_already_published_skips_pe
     """F9 (COR-5, CON-4, CON-6): _held_resolutions is held before _decide/account-link I/O (cleaned up on error),
     and already-published outbox rows mark resolution sent even during PersonCopyNotCurrent."""
 
-    from assistant_gateway.application.account_links import AccountLinkForm
     from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 
     req = harness.agents.submit(
@@ -1251,12 +1162,11 @@ def test_f9_decide_holds_resolution_before_commit_and_already_published_skips_pe
     ).request
     assert req2 is not None
 
-    form_stub = AccountLinkForm(
-        session_id="sess-f9",
+    form_stub = _link_form(
+        "sess-f9",
+        "Portainer",
         form_url="https://broker.example/account-link/f9",
         status_url="https://broker.example/status/f9",
-        expires_at_utc="2099-01-01T00:15:00+00:00",
-        tool_display_name="Portainer",
     )
 
     async def _one_form(_pid: str, _fin: AccessRequestV1) -> tuple[list[Any], list[Any]]:
@@ -1357,50 +1267,19 @@ def test_f12_tst5_send_resolution_defensive_branches(harness: Harness) -> None:
 def test_c09_gateway_inbox_person_roles_of_controls_may_decide_and_admin_fallback(tmp_path: Path) -> None:
     """C09: GatewayAccessInbox wires memberships.roles_of into AccessRequests.person_roles_of for may_decide and _approve."""
 
-    from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
-
-    storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    identity = Identity({"owner-1": "owner", "admin-2": "admin", "member-1": "member"})
-    sessions = {
-        "conv-1": session("owner-1", "conv-1", "s-owner"),
-        "conv-2": session("member-1", "conv-2", "s-member"),
-    }
     protocol1 = FakeProtocol1Work()
     person_refs = {
         "owner-1": OWNER_REF,
         "admin-2": "p-Admin00000000000000002",
         "member-1": MEMBER_REF,
     }
-
-    async def emit(_event: Any) -> None:
-        return None
-
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="test",
-            lead_agent_type=LEAD,
-            inbox_url="https://ua.example/webchat",
-            instance_root=None,
-            storage_settings=storage,
-            cedar_binary=str(BINARY),
-            authorization_enabled=True,
-        ),
-        memberships=MembershipRoles(identity),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=sessions.get),
-        proactive_session=lambda: session("owner-1", "conv-default", "s-default"),
-        emit_delivery_event=emit,
-        protocol1_work=protocol1,
-        person_ref_resolver=person_refs.get,
+    inbox, storage, identity = _build_inbox(
+        tmp_path,
+        roles={"owner-1": "owner", "admin-2": "admin", "member-1": "member"},
+        protocol1=protocol1,
+        person_refs=person_refs,
     )
-    service = AccessService(
-        store=AccessRepository(storage),
-        catalog=load_catalog(None),
-        cedar=CedarAccessClient(binary=str(BINARY)),
-        team_id=TEAM,
-        agent_role_of=agent_role_resolver(LEAD),
-    )
-    agents = AccessRequests(service=service, inbox=StoredAccessInbox(service.store), lead_agent_type=LEAD)
+    service, agents = _build_agents(storage)
     try:
         # 1. Active owner (no access_people row, holds cli:x solely via live 'owner' role from person_roles_of):
         #    only owner-1 may decide; another administrator cannot.
@@ -1437,8 +1316,7 @@ def test_c09_gateway_inbox_person_roles_of_controls_may_decide_and_admin_fallbac
         )
         member_task_grant = service.grant_by_person(
             OWNER,
-            GrantV1(
-                grant_id="new",
+            build_grant(
                 team_id=TEAM,
                 subject=SubjectRefV1(kind=SubjectKind.USER, id=member.person_id),
                 target=X_POSTS,

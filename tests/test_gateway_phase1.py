@@ -3,10 +3,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -46,7 +44,6 @@ from custom_messages.contracts.delivery_v1 import (
 )
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import (
-    GatewayContext,
     MessageHeader,
     MessageMeta,
 )
@@ -70,14 +67,6 @@ async def handle_interactive_session_command(*, gateway, **request):
     return result.handled, result.session_key, result.text
 
 
-class _AsyncNullContext:
-    async def __aenter__(self):
-        return None
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-
 class _CaptureGatewayManagerTransport:
     def __init__(self, on_durable=None) -> None:
         self.durable: list[tuple[MessageEnvelope, str]] = []
@@ -92,34 +81,6 @@ class _CaptureGatewayManagerTransport:
         self.durable.append((envelope, routing_key))
         if self._on_durable is not None:
             await self._on_durable(envelope, routing_key)
-
-
-class _FixedGatewayIds:
-    def __init__(self, correlation_id: str = "corr_id_deadbeef") -> None:
-        self.correlation_id = correlation_id
-
-    def new_correlation_id(self) -> str:
-        return self.correlation_id
-
-    def new_local_correlation_id(self) -> str:
-        return "local_corr_deadbeef"
-
-    def new_scheduled_job_id(self) -> str:
-        return "cron_deadbeef"
-
-    def new_session_key(self) -> str:
-        return "session_deadbeef00"
-
-    def new_conversation_id(self) -> str:
-        return "conversation_id_deadbeef0000"
-
-
-class _FixedGatewayClock:
-    def __init__(self, value: datetime) -> None:
-        self.value = value
-
-    def now_utc(self) -> datetime:
-        return self.value
 
 
 @pytest.fixture
@@ -188,174 +149,6 @@ async def _apply_lead_status(gateway: UserGateway, envelope: MessageEnvelope) ->
         await _lead_seen(gateway, status.self_id)
 
 
-class _FakeIncomingMessage:
-    def __init__(self, envelope: MessageEnvelope):
-        self.body = envelope.model_dump_json().encode("utf-8")
-
-    def process(self):
-        return _AsyncNullContext()
-
-
-class _FakeQueueIterator:
-    def __init__(
-        self, messages: list[_FakeIncomingMessage], *, block_forever: bool = False
-    ):
-        self._messages = list(messages)
-        self._block_forever = block_forever
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, exc_type, exc, tb):
-        return False
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self._messages:
-            return self._messages.pop(0)
-        if self._block_forever:
-            await asyncio.Future()
-        raise StopAsyncIteration
-
-
-class _FakeQueue:
-    def __init__(
-        self,
-        name: str,
-        messages: list[_FakeIncomingMessage],
-        *,
-        block_forever: bool = False,
-    ):
-        self.name = name
-        self._messages = messages
-        self._block_forever = block_forever
-        self.consume_handler = None
-        self.bound_exchange = None
-        self.cancelled_consumer_tags: list[str] = []
-
-    def iterator(self):
-        return _FakeQueueIterator(self._messages, block_forever=self._block_forever)
-
-    async def consume(self, handler):
-        self.consume_handler = handler
-        return "consumer_tag_1"
-
-    async def bind(self, exchange):
-        self.bound_exchange = exchange
-
-    async def cancel(self, consumer_tag: str):
-        self.cancelled_consumer_tags.append(consumer_tag)
-
-
-class _FakeExchange:
-    def __init__(self):
-        self.published_messages: list[tuple[object, str]] = []
-
-    async def publish(self, message, routing_key: str):
-        self.published_messages.append((message, routing_key))
-
-
-class _FakeResponseQueue:
-    def __init__(self):
-        self.consume_handler = None
-        self.cancelled_consumer_tags: list[str] = []
-
-    async def consume(self, handler):
-        self.consume_handler = handler
-        return "consumer_tag_1"
-
-    async def cancel(self, consumer_tag: str):
-        self.cancelled_consumer_tags.append(consumer_tag)
-
-
-class _FakeConnectChannel:
-    def __init__(self):
-        self.response_queue = _FakeResponseQueue()
-        self.broadcast_queue = _FakeQueue("gateway_broadcast_queue", [])
-        self.prefetch_count = None
-        self.closed = False
-        self.exchange_declarations: list[dict[str, object]] = []
-
-    async def set_qos(self, prefetch_count: int):
-        self.prefetch_count = prefetch_count
-
-    async def declare_queue(
-        self,
-        name: str | None = None,
-        durable: bool = True,
-        exclusive: bool = False,
-        auto_delete: bool = False,
-    ):
-        if exclusive:
-            return self.broadcast_queue
-        return self.response_queue
-
-    async def declare_exchange(self, *args, **kwargs):
-        self.exchange_declarations.append(dict(kwargs))
-        return _FakeExchange()
-
-    async def close(self):
-        self.closed = True
-
-
-class _FakeConnection:
-    def __init__(self, channel: _FakeConnectChannel):
-        self._channel = channel
-        self.closed = False
-
-    async def channel(self):
-        return self._channel
-
-    async def close(self):
-        self.closed = True
-
-
-class _FakeChannel:
-    def __init__(self, queue: _FakeQueue, exchange: _FakeExchange):
-        self.queue = queue
-        self.exchange = exchange
-
-    async def declare_queue(self, *args, **kwargs):
-        return self.queue
-
-    async def declare_exchange(self, *args, **kwargs):
-        return self.exchange
-
-
-class _FakePassiveQueue:
-    def __init__(self, consumer_count: int | None):
-        self.declaration_result = SimpleNamespace(consumer_count=consumer_count)
-
-
-class _FakeLivenessChannel:
-    def __init__(
-        self,
-        *,
-        queue: _FakePassiveQueue | None = None,
-        queue_error: Exception | None = None,
-    ):
-        self.queue = queue
-        self.queue_error = queue_error
-
-    async def declare_queue(self, *args, **kwargs):
-        if self.queue_error is not None:
-            raise self.queue_error
-        return self.queue
-
-
-def _fake_nats_adapter() -> SimpleNamespace:
-    return SimpleNamespace(
-        connect=AsyncMock(),
-        close=AsyncMock(),
-        is_closing=False,
-        record_stopped_receiver=lambda *_a, **_kw: None,
-        clear_stopped_receiver=lambda *_a, **_kw: None,
-        stopped_receivers=lambda: (),
-    )
-
-
 def _build_test_config(tmp_path: Path) -> GatewayInstanceConfig:
     """A gateway's configuration, saved as a launched instance's always is."""
 
@@ -371,6 +164,42 @@ def _build_test_config(tmp_path: Path) -> GatewayInstanceConfig:
     return config
 
 
+def _bootstrapped_gateway(
+    tmp_path: Path,
+    *,
+    team_services: object | None = None,
+    state_store: GatewayStateStore | None = None,
+    use_in_process_team_services: bool = False,
+) -> tuple[GatewayInstanceConfig, UserGateway]:
+    config = _build_test_config(tmp_path)
+    bootstrap_instance(config)
+    store = state_store or GatewayStateStore(str(tmp_path / "state.db"))
+    services = InProcessTeamServices(config) if use_in_process_team_services else team_services
+    gateway = UserGateway(config, output_sink=None, state_store=store, team_services=services)
+    return config, gateway
+
+
+async def _run_cmd(
+    gateway: UserGateway,
+    raw_text: str,
+    *,
+    channel_name: str = "telegram",
+    user_id: str = "tg_admin",
+    chat_id: str = "chat_admin",
+    current_session_key: str | None = None,
+    **extra,
+):
+    return await handle_interactive_session_command(
+        raw_text=raw_text,
+        gateway=gateway,
+        current_session_key=current_session_key,
+        channel_name=channel_name,
+        user_id=user_id,
+        chat_id=chat_id,
+        **extra,
+    )
+
+
 async def _link_bootstrap_admin_channel(
     gateway: UserGateway,
     config: GatewayInstanceConfig,
@@ -380,20 +209,18 @@ async def _link_bootstrap_admin_channel(
     chat_id: str,
     thread_id: str | None = None,
 ) -> None:
-    _, _, code_message = await handle_interactive_session_command(
-        raw_text="/user code",
-        gateway=gateway,
-        current_session_key=None,
+    _, _, code_message = await _run_cmd(
+        gateway,
+        "/user code",
         channel_name="cli",
         user_id=config.user.canonical_user_id,
         chat_id=f"cli:{config.instance_name}",
     )
     assert code_message is not None
     code = str(code_message).split(": ", 1)[1].splitlines()[0]
-    _, _, linked = await handle_interactive_session_command(
-        raw_text=f"/user link {code}",
-        gateway=gateway,
-        current_session_key=None,
+    _, _, linked = await _run_cmd(
+        gateway,
+        f"/user link {code}",
         channel_name=channel_name,
         user_id=user_id,
         chat_id=chat_id,
@@ -401,16 +228,6 @@ async def _link_bootstrap_admin_channel(
     )
     assert linked is not None
     assert "Linked" in linked
-
-
-def _contains_none(value: object) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, dict):
-        return any(_contains_none(child) for child in value.values())
-    if isinstance(value, list):
-        return any(_contains_none(child) for child in value)
-    return False
 
 
 def _unavailable_notice(config: GatewayInstanceConfig) -> str:
@@ -472,17 +289,6 @@ def _manager_status_envelope(
     )
 
 
-def _set_pending_query_created_at(
-    db_path: Path, *, task_query_id: str, created_at: str
-) -> None:
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "UPDATE gateway_questions SET created_at = ? WHERE task_query_id = ?",
-            (created_at, task_query_id),
-        )
-        conn.commit()
-
-
 def _response_envelope(
     *, correlation_id: str, conversation_id: str, task_id: str, answer: str
 ) -> MessageEnvelope:
@@ -495,43 +301,6 @@ def _response_envelope(
         msg_meta=MessageMeta(
             msg_correlation_id=correlation_id,
             conversation_id=conversation_id,
-        ),
-        msg_header=MessageHeader(
-            message_id=new_message_id(),
-            from_agent_id="manager_1234",
-            to_routing_path="user_queue",
-            agent_signature="",
-        ),
-    )
-
-
-def _timer_response_envelope(
-    *,
-    correlation_id: str,
-    conversation_id: str,
-    task_id: str,
-    session_key: str,
-    scheduled_job_id: str,
-    answer: str,
-) -> MessageEnvelope:
-    return MessageEnvelope(
-        msg_content=Task(
-            task_id=task_id,
-            task_type=MessageMetaType.RESPONSE,
-            answer=TaskAnswer(answer=answer),
-        ),
-        msg_meta=MessageMeta(
-            msg_correlation_id=correlation_id,
-            conversation_id=conversation_id,
-            requester_type=RequesterType.TIMER_REQUESTER,
-            gateway_context=GatewayContext(
-                session_key=session_key,
-                channel_name="local",
-                user_id="test-user",
-                chat_id="chat_101",
-                delivery_mode="cron",
-                scheduled_job_id=scheduled_job_id,
-            ),
         ),
         msg_header=MessageHeader(
             message_id=new_message_id(),
@@ -790,13 +559,7 @@ def test_delivery_policy_quiet_hours_and_digest():
 async def test_gateway_app_user_does_not_get_configured_canonical_user_without_binding(
     tmp_path: Path,
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-    )
+    _, gateway = _bootstrapped_gateway(tmp_path)
     published: list[MessageEnvelope] = []
 
     async def fake_publish(envelope: MessageEnvelope, routing_key: str) -> None:
@@ -828,19 +591,9 @@ async def test_gateway_app_user_does_not_get_configured_canonical_user_without_b
 async def test_newuser_rejects_mismatched_signed_and_channel_identities(
     tmp_path: Path,
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path)
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_admin",
+        gateway, config, channel_name="telegram", user_id="tg_admin", chat_id="chat_admin"
     )
     alice = gateway.state_store.create_gateway_user(
         display_name="Alice",
@@ -852,14 +605,8 @@ async def test_newuser_rejects_mismatched_signed_and_channel_identities(
         role="member",
     )
 
-    _, _, message = await handle_interactive_session_command(
-        raw_text='/user invite --new "Bob"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_admin",
-        canonical_user_id=alice.canonical_user_id,
+    _, _, message = await _run_cmd(
+        gateway, '/user invite --new "Bob"', canonical_user_id=alice.canonical_user_id
     )
 
     assert message is not None
@@ -872,36 +619,12 @@ async def test_newuser_rejects_mismatched_signed_and_channel_identities(
 
 @pytest.mark.asyncio
 async def test_newuser_create_requires_admin_role(tmp_path: Path):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path)
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_admin",
+        gateway, config, channel_name="telegram", user_id="tg_admin", chat_id="chat_admin"
     )
-    _, _, created_member = await handle_interactive_session_command(
-        raw_text='/user tg_member "Member"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_admin",
-    )
-    _, _, blocked = await handle_interactive_session_command(
-        raw_text='/user tg_other "Other"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_member",
-        chat_id="chat_admin",
-    )
+    _, _, created_member = await _run_cmd(gateway, '/user tg_member "Member"')
+    _, _, blocked = await _run_cmd(gateway, '/user tg_other "Other"', user_id="tg_member")
     other_binding = gateway.state_store.get_active_channel_binding(
         channel_name="telegram",
         external_user_id="tg_other",
@@ -916,115 +639,44 @@ async def test_newuser_create_requires_admin_role(tmp_path: Path):
 async def test_session_debug_commands_are_scoped_to_current_canonical_user(
     tmp_path: Path,
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path)
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_shared",
+        gateway, config, channel_name="telegram", user_id="tg_admin", chat_id="chat_shared"
     )
-    await handle_interactive_session_command(
-        raw_text='/user tg_user_a "User A"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_shared",
-    )
-    await handle_interactive_session_command(
-        raw_text='/user tg_user_b "User B"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_admin",
-        chat_id="chat_shared",
-    )
-    binding_a = gateway.state_store.get_active_channel_binding(
-        channel_name="telegram",
-        external_user_id="tg_user_a",
-    )
-    binding_b = gateway.state_store.get_active_channel_binding(
-        channel_name="telegram",
-        external_user_id="tg_user_b",
-    )
-    assert binding_a is not None
-    assert binding_b is not None
-    gateway.state_store.create_session(
-        session_key="session_a",
-        session_alias="alpha",
-        conversation_id="conv_a",
-        manager_agent_id="manager_1234",
-        channel_name="telegram",
-        user_id="tg_user_a",
-        chat_id="chat_shared",
-        owner_canonical_user_id=binding_a.canonical_user_id,
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_a",
-        session_key="session_a",
-        request_kind="interactive",
-        request_text="private alpha request",
-        conversation_id="conv_a",
-        followup_to_task_id=None,
-    )
-    gateway.state_store.create_session(
-        session_key="session_b",
-        session_alias="beta",
-        conversation_id="conv_b",
-        manager_agent_id="manager_1234",
-        channel_name="telegram",
-        user_id="tg_user_b",
-        chat_id="chat_shared",
-        owner_canonical_user_id=binding_b.canonical_user_id,
-    )
-    gateway.state_store.record_request(
-        correlation_id="corr_b",
-        session_key="session_b",
-        request_kind="interactive",
-        request_text="private beta request",
-        conversation_id="conv_b",
-        followup_to_task_id=None,
-    )
+    await _run_cmd(gateway, '/user tg_user_a "User A"', chat_id="chat_shared")
+    await _run_cmd(gateway, '/user tg_user_b "User B"', chat_id="chat_shared")
+    for key, alias, conv, tg_uid, text in (
+        ("session_a", "alpha", "conv_a", "tg_user_a", "private alpha request"),
+        ("session_b", "beta", "conv_b", "tg_user_b", "private beta request"),
+    ):
+        binding = gateway.state_store.get_active_channel_binding(
+            channel_name="telegram", external_user_id=tg_uid
+        )
+        assert binding is not None
+        gateway.state_store.create_session(
+            session_key=key,
+            session_alias=alias,
+            conversation_id=conv,
+            manager_agent_id="manager_1234",
+            channel_name="telegram",
+            user_id=tg_uid,
+            chat_id="chat_shared",
+            owner_canonical_user_id=binding.canonical_user_id,
+        )
+        gateway.state_store.record_request(
+            correlation_id=f"corr_{alias[0]}",
+            session_key=key,
+            request_kind="interactive",
+            request_text=text,
+            conversation_id=conv,
+            followup_to_task_id=None,
+        )
 
-    _, _, listed = await handle_interactive_session_command(
-        raw_text="/list_sessions",
-        gateway=gateway,
-        current_session_key="session_b",
-        channel_name="telegram",
-        user_id="tg_user_b",
-        chat_id="chat_shared",
-    )
-    _, _, preview_a = await handle_interactive_session_command(
-        raw_text="/preview_session alpha",
-        gateway=gateway,
-        current_session_key="session_b",
-        channel_name="telegram",
-        user_id="tg_user_b",
-        chat_id="chat_shared",
-    )
-    _, _, search_a = await handle_interactive_session_command(
-        raw_text="/search_session alpha",
-        gateway=gateway,
-        current_session_key="session_b",
-        channel_name="telegram",
-        user_id="tg_user_b",
-        chat_id="chat_shared",
-    )
-    _, switched_key, switch_a = await handle_interactive_session_command(
-        raw_text="/switch_session alpha",
-        gateway=gateway,
-        current_session_key="session_b",
-        channel_name="telegram",
-        user_id="tg_user_b",
-        chat_id="chat_shared",
-    )
+    cmd_ctx = dict(current_session_key="session_b", user_id="tg_user_b", chat_id="chat_shared")
+    _, _, listed = await _run_cmd(gateway, "/list_sessions", **cmd_ctx)
+    _, _, preview_a = await _run_cmd(gateway, "/preview_session alpha", **cmd_ctx)
+    _, _, search_a = await _run_cmd(gateway, "/search_session alpha", **cmd_ctx)
+    _, switched_key, switch_a = await _run_cmd(gateway, "/switch_session alpha", **cmd_ctx)
 
     assert listed is not None
     assert "session_b" in listed
@@ -1039,52 +691,20 @@ async def test_session_debug_commands_are_scoped_to_current_canonical_user(
 async def test_newuser_requires_replace_to_rebind_existing_channel_identity(
     tmp_path: Path,
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path)
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="discord",
-        user_id="discord_admin",
-        chat_id="discord_chat",
+        gateway, config, channel_name="discord", user_id="discord_admin", chat_id="discord_chat"
     )
+    discord_ctx = dict(channel_name="discord", user_id="discord_admin", chat_id="discord_chat")
 
-    await handle_interactive_session_command(
-        raw_text='/user discord_123 "Alice Example"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="discord",
-        user_id="discord_admin",
-        chat_id="discord_chat",
-    )
+    await _run_cmd(gateway, '/user discord_123 "Alice Example"', **discord_ctx)
     first_binding = gateway.state_store.get_active_channel_binding(
-        channel_name="discord",
-        external_user_id="discord_123",
+        channel_name="discord", external_user_id="discord_123"
     )
-    _, _, blocked = await handle_interactive_session_command(
-        raw_text='/user discord_123 "Second User"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="discord",
-        user_id="discord_admin",
-        chat_id="discord_chat",
-    )
-    _, _, replaced = await handle_interactive_session_command(
-        raw_text='/user --replace discord_123 "Second User"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="discord",
-        user_id="discord_admin",
-        chat_id="discord_chat",
-    )
+    _, _, blocked = await _run_cmd(gateway, '/user discord_123 "Second User"', **discord_ctx)
+    _, _, replaced = await _run_cmd(gateway, '/user --replace discord_123 "Second User"', **discord_ctx)
     second_binding = gateway.state_store.get_active_channel_binding(
-        channel_name="discord",
-        external_user_id="discord_123",
+        channel_name="discord", external_user_id="discord_123"
     )
 
     assert first_binding is not None
@@ -1103,21 +723,9 @@ async def test_settings_memory_operation_reaches_the_team_services_as_the_signed
     """The Settings memory path runs end to end: the gateway names its person by reference,
     the team services act for them, and the gateway computes the actions it may offer."""
 
-
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        team_services=InProcessTeamServices(config),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path, use_in_process_team_services=True)
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="telegram",
-        user_id="tg_settings_admin",
-        chat_id="chat_settings_1",
+        gateway, config, channel_name="telegram", user_id="tg_settings_admin", chat_id="chat_settings_1"
     )
     operations = gateway._command_operations
 
@@ -1154,28 +762,14 @@ class _FailingTeamServices:
 async def test_a_memory_command_the_gateway_cannot_send_is_answered_in_a_plain_sentence(
     tmp_path: Path, gateway_signed_commands: None, caplog
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
     failing = _FailingTeamServices()
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        team_services=failing,
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path, team_services=failing)
     await _link_bootstrap_admin_channel(
         gateway, config, channel_name="telegram", user_id="tg_memory_admin", chat_id="chat_memory"
     )
 
     async def chat(text: str) -> str | None:
-        _, _, reply = await handle_interactive_session_command(
-            raw_text=text,
-            gateway=gateway,
-            current_session_key=None,
-            channel_name="telegram",
-            user_id="tg_memory_admin",
-            chat_id="chat_memory",
-        )
+        _, _, reply = await _run_cmd(gateway, text, user_id="tg_memory_admin", chat_id="chat_memory")
         return reply
 
     empty = await chat("/usermem add")
@@ -1217,13 +811,9 @@ async def test_times_a_person_writes_reach_the_team_services_in_utc_from_their_o
     person = gateway.state_store.get_gateway_user(config.user.canonical_user_id)
     assert person is not None and person.timezone == "America/Chicago"
 
-    _, _, saved = await handle_interactive_session_command(
-        raw_text='/usermem add "Office closed" from=2026-11-05T09:00',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_zone_admin",
-        chat_id="chat_zone",
+    _, _, saved = await _run_cmd(
+        gateway, '/usermem add "Office closed" from=2026-11-05T09:00',
+        user_id="tg_zone_admin", chat_id="chat_zone",
     )
     operations = gateway._command_operations
     await operations.execute_pinned_memory_operation(
@@ -1258,14 +848,7 @@ async def test_knowledge_page_requests_reach_the_team_services_as_the_signed_per
     from assistant_gateway.application.route_context import GatewayRouteContextV1
     from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload
 
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        team_services=InProcessTeamServices(config),
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path, use_in_process_team_services=True)
     person = config.user.canonical_user_id
     context = GatewayRouteContextV1(
         session_key="website:web-chat:knowledge", channel_name="website", user_id=person,
@@ -1275,7 +858,9 @@ async def test_knowledge_page_requests_reach_the_team_services_as_the_signed_per
 
     created = await knowledge.run(
         context,
-        KnowledgeCommandPayload(action=KnowledgeCommandAction.WRITE, space="personal", title="Travel", body="Window seats."),
+        KnowledgeCommandPayload(
+            action=KnowledgeCommandAction.WRITE, space="personal", title="Travel", body="Window seats."
+        ),
     )
     listed = await knowledge.run(context, KnowledgeCommandPayload(action=KnowledgeCommandAction.LIST, space="personal"))
     with pytest.raises(GatewayKnowledgeRefused) as conflict:
@@ -1297,76 +882,28 @@ async def test_knowledge_page_requests_reach_the_team_services_as_the_signed_per
 async def test_usermem_command_requires_registration_and_isolates_by_canonical_user(
     tmp_path: Path, gateway_signed_commands: None,
 ):
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        team_services=InProcessTeamServices(config),
+    config, gateway = _bootstrapped_gateway(tmp_path, use_in_process_team_services=True)
+    await _link_bootstrap_admin_channel(
+        gateway, config, channel_name="telegram", user_id="tg_usermem_admin", chat_id="chat_a"
     )
     await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="telegram",
-        user_id="tg_usermem_admin",
-        chat_id="chat_a",
-    )
-    await _link_bootstrap_admin_channel(
-        gateway,
-        config,
-        channel_name="discord",
-        user_id="discord_usermem_admin",
-        chat_id="chat_b",
+        gateway, config, channel_name="discord", user_id="discord_usermem_admin", chat_id="chat_b"
     )
 
-    _, _, blocked = await handle_interactive_session_command(
-        raw_text='/usermem add "I prefer short answers"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_user_a",
-        chat_id="chat_a",
+    _, _, blocked = await _run_cmd(
+        gateway, '/usermem add "I prefer short answers"', user_id="tg_user_a", chat_id="chat_a"
     )
-    await handle_interactive_session_command(
-        raw_text='/user tg_user_a "User A"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_usermem_admin",
-        chat_id="chat_a",
+    await _run_cmd(gateway, '/user tg_user_a "User A"', user_id="tg_usermem_admin", chat_id="chat_a")
+    _, _, saved = await _run_cmd(
+        gateway, '/usermem add "I prefer short answers"', user_id="tg_user_a", chat_id="chat_a"
     )
-    _, _, saved = await handle_interactive_session_command(
-        raw_text='/usermem add "I prefer short answers"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_user_a",
-        chat_id="chat_a",
+    _, _, listed_a = await _run_cmd(gateway, "/usermem list", user_id="tg_user_a", chat_id="chat_a")
+    await _run_cmd(
+        gateway, '/user discord_user_b "User B"',
+        channel_name="discord", user_id="discord_usermem_admin", chat_id="chat_b",
     )
-    _, _, listed_a = await handle_interactive_session_command(
-        raw_text="/usermem list",
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="telegram",
-        user_id="tg_user_a",
-        chat_id="chat_a",
-    )
-    await handle_interactive_session_command(
-        raw_text='/user discord_user_b "User B"',
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="discord",
-        user_id="discord_usermem_admin",
-        chat_id="chat_b",
-    )
-    _, _, listed_b = await handle_interactive_session_command(
-        raw_text="/usermem list",
-        gateway=gateway,
-        current_session_key=None,
-        channel_name="discord",
-        user_id="discord_user_b",
-        chat_id="chat_b",
+    _, _, listed_b = await _run_cmd(
+        gateway, "/usermem list", channel_name="discord", user_id="discord_user_b", chat_id="chat_b"
     )
 
     assert blocked is not None
@@ -1392,15 +929,8 @@ async def test_gateway_context_debug_dump_control_goes_to_the_team_services(tmp_
             self.sent.append((kind, body, person_ref))
             return {"outcome": "ok", "enabled": body["enabled"], "mode": body["mode"]}
 
-    config = _build_test_config(tmp_path)
-    bootstrap_instance(config)
     team = _TeamServices()
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        state_store=GatewayStateStore(str(tmp_path / "state.db")),
-        team_services=team,
-    )
+    config, gateway = _bootstrapped_gateway(tmp_path, team_services=team)
     session = gateway.application.start_new_session()
 
     response = await gateway._operational_controls.set_context_debug_dump(
@@ -1504,22 +1034,6 @@ async def test_gateway_fails_unmatched_credential_request_closed_after_restart(
     assert delivered_events == []
 
 
-def _manager_status(config, manager_id: str = "manager_live_123") -> AgentStatus:
-    return AgentStatus(
-        self_id=manager_id,
-        team_id=config.manager.team_id,
-        status_type=MessageMetaType.RESPONSE,
-        info_type=ControlType.STATUS_REQUEST_BASIC,
-        named_agent_type="TeamArchitect",
-        is_paused=False,
-        is_executing=False,
-        has_execution_capacity=True,
-        is_busy=False,
-        name="manager",
-        agent_role="manager",
-    )
-
-
 @pytest.mark.asyncio
 async def test_gateway_broadcast_shutdown_nulls_manager_route_and_notifies_pending_waiters(
     tmp_path: Path, monkeypatch
@@ -1544,29 +1058,7 @@ async def test_gateway_broadcast_shutdown_nulls_manager_route_and_notifies_pendi
         conversation_id="conv_1",
         followup_to_task_id=None,
     )
-    envelope = MessageEnvelope(
-        msg_content=AgentStatus(
-            self_id="manager_live_4321",
-            team_id=config.manager.team_id,
-            named_agent_type=config.manager.named_agent_type,
-            is_paused=False,
-            is_executing=False,
-            has_execution_capacity=True,
-            is_busy=False,
-            is_exiting=True,
-            name="manager",
-            agent_role="manager",
-            last_seen_at=datetime.now(timezone.utc).isoformat(),
-            status_type=MessageMetaType.RESPONSE,
-            info_type=ControlType.STATUS_REQUEST_BASIC,
-        ),
-        msg_meta=MessageMeta(),
-        msg_header=MessageHeader(
-            from_agent_id="manager_live_4321",
-            to_routing_path="++<all>++",
-            agent_signature="",
-        ),
-    )
+    envelope = _manager_status_envelope(config, manager_id="manager_live_4321", is_exiting=True)
 
     await _apply_lead_status(gateway, envelope)
 

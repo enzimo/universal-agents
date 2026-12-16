@@ -27,13 +27,14 @@ from access_control.decisions import (
 )
 from access_control.entities import AGENT_ROLE_SYSTEM, AgentPrincipal, PersonPrincipal, schedule_subject
 from custom_messages.contracts.access_v2 import (
-    OperationResolutionV1,
+    AccessDecisionV1,
     AccessLevel,
     DelegationMode,
     GrantKind,
     GrantLifetime,
     GrantStatus,
     GrantV1,
+    OperationResolutionV1,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
@@ -1890,3 +1891,74 @@ def test_decide_and_claim_change_is_atomic_and_respects_claim_and_grant_conflict
     assert not decision4.allowed
     assert claimed4 is None
     assert service.store.get_request(req2.request_id).applied_at_utc is None
+
+
+def test_before_consume_refusal_drops_stale_one_time_grant_and_uses_fresh_match(world):
+    """When before_consume rejects an earlier one-time grant, fallback consumes a later match."""
+    service, clock = world
+    task_id = "task-stale-one-time-fallback"
+    worker = AgentPrincipal("agent-web", "WebResearchAgent", "worker", TEAM, work_id=task_id)
+    resolution = gog(service, ["gmail", "send"])
+
+    grant_by_person(
+        service,
+        ALICE,
+        team_id=TEAM,
+        subject=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+        target=GOOGLE,
+        level=AccessLevel.WRITE,
+    )
+    stale = grant_by_person(
+        service,
+        ALICE,
+        team_id=TEAM,
+        subject=worker.type_subject(),
+        target=GOOGLE,
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=task_id,
+        uses_remaining=1,
+        for_person_id=ALICE.person_id,
+    )
+    clock.now += timedelta(seconds=10)
+    fresh = grant_by_person(
+        service,
+        ALICE,
+        team_id=TEAM,
+        subject=worker.type_subject(),
+        target=GOOGLE,
+        level=AccessLevel.WRITE,
+        lifetime=GrantLifetime.ONE_TIME,
+        task_id=task_id,
+        uses_remaining=1,
+        for_person_id=ALICE.person_id,
+    )
+
+    seen_pending: list[frozenset[str]] = []
+
+    def _before_consume(pending: frozenset[str]) -> AccessDecisionV1 | None:
+        seen_pending.append(pending)
+        if stale.grant_id in pending:
+            return AccessDecisionV1(
+                allowed=False,
+                tool_id=resolution.tool_id,
+                operation=resolution.operation,
+                level=resolution.level,
+                reason="One-time grant action digest does not match this call.",
+                blocking_policy_ids=(stale.grant_id,),
+            )
+        return None
+
+    decision = service.decide(
+        agent=worker,
+        person=ALICE,
+        resolution=resolution,
+        task_id=task_id,
+        before_consume=_before_consume,
+    )
+
+    assert decision.allowed
+    assert decision.consumed_grant_ids == (fresh.grant_id,)
+    assert seen_pending == [frozenset({stale.grant_id}), frozenset({fresh.grant_id})]
+    assert service.store.get(stale.grant_id).uses_remaining == 1
+    assert service.store.get(fresh.grant_id).uses_remaining == 0

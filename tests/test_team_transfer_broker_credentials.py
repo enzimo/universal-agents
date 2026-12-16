@@ -534,127 +534,106 @@ def _setup_expired_transfer_destination(
     return destination, access_store, gate
 
 
-@pytest.mark.parametrize(
-    "case_id",
-    ["expired_in_transit", "flaky_link_revocation_retryable", "expired_before_export"],
-)
-def test_transfer_import_expired_credential_revokes_link_and_handles_retry_or_pre_export(
-    case_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A5, C20, C26, F5: expired credentials skip import, revoke destination link with system actor, and notify once."""
-
-    from datetime import timedelta
+def _assert_link_revoked_and_notified_once(access_store: Any, link_id: str, tool_id: str) -> None:
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
     from custom_messages.contracts.access_v2 import AccessNoticeKind, AccountLinkStatus, SubjectKind, SubjectRefV1
-    from secure_tool_broker.credential_catalog import (
-        CatalogCredential,
-        CatalogCredentialField,
-        CatalogSourceRef,
-        collect_credential,
-        load_catalog,
-    )
-    from secure_tool_broker.credential_catalog_store import (
-        CredentialCatalogStore,
-        CredentialOwnerScope,
-        resolve_catalog_db_path,
-    )
+
+    expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
+    revoked = access_store.get_link(link_id)
+    assert revoked is not None and revoked.status is AccountLinkStatus.REVOKED
+    assert revoked.revoked_by == expected_actor
+    notices = [n for n, _read in access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())]
+    assert len(notices) == 1
+    assert notices[0].kind is AccessNoticeKind.CREDENTIAL_EXPIRED
+    assert f"/link {tool_id}" in notices[0].summary
+
+
+@pytest.mark.parametrize(
+    ("cred_key", "display_name", "tool_id", "tool_display", "host", "link_id", "flaky_revoke_once"),
+    [
+        (
+            "expiring_in_transit",
+            "Expiring API",
+            "http:transfer_demo",
+            "Transfer Demo",
+            "transfer.demo.example",
+            "link-transfer-expired",
+            False,
+        ),
+        (
+            "expiring_retry_link",
+            "Expiring Retry API",
+            "http:transfer_retry_demo",
+            "Transfer Retry Demo",
+            "transfer-retry.demo.example",
+            "link-transfer-retry",
+            True,
+        ),
+    ],
+    ids=["expired_in_transit", "flaky_link_revocation_retryable"],
+)
+def test_transfer_import_expired_in_transit_revokes_link_and_handles_retry(
+    cred_key: str,
+    display_name: str,
+    tool_id: str,
+    tool_display: str,
+    host: str,
+    link_id: str,
+    flaky_revoke_once: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A5, C20, C26: credentials expired in transit skip import, revoke the
+    destination link with system actor, and retry cleanly on transient outage.
+    """
+
+    from datetime import timedelta
+    from custom_messages.contracts.access_v2 import AccountLinkStatus
+    from secure_tool_broker.credential_catalog import collect_credential, load_catalog
+    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import (
         EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON,
         EXPIRED_BEFORE_IMPORT_REASON,
-        credential_index,
         export_credentials,
         import_credentials,
     )
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
+    short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
     scope = CredentialOwnerScope.user("usr_ana")
     _use_store(tmp_path / "old", monkeypatch)
     _use_sealbox(_FakeSealboxCli(), monkeypatch)
-
-    if case_id == "expired_before_export":
-        cred_key = "expired_before_export"
-        past_expiry = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
-        CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
-            scope,
-            cred_key,
-            CatalogCredential(
-                display_name="Expired Before Export",
-                purpose="test",
-                expires_at=past_expiry,
-                fields={
-                    "api_key": CatalogCredentialField(
-                        kind="api_key",
-                        visibility="secret",
-                        resolution_order=[
-                            CatalogSourceRef(
-                                source="sealbox",
-                                item_id="old-item:api_key",
-                                item_name="old-item:api_key",
-                                field_ref="value",
-                            )
-                        ],
-                    )
-                },
-            ).model_dump(mode="json", exclude_none=True),
-        )
-        records = export_credentials(TEST_TEAM, ["usr_ana"])
-        assert len(records) == 1
-        assert records[0]["kind"] == "expired_catalog_entry"
-        assert records[0]["credential_key"] == cred_key
-        assert records[0]["expires_at"] == past_expiry
-        assert "secret_values" not in records[0]
-        assert "credential" not in records[0]
-        [idx] = credential_index(records)
-        assert idx["key"] == f"person:usr_ana/expired_catalog_entry/{cred_key}"
-        tool_id, display_name, host, link_id, import_now, template = (
-            "http:f5_demo",
-            "F5 Demo",
-            "f5.demo.example",
-            "link-f5-expired",
-            now,
-            None,
-        )
-    else:
-        is_retry = case_id == "flaky_link_revocation_retryable"
-        cred_key = "expiring_retry_link" if is_retry else "expiring_in_transit"
-        short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-        saved = collect_credential(
-            {
-                "credential_key": cred_key,
-                "display_name": "Expiring Retry API" if is_retry else "Expiring API",
-                "store_target": "sealbox",
-                "fields": [
-                    {"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}
-                ],
-            },
-            {"api_key": "soon-expired-secret"},
-            scope=scope,
-            expires_at=short_expiry,
-            allow_expiry_change=True,
-            now=now,
-        )
-        assert saved.status == "success", saved.error
-        records = export_credentials(TEST_TEAM, ["usr_ana"])
-        assert len(records) == 1
-        tool_id = "http:transfer_retry_demo" if is_retry else "http:transfer_demo"
-        display_name = "Transfer Retry Demo" if is_retry else "Transfer Demo"
-        host = "transfer-retry.demo.example" if is_retry else "transfer.demo.example"
-        link_id = "link-transfer-retry" if is_retry else "link-transfer-expired"
-        import_now, template = now + timedelta(minutes=20), "Bearer {value}"
+    saved = collect_credential(
+        {
+            "credential_key": cred_key,
+            "display_name": display_name,
+            "store_target": "sealbox",
+            "fields": [
+                {"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}
+            ],
+        },
+        {"api_key": "soon-expired-secret"},
+        scope=scope,
+        expires_at=short_expiry,
+        allow_expiry_change=True,
+        now=now,
+    )
+    assert saved.status == "success", saved.error
+    records = export_credentials(TEST_TEAM, ["usr_ana"])
+    assert len(records) == 1
 
     destination, access_store, gate = _setup_expired_transfer_destination(
         tmp_path,
         monkeypatch,
         tool_id=tool_id,
-        display_name=display_name,
+        display_name=tool_display,
         host=host,
         link_id=link_id,
         credential_key=cred_key,
         now=now,
-        template=template,
     )
-
-    if case_id == "flaky_link_revocation_retryable":
+    import_now = now + timedelta(minutes=20)
+    if flaky_revoke_once:
         real_revoke = access_store.revoke_link
         attempts = {"count": 0}
 
@@ -676,25 +655,92 @@ def test_transfer_import_expired_credential_revokes_link_and_handles_retry_or_pr
     assert outcome.imported is False
     assert outcome.reason == EXPIRED_BEFORE_IMPORT_REASON
     assert outcome.retryable is False
-    if case_id == "expired_in_transit":
-        assert destination.secrets == {}
-        assert cred_key not in load_catalog(scope=scope).credentials
+    assert destination.secrets == {}
+    assert cred_key not in load_catalog(scope=scope).credentials
+    _assert_link_revoked_and_notified_once(access_store, link_id, tool_id)
 
-    expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
-    revoked = access_store.get_link(link_id)
-    assert revoked is not None and revoked.status is AccountLinkStatus.REVOKED
-    assert revoked.revoked_by == expected_actor
+    [rerun] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=import_now)
+    assert rerun.imported is False
+    assert rerun.reason == EXPIRED_BEFORE_IMPORT_REASON
+    assert len(access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())) == 1
 
-    notices = [n for n, _read in access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())]
-    assert len(notices) == 1
-    assert notices[0].kind is AccessNoticeKind.CREDENTIAL_EXPIRED
-    assert f"/link {tool_id}" in notices[0].summary
 
-    if case_id == "expired_in_transit":
-        [rerun] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=import_now)
-        assert rerun.imported is False
-        assert rerun.reason == EXPIRED_BEFORE_IMPORT_REASON
-        assert len(access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())) == 1
+def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F5: a credential already expired before export emits an
+    expired_catalog_entry (no values) and import revokes its destination link.
+    """
+
+    from datetime import timedelta
+    from secure_tool_broker.credential_catalog import CatalogCredential, CatalogCredentialField, CatalogSourceRef
+    from secure_tool_broker.credential_catalog_store import (
+        CredentialCatalogStore,
+        CredentialOwnerScope,
+        resolve_catalog_db_path,
+    )
+    from secure_tool_broker.credential_transfer import (
+        EXPIRED_BEFORE_IMPORT_REASON,
+        credential_index,
+        export_credentials,
+        import_credentials,
+    )
+
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    past_expiry = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+    scope = CredentialOwnerScope.user("usr_ana")
+    _use_store(tmp_path / "old", monkeypatch)
+    _use_sealbox(_FakeSealboxCli(), monkeypatch)
+    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
+        scope,
+        "expired_before_export",
+        CatalogCredential(
+            display_name="Expired Before Export",
+            purpose="test",
+            expires_at=past_expiry,
+            fields={
+                "api_key": CatalogCredentialField(
+                    kind="api_key",
+                    visibility="secret",
+                    resolution_order=[
+                        CatalogSourceRef(
+                            source="sealbox",
+                            item_id="old-item:api_key",
+                            item_name="old-item:api_key",
+                            field_ref="value",
+                        )
+                    ],
+                )
+            },
+        ).model_dump(mode="json", exclude_none=True),
+    )
+
+    exported = export_credentials(TEST_TEAM, ["usr_ana"])
+    assert len(exported) == 1
+    assert exported[0]["kind"] == "expired_catalog_entry"
+    assert exported[0]["credential_key"] == "expired_before_export"
+    assert exported[0]["expires_at"] == past_expiry
+    assert "secret_values" not in exported[0]
+    assert "credential" not in exported[0]
+    [idx] = credential_index(exported)
+    assert idx["key"] == "person:usr_ana/expired_catalog_entry/expired_before_export"
+
+    _destination, access_store, gate = _setup_expired_transfer_destination(
+        tmp_path,
+        monkeypatch,
+        tool_id="http:f5_demo",
+        display_name="F5 Demo",
+        host="f5.demo.example",
+        link_id="link-f5-expired",
+        credential_key="expired_before_export",
+        now=now,
+        template=None,
+    )
+    [outcome] = import_credentials(exported, team_id=TEST_TEAM, access_gate=gate, now=now)
+    assert outcome.imported is False
+    assert outcome.retryable is False
+    assert outcome.reason == EXPIRED_BEFORE_IMPORT_REASON
+    _assert_link_revoked_and_notified_once(access_store, "link-f5-expired", "http:f5_demo")
 
 
 def test_f7_f10_transfer_export_and_import_hold_credential_key_lock(

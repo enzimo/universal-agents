@@ -142,14 +142,6 @@ class _RegisteredUserGateway:
         return None
 
 
-class _FakeSession:
-    def __init__(self) -> None:
-        self.closed = False
-
-    async def close(self) -> None:
-        self.closed = True
-
-
 def _config(tmp_path) -> GatewayInstanceConfig:
     config = GatewayInstanceConfig.create(
         instance_name="signalbot",
@@ -163,19 +155,55 @@ def _config(tmp_path) -> GatewayInstanceConfig:
     return config
 
 
+def _make_signal_app(
+    tmp_path,
+    *,
+    max_file_bytes: int | None = None,
+    allowed_sender_ids: list[str] | None = None,
+    allowed_group_ids: list[str] | None = None,
+    served_attachments: dict[str, tuple[bytes, str]] | None = None,
+    client: _FakeSignalClient | None = None,
+) -> tuple[SignalInteractiveApp, _FakeSignalClient, _FakeBridge, GatewayStateStore]:
+    config = _config(tmp_path)
+    if max_file_bytes is not None:
+        config.interactive_apps.internal_website.attachments.max_file_bytes = max_file_bytes
+    if allowed_sender_ids is not None:
+        config.interactive_apps.signal.allowed_sender_ids = allowed_sender_ids
+    if allowed_group_ids is not None:
+        config.interactive_apps.signal.allowed_group_ids = allowed_group_ids
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    bridge = _FakeBridge()
+    app = SignalInteractiveApp(
+        config,
+        application=GatewayApplicationFacade(_FakeGateway(config, store)),
+        bridge=bridge,
+    )
+    fake_client = client if client is not None else _FakeSignalClient()
+    if served_attachments:
+        fake_client.served_attachments.update(served_attachments)
+    app._client = fake_client
+    return app, fake_client, bridge, store
+
+
 def _direct_payload(
-    *, message: str = "hello from signal", timestamp: int = 123
+    *,
+    message: str = "hello from signal",
+    timestamp: int = 123,
+    attachments: list[object] | None = None,
 ) -> dict:
+    data_message: dict[str, object] = {
+        "message": message,
+        "timestamp": timestamp,
+    }
+    if attachments is not None:
+        data_message["attachments"] = attachments
     return {
         "envelope": {
             "sourceNumber": "+15551234567",
             "sourceUuid": "sender-uuid",
             "sourceName": "Signal User",
             "timestamp": timestamp,
-            "dataMessage": {
-                "message": message,
-                "timestamp": timestamp,
-            },
+            "dataMessage": data_message,
         }
     }
 
@@ -203,22 +231,13 @@ def _group_payload(*, message: str = "@Ava hello group", timestamp: int = 123) -
 
 @pytest.mark.asyncio
 async def test_signal_app_ignores_disallowed_direct_sender(tmp_path, caplog) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.signal.allowed_sender_ids = ["+15550000000"]
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
-    app._client = _FakeSignalClient()
+    app, fake_client, bridge, _ = _make_signal_app(tmp_path, allowed_sender_ids=["+15550000000"])
 
     with caplog.at_level(logging.INFO):
         await app._process_inbound_payload(_direct_payload())
 
     assert bridge.inbound_messages == []
-    assert app._client.sent == []
+    assert fake_client.sent == []
     assert "newuser_target=sender-uuid" in caplog.text
     assert "sender-uuid" in caplog.text
     assert "+15551234567" in caplog.text
@@ -249,16 +268,7 @@ def test_signal_app_allows_registered_direct_user_without_allowlist_restart(
 async def test_signal_app_routes_allowlisted_group_with_mention_marker(
     tmp_path,
 ) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.signal.allowed_group_ids = ["group.signal"]
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
-    app._client = _FakeSignalClient()
+    app, _, bridge, _ = _make_signal_app(tmp_path, allowed_group_ids=["group.signal"])
 
     await app._process_inbound_payload(_group_payload())
 
@@ -289,17 +299,9 @@ async def test_signal_app_refuses_host_disk_attachment_variants(
         "bare_string": str(sentinel_file),
     }
 
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, _ = _make_signal_app(
+        tmp_path, served_attachments={"att-probe": (b"from-signal-cli", "text/plain")}
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-probe"] = (b"from-signal-cli", "text/plain")
-    app._client = fake_client
 
     stored_payloads: list[bytes] = []
     original_store_bytes = app.attachments.store_bytes
@@ -310,8 +312,7 @@ async def test_signal_app_refuses_host_disk_attachment_variants(
 
     app.attachments.store_bytes = _spy_store_bytes  # type: ignore[method-assign]
 
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [variants[case_name]]
+    payload = _direct_payload(message="", attachments=[variants[case_name]])
 
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(payload)
@@ -323,11 +324,8 @@ async def test_signal_app_refuses_host_disk_attachment_variants(
     assert "event=signal_attachment_refused" in caplog.text
     assert "sender=sender-uuid" in caplog.text
     assert sentinel_bytes.decode() not in caplog.text
-    uploads_dir = tmp_path / "instance" / "state" / "uploads"
-    if uploads_dir.exists():
-        for uploaded in uploads_dir.rglob("*"):
-            if uploaded.is_file():
-                assert sentinel_bytes not in uploaded.read_bytes()
+    for uploaded in _uploaded_files(tmp_path):
+        assert sentinel_bytes not in uploaded.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -340,27 +338,21 @@ async def test_signal_app_ignores_path_keys_next_to_valid_attachment_id(
     sentinel_bytes = b"HOST_SENTINEL_SECRET_BYTES_12345"
     sentinel_file = tmp_path / "sentinel.txt"
     sentinel_file.write_bytes(sentinel_bytes)
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, store = _make_signal_app(
+        tmp_path, served_attachments={"att-probe": (b"from-signal-cli", "text/plain")}
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-probe"] = (b"from-signal-cli", "text/plain")
-    app._client = fake_client
 
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {
-            "id": "att-probe",
-            path_key: str(sentinel_file),
-            "filename": "note.txt",
-            "contentType": "text/plain",
-        }
-    ]
+    payload = _direct_payload(
+        message="",
+        attachments=[
+            {
+                "id": "att-probe",
+                path_key: str(sentinel_file),
+                "filename": "note.txt",
+                "contentType": "text/plain",
+            }
+        ],
+    )
     await app._process_inbound_payload(payload)
 
     assert fake_client.serve_calls == [("att-probe", app.attachments.max_file_bytes)]
@@ -368,10 +360,8 @@ async def test_signal_app_ignores_path_keys_next_to_valid_attachment_id(
     assert len(attachments) == 1
     stored_att = store.get_attachment(attachments[0].attachment_id)
     assert stored_att is not None and Path(stored_att.local_path).read_bytes() == b"from-signal-cli"
-    uploads_dir = tmp_path / "instance" / "state" / "uploads"
-    for uploaded in uploads_dir.rglob("*"):
-        if uploaded.is_file():
-            assert sentinel_bytes not in uploaded.read_bytes()
+    for uploaded in _uploaded_files(tmp_path):
+        assert sentinel_bytes not in uploaded.read_bytes()
 
 
 class _OrderedSignalClient(_FakeSignalClient):
@@ -391,21 +381,17 @@ class _OrderedSignalClient(_FakeSignalClient):
 
 
 def _ordered_signal_app(tmp_path, failures: dict[str, Exception]):
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.attachments.max_file_bytes = 32
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
     events: list[str] = []
-    fake_client = _OrderedSignalClient(events, failures)
-    fake_client.served_attachments["att-1"] = (b"first-payload", "text/plain")
-    fake_client.served_attachments["att-2"] = (b"second-payload", "text/plain")
-    fake_client.served_attachments["att-empty"] = (b"", "text/plain")
-    app._client = fake_client
+    app, fake_client, bridge, store = _make_signal_app(
+        tmp_path,
+        max_file_bytes=32,
+        client=_OrderedSignalClient(events, failures),
+        served_attachments={
+            "att-1": (b"first-payload", "text/plain"),
+            "att-2": (b"second-payload", "text/plain"),
+            "att-empty": (b"", "text/plain"),
+        },
+    )
     original_stage_bytes = app.attachments.stage_bytes
 
     def _spy_stage_bytes(**kwargs):
@@ -531,28 +517,23 @@ async def test_signal_app_refuses_slash_command_with_attachments_before_fetching
 
 @pytest.mark.asyncio
 async def test_signal_app_accepts_id_and_base64_attachments(tmp_path) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.attachments.max_file_bytes = 64
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, store = _make_signal_app(
+        tmp_path,
+        max_file_bytes=64,
+        served_attachments={"att-id": (b"id-payload", "text/plain")},
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-id"] = (b"id-payload", "text/plain")
-    app._client = fake_client
 
-    payload = _direct_payload(message="two attachments")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "att-id", "filename": "from_id.txt", "contentType": "text/plain", "size": 10},
-        {
-            "base64": base64.b64encode(b"inline-payload").decode("ascii"),
-            "filename": "from_b64.txt",
-            "contentType": "text/plain",
-        },
-    ]
+    payload = _direct_payload(
+        message="two attachments",
+        attachments=[
+            {"id": "att-id", "filename": "from_id.txt", "contentType": "text/plain", "size": 10},
+            {
+                "base64": base64.b64encode(b"inline-payload").decode("ascii"),
+                "filename": "from_b64.txt",
+                "contentType": "text/plain",
+            },
+        ],
+    )
 
     await app._process_inbound_payload(payload)
 
@@ -568,22 +549,15 @@ async def test_signal_app_accepts_id_and_base64_attachments(tmp_path) -> None:
 async def test_signal_app_refuses_single_slash_filename_and_invalid_base64(
     tmp_path, caplog
 ) -> None:
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, _ = _make_signal_app(
+        tmp_path, served_attachments={"att-root": (b"never-fetched", "text/plain")}
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-root"] = (b"never-fetched", "text/plain")
-    app._client = fake_client
 
-    slash_payload = _direct_payload(message="", timestamp=401)
-    slash_payload["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "att-root", "filename": "/secret", "contentType": "text/plain"}
-    ]
+    slash_payload = _direct_payload(
+        message="",
+        timestamp=401,
+        attachments=[{"id": "att-root", "filename": "/secret", "contentType": "text/plain"}],
+    )
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(slash_payload)
 
@@ -591,10 +565,11 @@ async def test_signal_app_refuses_single_slash_filename_and_invalid_base64(
     assert bridge.inbound_messages == []
     assert "reason=invalid_filename" in caplog.text
 
-    bad_b64_payload = _direct_payload(message="", timestamp=402)
-    bad_b64_payload["envelope"]["dataMessage"]["attachments"] = [
-        {"base64": "!!!not-base64!!!", "filename": "bad.txt", "contentType": "text/plain"}
-    ]
+    bad_b64_payload = _direct_payload(
+        message="",
+        timestamp=402,
+        attachments=[{"base64": "!!!not-base64!!!", "filename": "bad.txt", "contentType": "text/plain"}],
+    )
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(bad_b64_payload)
 
@@ -611,21 +586,12 @@ async def test_signal_app_refuses_single_slash_filename_and_invalid_base64(
 async def test_signal_app_refuses_invalid_attachment_ids(
     tmp_path, caplog, bad_id: str
 ) -> None:
-    config = _config(tmp_path)
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
-    fake_client = _FakeSignalClient()
-    app._client = fake_client
+    app, fake_client, bridge, _ = _make_signal_app(tmp_path)
 
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {"id": bad_id, "filename": "note.txt", "contentType": "text/plain"}
-    ]
+    payload = _direct_payload(
+        message="",
+        attachments=[{"id": bad_id, "filename": "note.txt", "contentType": "text/plain"}],
+    )
 
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(payload)
@@ -642,28 +608,16 @@ async def test_signal_app_refuses_invalid_attachment_ids(
 async def test_signal_app_refuses_declared_over_limit_before_fetch(
     tmp_path, caplog
 ) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.attachments.max_file_bytes = 16
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, _ = _make_signal_app(
+        tmp_path,
+        max_file_bytes=16,
+        served_attachments={"att-big": (b"x" * 17, "text/plain")},
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-big"] = (b"x" * 17, "text/plain")
-    app._client = fake_client
 
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {
-            "id": "att-big",
-            "filename": "big.txt",
-            "contentType": "text/plain",
-            "size": 17,
-        }
-    ]
+    payload = _direct_payload(
+        message="",
+        attachments=[{"id": "att-big", "filename": "big.txt", "contentType": "text/plain", "size": 17}],
+    )
 
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(payload)
@@ -681,17 +635,7 @@ async def test_signal_app_refuses_declared_over_limit_before_fetch(
 async def test_signal_app_refuses_base64_over_limit_before_decode(
     monkeypatch, tmp_path, caplog
 ) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.attachments.max_file_bytes = 16
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
-    )
-    fake_client = _FakeSignalClient()
-    app._client = fake_client
+    app, fake_client, bridge, _ = _make_signal_app(tmp_path, max_file_bytes=16)
 
     decode_calls = 0
     real_b64decode = base64.b64decode
@@ -704,14 +648,10 @@ async def test_signal_app_refuses_base64_over_limit_before_decode(
     monkeypatch.setattr(signal_module.base64, "b64decode", _spy_b64decode)
 
     secret_b64 = base64.b64encode(b"A" * 17).decode("ascii")
-    payload = _direct_payload(message="")
-    payload["envelope"]["dataMessage"]["attachments"] = [
-        {
-            "base64": secret_b64,
-            "filename": "big_b64.txt",
-            "contentType": "text/plain",
-        }
-    ]
+    payload = _direct_payload(
+        message="",
+        attachments=[{"base64": secret_b64, "filename": "big_b64.txt", "contentType": "text/plain"}],
+    )
 
     with caplog.at_level(logging.WARNING):
         await app._process_inbound_payload(payload)
@@ -725,14 +665,11 @@ async def test_signal_app_refuses_base64_over_limit_before_decode(
 
     # Exact at-limit base64 payload succeeds.
     at_limit_b64 = base64.b64encode(b"B" * 16).decode("ascii")
-    ok_payload = _direct_payload(message="", timestamp=124)
-    ok_payload["envelope"]["dataMessage"]["attachments"] = [
-        {
-            "base64": at_limit_b64,
-            "filename": "exact_b64.txt",
-            "contentType": "text/plain",
-        }
-    ]
+    ok_payload = _direct_payload(
+        message="",
+        timestamp=124,
+        attachments=[{"base64": at_limit_b64, "filename": "exact_b64.txt", "contentType": "text/plain"}],
+    )
     await app._process_inbound_payload(ok_payload)
     assert decode_calls == 1
     assert len(bridge.inbound_messages) == 1
@@ -874,15 +811,7 @@ async def test_signal_rest_client_enforces_content_length_and_chunked_limits(
             assert "text/plain" in ct_ch
 
             # End-to-end through SignalInteractiveApp logs refusal without leaking bytes.
-            config = _config(tmp_path)
-            config.interactive_apps.internal_website.attachments.max_file_bytes = 64
-            store = GatewayStateStore(str(tmp_path / "gateway.db"))
-            bridge = _FakeBridge()
-            app = SignalInteractiveApp(
-                config,
-                application=GatewayApplicationFacade(_FakeGateway(config, store)),
-                bridge=bridge,
-            )
+            app, _, bridge, _ = _make_signal_app(tmp_path, max_file_bytes=64)
             sent_replies: list[dict[str, object]] = []
 
             async def _fake_send(**kwargs):
@@ -892,10 +821,11 @@ async def test_signal_rest_client_enforces_content_length_and_chunked_limits(
             client.send = _fake_send  # type: ignore[method-assign]
             app._client = client
 
-            payload = _direct_payload(message="", timestamp=200)
-            payload["envelope"]["dataMessage"]["attachments"] = [
-                {"id": "too-big-chunked", "filename": "stream.txt", "contentType": "text/plain"}
-            ]
+            payload = _direct_payload(
+                message="",
+                timestamp=200,
+                attachments=[{"id": "too-big-chunked", "filename": "stream.txt", "contentType": "text/plain"}],
+            )
             with caplog.at_level(logging.WARNING):
                 await app._process_inbound_payload(payload)
 
@@ -914,10 +844,11 @@ async def test_signal_rest_client_enforces_content_length_and_chunked_limits(
                 start=1,
             ):
                 caplog.clear()
-                err_payload = _direct_payload(message="", timestamp=200 + idx)
-                err_payload["envelope"]["dataMessage"]["attachments"] = [
-                    {"id": att_id, "filename": "a.txt", "contentType": "text/plain"}
-                ]
+                err_payload = _direct_payload(
+                    message="",
+                    timestamp=200 + idx,
+                    attachments=[{"id": att_id, "filename": "a.txt", "contentType": "text/plain"}],
+                )
                 with caplog.at_level(logging.WARNING):
                     await app._process_inbound_payload(err_payload)
 
@@ -939,54 +870,59 @@ async def test_signal_rest_client_enforces_content_length_and_chunked_limits(
 async def test_signal_app_refused_second_attachment_leaves_no_partial_uploads(
     tmp_path,
 ) -> None:
-    config = _config(tmp_path)
-    config.interactive_apps.internal_website.attachments.max_file_bytes = 32
-    store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    bridge = _FakeBridge()
-    app = SignalInteractiveApp(
-        config,
-        application=GatewayApplicationFacade(_FakeGateway(config, store)),
-        bridge=bridge,
+    app, fake_client, bridge, _ = _make_signal_app(
+        tmp_path,
+        max_file_bytes=32,
+        served_attachments={
+            "att-1": (b"valid-first", "text/plain"),
+            "att-empty": (b"", "text/plain"),
+        },
     )
-    fake_client = _FakeSignalClient()
-    fake_client.served_attachments["att-1"] = (b"valid-first", "text/plain")
-    fake_client.served_attachments["att-empty"] = (b"", "text/plain")
-    app._client = fake_client
-
-    uploads_dir = tmp_path / "instance" / "state" / "uploads"
 
     # Pre-read refusal on 2nd attachment: 1st is not even fetched or stored.
-    payload1 = _direct_payload(message="", timestamp=301)
-    payload1["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
-        {"id": "att-2", "filename": "huge.txt", "contentType": "text/plain", "size": 64},
-    ]
-    await app._process_inbound_payload(payload1)
+    await app._process_inbound_payload(
+        _direct_payload(
+            message="",
+            timestamp=301,
+            attachments=[
+                {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
+                {"id": "att-2", "filename": "huge.txt", "contentType": "text/plain", "size": 64},
+            ],
+        )
+    )
     assert fake_client.serve_calls == []
     assert bridge.inbound_messages == []
-    assert not any(p.is_file() for p in uploads_dir.rglob("*")) if uploads_dir.exists() else True
+    assert _uploaded_files(tmp_path) == []
 
     # Post-read policy refusal on 2nd attachment (empty file): 1st is not stored on disk.
-    payload2 = _direct_payload(message="", timestamp=302)
-    payload2["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
-        {"id": "att-empty", "filename": "empty.txt", "contentType": "text/plain"},
-    ]
-    await app._process_inbound_payload(payload2)
+    await app._process_inbound_payload(
+        _direct_payload(
+            message="",
+            timestamp=302,
+            attachments=[
+                {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
+                {"id": "att-empty", "filename": "empty.txt", "contentType": "text/plain"},
+            ],
+        )
+    )
     assert bridge.inbound_messages == []
-    assert not any(p.is_file() for p in uploads_dir.rglob("*")) if uploads_dir.exists() else True
+    assert _uploaded_files(tmp_path) == []
 
     # Policy refusal on 1st attachment stops further downloads immediately.
     fake_client.serve_calls.clear()
-    payload3 = _direct_payload(message="", timestamp=303)
-    payload3["envelope"]["dataMessage"]["attachments"] = [
-        {"id": "att-empty", "filename": "empty.txt", "contentType": "text/plain"},
-        {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
-    ]
-    await app._process_inbound_payload(payload3)
+    await app._process_inbound_payload(
+        _direct_payload(
+            message="",
+            timestamp=303,
+            attachments=[
+                {"id": "att-empty", "filename": "empty.txt", "contentType": "text/plain"},
+                {"id": "att-1", "filename": "ok.txt", "contentType": "text/plain", "size": 11},
+            ],
+        )
+    )
     assert fake_client.serve_calls == [("att-empty", 32)]
     assert bridge.inbound_messages == []
-    assert not any(p.is_file() for p in uploads_dir.rglob("*")) if uploads_dir.exists() else True
+    assert _uploaded_files(tmp_path) == []
 
 
 def test_signal_size_and_content_length_parsers_ignore_non_ascii_and_strings() -> None:

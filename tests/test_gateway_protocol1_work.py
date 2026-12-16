@@ -68,169 +68,196 @@ from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from runtime_settings.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+from tests.gateway_test_support import (
+    EmptyAttachments as _EmptyAttachments,
+    make_edge_receiver,
+    seed_gateway_session,
+    setup_gateway_stack as _setup_gateway_stack,
+    sign_edge_frame,
+    sign_task_result as _sign_task_result,
+    verify_edge_delivery,
+)
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
     _FakeClock,
     _FakeJetStreamMsg,
-    _build_trust_and_hosts,
 )
 
 
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_{self._n}"
-
-
-class _EmptyAttachments:
-    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
-        _ = person_id
-        return ()
-
-
-def _setup_gateway_stack(
-    tmp_path: Path,
+def _edge_msg(
+    receiver: Any,
+    signed: Any,
     clock: _FakeClock,
     *,
-    edge_ids: tuple[str, ...] = ("web",),
-    admin_targets_resolver: Any = None,
+    seq: int = 1,
+    num_delivered: int = 1,
+) -> _FakeJetStreamMsg:
+    return _FakeJetStreamMsg(
+        subject=signed.subject,
+        data=signed.frame_bytes,
+        headers=signed.headers,
+        stream=receiver.spec.stream,
+        seq=seq,
+        timestamp=clock.now,
+        num_delivered=num_delivered,
+    )
+
+
+def _resolved_admin_target(
+    env: dict[str, Any],
+    session_key: str,
+    *,
+    conversation_id: str,
+    owner: str,
+) -> ResolvedProtocol1Delivery:
+    session = env["state_repo"].get_session(session_key)
+    assert session is not None
+    return ResolvedProtocol1Delivery(
+        session_key=session_key,
+        session=session,
+        delivery_ref=env["delivery_refs"].ref(session_key),
+        conversation_id=conversation_id,
+        correlation_id=None,
+        scheduled_job_id=None,
+        original_message_id=None,
+        owner_canonical_user_id=owner,
+        request_record=None,
+    )
+
+
+def _setup_e2e_gateway_and_agent(
+    tmp_path: Path,
+    *,
+    prefix: str,
+    default_session_key: str,
+    default_chat_id: str,
+    default_thread_id: str,
 ) -> dict[str, Any]:
-    trust, gw_id, lead_id, _nc, gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    db_path = str(tmp_path / "gateway.db")
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path))
-    state_repo = create_gateway_state_repository(settings)
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"gateway:{TEAM}")
-    delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
-    delivery_service = GatewayDeliveryService(
-        repository=state_repo,
-        unit_of_work_factory=state_repo,
-    )
-    request_service = GatewayRequestService(
-        repository=state_repo,
-        unit_of_work_factory=state_repo,
-    )
-    projection = GatewayDeliveryProjection(
-        settings=GatewayDeliveryProjectionSettings(default_session_key="default_sess"),
-        sessions=state_repo,
-        delivery=delivery_service,
-        presentation=GatewayDeliveryPresentation(),
-        attachments=_EmptyAttachments(),
-        delivery_refs=delivery_refs,
-    )
-    unsolicited: list[MessageEnvelope] = []
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
-    async def on_unsolicited(env: MessageEnvelope) -> None:
-        unsolicited.append(env)
+    from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
+    from assistant_gateway.gateway import UserGateway
+    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
+    from assistant_gateway.store import GatewayStateStore
+    from custom_agents.protocol1_work import AgentProtocol1WorkBridge
+    from custom_transport.protocol1.delivery_refs import DeliveryRefs, default_target_session_key, ensure_delivery_ref_key
+    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from storage.access_repository import AccessRepository
+    from storage.protocol1_replay_ledger import ReplayAdmission
+    from tests.test_gateway_phase1 import _build_test_config
 
-    manager_client = GatewayManagerClient(
-        settings=GatewayManagerClientSettings(
-            instance_name="test-gw",
-            user_display_name="Tester",
-            team_id=TEAM,
-            manager_named_agent_type="TeamLead",
-            response_route="gateway_response",
-            initial_manager_id="lead",
-            leftover_attempts=2,
-            leftover_retry_seconds=0.01,
-        ),
-        id_generator=_SimpleIdGen(),
-        logger=logging.getLogger("test.gateway.p1"),
-        on_unsolicited=on_unsolicited,
+    config = _build_test_config(tmp_path / f"{prefix}_gw")
+    config.gateway.team_id = TEAM
+    config.manager.team_id = TEAM
+    config.user.canonical_user_id = "usr_owner"
+    config.user.default_session_key = default_session_key
+    config.delivery.quiet_hours.enabled = False
+    config.delivery.default_target.channel_name = "telegram"
+    config.delivery.default_target.chat_id = default_chat_id
+    config.delivery.default_target.thread_id = default_thread_id
+    config_path = config.save()
+    ensure_delivery_ref_key(config.layout)
+
+    clock = _FakeClock()
+    env = _setup_gateway_stack(tmp_path / f"{prefix}_stack", clock, edge_ids=("web",))
+    gw_host = GatewayMessageHost(
+        layout=InstanceLayout.at(tmp_path / f"{prefix}_gw_host"),
+        team=TEAM,
+        runtime_id=env["gw_id"].runtime,
+        edges={TEAM: ("web",)},
     )
-    js = _BindOnlyFakeJetStream()
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js,
-        owner_scope=f"gateway:{TEAM}:{gw_id.runtime}",
-        identity_provider=lambda: gw_id,
+    gw_host.host = SimpleNamespace(identity=env["gw_id"], clock=clock, nc=env["gw_live"].nc)
+    gw_host._joined = True
+    gw_host._ready.set()
+
+    delivered_events: list[GatewayDeliveryEvent] = []
+
+    async def _capture_event(event: GatewayDeliveryEvent) -> None:
+        delivered_events.append(event)
+
+    runtime = NatsGatewayManagerRuntime.from_gateway_config(config, message_host=gw_host)
+    gateway = UserGateway(
+        config,
+        output_sink=None,
+        event_sink=_capture_event,
+        state_store=GatewayStateStore(str(tmp_path / f"{prefix}_state.db")),
+        manager_runtime=runtime,
+    )
+    assert gateway.protocol1_work_bridge is not None
+
+    owner_refs = DeliveryRefs.load(config.layout, TEAM)
+    proactive_key = default_target_session_key(
+        proactive_base_session_key=config.heartbeat.session_key,
+        interactive_default_session_key=config.user.default_session_key,
+    )
+    agent_js = _BindOnlyFakeJetStream()
+    agent_db = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / f"{prefix}_agent.db")))
+    agent_outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(agent_db),
+        agent_js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: env["lead_id"],
         clock=clock,
         partitions=8,
     )
-    bridge = GatewayProtocol1WorkBridge(
+    agent_bridge = AgentProtocol1WorkBridge(
         team_id=TEAM,
-        edge_ids=edge_ids,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        projection=projection,
-        requests=request_service,
-        manager_client=manager_client,
-        identity_provider=lambda: gw_id,
-        admin_targets_resolver=admin_targets_resolver or (lambda: ()),
+        agent_id="lead",
+        agent_role="lead",
+        outbox=agent_outbox,
+        replay_ledger=Protocol1ReplayLedger(agent_db, receiver_scope=f"agent:{TEAM}:lead"),
+        identity_provider=lambda: env["lead_id"],
+        on_task_request=AsyncMock(),
+        on_task_answer=AsyncMock(),
         clock=clock,
     )
+
+    async def pump_last_edge_frame(*, check_web_suffix: bool = False) -> dict[str, Any]:
+        subject, raw_bytes, headers = agent_js.published[-1]
+        if check_web_suffix:
+            assert subject.endswith(".work.edge.web")
+        verified = verify_frame(
+            raw_bytes,
+            arrived_on=subject,
+            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", env["gw_id"].runtime),
+            trust=env["trust"],
+            now=clock.now,
+            replay=lambda _key: None,
+            headers=headers,
+            stored_at=clock.now,
+        )
+        admission = ReplayAdmission.from_verified(f"gateway:{TEAM}", verified, now=clock.now)
+        await gateway.protocol1_work_bridge.handle_edge_delivery(
+            DurableDelivery(
+                verified=verified,
+                admission=admission,
+                message=None,
+                stored_at=clock.now,
+                arrived_on=subject,
+            )
+        )
+        return dict(verified.raw["body"])
+
     return {
-        "trust": trust,
-        "gw_id": gw_id,
-        "lead_id": lead_id,
-        "gw_live": gw_live,
-        "lead_live": lead_live,
-        "state_repo": state_repo,
-        "outbox_repo": outbox_repo,
-        "replay_ledger": replay_ledger,
-        "delivery_refs": delivery_refs,
-        "delivery_service": delivery_service,
-        "request_service": request_service,
-        "projection": projection,
-        "manager_client": manager_client,
-        "unsolicited": unsolicited,
-        "js": js,
-        "outbox": outbox,
-        "bridge": bridge,
+        "config": config,
+        "config_path": config_path,
+        "clock": clock,
+        "env": env,
+        "gateway": gateway,
+        "delivered_events": delivered_events,
+        "owner_refs": owner_refs,
+        "proactive_key": proactive_key,
+        "expected_default_ref": owner_refs.ref(proactive_key),
+        "access_repo": AccessRepository(config.manager_storage_settings),
+        "agent_js": agent_js,
+        "agent_bridge": agent_bridge,
+        "pump_last_edge_frame": pump_last_edge_frame,
     }
-
-
-def _sign_task_result(
-    *,
-    lead_id: Any,
-    clock: _FakeClock,
-    task_id: str,
-    delivery_ref: Optional[str],
-    conversation_id: Optional[str],
-    edge_id: str = "web",
-    answer_text: str = "All done!",
-    sequence: int = 1,
-    outcome: Optional[dict[str, Any]] = None,
-) -> Any:
-    body: dict[str, Any] = {
-        "task_id": task_id,
-        "sequence": sequence,
-        "outcome": outcome
-        or {
-            "state": "completed",
-            "custody_token": 1,
-            "answer": {"form": "text", "text": answer_text},
-        },
-    }
-    if delivery_ref is not None:
-        body["delivery_ref"] = delivery_ref
-    if conversation_id is not None:
-        body["conversation_id"] = conversation_id
-    return sign_durable_frame(
-        identity=lead_id,
-        kind="task.result",
-        team=TEAM,
-        body=body,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": edge_id},
-        issued_at=clock.now,
-        agent="lead",
-    )
 
 
 def test_task_request_protocol1_carries_parallel_thread_authority_and_no_chat_fields(tmp_path: Path) -> None:
@@ -389,7 +416,6 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock)
-    state_repo = env["state_repo"]
     request_service: GatewayRequestService = env["request_service"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     manager_client: GatewayManagerClient = env["manager_client"]
@@ -397,15 +423,14 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
     js: _BindOnlyFakeJetStream = env["js"]
 
     # Seed Alice's session and request (with original_message_id kept strictly on gateway).
-    state_repo.upsert_session(
+    dref = seed_gateway_session(
+        env,
         session_key="telegram:alice:100",
         channel_name="telegram",
         user_id="tg_alice",
         chat_id="100",
         thread_id="55",
         conversation_id="conv_alice_1",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
     request_service.record(
@@ -419,7 +444,6 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
         run_state=RUN_STATE_RUNNING,
         original_message_id="tg_msg_999",
     )
-    dref = delivery_refs.ref("telegram:alice:100")
 
     signed_result = _sign_task_result(
         lead_id=env["lead_id"],
@@ -443,14 +467,7 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
 
     async def scenario() -> None:
         async with manager_client.response_channel("corr_alice_1", task_id="task_alice_1") as queue:
-            msg = _FakeJetStreamMsg(
-                subject=signed_result.subject,
-                data=signed_result.frame_bytes,
-                headers=signed_result.headers,
-                stream=edge_receiver.spec.stream,
-                seq=1,
-                timestamp=clock.now,
-            )
+            msg = _edge_msg(edge_receiver, signed_result, clock, seq=1)
             await edge_receiver._handle_message(msg)
             assert msg.ack_calls == 1
             delivered = await asyncio.wait_for(queue.get(), timeout=1.0)
@@ -477,15 +494,7 @@ def test_edge_task_result_wakes_response_channel_recovers_original_message_id_an
             assert projected.thread_id == "55"
 
             # Duplicate redelivery hits replay fast path and never enqueues a second response.
-            dup_msg = _FakeJetStreamMsg(
-                subject=signed_result.subject,
-                data=signed_result.frame_bytes,
-                headers=signed_result.headers,
-                stream=edge_receiver.spec.stream,
-                seq=1,
-                timestamp=clock.now,
-                num_delivered=2,
-            )
+            dup_msg = _edge_msg(edge_receiver, signed_result, clock, seq=1, num_delivered=2)
             await edge_receiver._handle_message(dup_msg)
             assert dup_msg.ack_calls == 1
             assert queue.empty()
@@ -501,42 +510,24 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock)
-    state_repo = env["state_repo"]
     request_service: GatewayRequestService = env["request_service"]
-    delivery_refs: DeliveryRefs = env["delivery_refs"]
-    bridge: GatewayProtocol1WorkBridge = env["bridge"]
     js: _BindOnlyFakeJetStream = env["js"]
 
     # Seed a default session + Alice's session + Bob's request.
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="default_sess",
         channel_name="cli",
         user_id="owner",
         chat_id="cli",
         conversation_id="conv_default",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="owner",
     )
-    state_repo.upsert_session(
-        session_key="web:alice:1",
-        channel_name="web",
-        user_id="alice",
-        chat_id="web-chat",
-        conversation_id="conv_alice_1",
-        last_task_id=None,
-        manager_agent_id="lead",
-        owner_canonical_user_id="alice",
+    alice_ref = seed_gateway_session(
+        env, session_key="web:alice:1", channel_name="web", user_id="alice", conversation_id="conv_alice_1", owner_canonical_user_id="alice"
     )
-    state_repo.upsert_session(
-        session_key="web:bob:1",
-        channel_name="web",
-        user_id="bob",
-        chat_id="web-chat",
-        conversation_id="conv_bob_1",
-        last_task_id=None,
-        manager_agent_id="lead",
-        owner_canonical_user_id="bob",
+    seed_gateway_session(
+        env, session_key="web:bob:1", channel_name="web", user_id="bob", conversation_id="conv_bob_1", owner_canonical_user_id="bob"
     )
     request_service.record(
         correlation_id="corr_bob_1",
@@ -550,13 +541,7 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
         owner_canonical_user_id="bob",
     )
 
-    edge_receiver = bridge.build_edge_receivers(
-        js=js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    edge_receiver = make_edge_receiver(env)
 
     # Case 1: completely unknown delivery_ref -> never falls back to default_sess.
     unknown_signed = _sign_task_result(
@@ -568,14 +553,7 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
         answer_text="Should not be delivered anywhere.",
     )
     with caplog.at_level(logging.WARNING):
-        msg1 = _FakeJetStreamMsg(
-            subject=unknown_signed.subject,
-            data=unknown_signed.frame_bytes,
-            headers=unknown_signed.headers,
-            stream=edge_receiver.spec.stream,
-            seq=1,
-            timestamp=clock.now,
-        )
+        msg1 = _edge_msg(edge_receiver, unknown_signed, clock, seq=1)
         asyncio.run(edge_receiver._handle_message(msg1))
     assert msg1.ack_calls == 1
     assert env["unsolicited"] == []
@@ -589,7 +567,6 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
     assert ref_doc["body"]["task_id"] == "task_unknown_1"
 
     # Case 2: Bob's task_id paired with Alice's delivery_ref -> refused (person mismatch).
-    alice_ref = delivery_refs.ref("web:alice:1")
     mismatch_signed = _sign_task_result(
         lead_id=env["lead_id"],
         clock=clock,
@@ -598,14 +575,7 @@ def test_edge_task_result_refuses_unknown_delivery_ref_and_person_mismatch(
         conversation_id="conv_bob_1",
         answer_text="Bob's private answer.",
     )
-    msg2 = _FakeJetStreamMsg(
-        subject=mismatch_signed.subject,
-        data=mismatch_signed.frame_bytes,
-        headers=mismatch_signed.headers,
-        stream=edge_receiver.spec.stream,
-        seq=2,
-        timestamp=clock.now,
-    )
+    msg2 = _edge_msg(edge_receiver, mismatch_signed, clock, seq=2)
     asyncio.run(edge_receiver._handle_message(msg2))
     assert msg2.ack_calls == 1
     assert env["unsolicited"] == []
@@ -619,23 +589,13 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock)
-    state_repo = env["state_repo"]
     request_service: GatewayRequestService = env["request_service"]
     delivery_service: GatewayDeliveryService = env["delivery_service"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     manager_client: GatewayManagerClient = env["manager_client"]
-    bridge: GatewayProtocol1WorkBridge = env["bridge"]
-    js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
-        session_key="web:alice:late",
-        channel_name="web",
-        user_id="alice",
-        chat_id="web-chat",
-        conversation_id="conv_late",
-        last_task_id=None,
-        manager_agent_id="lead",
-        owner_canonical_user_id="alice",
+    seed_gateway_session(
+        env, session_key="web:alice:late", channel_name="web", user_id="alice", conversation_id="conv_late", owner_canonical_user_id="alice"
     )
     request_service.record(
         correlation_id="corr_late",
@@ -648,14 +608,13 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
         run_state=RUN_STATE_RUNNING,
         original_message_id="web_req_77",
     )
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="telegram:alice:sched",
         channel_name="telegram",
         user_id="tg_alice",
         chat_id="555",
         conversation_id="conv_sched",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
     delivery_service.upsert_scheduled_target(
@@ -665,13 +624,7 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
         owner_canonical_user_id="alice",
     )
 
-    edge_receiver = bridge.build_edge_receivers(
-        js=js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    edge_receiver = make_edge_receiver(env)
 
     # 1. Late interactive reply (no response_channel open) routes via on_unsolicited.
     late_signed = _sign_task_result(
@@ -682,18 +635,7 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
         conversation_id="conv_late",
         answer_text="Finished after timeout.",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=late_signed.subject,
-                data=late_signed.frame_bytes,
-                headers=late_signed.headers,
-                stream=edge_receiver.spec.stream,
-                seq=1,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, late_signed, clock, seq=1)))
     assert len(env["unsolicited"]) == 1
     assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][0]) == "Finished after timeout."
     assert env["unsolicited"][0].msg_meta.gateway_context.delivery_ref == delivery_refs.ref("web:alice:late")
@@ -713,18 +655,7 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
         conversation_id="conv_sched",
         answer_text="Daily digest ready.",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=sched_signed.subject,
-                data=sched_signed.frame_bytes,
-                headers=sched_signed.headers,
-                stream=edge_receiver.spec.stream,
-                seq=2,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, sched_signed, clock, seq=2)))
     assert len(env["unsolicited"]) == 2
     assert GatewayDeliveryPresentation.render_envelope(env["unsolicited"][1]) == "Daily digest ready."
     assert env["unsolicited"][1].msg_meta.gateway_context.delivery_ref == delivery_refs.ref("telegram:alice:sched")
@@ -776,26 +707,8 @@ def test_late_interactive_reply_scheduled_target_and_reply_leftovers_on_protocol
 
     async def leftover_scenario() -> None:
         async with manager_client.response_channel("corr_leftover", task_id="task_leftover") as queue:
-            await edge_receiver._handle_message(
-                _FakeJetStreamMsg(
-                    subject=leftover_signed1.subject,
-                    data=leftover_signed1.frame_bytes,
-                    headers=leftover_signed1.headers,
-                    stream=edge_receiver.spec.stream,
-                    seq=3,
-                    timestamp=clock.now,
-                )
-            )
-            await edge_receiver._handle_message(
-                _FakeJetStreamMsg(
-                    subject=leftover_signed2.subject,
-                    data=leftover_signed2.frame_bytes,
-                    headers=leftover_signed2.headers,
-                    stream=edge_receiver.spec.stream,
-                    seq=4,
-                    timestamp=clock.now,
-                )
-            )
+            await edge_receiver._handle_message(_edge_msg(edge_receiver, leftover_signed1, clock, seq=3))
+            await edge_receiver._handle_message(_edge_msg(edge_receiver, leftover_signed2, clock, seq=4))
             first_msg = await queue.get()
             assert GatewayDeliveryPresentation.render_envelope(first_msg) == "First response."
             # Close the wait while leftover_signed2 is still queued.
@@ -909,22 +822,19 @@ def test_c25_missing_delivery_ref_refused_and_cross_session_schedule_id_stripped
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock)
-    state_repo = env["state_repo"]
     request_service: GatewayRequestService = env["request_service"]
     delivery_service: GatewayDeliveryService = env["delivery_service"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     projection: GatewayDeliveryProjection = env["projection"]
-    bridge: GatewayProtocol1WorkBridge = env["bridge"]
     js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="telegram:alice:sched",
         channel_name="telegram",
         user_id="tg_alice",
         chat_id="555",
         conversation_id="conv_sched_alice",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
     delivery_service.upsert_scheduled_target(
@@ -943,24 +853,17 @@ def test_c25_missing_delivery_ref_refused_and_cross_session_schedule_id_stripped
         active_task_id="task_alice_known",
         run_state=RUN_STATE_RUNNING,
     )
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="telegram:bob:main",
         channel_name="telegram",
         user_id="tg_bob",
         chat_id="777",
         conversation_id="conv_bob",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="bob",
     )
 
-    edge_receiver = bridge.build_edge_receivers(
-        js=js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    edge_receiver = make_edge_receiver(env)
 
     # 1. Missing delivery_ref with known schedule conversation_id is refused.
     no_ref_sched = _sign_task_result(
@@ -1062,7 +965,6 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
     delivery_service: GatewayDeliveryService = env["delivery_service"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     projection: GatewayDeliveryProjection = env["projection"]
-    js: _BindOnlyFakeJetStream = env["js"]
 
     emitted_events: list[Any] = []
     sent_receipts: list[tuple[MessageEnvelope, str, str]] = []
@@ -1183,13 +1085,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         active_task_id="task_cont_1",
     )
 
-    edge_receiver = env["bridge"].build_edge_receivers(
-        js=js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    edge_receiver = make_edge_receiver(env)
 
     # 1. Outside quiet hours (14:00 UTC): scheduled result delivers immediately AND produces a delivery receipt.
     sched_day = _sign_task_result(
@@ -1200,18 +1096,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         conversation_id="conv_sched",
         answer_text="Afternoon digest",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=sched_day.subject,
-                data=sched_day.frame_bytes,
-                headers=sched_day.headers,
-                stream=edge_receiver.spec.stream,
-                seq=1,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, sched_day, clock, seq=1)))
     assert len(emitted_events) == 1
     assert emitted_events[0].scheduled_job_id == "sched_daily_1"
     assert len(sent_receipts) == 1
@@ -1231,18 +1116,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         conversation_id="conv_sched",
         answer_text="Night digest",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=sched_night.subject,
-                data=sched_night.frame_bytes,
-                headers=sched_night.headers,
-                stream=edge_receiver.spec.stream,
-                seq=2,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, sched_night, clock, seq=2)))
     assert len(emitted_events) == 1  # still 1; deferred!
     assert len(state_repo.list_pending_deliveries()) == 1
 
@@ -1255,18 +1129,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         conversation_id="conv_web",
         answer_text="Routine heartbeat summary",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=hb_night.subject,
-                data=hb_night.frame_bytes,
-                headers=hb_night.headers,
-                stream=edge_receiver.spec.stream,
-                seq=3,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, hb_night, clock, seq=3)))
     assert len(emitted_events) == 1
     deferred = state_repo.list_pending_deliveries()
     assert len(deferred) == 2
@@ -1281,18 +1144,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         conversation_id="conv_web",
         answer_text="Late interactive answer",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=late_interactive.subject,
-                data=late_interactive.frame_bytes,
-                headers=late_interactive.headers,
-                stream=edge_receiver.spec.stream,
-                seq=4,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, late_interactive, clock, seq=4)))
     assert len(emitted_events) == 2
     assert emitted_events[1].text == "Late interactive answer"
 
@@ -1305,18 +1157,7 @@ def test_c26_unsolicited_delivery_receipts_interactive_continuations_and_quiet_h
         conversation_id="conv_web",
         answer_text="Continued interactive answer",
     )
-    asyncio.run(
-        edge_receiver._handle_message(
-            _FakeJetStreamMsg(
-                subject=continuation.subject,
-                data=continuation.frame_bytes,
-                headers=continuation.headers,
-                stream=edge_receiver.spec.stream,
-                seq=5,
-                timestamp=clock.now,
-            )
-        )
-    )
+    asyncio.run(edge_receiver._handle_message(_edge_msg(edge_receiver, continuation, clock, seq=5)))
     assert len(emitted_events) == 3
     assert emitted_events[2].text == "Continued interactive answer"
 
@@ -1330,20 +1171,16 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock)
-    state_repo = env["state_repo"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     replay_ledger: Protocol1ReplayLedger = env["replay_ledger"]
-    bridge: GatewayProtocol1WorkBridge = env["bridge"]
-    js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="telegram:alice:chat",
         channel_name="telegram",
         user_id="tg_alice",
         chat_id="555",
         conversation_id="conv_c27",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
 
@@ -1358,13 +1195,7 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
 
     replay_ledger.record_standalone = flaky_record  # type: ignore[method-assign]
 
-    edge_receiver = bridge.build_edge_receivers(
-        js=js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    edge_receiver = make_edge_receiver(env)
 
     signed = _sign_task_result(
         lead_id=env["lead_id"],
@@ -1374,14 +1205,7 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
         conversation_id="conv_c27",
         answer_text="Deliver once only",
     )
-    msg1 = _FakeJetStreamMsg(
-        subject=signed.subject,
-        data=signed.frame_bytes,
-        headers=signed.headers,
-        stream=edge_receiver.spec.stream,
-        seq=1,
-        timestamp=clock.now,
-    )
+    msg1 = _edge_msg(edge_receiver, signed, clock, seq=1)
     with caplog.at_level(logging.ERROR):
         asyncio.run(edge_receiver._handle_message(msg1))
 
@@ -1390,28 +1214,14 @@ def test_c27_replay_write_failure_after_delivery_acks_and_never_duplicates(
     assert "event=gateway_edge_replay_write_failed" in caplog.text
 
     # Simulated redelivery before replay row persisted: must NOT re-send to the person.
-    msg2 = _FakeJetStreamMsg(
-        subject=signed.subject,
-        data=signed.frame_bytes,
-        headers=signed.headers,
-        stream=edge_receiver.spec.stream,
-        seq=1,
-        timestamp=clock.now,
-    )
+    msg2 = _edge_msg(edge_receiver, signed, clock, seq=1)
     asyncio.run(edge_receiver._handle_message(msg2))
     assert len(env["unsolicited"]) == 1
     assert msg2.is_acked and not msg2.nak_calls
     assert attempts["count"] == 2
 
     # Third redelivery now hits the persisted replay ledger directly.
-    msg3 = _FakeJetStreamMsg(
-        subject=signed.subject,
-        data=signed.frame_bytes,
-        headers=signed.headers,
-        stream=edge_receiver.spec.stream,
-        seq=1,
-        timestamp=clock.now,
-    )
+    msg3 = _edge_msg(edge_receiver, signed, clock, seq=1)
     asyncio.run(edge_receiver._handle_message(msg3))
     assert len(env["unsolicited"]) == 1
     assert msg3.is_acked and not msg3.nak_calls
@@ -1498,8 +1308,6 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
-    state_repo = env["state_repo"]
-    delivery_refs: DeliveryRefs = env["delivery_refs"]
     bridge: GatewayProtocol1WorkBridge = env["bridge"]
 
     # admin_targets_resolver is required (omitting it raises TypeError).
@@ -1516,84 +1324,44 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
             clock=clock,
         )
 
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="web:admin1:main",
         channel_name="web",
         user_id="admin1",
         chat_id="chat-admin-1",
         conversation_id="conv_a1",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="admin1",
     )
-    state_repo.upsert_session(
+    seed_gateway_session(
+        env,
         session_key="web:admin2:main",
         channel_name="web",
         user_id="admin2",
         chat_id="chat-admin-2",
         conversation_id="conv_a2",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="admin2",
     )
-    admin1 = state_repo.get_session("web:admin1:main")
-    admin2 = state_repo.get_session("web:admin2:main")
-    assert admin1 is not None and admin2 is not None
-    target1 = ResolvedProtocol1Delivery(
-        session_key="web:admin1:main",
-        session=admin1,
-        delivery_ref=delivery_refs.ref("web:admin1:main"),
-        conversation_id="conv_a1",
-        correlation_id=None,
-        scheduled_job_id=None,
-        original_message_id=None,
-        owner_canonical_user_id="admin1",
-        request_record=None,
-    )
-    target2 = ResolvedProtocol1Delivery(
-        session_key="web:admin2:main",
-        session=admin2,
-        delivery_ref=delivery_refs.ref("web:admin2:main"),
-        conversation_id="conv_a2",
-        correlation_id=None,
-        scheduled_job_id=None,
-        original_message_id=None,
-        owner_canonical_user_id="admin2",
-        request_record=None,
-    )
+    target1 = _resolved_admin_target(env, "web:admin1:main", conversation_id="conv_a1", owner="admin1")
+    target2 = _resolved_admin_target(env, "web:admin2:main", conversation_id="conv_a2", owner="admin2")
 
-    signed_no_target = sign_durable_frame(
-        identity=env["lead_id"],
-        kind="person.notify",
-        team=TEAM,
-        body={
+    signed_no_target = sign_edge_frame(
+        env["lead_id"],
+        "person.notify",
+        {
             "notice_id": "notice_no_admin",
             "recipient": {"type": "administrators"},
             "text": "Urgent alert with no admin target",
             "urgency": "normal",
             "reason": {"source": "code", "code": "messages_set_aside"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        clock.now,
         agent="lead",
-        issued_at=clock.now,
     )
-    (edge_rx,) = bridge.build_edge_receivers(
-        js=env["js"],
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id=env["gw_id"].runtime,
-    )
+    edge_rx = make_edge_receiver(env)
 
     # 1. Zero admin targets (C36): logs error, records Status/Inbox event, acknowledges cleanly (no DLQ).
-    no_target_msg = _FakeJetStreamMsg(
-        subject=signed_no_target.subject,
-        data=signed_no_target.frame_bytes,
-        headers=signed_no_target.headers,
-        stream=edge_rx.spec.stream,
-        seq=1,
-        timestamp=clock.now,
-    )
+    no_target_msg = _edge_msg(edge_rx, signed_no_target, clock, seq=1)
     with caplog.at_level(logging.ERROR):
         asyncio.run(edge_rx._handle_message(no_target_msg))
     assert no_target_msg.is_acked
@@ -1637,43 +1405,27 @@ def test_c33_c36_admin_notify_per_target_tracking_and_no_target_acknowledgement(
     env["manager_client"].handle_response = _flaky_handle  # type: ignore[method-assign]
     bridge._admin_targets_resolver = lambda: (target1, target2)
 
-    signed_multi = sign_durable_frame(
-        identity=env["lead_id"],
-        kind="person.notify",
-        team=TEAM,
-        body={
+    signed_multi = sign_edge_frame(
+        env["lead_id"],
+        "person.notify",
+        {
             "notice_id": "notice_two_admins",
             "recipient": {"type": "administrators"},
             "text": "Set aside alert",
             "urgency": "normal",
             "reason": {"source": "code", "code": "messages_set_aside"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        clock.now,
         agent="lead",
-        issued_at=clock.now,
     )
-    attempt1 = _FakeJetStreamMsg(
-        subject=signed_multi.subject,
-        data=signed_multi.frame_bytes,
-        headers=signed_multi.headers,
-        stream=edge_rx.spec.stream,
-        seq=2,
-        timestamp=clock.now,
-    )
+    attempt1 = _edge_msg(edge_rx, signed_multi, clock, seq=2)
     with pytest.raises(RuntimeError, match="transient chat send timeout"):
         asyncio.run(edge_rx._handle_message(attempt1))
     assert not attempt1.is_acked
     assert delivered_sessions == ["web:admin1:main"]
 
     # Retry delivers only to admin2 and records replay cleanly.
-    attempt2 = _FakeJetStreamMsg(
-        subject=signed_multi.subject,
-        data=signed_multi.frame_bytes,
-        headers=signed_multi.headers,
-        stream=edge_rx.spec.stream,
-        seq=2,
-        timestamp=clock.now,
-    )
+    attempt2 = _edge_msg(edge_rx, signed_multi, clock, seq=2)
     asyncio.run(edge_rx._handle_message(attempt2))
     assert attempt2.is_acked
     assert delivered_sessions == ["web:admin1:main", "web:admin2:main"]
@@ -1804,28 +1556,17 @@ def test_c36_two_edge_admin_notice_delivers_on_admin_edge_and_acks_without_dlq_o
     slack_env = _setup_gateway_stack(tmp_path / "slack", clock, edge_ids=("slack",))
 
     # Give web an admin session; slack has no admin sessions.
-    web_env["state_repo"].upsert_session(
+    seed_gateway_session(
+        web_env,
         session_key="web:admin1:main",
         channel_name="web",
         user_id="admin1",
         chat_id="chat-admin-1",
         conversation_id="conv_admin_web",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="admin1",
     )
-    web_admin_session = web_env["state_repo"].get_session("web:admin1:main")
-    assert web_admin_session is not None
-    web_admin_target = ResolvedProtocol1Delivery(
-        session_key="web:admin1:main",
-        session=web_admin_session,
-        delivery_ref=web_env["delivery_refs"].ref("web:admin1:main"),
-        conversation_id="conv_admin_web",
-        correlation_id=None,
-        scheduled_job_id=None,
-        original_message_id=None,
-        owner_canonical_user_id="admin1",
-        request_record=None,
+    web_admin_target = _resolved_admin_target(
+        web_env, "web:admin1:main", conversation_id="conv_admin_web", owner="admin1"
     )
     web_env["bridge"]._admin_targets_resolver = lambda: (web_admin_target,)
     slack_env["bridge"]._admin_targets_resolver = lambda: ()
@@ -2301,94 +2042,49 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         delivers via the owner's opaque default delivery_ref;
     (5) another person's task cannot deliver a person.notify to the owner's default target."""
 
-    import json
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from access_control.people import PERSON_ROLE_ADMIN
-    from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-    from assistant_gateway.gateway import UserGateway
-    from assistant_gateway.message_host import GatewayMessageHost
-    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-    from assistant_gateway.store import GatewayStateStore
     from custom_agents.instance_delivery_context import configured_owner_route
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
+    from custom_agents.protocol1_work import send_agent_outbound
     from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
-    from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from runtime_settings.instance_layout import InstanceLayout
-    from storage.access_repository import AccessRepository
-    from storage.protocol1_replay_ledger import ReplayAdmission
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
     from tests.task_work_support import set_agent_ref
-    from tests.test_gateway_phase1 import _build_test_config
 
-    config = _build_test_config(tmp_path / "c48_gw")
-    config.gateway.team_id = TEAM
-    config.manager.team_id = TEAM
-    config.user.canonical_user_id = "usr_owner"
-    config.user.default_session_key = "owner_default_session"
-    config.delivery.quiet_hours.enabled = False
-    config.delivery.default_target.channel_name = "telegram"
-    config.delivery.default_target.chat_id = "-100777"
-    config.delivery.default_target.thread_id = "42"
-    config_path = config.save()
-    ensure_delivery_ref_key(config.layout)
-
-    clock = _FakeClock()
-    env = _setup_gateway_stack(tmp_path / "c48_stack", clock, edge_ids=("web",))
-    gw_host = GatewayMessageHost(
-        layout=InstanceLayout.at(tmp_path / "c48_gw_host"),
-        team=TEAM,
-        runtime_id=env["gw_id"].runtime,
-        edges={TEAM: ("web",)},
+    w = _setup_e2e_gateway_and_agent(
+        tmp_path,
+        prefix="c48",
+        default_session_key="owner_default_session",
+        default_chat_id="-100777",
+        default_thread_id="42",
     )
-    gw_host.host = SimpleNamespace(identity=env["gw_id"], clock=clock, nc=env["gw_live"].nc)
-    gw_host._joined = True
-    gw_host._ready.set()
+    config, config_path, gateway = w["config"], w["config_path"], w["gateway"]
+    delivered_events, owner_refs = w["delivered_events"], w["owner_refs"]
+    proactive_key, expected_default_ref = w["proactive_key"], w["expected_default_ref"]
+    agent_bridge = w["agent_bridge"]
 
-    delivered_events: list[GatewayDeliveryEvent] = []
-
-    async def _capture_event(event: GatewayDeliveryEvent) -> None:
-        delivered_events.append(event)
-
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(config, message_host=gw_host)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        event_sink=_capture_event,
-        state_store=GatewayStateStore(str(tmp_path / "c48_gw_state.db")),
-        manager_runtime=runtime,
-    )
-    assert gateway.protocol1_work_bridge is not None
+    async def _pump_last_edge_frame() -> dict[str, Any]:
+        return await w["pump_last_edge_frame"](check_web_suffix=True)
 
     # Verify runtime/default-delivery-ref.json was published with opaque delivery_ref only (no session_key).
-    from custom_transport.protocol1.delivery_refs import default_target_session_key
-
     ref_file = config.layout.default_delivery_ref_path
     assert ref_file.exists()
     ref_text = ref_file.read_text(encoding="utf-8")
     ref_doc = json.loads(ref_text)
-    proactive_key = default_target_session_key(
-        proactive_base_session_key=config.heartbeat.session_key,
-        interactive_default_session_key=config.user.default_session_key,
-    )
     assert "owner_default_session" not in ref_text
     assert proactive_key not in ref_text
-    owner_refs = DeliveryRefs.load(config.layout, TEAM)
-    expected_default_ref = owner_refs.ref(proactive_key)
     assert ref_doc["delivery_ref"] == expected_default_ref
 
     # Record owner as active admin so team_services dead-letter reporting and admin delivery work.
-    AccessRepository(config.manager_storage_settings).record_person(
+    w["access_repo"].record_person(
         TeamPersonV1(
             person_ref=new_person_ref(),
             team_id=TEAM,
@@ -2421,64 +2117,6 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         "corr_interactive_1",
         task_id="task_interactive_1",
     )
-
-    # Build a real AgentProtocol1WorkBridge backed by a fake JetStream capturing outbound frames.
-    agent_js = _BindOnlyFakeJetStream()
-    agent_outbox_repo = Protocol1DurableOutboxRepository(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_outbox.db")))
-    )
-    agent_outbox = Protocol1DurableOutbox(
-        agent_outbox_repo,
-        agent_js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: env["lead_id"],
-        clock=clock,
-        partitions=8,
-    )
-    agent_replay_ledger = Protocol1ReplayLedger(
-        StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_outbox.db"))),
-        receiver_scope=f"agent:{TEAM}:lead",
-    )
-    agent_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=agent_outbox,
-        replay_ledger=agent_replay_ledger,
-        identity_provider=lambda: env["lead_id"],
-        on_task_request=AsyncMock(),
-        on_task_answer=AsyncMock(),
-        clock=clock,
-    )
-
-    async def _pump_last_edge_frame() -> dict[str, Any]:
-        subject, raw_bytes, headers = agent_js.published[-1]
-        assert subject.endswith(".work.edge.web")
-        verified = verify_frame(
-            raw_bytes,
-            arrived_on=subject,
-            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", env["gw_id"].runtime),
-            trust=env["trust"],
-            now=clock.now,
-            replay=lambda _key: None,
-            headers=headers,
-            stored_at=clock.now,
-        )
-        admission = ReplayAdmission.from_verified(
-            f"gateway:{TEAM}",
-            verified,
-            now=clock.now,
-        )
-        await gateway.protocol1_work_bridge.handle_edge_delivery(
-            DurableDelivery(
-                verified=verified,
-                admission=admission,
-                message=None,
-                stored_at=clock.now,
-                arrived_on=subject,
-            )
-        )
-        return dict(verified.raw["body"])
 
     # Prepare a realistic fake lead agent wired to agent_bridge.
     manager = TaskManager(storage_settings=config.manager_storage_settings)
@@ -2673,83 +2311,32 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from unittest.mock import AsyncMock
 
     from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
-    from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-    from assistant_gateway.gateway import UserGateway
-    from assistant_gateway.message_host import GatewayMessageHost
-    from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
-    from assistant_gateway.store import GatewayStateStore
-    from custom_agents.protocol1_work import AgentProtocol1WorkBridge, send_agent_outbound
+    from custom_agents.protocol1_work import send_agent_outbound
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from custom_messages.wire.frame import verify_frame
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.delivery_refs import (
-        DeliveryRefs,
-        default_target_session_key,
-        ensure_delivery_ref_key,
-    )
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from runtime_settings.instance_layout import InstanceLayout
-    from storage.access_repository import AccessRepository
-    from storage.protocol1_replay_ledger import ReplayAdmission
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
     from tests.task_work_support import set_agent_ref
-    from tests.test_gateway_phase1 import _build_test_config
 
-    config = _build_test_config(tmp_path / "c53_55_gw")
-    config.gateway.team_id = TEAM
-    config.manager.team_id = TEAM
-    config.user.canonical_user_id = "usr_owner"
-    config.user.default_session_key = "default"
-    config.delivery.quiet_hours.enabled = False
-    config.delivery.default_target.channel_name = "telegram"
-    config.delivery.default_target.chat_id = "-100999"
-    config.delivery.default_target.thread_id = "99"
-    config_path = config.save()
-    ensure_delivery_ref_key(config.layout)
-
-    clock = _FakeClock()
-    env = _setup_gateway_stack(tmp_path / "c53_55_stack", clock, edge_ids=("web",))
-    gw_host = GatewayMessageHost(
-        layout=InstanceLayout.at(tmp_path / "c53_55_gw_host"),
-        team=TEAM,
-        runtime_id=env["gw_id"].runtime,
-        edges={TEAM: ("web",)},
+    w = _setup_e2e_gateway_and_agent(
+        tmp_path,
+        prefix="c53_55",
+        default_session_key="default",
+        default_chat_id="-100999",
+        default_thread_id="99",
     )
-    gw_host.host = SimpleNamespace(identity=env["gw_id"], clock=clock, nc=env["gw_live"].nc)
-    gw_host._joined = True
-    gw_host._ready.set()
+    config, config_path, clock, env = w["config"], w["config_path"], w["clock"], w["env"]
+    gateway, delivered_events, owner_refs = w["gateway"], w["delivered_events"], w["owner_refs"]
+    assert w["proactive_key"] != config.user.default_session_key
+    expected_default_ref = w["expected_default_ref"]
+    access_repo, agent_bridge = w["access_repo"], w["agent_bridge"]
+    _pump_last_edge_frame = w["pump_last_edge_frame"]
 
-    delivered_events: list[GatewayDeliveryEvent] = []
-
-    async def _capture_event(event: GatewayDeliveryEvent) -> None:
-        delivered_events.append(event)
-
-    runtime = NatsGatewayManagerRuntime.from_gateway_config(config, message_host=gw_host)
-    gateway = UserGateway(
-        config,
-        output_sink=None,
-        event_sink=_capture_event,
-        state_store=GatewayStateStore(str(tmp_path / "c53_55_state.db")),
-        manager_runtime=runtime,
-    )
-    assert gateway.protocol1_work_bridge is not None
-
-    owner_refs = DeliveryRefs.load(config.layout, TEAM)
-    proactive_key = default_target_session_key(
-        proactive_base_session_key=config.heartbeat.session_key,
-        interactive_default_session_key=config.user.default_session_key,
-    )
-    assert proactive_key != config.user.default_session_key
-    expected_default_ref = owner_refs.ref(proactive_key)
-
-    access_repo = AccessRepository(config.manager_storage_settings)
     owner_person_ref = new_person_ref()
     bob_person_ref = new_person_ref()
     admin2_person_ref = new_person_ref()
@@ -2769,54 +2356,6 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
                 changed_at_utc=now_utc,
             )
         )
-
-    agent_js = _BindOnlyFakeJetStream()
-    agent_db = StorageSettings(
-        backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c53_55_agent.db"))
-    )
-    agent_outbox = Protocol1DurableOutbox(
-        Protocol1DurableOutboxRepository(agent_db),
-        agent_js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: env["lead_id"],
-        clock=clock,
-        partitions=8,
-    )
-    agent_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=agent_outbox,
-        replay_ledger=Protocol1ReplayLedger(agent_db, receiver_scope=f"agent:{TEAM}:lead"),
-        identity_provider=lambda: env["lead_id"],
-        on_task_request=AsyncMock(),
-        on_task_answer=AsyncMock(),
-        clock=clock,
-    )
-
-    async def _pump_last_edge_frame() -> dict[str, Any]:
-        subject, raw_bytes, headers = agent_js.published[-1]
-        verified = verify_frame(
-            raw_bytes,
-            arrived_on=subject,
-            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", env["gw_id"].runtime),
-            trust=env["trust"],
-            now=clock.now,
-            replay=lambda _key: None,
-            headers=headers,
-            stored_at=clock.now,
-        )
-        admission = ReplayAdmission.from_verified(f"gateway:{TEAM}", verified, now=clock.now)
-        await gateway.protocol1_work_bridge.handle_edge_delivery(
-            DurableDelivery(
-                verified=verified,
-                admission=admission,
-                message=None,
-                stored_at=clock.now,
-                arrived_on=subject,
-            )
-        )
-        return dict(verified.raw["body"])
 
     # --- C53: verified.authority person enforcement when gateway_requests has no row ---
     bob_session = gateway.application.start_new_session(
@@ -3084,16 +2623,14 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     legitimate worker scheduled-target result/notify and lead/team_services admin notices succeed."""
 
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
-    from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
+    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from storage.protocol1_replay_ledger import ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
     bridge: GatewayProtocol1WorkBridge = env["bridge"]
     state_repo = env["state_repo"]
-    delivery_refs: DeliveryRefs = env["delivery_refs"]
-    trust = env["trust"]
     gw_id = env["gw_id"]
     lead_id = env["lead_id"]
 
@@ -3101,34 +2638,33 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
     ts_id = example_identity("team-services-1", "test-services-key-1", 2)
     scheduler_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
 
-    state_repo.upsert_session(
+    owner_ref = seed_gateway_session(
+        env,
         session_key="web:owner:main",
         channel_name="web",
         user_id="owner_admin",
         chat_id="chat-owner",
         conversation_id="conv_owner",
         last_task_id="task_lead_owned_1",
-        manager_agent_id="lead",
         owner_canonical_user_id="usr_owner",
     )
-    state_repo.upsert_session(
+    alice_ref = seed_gateway_session(
+        env,
         session_key="web:alice:main",
         channel_name="web",
         user_id="alice",
         chat_id="chat-alice",
         conversation_id="conv_alice",
         last_task_id="task_alice_1",
-        manager_agent_id="lead",
         owner_canonical_user_id="usr_alice",
     )
-    state_repo.upsert_session(
+    sched_ref = seed_gateway_session(
+        env,
         session_key="web:alice:sched",
         channel_name="web",
         user_id="alice",
         chat_id="chat-alice-sched",
         conversation_id="conv_alice_sched",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="usr_alice",
     )
     state_repo.upsert_scheduled_target(
@@ -3137,49 +2673,29 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         conversation_id="conv_alice_sched",
         owner_canonical_user_id="usr_alice",
     )
-    env["request_service"].record(
-        correlation_id="corr_lead_1",
-        session_key="web:owner:main",
-        request_kind="interactive",
-        request_text="Owner interactive request",
-        conversation_id="conv_owner",
-        followup_to_task_id=None,
-        status="pending",
-        owner_canonical_user_id="usr_owner",
-        active_task_id="task_lead_owned_1",
-        run_state="running",
-    )
-    env["request_service"].record(
-        correlation_id="corr_alice_1",
-        session_key="web:alice:main",
-        request_kind="interactive",
-        request_text="Alice interactive request",
-        conversation_id="conv_alice",
-        followup_to_task_id=None,
-        status="pending",
-        owner_canonical_user_id="usr_alice",
-        active_task_id="task_alice_1",
-        run_state="running",
-    )
+    for corr_id, skey, text, conv, owner, tid in (
+        ("corr_lead_1", "web:owner:main", "Owner interactive request", "conv_owner", "usr_owner", "task_lead_owned_1"),
+        ("corr_alice_1", "web:alice:main", "Alice interactive request", "conv_alice", "usr_alice", "task_alice_1"),
+    ):
+        env["request_service"].record(
+            correlation_id=corr_id,
+            session_key=skey,
+            request_kind="interactive",
+            request_text=text,
+            conversation_id=conv,
+            followup_to_task_id=None,
+            status="pending",
+            owner_canonical_user_id=owner,
+            active_task_id=tid,
+            run_state="running",
+        )
 
     person_map = {
         "p-owner11111111111111111": "usr_owner",
         "p-alice11111111111111111": "usr_alice",
     }
     bridge._person_id_resolver = person_map.get
-    owner_session = state_repo.get_session("web:owner:main")
-    assert owner_session is not None
-    admin_target = ResolvedProtocol1Delivery(
-        session_key="web:owner:main",
-        session=owner_session,
-        delivery_ref=delivery_refs.ref("web:owner:main"),
-        conversation_id="conv_owner",
-        correlation_id=None,
-        scheduled_job_id=None,
-        original_message_id=None,
-        owner_canonical_user_id="usr_owner",
-        request_record=None,
-    )
+    admin_target = _resolved_admin_target(env, "web:owner:main", conversation_id="conv_owner", owner="usr_owner")
     bridge._admin_targets_resolver = lambda: (admin_target,)
 
     received: list[Any] = []
@@ -3189,70 +2705,31 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
 
     env["manager_client"].handle_response = _capture
 
-    def _edge_delivery(signed: Any) -> DurableDelivery:
-        verified = verify_frame(
-            signed.frame_bytes,
-            trust=trust,
-            receiver=Receiver(INSTALLATION, TEAM, "edge", "web", gw_id.runtime),
-            arrived_on=signed.subject,
-            now=clock.now,
-            replay=lambda _k: None,
-        )
-        return DurableDelivery(
-            verified=verified,
-            admission=ReplayAdmission.from_verified(f"gateway:{TEAM}", verified, now=clock.now),
-            message=None,
-            stored_at=clock.now,
-            arrived_on=signed.subject,
-        )
+    def _deliver_f1(identity: Any, kind: str, body: dict[str, Any], **kw: Any) -> ReplayStatus:
+        signed = sign_edge_frame(identity, kind, body, clock.now, **kw)
+        return asyncio.run(bridge.handle_edge_delivery(verify_edge_delivery(env, signed, clock)))
 
-    owner_ref = delivery_refs.ref("web:owner:main")
-    alice_ref = delivery_refs.ref("web:alice:main")
-    sched_ref = delivery_refs.ref("web:alice:sched")
-
-    # F1a: worker_host forged task.question for an unrecorded task is refused with edge_not_allowed (Step 2 Layer 3).
-    forged_q = sign_durable_frame(
-        identity=worker_id,
-        kind="task.question",
-        team=TEAM,
-        body={
-            "question_id": "q_forged_admin_1",
-            "task_id": "task_forged_99",
-            "sequence": 1,
-            "delivery_ref": owner_ref,
-            "text": "Reply yes to confirm",
-            "can_answer": "person",
-            "purpose": {"type": "input", "allow_free_text": True},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_q1:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q)))
-    assert exc_q1.value.reason == "edge_not_allowed"
-
-    # F1b: worker_host forged task.question for a lead-owned recorded request is refused with edge_not_allowed.
-    forged_q_lead = sign_durable_frame(
-        identity=worker_id,
-        kind="task.question",
-        team=TEAM,
-        body={
-            "question_id": "q_forged_lead_1",
-            "task_id": "task_lead_owned_1",
-            "sequence": 1,
-            "delivery_ref": owner_ref,
-            "text": "Spoofed lead question",
-            "can_answer": "person",
-            "purpose": {"type": "input", "allow_free_text": True},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_q2:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(forged_q_lead)))
-    assert exc_q2.value.reason == "edge_not_allowed"
+    # F1a & F1b: worker_host forged task.question (unrecorded or lead-owned) is refused with edge_not_allowed.
+    for qid, tid, text in (
+        ("q_forged_admin_1", "task_forged_99", "Reply yes to confirm"),
+        ("q_forged_lead_1", "task_lead_owned_1", "Spoofed lead question"),
+    ):
+        with pytest.raises(DeliveryRefused) as exc_q:
+            _deliver_f1(
+                worker_id,
+                "task.question",
+                {
+                    "question_id": qid,
+                    "task_id": tid,
+                    "sequence": 1,
+                    "delivery_ref": owner_ref,
+                    "text": text,
+                    "can_answer": "person",
+                    "purpose": {"type": "input", "allow_free_text": True},
+                },
+                agent="researcher-2",
+            )
+        assert exc_q.value.reason == "edge_not_allowed"
 
     # F1c: defense-in-depth in send_task_answer refuses minting root_task token to live non-lead worker.
     with pytest.raises(PermissionError, match="root_task authority token"):
@@ -3274,145 +2751,100 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             )
         )
 
-    # F1d: worker_host spoofed task.result for lead-owned interactive request is refused with edge_not_allowed.
-    spoof_res_lead = sign_durable_frame(
-        identity=worker_id,
-        kind="task.result",
-        team=TEAM,
-        body={
-            "task_id": "task_lead_owned_1",
-            "sequence": 1,
-            "delivery_ref": owner_ref,
-            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_r1:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_lead)))
-    assert exc_r1.value.reason == "edge_not_allowed"
-
-    # F1e: worker_host spoofed task.result for unknown task targeting interactive chat is refused with edge_not_allowed.
-    spoof_res_fake = sign_durable_frame(
-        identity=worker_id,
-        kind="task.result",
-        team=TEAM,
-        body={
-            "task_id": "task_fake_99",
-            "sequence": 1,
-            "delivery_ref": owner_ref,
-            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_r2:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_res_fake)))
-    assert exc_r2.value.reason == "edge_not_allowed"
+    # F1d & F1e: worker_host spoofed task.result for lead-owned or unknown interactive chat -> edge_not_allowed.
+    for tid in ("task_lead_owned_1", "task_fake_99"):
+        with pytest.raises(DeliveryRefused) as exc_r:
+            _deliver_f1(
+                worker_id,
+                "task.result",
+                {
+                    "task_id": tid,
+                    "sequence": 1,
+                    "delivery_ref": owner_ref,
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "SPOOFED"}},
+                },
+                agent="researcher-2",
+            )
+        assert exc_r.value.reason == "edge_not_allowed"
 
     # F1f: legitimate worker_host scheduled-job task.result targeting gateway_scheduled_targets succeeds.
-    legit_sched_res = sign_durable_frame(
-        identity=worker_id,
-        kind="task.result",
-        team=TEAM,
-        body={
-            "task_id": "task_sched_run_1",
-            "sequence": 1,
-            "delivery_ref": sched_ref,
-            "conversation_id": "conv_alice_sched",
-            "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Cron done"}},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
+    assert (
+        _deliver_f1(
+            worker_id,
+            "task.result",
+            {
+                "task_id": "task_sched_run_1",
+                "sequence": 1,
+                "delivery_ref": sched_ref,
+                "conversation_id": "conv_alice_sched",
+                "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "Cron done"}},
+            },
+            agent="researcher-2",
+        )
+        is ReplayStatus.NEW
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(legit_sched_res))) is ReplayStatus.NEW
 
     # F2a: worker_host broadcasting administrator person.notify is refused with edge_not_allowed
     #      and never injects AdminNotifyNoTarget findings.
-    spoof_admin = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_spoof_admin_1",
-            "recipient": {"type": "administrators"},
-            "text": "Urgent fake alert",
-            "urgency": "urgent",
-            "reason": {"source": "code", "code": "messages_set_aside"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
     bridge._admin_targets_resolver = lambda: ()
     with pytest.raises(DeliveryRefused) as exc_adm:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(spoof_admin)))
+        _deliver_f1(
+            worker_id,
+            "person.notify",
+            {
+                "notice_id": "n_spoof_admin_1",
+                "recipient": {"type": "administrators"},
+                "text": "Urgent fake alert",
+                "urgency": "urgent",
+                "reason": {"source": "code", "code": "messages_set_aside"},
+            },
+            agent="researcher-2",
+        )
     assert exc_adm.value.reason == "edge_not_allowed"
     assert bridge.admin_notify_no_target_events() == ()
 
     # F2b: legitimate team_services and lead_host administrator person.notify succeed.
     bridge._admin_targets_resolver = lambda: (admin_target,)
-    ts_admin = sign_durable_frame(
-        identity=ts_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_ts_admin_1",
-            "recipient": {"type": "administrators"},
-            "text": "DLQ notice",
-            "urgency": "urgent",
-            "reason": {"source": "code", "code": "messages_set_aside"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
+    assert (
+        _deliver_f1(
+            ts_id,
+            "person.notify",
+            {
+                "notice_id": "n_ts_admin_1",
+                "recipient": {"type": "administrators"},
+                "text": "DLQ notice",
+                "urgency": "urgent",
+                "reason": {"source": "code", "code": "messages_set_aside"},
+            },
+        )
+        is ReplayStatus.NEW
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(ts_admin))) is ReplayStatus.NEW
-    lead_admin = sign_durable_frame(
-        identity=lead_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_lead_admin_1",
-            "recipient": {"type": "administrators"},
-            "text": "Lead DLQ notice",
-            "urgency": "urgent",
-            "reason": {"source": "code", "code": "messages_set_aside"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="lead",
+    assert (
+        _deliver_f1(
+            lead_id,
+            "person.notify",
+            {
+                "notice_id": "n_lead_admin_1",
+                "recipient": {"type": "administrators"},
+                "text": "Lead DLQ notice",
+                "urgency": "urgent",
+                "reason": {"source": "code", "code": "messages_set_aside"},
+            },
+            agent="lead",
+        )
+        is ReplayStatus.NEW
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(lead_admin))) is ReplayStatus.NEW
 
-    # F12a: worker_host authority-less person.notify targeting interactive chat is refused with edge_not_allowed.
-    worker_no_auth_notify = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
+    # F12a & F12b: worker_host authority-less person.notify on interactive chat or lead-owned task -> edge_not_allowed.
+    for body in (
+        {
             "notice_id": "n_worker_no_auth_1",
             "recipient": {"type": "person", "delivery_ref": owner_ref},
             "text": "Spoofed notice without authority",
             "urgency": "urgent",
             "reason": {"source": "agent", "note": "spoof"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_n1:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_notify)))
-    assert exc_n1.value.reason == "edge_not_allowed"
-
-    # F12b: worker_host authority-less person.notify referencing a lead-owned request is refused with edge_not_allowed.
-    worker_no_auth_req = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
+        {
             "notice_id": "n_worker_no_auth_req",
             "task_id": "task_lead_owned_1",
             "recipient": {"type": "person", "delivery_ref": sched_ref},
@@ -3420,34 +2852,30 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             "urgency": "normal",
             "reason": {"source": "agent", "note": "spoof"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_n2:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_no_auth_req)))
-    assert exc_n2.value.reason == "edge_not_allowed"
+    ):
+        with pytest.raises(DeliveryRefused) as exc_n:
+            _deliver_f1(worker_id, "person.notify", body, agent="researcher-2")
+        assert exc_n.value.reason == "edge_not_allowed"
 
     # F12c: worker_host authority-less person.notify targeting a registered scheduled target succeeds.
-    worker_sched_notify = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_worker_sched_1",
-            "recipient": {"type": "person", "delivery_ref": sched_ref},
-            "conversation_id": "conv_alice_sched",
-            "text": "Scheduled reminder",
-            "urgency": "normal",
-            "reason": {"source": "agent", "note": "schedule"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        issued_at=clock.now,
-        agent="researcher-2",
+    assert (
+        _deliver_f1(
+            worker_id,
+            "person.notify",
+            {
+                "notice_id": "n_worker_sched_1",
+                "recipient": {"type": "person", "delivery_ref": sched_ref},
+                "conversation_id": "conv_alice_sched",
+                "text": "Scheduled reminder",
+                "urgency": "normal",
+                "reason": {"source": "agent", "note": "schedule"},
+            },
+            agent="researcher-2",
+        )
+        is ReplayStatus.NEW
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sched_notify))) is ReplayStatus.NEW
 
-    # F12d: worker_host person.notify WITH Alice's authority token but task_id naming Owner's request is refused.
+    # F12d & F12e: worker_host person.notify with Alice's authority token (mismatched task or delegated under hub_and_spoke).
     alice_authority = root_task_token(
         gw_id,
         team=TEAM,
@@ -3456,11 +2884,8 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         request_id="req_alice_1",
         issued=clock.now,
     )
-    cross_task_notify = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
+    for body in (
+        {
             "notice_id": "n_worker_cross_task",
             "task_id": "task_lead_owned_1",
             "recipient": {"type": "person", "delivery_ref": alice_ref},
@@ -3468,22 +2893,7 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             "urgency": "normal",
             "reason": {"source": "agent", "note": "mismatch"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        authority=alice_authority,
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_n3:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(cross_task_notify)))
-    assert exc_n3.value.reason == "edge_not_allowed"
-
-    # F12e (updated in Phase 4 Step 2): under hub_and_spoke, a delegated worker cannot send person.notify
-    # directly to a person's interactive chat even with the root authority token; refused with edge_not_allowed.
-    delegated_worker_notify = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
+        {
             "notice_id": "n_worker_valid_auth",
             "task_id": "subtask_of_alice_1",
             "recipient": {"type": "person", "delivery_ref": alice_ref},
@@ -3491,14 +2901,10 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
             "urgency": "normal",
             "reason": {"source": "agent", "note": "update"},
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        authority=alice_authority,
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
-    with pytest.raises(DeliveryRefused) as exc_n4:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(delegated_worker_notify)))
-    assert exc_n4.value.reason == "edge_not_allowed"
+    ):
+        with pytest.raises(DeliveryRefused) as exc_na:
+            _deliver_f1(worker_id, "person.notify", body, authority=alice_authority, agent="researcher-2")
+        assert exc_na.value.reason == "edge_not_allowed"
 
     # C71: worker_host presenting a personless scheduler system-work AuthorityToken (person_ref=None)
     #      is still restricted to gateway_scheduled_targets and refused on interactive chats or gateway requests.
@@ -3512,68 +2918,59 @@ def test_f1_f2_f12_worker_host_cannot_forge_question_result_admin_or_unowned_not
         issued=clock.now,
     )
     delivered_before_c71 = len(received)
-    worker_sys_token_spoof = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_worker_sys_token_spoof",
-            "recipient": {"type": "person", "delivery_ref": owner_ref},
-            "text": "Spoofed urgent notice with personless system-work token",
-            "urgency": "urgent",
-            "reason": {"source": "agent", "note": "spoof"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        authority=system_work_permit,
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
     with pytest.raises(DeliveryRefused) as exc_c71_chat:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_spoof)))
+        _deliver_f1(
+            worker_id,
+            "person.notify",
+            {
+                "notice_id": "n_worker_sys_token_spoof",
+                "recipient": {"type": "person", "delivery_ref": owner_ref},
+                "text": "Spoofed urgent notice with personless system-work token",
+                "urgency": "urgent",
+                "reason": {"source": "agent", "note": "spoof"},
+            },
+            authority=system_work_permit,
+            agent="researcher-2",
+        )
     # F1: Gateway Layer 3 refuses a worker person.notify omitting body.task_id before holder checks.
     assert exc_c71_chat.value.reason == "edge_not_allowed"
     assert len(received) == delivered_before_c71
 
-    worker_sys_token_req_spoof = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_worker_sys_token_req_spoof",
-            "task_id": "task_lead_owned_1",
-            "recipient": {"type": "person", "delivery_ref": sched_ref},
-            "text": "Spoofed notice referencing a gateway request with personless token",
-            "urgency": "normal",
-            "reason": {"source": "agent", "note": "spoof"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        authority=system_work_permit,
-        issued_at=clock.now,
-        agent="researcher-2",
-    )
     with pytest.raises(DeliveryRefused) as exc_c71_req:
-        asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_req_spoof)))
+        _deliver_f1(
+            worker_id,
+            "person.notify",
+            {
+                "notice_id": "n_worker_sys_token_req_spoof",
+                "task_id": "task_lead_owned_1",
+                "recipient": {"type": "person", "delivery_ref": sched_ref},
+                "text": "Spoofed notice referencing a gateway request with personless token",
+                "urgency": "normal",
+                "reason": {"source": "agent", "note": "spoof"},
+            },
+            authority=system_work_permit,
+            agent="researcher-2",
+        )
     assert exc_c71_req.value.reason in {"edge_not_allowed", "not_holder", "task_unknown"}
     assert len(received) == delivered_before_c71
 
-    worker_sys_token_sched = sign_durable_frame(
-        identity=worker_id,
-        kind="person.notify",
-        team=TEAM,
-        body={
-            "notice_id": "n_worker_sys_token_sched",
-            "recipient": {"type": "person", "delivery_ref": sched_ref},
-            "conversation_id": "conv_alice_sched",
-            "text": "Legitimate scheduled-target notice with system-work token",
-            "urgency": "normal",
-            "reason": {"source": "agent", "note": "schedule"},
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        authority=system_work_permit,
-        issued_at=clock.now,
-        agent="researcher-2",
+    assert (
+        _deliver_f1(
+            worker_id,
+            "person.notify",
+            {
+                "notice_id": "n_worker_sys_token_sched",
+                "recipient": {"type": "person", "delivery_ref": sched_ref},
+                "conversation_id": "conv_alice_sched",
+                "text": "Legitimate scheduled-target notice with system-work token",
+                "urgency": "normal",
+                "reason": {"source": "agent", "note": "schedule"},
+            },
+            authority=system_work_permit,
+            agent="researcher-2",
+        )
+        is ReplayStatus.NEW
     )
-    assert asyncio.run(bridge.handle_edge_delivery(_edge_delivery(worker_sys_token_sched))) is ReplayStatus.NEW
     assert len(received) == delivered_before_c71 + 1
 
 
@@ -4087,7 +3484,6 @@ def test_manager_client_does_not_remap_mismatched_correlation_id_by_parent_task_
 
     from assistant_gateway.application.manager_client import (
         GatewayManagerClient,
-        GatewayManagerClientSettings,
     )
     from custom_messages.contracts.credentials_v1 import (
         SecureCredentialCollectionRequest,
