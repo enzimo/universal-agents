@@ -1138,6 +1138,7 @@ def _run_concurrent_ref_roundtrip(store: Any, prefix_a: str, prefix_b: str, *, c
     expected_a = {f"{prefix_a}_{i}" for i in range(count)}
     expected_b = {f"{prefix_b}_{i}" for i in range(count)}
     assert set(store.get_pending_departure_refs(TEAM, MIA)) == expected_a | expected_b
+    # Confirming only the first batch must preserve concurrently added refs; confirming remaining deletes row cleanly.
     remaining = store.clear_pending_departure_refs(TEAM, MIA, deleted_refs=tuple(expected_a))
     assert set(remaining) == expected_b
     assert set(store.get_pending_departure_refs(TEAM, MIA)) == expected_b
@@ -1160,6 +1161,7 @@ def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_re
     )
     other_session_key = _seed_session(world, OLIVE, "chat-olive-1", conv_id="conv_olive_1")
 
+    # Simulated UA1_DLQ raw copies naming Mia/Olive ONLY by delivery_ref (no authority token or person_ref).
     expected_mia_refs = tuple(sorted({drefs.ref(chat_session_key), drefs.ref(sched_session_key)}))
     olive_ref = drefs.ref(other_session_key)
     dlq_copies = {
@@ -1174,7 +1176,8 @@ def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_re
     team_data = _FakeTeamData(dlq_copies, state="ok", fail_once=True, record_actor=False)
     _wire_fake_team_data(world, drefs, team_data)
 
-    # 1. Run full _removed() path where forget() runs BEFORE _delete_team_data().
+    # 1. Run full _removed() path where forget() deletes sessions BEFORE _delete_team_data():
+    # first send fails, so computed delivery_refs remain persisted in the gateway's own store.
     reply1 = world.remove(ADAM, MIA)
     assert "team_services temporarily unavailable" in reply1
     assert world.gateway.list_person_session_keys(MIA) == ()
@@ -1211,17 +1214,20 @@ def test_c08_disable_persists_delivery_refs_and_gateway_upkeep_retries(world: Wo
     team_data = _FakeTeamData(dlq_copies, state="down")
     _wire_fake_team_data(world, drefs, team_data)
 
+    # Disable Olive while team services are down (no hold row exists, yet gateway persists her ref).
     reply_olive = world.disable(OTTO, OLIVE)
     assert "team_services temporarily unavailable" in reply_olive
     assert world.departures.hold_of(TEAM, OLIVE) is None
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
     assert "olive_notify" in dlq_copies
 
+    # Disable then re-enable Mia before upkeep runs -> Mia's pending refs clear and her copy stays untouched.
     world.disable(ADAM, MIA)
     assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
     world.enable(ADAM, MIA)
     assert world.gateway.get_pending_departure_refs(TEAM, MIA) == ()
 
+    # Team services recover: upkeep retry deletes Olive's dr_-only copy and clears her row while keeping Mia's.
     team_data.state = "ok"
     assert asyncio.run(world.lifecycle.retry_pending_departure_refs()) == 1
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == ()
@@ -1250,6 +1256,7 @@ def test_c08_remove_when_hold_raises_still_persists_delivery_refs(world: World, 
     assert world.gateway.list_person_session_keys(MIA) == ()
     assert world.gateway.get_pending_departure_refs(TEAM, MIA) == (mia_ref,)
 
+    # When team services recover, retrying deletes the dr_-only copy even though sessions and hold row are absent.
     team_data.state = "ok"
     assert asyncio.run(world.lifecycle.retry_pending_departure_refs()) == 1
     assert dlq_copies == {}
@@ -1266,6 +1273,7 @@ def test_c09_delivery_refs_batched_past_schema_limit_and_missing_key_logged(
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     assert MAX_DELIVERY_REFS_PER_REQUEST == schema["properties"]["delivery_refs"]["maxItems"]
 
+    # 2,050 unique delivery_refs -> 3 batches (1000, 1000, 50), none dropped.
     refs = [f"dr_{i:043d}" for i in range(2050)]
     sent_batches: list[list[str]] = []
 
@@ -1291,6 +1299,7 @@ def test_c09_delivery_refs_batched_past_schema_limit_and_missing_key_logged(
     assert [r for b in sent_batches for r in b] == refs
     assert result.dlq_copies_deleted == 2050
 
+    # Partial failure on batch 2 returns a problem so pending refs stay for retry.
     sent_batches.clear()
     failing_data = GatewayTeamData(
         team_commands=_BatchTeamCommands(fail_on_call=2), references=static_refs  # type: ignore[arg-type]
@@ -1300,6 +1309,7 @@ def test_c09_delivery_refs_batched_past_schema_limit_and_missing_key_logged(
     assert "batch failed" in failed.problem
     assert len(sent_batches) == 2
 
+    # Missing delivery-ref key file logs an ERROR anomaly instead of silently returning None.
     fake_config = SimpleNamespace(
         layout=SimpleNamespace(trust_delivery_ref_key_path=tmp_path / "missing-delivery-ref-key.json"),
         gateway=SimpleNamespace(team_id=TEAM),
@@ -1403,6 +1413,7 @@ def test_c10_retry_loop_survives_unexpected_exception_and_continues(
     world.disable(OTTO, OLIVE)
     assert world.gateway.get_pending_departure_refs(TEAM, OLIVE) == (olive_ref,)
 
+    # Tick 1 raises out of retry_pending_departure_refs; tick 2 raises inside team_standing; tick 3 succeeds and clears row.
     real_retry = world.lifecycle.retry_pending_departure_refs
     real_standing = world.identity.team_standing
     tick = {"n": 0}
@@ -1515,6 +1526,7 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
         err_recs = _logs_with(caplog, "event=person_team_data_delete_repeated_refusal", level=logging.ERROR)
         assert len(err_recs) == 1 and "consecutive_refusals=3" in err_recs[0].getMessage()
 
+    # Signed reply clears the unconfirmed counter so a future unsigned refusal starts back at WARNING.
     f1_cmds._behavior = {
         "outcome": "ok",
         "owners_removed": 0,
@@ -1559,6 +1571,7 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     def _retry(t: float) -> int:
         return asyncio.run(world.lifecycle.retry_pending_departure_refs(now_monotonic=t, refused_backoff_seconds=300.0))
 
+    # Call 1 (disable): consecutive_refusals=1 -> WARNING; Call 2 (retry 1): WARNING + 300s backoff; t=1060 skipped.
     world.disable(ADAM, MIA)
     fake_cmds.calls = 0
     caplog.clear()
@@ -1571,6 +1584,7 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert "event=person_delivery_refs_retry_refused" not in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
+    # Call 3 (retry 2 after 300s backoff): consecutive_refusals=3 -> single ERROR alert while lifecycle logs WARNING (C16).
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert _retry(1301.0) == 0
@@ -1593,6 +1607,7 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert "consecutive_refusals=1" in caplog.text
 
+    # After 300s backoff expires, signed not_allowed backs off, logs ERROR refused events, and clears GatewayTeamData counter.
     fake_cmds._behavior = {"outcome": "not_allowed", "message": "administrator required"}
     caplog.clear()
     with caplog.at_level(logging.WARNING):
@@ -1603,6 +1618,7 @@ def test_c13_gateway_team_data_maps_signed_refusals_unsigned_headers_and_transie
     assert "event=person_delivery_refs_retry_refused" in caplog.text
     assert MIA not in world.lifecycle._team_data._unsigned_refusal_counts  # type: ignore[union-attr]
 
+    # Restoring the person clears pending refs, lifecycle backoff, and GatewayTeamData's refusal counter.
     fake_cmds._behavior = TeamCommandRefused("team.delete_person_data", "invalid_body")
     asyncio.run(
         world.lifecycle.set_enabled(
@@ -1624,6 +1640,7 @@ def test_f19_departure_collects_request_question_session_keys_and_refuses_forget
 ) -> None:
     """F19 / DI-6: list_person_session_keys includes gateway_requests & gateway_questions, and forget() refuses to delete sessions when delivery-ref.key.json is unavailable."""
     _give_work(world, MIA)
+    # Record request & question under historical session keys whose gateway_sessions rows no longer exist.
     world.gateway.record_request(
         correlation_id="corr_f19_req",
         session_key="web:mia:hist_req",
@@ -1645,6 +1662,7 @@ def test_f19_departure_collects_request_question_session_keys_and_refuses_forget
     keys = set(world.gateway.list_person_session_keys(MIA))
     assert {"web:mia:hist_req", "web:mia:hist_q"}.issubset(keys)
 
+    # Layout with NO delivery-ref.key.json: forget() refuses and keeps sessions intact until key is restored on disk.
     missing_key_layout = InstanceLayout(tmp_path / "missing_key_inst")
     records_no_key = GatewayPersonDeparture(
         state_store=world.gateway,
@@ -1767,6 +1785,7 @@ def test_item3_pg_advisory_lease_held_detects_terminated_closed_and_unlocked_bac
             timeout_message="timeout",
         )
 
+    # Find one positive and one negative signed int64 advisory key so both MSB=0 and MSB=1 are verified.
     pos_key_name = next(f"pos_{i}" for i in range(200) if pg_advisory_key("item3", f"pos_{i}") > 0)
     neg_key_name = next(f"neg_{i}" for i in range(200) if pg_advisory_key("item3", f"neg_{i}") < 0)
     test_logger = logging.getLogger("test.item3.pg_locks")

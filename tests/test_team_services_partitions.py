@@ -621,6 +621,7 @@ async def test_credential_fit_check_limits_partitions_assigned_to_host(tmp_path:
     cluster = _ClusterFixture(tmp_path)
     cluster.add_workers("worker-tight")
 
+    # Compute exact credential size with 2 partitions so a 3rd partition would not fit; remaining 6 stay unowned.
     cert = cluster.trust.store.host_certificate(INSTALLATION, "worker-tight", 1)
     assert cert is not None
     size_for_2 = user_credential_bytes(
@@ -691,6 +692,7 @@ async def test_shared_lock_serializes_concurrent_release_and_sessions_open_cr2(t
     release_task = asyncio.create_task(partitions.release_partition(p_w1, reason="operator", target_host="worker-2"))
     await release_writing.wait()
 
+    # sessions.open starts while release_partition holds the shared lock mid-write; placement must not be written.
     open_task = asyncio.create_task(sessions.open(cluster.open_frame("worker-1", agent_id)))
     await asyncio.sleep(0.02)
     assert not open_task.done()
@@ -748,6 +750,7 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     # Authority confirms revocation of old_nats_key -> Step 4 proceeds immediately!
     cluster.confirm_nats_revocation(old_nats_key)
     await partitions.reconcile()
+    # Partition is owned by lead-2 while both agents are still stranded on lead-1.
     assert (await cluster.owners())[p_move] == (OWNED, "lead-2")
 
     # Both agents in p_move moved as a group to lead-2 with handed_over=True so orphan cleanup preserves them.
@@ -778,6 +781,7 @@ async def test_external_server_lifetime_wait_fallback_waits_for_lifetime_plus_cl
     )
     await partitions.reconcile()
     p_move = (await cluster.parts_of("worker-1"))[0]
+    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 renewal with new NATS key at t0 + 10s.
@@ -811,6 +815,7 @@ async def test_shared_login_handover_waits_for_handed_over_or_deadline_and_recov
     ag = cluster.agent_in_partition(p_move)
     assert (await sessions.open(cluster.open_frame("worker-1", ag)))["outcome"] == "ok"
 
+    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
     cluster.heartbeat("worker-1", "worker-2", advance=10)
     await partitions.reconcile()
@@ -846,6 +851,7 @@ async def test_cut_off_and_retired_hosts_release_all_partitions_while_intermitte
     cluster.heartbeat("worker-live", advance=30 + CLOCK_SKEW_SECONDS + 2)
     await partitions.reconcile()
 
+    # worker-conn (connected) had ALL partitions released; worker-edge (intermittent) kept ALL owned.
     after_drop = await cluster.owners()
     assert all(after_drop[p] == (RELEASED, "worker-conn") for p in conn_parts)
     assert all(after_drop[p] == (OWNED, "worker-edge") for p in edge_parts)
@@ -956,6 +962,7 @@ async def test_stranded_placements_after_step4_crash_or_cas_failure_reconcile_on
         await partitions.reconcile()
     cluster.records.before_put_hook = None
 
+    # Partition is owned by lead-2 while both agents are still stranded on lead-1.
     assert (await cluster.owners())[p_move] == (OWNED, "lead-2")
     for ag in (lead_agent, worker_agent):
         pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
@@ -976,6 +983,7 @@ async def test_stranded_placements_after_step4_crash_or_cas_failure_reconcile_on
     cluster.records.before_put_hook = None
     assert first_cas_failed
 
+    # One agent moved, the conflicted one is still stranded; next reconcile moves the remaining agent and ends lead-1's session.
     await partitions_restarted.reconcile()
     for ag in (lead_agent, worker_agent):
         pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
@@ -999,6 +1007,7 @@ async def test_maintain_resigning_released_record_preserves_handover_and_lifetim
     )
     await partitions.reconcile()
     p_move = (await cluster.parts_of("worker-1"))[0]
+    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 completes at t0 + 10s.
@@ -1033,19 +1042,19 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
     await partitions.reconcile()
     p1, p2 = (await cluster.parts_of("worker-1"))[:2]
 
-    # Hand over p1: worker-1 renews to epoch 2 (K2) with authority clock 3s ahead of team services.
+    # Hand over p1: worker-1 renews to epoch 2 (K2) with authority clock 3s ahead of team services (within CLOCK_SKEW_SECONDS).
     assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
     cluster.renew_worker_key("worker-1", revoke_old=True, cert_lifetime_days=30, issued_at_offset_seconds=3.0)
     cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p1] == (OWNED, "worker-2") and (await cluster.owners())[p2] == (OWNED, "worker-1")
 
-    # Release p2 while K2 is still live and unrevoked.
+    # p2 still carries host_epoch=1 while active cert is epoch 2 (K2, issued_at > now); release p2 while K2 is unrevoked.
     assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
-    # Simulate UA1_CERTS listing error: must fail closed (raise).
+    # Simulate UA1_CERTS listing error: must fail closed (raise) rather than fall back to a partial cache.
     async def fail_cert_keys(record: str, prefix: str) -> None:
         if record == "certificate":
             raise RuntimeError("NATS UA1_CERTS listing timed out")
@@ -1083,7 +1092,8 @@ async def test_unowned_occupied_partition_from_cr4_refusal_checks_requirements_a
     await partitions.reconcile()
     assert (await cluster.owners())[p_lead] == (OWNED, "lead-2")
 
-    # lead-1 leaves; worker-only joins; lead-2 refuses p_lead -> p_lead MUST remain unowned.
+    # lead-1 leaves (TTL+skew); worker-only (lacks lead_host/MANAGER_AGENT_TYPE) joins; lead-2 refuses p_lead.
+    # p_lead MUST remain unowned (not assigned as an empty partition to worker-only).
     cluster.advance(30 + CLOCK_SKEW_SECONDS + 2)
     cluster.remove_liveness("lead-1")
     cluster.add_workers("worker-only", session_limit=8)
@@ -1190,6 +1200,7 @@ async def test_watch_hosts_ignores_steady_state_heartbeats_and_draining_moves_al
     other_raw = (await cluster.records.raw("host", "other-team-worker"))[1]  # type: ignore[index]
     w1_raw = (await cluster.records.raw("host", "worker-1"))[1]  # type: ignore[index]
 
+    # Gateway & other-team heartbeats ignored; first worker-1 heartbeat wakes; steady-state repeat does NOT wake.
     assert partitions._host_watch_event_relevant("gateway", gw_raw, seen) is False
     assert partitions._host_watch_event_relevant("other-team-worker", other_raw, seen) is False
     assert partitions._host_watch_event_relevant("worker-1", w1_raw, seen) is True
@@ -1197,6 +1208,7 @@ async def test_watch_hosts_ignores_steady_state_heartbeats_and_draining_moves_al
     w1_hb2 = (await cluster.records.raw("host", "worker-1"))[1]  # type: ignore[index]
     assert partitions._host_watch_event_relevant("worker-1", w1_hb2, seen) is False
 
+    # Transitioning worker-1 to draining DOES wake, and one reconcile() moves ALL empty partitions to worker-2.
     cluster.advance(2)
     cluster.write_liveness("worker-1", state="draining")
     cluster.write_liveness("worker-2", state="accepting")
@@ -1219,7 +1231,8 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     await partitions.reconcile()
     p1, p2 = (await cluster.parts_of("worker-1"))[:2]
 
-    # Hand over p1: worker-1 renews to epoch 2 (K2, still holding p2) with authority clock 5s ahead of team services.
+    # Hand over p1: worker-1 renews to epoch 2 (K2, still holding p2) with authority clock 5s ahead (within skew);
+    # short 1s liveness TTL ensures liveness expires before K2's skewed issued_at.
     assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
     k2 = cluster.renew_worker_key("worker-1", revoke_old=True, issued_at_offset_seconds=5.0)
     cluster.write_liveness("worker-1", ttl_seconds=1)
@@ -1227,7 +1240,7 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     await partitions.reconcile()
     assert (await cluster.owners())[p1] == (OWNED, "worker-2") and (await cluster.owners())[p2] == (OWNED, "worker-1")
 
-    # worker-1 goes host_lost at t0 + 10s; issue a skewed pre-release epoch 3 cert at t0 + 13s.
+    # worker-1 goes host_lost at t0 + 10s; issue skewed pre-release epoch 3 cert at t0 + 13s (<= released_at + skew).
     cluster.remove_liveness("worker-1")
     cluster.advance(10)
     k3 = cluster.renew_worker_key("worker-1", issued_at_offset_seconds=3.0)
@@ -1235,7 +1248,8 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     await partitions.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
-    # Team services RESTART (losing in-memory _release_pre_epochs) while K3 is STILL unrevoked!
+    # Team services RESTART (losing _release_pre_epochs): must NOT reassign p2 while skewed K3 is unrevoked,
+    # nor fall back to worker-1 under credentials_enforced=True before credential_lifetime_seconds + skew elapses.
     cluster.confirm_nats_revocation(k2)
     _sessions2, restarted = cluster.make_services(**svc_kw)
     await restarted.reconcile()
@@ -1266,11 +1280,13 @@ async def test_forged_host_liveness_record_cannot_immediately_evict_live_host_pa
     w1_parts = await cluster.parts_of("worker-1", state=OWNED)
     assert len(w1_parts) == 2
 
+    # Attacker overwrites UA1_HOSTS/worker-1; cached liveness keeps worker-1's partitions until genuine expiry + skew.
     cluster.corrupt_host("worker-1")
     await partitions.reconcile()
     owners_after_forgery = await cluster.owners()
     assert all(owners_after_forgery[p] == (OWNED, "worker-1") for p in w1_parts)
 
+    # Once worker-1's last verified liveness record genuinely expires past clock skew, it is treated as lost.
     cluster.heartbeat("worker-2", advance=100)
     await partitions.reconcile()
     assert all(state == OWNED and h == "worker-2" for state, h in (await cluster.owners()).values())
@@ -1292,6 +1308,8 @@ async def test_forged_expired_host_record_from_another_host_cannot_bypass_livene
     w1_parts = await cluster.parts_of("worker-1", state=OWNED)
     assert len(w1_parts) == 2
 
+    # worker-2 signs a host record for key "worker-1" with past expires_at so TrustStore raises FrameRefused("expired")
+    # before checking document.key == signer.runtime; worker-1 keeps partitions until now == prev_expires + CLOCK_SKEW_SECONDS.
     w2_epoch = cluster.host_epochs["worker-2"]
     w2_cert = cluster.trust.store.host_certificate(INSTALLATION, "worker-2", w2_epoch)
     assert w2_cert is not None
@@ -1348,6 +1366,7 @@ async def test_forged_expired_host_record_from_another_host_cannot_bypass_livene
     owners_after_forgery = await cluster.owners()
     assert all(owners_after_forgery[p] == (OWNED, "worker-1") for p in w1_parts)
 
+    # At the exact TrustStore expiry boundary (now == prev_expires + CLOCK_SKEW_SECONDS), cached liveness drops cleanly.
     cluster.heartbeat("worker-2", advance=30 + CLOCK_SKEW_SECONDS, ttl_seconds=30)
     await partitions.reconcile()
     assert all(state == OWNED and h == "worker-2" for state, h in (await cluster.owners()).values())
@@ -1389,6 +1408,7 @@ async def test_other_contract_host_releases_empty_partitions_but_keeps_occupied_
     opened = await sessions.open(cluster.open_frame("worker-1", aid, "researcher"))
     assert opened["outcome"] == "ok"
 
+    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     await partitions.reconcile()
     owners_draining = await cluster.owners()
@@ -1460,6 +1480,8 @@ async def test_f4_host_lost_waits_for_concurrent_pre_release_renewal_key(tmp_pat
     await partitions.reconcile()
     p0 = (await cluster.parts_of("worker-1"))[0]
 
+    # Release worker-1 as host_lost (populating _release_pre_epochs=1), then concurrent epoch-2 cert (issued_at==t0)
+    # lands unrevoked while K1 is revoked; step 4 must wait until K2 is also revoked.
     await partitions.release_cut_off_host("worker-1", reason="host_lost")
     k2 = cluster.renew_worker_key("worker-1", revoke_old=True)
     cluster.write_liveness("worker-2")
@@ -1486,6 +1508,8 @@ async def test_f6_cr4_enforced_routes_through_handover_stops_ping_pong_and_keeps
     await partitions.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
 
+    # CR-4 refusal under enforced credentials enters RELEASED (not deleted), rotates K1->K2 to delete partition 1,
+    # refuses ping-pong back to worker-1, and preserves strictly monotonic sequence when worker-2 joins same ms.
     cluster.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await partitions.reconcile()
     assert (await cluster.owners())[1] == (RELEASED, "worker-1")
@@ -1522,12 +1546,15 @@ async def test_f11_other_contract_draining_host_not_escalated_while_draining_occ
     aid = cluster.agent_in_partition(occ_p)
     assert (await sessions.open(cluster.open_frame("worker-1", aid, "researcher")))["outcome"] == "ok"
 
+    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     await partitions.reconcile()
     assert (await cluster.owners())[occ_p] == (OWNED, "worker-1")
     assert (await cluster.owners())[empty_p] == (OWNED, "worker-1")
 
+    # Even past handover_seconds while still draining, occupied partition is never escalated to host_lost.
     cluster.advance(35)
+    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
@@ -1547,6 +1574,7 @@ async def test_f13_partition_owner_replay_rejected_and_ua1_hosts_delete_retained
     partitions._held_partition_owners = sessions.held_partition_owners
     await partitions.reconcile()
 
+    # Snapshot owned(worker-1) bytes, move partition 0 to worker-2, then replay old bytes (must be rejected).
     key0 = partition_owner_key(TEAM, 0, 2)
     old_entry = cluster.records._bucket(PARTITION_OWNER)[key0]
     assert await partitions.release_partition(0, reason="operator", target_host="worker-2") is True
@@ -1557,6 +1585,7 @@ async def test_f13_partition_owner_replay_rejected_and_ua1_hosts_delete_retained
     ownership_after_replay, _ = await partitions._read_ownership(cluster.now)
     assert 0 not in ownership_after_replay and await sessions._partition_owner(TEAM, 0) is None
 
+    # Deleting UA1_HOSTS/worker-2 while its verified liveness hasn't expired keeps worker-2 live until expiry + skew.
     cluster.remove_liveness("worker-2")
     cluster.advance(5)
     assert "worker-2" in await partitions._read_live_hosts(cluster.now)
@@ -1582,6 +1611,8 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     p0 = (await cluster1.parts_of("worker-1"))[0]
     k1 = cluster1.host_keys["worker-1"].nats_public_key
 
+    # Simulate a pre-release rotating renewal landing right as RELEASED(host_epoch=1) is written;
+    # RELEASED.host_epoch is CAS-updated to 2 durably so post-restart epoch 2 cannot pose as step 3.
     injected = False
 
     async def inject_concurrent_cert(record: str, _key: str, document: Mapping[str, Any]) -> None:
@@ -1604,6 +1635,7 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     await restarted1.reconcile()
     assert (await cluster1.owners())[p0] == (RELEASED, "worker-1")
 
+    # Genuine step-3 renewal to epoch 3 (> released_at + skew) + K2 revoked completes immediately after restart.
     cluster1.renew_worker_key("worker-1", revoke_old=True)
     cluster1.heartbeat("worker-1", "worker-2")
     await restarted1.reconcile()
@@ -1616,6 +1648,8 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
     await parts2.reconcile()
     p_move, p_keep = (await cluster2.parts_of("worker-1"))[:2]
 
+    # Fast step-3 renewal within 1s (<= CLOCK_SKEW_SECONDS); team_services restarts 70s later (> handover_seconds=60s).
+    # Must NOT take instant fast path AND must NOT escalate worker-1 to host_lost; completes after lifetime + skew.
     assert await parts2.release_partition(p_move, reason="operator", target_host="worker-2") is True
     cluster2.advance(1)
     cluster2.renew_worker_key("worker-1", revoke_old=True)
@@ -1667,10 +1701,13 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     await parts.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
 
+    # CR-4 refusal under enforced credentials enters RELEASED (not deleted), rotates K1->K2 to delete partition 1,
+    # refuses ping-pong back to worker-1, and preserves strictly monotonic sequence when worker-2 joins same ms.
     cluster.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await parts.reconcile()
     assert (await cluster.owners())[1] == (RELEASED, "worker-1")
 
+    # worker-1 clears refused_partitions on seeing RELEASED and finishes step 3 past skew; restart deletes partition 1.
     cluster.advance(CLOCK_SKEW_SECONDS + 2)
     cluster.renew_worker_key("worker-1", revoke_old=True)
     cluster.write_liveness("worker-1")
@@ -1835,6 +1872,8 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     await partitions.reconcile()
     assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
 
+    # Late joiner arrives at t=3s (< 10s grace) with 0 partitions: F2 gives highest empty partition (5) immediately,
+    # strictly 1 connected release at a time, preserving partition 0 on worker-1; repeat reconcile starts no overlap.
     cluster.advance(3)
     cluster.add_workers("worker-2")
     cluster.heartbeat("worker-1")
@@ -1845,6 +1884,7 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     await partitions.reconcile()
     assert [p for p, (st, _h) in (await cluster.owners()).items() if st == RELEASED] == [5]
 
+    # Once worker-2 owns 1 partition, remaining recent partitions (0..4) defer until t=10s grace with ~6s wakeup.
     cluster.advance(1)
     cluster.renew_worker_key("worker-1", revoke_old=True)
     cluster.heartbeat("worker-1", "worker-2")
@@ -1854,6 +1894,7 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     assert [p for p, (st, _h) in owners_after_first.items() if st == RELEASED] == []
     assert partitions._rebalance_grace_wakeup_at is not None and 5.5 <= partitions._next_reconcile_timeout() <= 6.5
 
+    # Once grace expires (t=10s+): next rebalance starts partition 4 (highest remaining) and clears wakeup.
     cluster.advance(7)
     await partitions.reconcile()
     owners_after_grace = await cluster.owners()
@@ -1896,6 +1937,7 @@ async def test_reconcile_loop_wakes_at_settle_deadline_and_stops_promptly(tmp_pa
         stop.set()
         await asyncio.wait_for(run_task, timeout=2.0)
 
+    # Verify stop exits immediately during an active long settle window (no stall on settle or reconcile_interval).
     cluster2 = _ClusterFixture(tmp_path / "loop-stop", partitions=4)
     _wire_realtime_clock(cluster2)
     cluster2.add_workers("worker-1")
@@ -1922,6 +1964,7 @@ async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_re
     cluster = _ClusterFixture(tmp_path / "c08-occupied", partitions=2)
     cluster.add_workers("worker-1")
 
+    # Seed occupied placement in partition 1 requiring offline lead_host; starter partition 0 assigns, then settle closes.
     lead_agent = cluster.agent_in_partition(1, prefix="leadc08")
     p_key = placement_key(TEAM, lead_agent)
     doc = cluster.records.signed(
@@ -1994,6 +2037,8 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
         assert await partitions.release_cut_off_host("worker-lost", reason="host_lost") == []
     assert not [r for r in caplog.records if "partitions_released_host_lost" in r.getMessage()]
 
+    # Partial failure after records.put succeeds: _load_host_certificates raises post-put on partition 0,
+    # and the finally block still logs the summary WARNING containing partition 0 and its host_epoch.
     cluster2 = _ClusterFixture(tmp_path / "c01-partial", partitions=2)
     cluster2.add_workers("worker-partial", live=False)
     for partition in (0, 1):
@@ -2114,6 +2159,8 @@ async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalat
         assert "event=partition_reconcile_failed" in rec.getMessage()
         assert f"consecutive_failures={expected_count}" in rec.getMessage() and rec.exc_info is not None
 
+    # C09: initial reconcile timeout in run() logs concise WARNING and carries count=1 into _reconcile_loop
+    # so a consecutive loop timeout escalates immediately to ERROR with traceback (consecutive_failures=2).
     caplog.clear()
     cluster2 = _ClusterFixture(tmp_path / "c09-run", partitions=2)
     _s2, partitions2 = cluster2.make_services(credentials_enforced=False, reconcile_interval_seconds=0.01)

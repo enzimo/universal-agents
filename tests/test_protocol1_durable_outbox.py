@@ -357,6 +357,7 @@ def test_copy_before_primary_and_real_frame_verification(tmp_path: Path) -> None
     assert result.published is True and result.status == STATUS_PUBLISHED
     assert result.entry.copy_published_at_utc is not None and result.entry.primary_published_at_utc is not None
 
+    # Order: copy to work.team FIRST, then primary to work.agent.lead.
     assert len(js.stored) == 2
     copy_subj, copy_bytes, copy_hdrs = js.stored[0]
     prim_subj, prim_bytes, prim_hdrs = js.stored[1]
@@ -365,6 +366,7 @@ def test_copy_before_primary_and_real_frame_verification(tmp_path: Path) -> None
     assert copy_hdrs[HEADER_KIND] == "task.request" and prim_hdrs[HEADER_KIND] == "task.request"
     assert copy_hdrs[HEADER_ID] != prim_hdrs[HEADER_ID] and copy_hdrs[HEADER_MSG_ID] != prim_hdrs[HEADER_MSG_ID]
 
+    # Verify BOTH frames with the real protocol 1 verifier and TrustStore.
     store = fixtures.trust_store()
     at = clock.now + timedelta(seconds=1)
     assert _verify_wire(copy_bytes, copy_subj, copy_hdrs, receiver=_TS_RECEIVER, store=store, at=at).body.task_id == body["task_id"]
@@ -381,6 +383,7 @@ def test_copy_failure_blocks_primary_and_primary_retry_skips_acked_copy(
     body = _load_example_body("task.request", "for-person.json")
     authority = _signed_root_authority(gateway, root_task_id=body["work"]["root_task_id"], issued_at=clock.now)
 
+    # Script: copy fails with 10077 first, then copy succeeds and primary fails with 10077.
     full_err = _stream_full_error("maximum bytes exceeded")
     js.script.extend([("work.team", full_err, False), ("work.agent.lead", full_err, False)])
 
@@ -393,6 +396,7 @@ def test_copy_failure_blocks_primary_and_primary_retry_skips_acked_copy(
     assert len(js.attempts) == 1 and "work.team" in js.attempts[0][0]
     assert "event=protocol1_outbox_publish_deferred reason=stream_full" in caplog.text
 
+    # Before backoff (1s) elapses, drain_once does not retry; after 1s copy succeeds and primary hits 10077.
     assert asyncio.run(outbox.drain_once()) == 0
     clock.advance(1.0)
     assert asyncio.run(outbox.drain_once()) == 1
@@ -401,11 +405,13 @@ def test_copy_failure_blocks_primary_and_primary_retry_skips_acked_copy(
     assert mid.status == STATUS_RETRY_SCHEDULED and mid.attempt_count == 2
     assert len(js.stored) == 1 and "work.team" in js.stored[0][0]
 
+    # Advance 2s (second backoff step) -> drained by a drain-only outbox with NO signing identity; copy is not re-sent.
     clock.advance(2.0)
     drainer = Protocol1DurableOutbox.for_draining(repo, js, owner_scope=_GW_SCOPE, clock=clock)
     assert asyncio.run(drainer.drain_once()) == 1
     done = repo.get(res1.entry.message_id)
     assert done is not None and done.status == STATUS_PUBLISHED
+    # Copy was NOT re-published; primary bytes on attempt 4 are byte-for-byte identical to attempt 3.
     assert [subj.rsplit(".", 1)[-1] for subj, _, _ in js.attempts] == ["team", "team", "lead", "lead"]
     assert js.attempts[2][1] == js.attempts[3][1] and js.attempts[2][2] == js.attempts[3][2]
 
@@ -418,6 +424,7 @@ def test_backoff_schedule_caps_at_60_seconds_for_10077_and_transport_errors(tmp_
     body = _load_example_body("person.notify", "administrators.json")
     full_err = _stream_full_error("stream full")
 
+    # 7 failures: 6 backoff steps + 1 capped at 60s, mixing 10077 and TimeoutError.
     for idx in range(7):
         js.script.append(("", full_err if idx < 5 else NatsTimeoutError(), False))
 
@@ -435,6 +442,7 @@ def test_backoff_schedule_caps_at_60_seconds_for_10077_and_transport_errors(tmp_
 
     assert observed_delays == [*OUTBOX_BACKOFF_SECONDS, 60.0]
 
+    # Finally succeeds with exact saved bytes unchanged from attempt 1.
     clock.advance(60.0)
     assert asyncio.run(outbox.publish_entry(res.entry.message_id)).published is True
     assert all(payload == js.attempts[0][1] for _, payload, _ in js.attempts)
@@ -470,8 +478,10 @@ def test_frame_and_authority_token_expiry_report_once_and_never_resign(
         lifetime_seconds=3600,
         correlation={"conversation_id": "conv_exp"},
     )
+    # Authority token expires in 60s while frame itself lasts 3600s -> effective expiry is 60s.
     assert entry.effective_expires_at_utc == clock.now + timedelta(seconds=60)
 
+    # Advance past authority expiry before publishing -> must NOT publish or re-sign; first callback raises so report retries.
     clock.advance(61.0)
     with caplog.at_level(logging.ERROR):
         res = asyncio.run(outbox.publish_entry(entry.message_id))
@@ -483,6 +493,7 @@ def test_frame_and_authority_token_expiry_report_once_and_never_resign(
     stored = repo.get(entry.message_id)
     assert stored is not None and stored.failure_reported_at_utc is None and reported == []
 
+    # Next drain retries the unreported expiry callback once its 1s backoff elapses and marks it reported; later drain is a no-op.
     assert asyncio.run(outbox.drain_once()) == 0
     clock.advance(OUTBOX_BACKOFF_SECONDS[0])
     assert asyncio.run(outbox.drain_once()) == 1
@@ -503,6 +514,7 @@ def test_c02_fault_injected_retry_past_duplicate_window_and_cert_renewal_is_reco
     old_cert = store.host_certificate(INSTALLATION, "gateway-1", 1)
     assert old_cert is not None
     gateway_keys = _host_keys("gateway-1", "test-gateway-key-1")
+    # Mutable current identity: will switch to a renewed epoch-2 certificate before retry.
     current_identity = {"id": HostIdentity(gateway_keys, old_cert)}
     outbox = _make_outbox(repo, js, clock, identity=lambda: current_identity["id"], scope=_GW_SCOPE)
     body = _load_example_body("task.request", "for-person.json")
@@ -510,6 +522,7 @@ def test_c02_fault_injected_retry_past_duplicate_window_and_cert_renewal_is_reco
         current_identity["id"], root_task_id=body["work"]["root_task_id"], issued_at=clock.now, lifetime_seconds=3600
     )
 
+    # Fault injection: copy succeeds, primary is STORED in JetStream on attempt 1, then ack times out.
     js.script.append(("work.agent.lead", NatsTimeoutError(), True))
     res1 = asyncio.run(
         outbox.enqueue_and_publish(kind="task.request", team=TEAM, body=body, audience=_LEAD_AUDIENCE, authority=authority)
@@ -517,6 +530,7 @@ def test_c02_fault_injected_retry_past_duplicate_window_and_cert_renewal_is_reco
     assert res1.status == STATUS_RETRY_SCHEDULED and res1.reason == REASON_TRANSPORT_ERROR and len(js.stored) == 2
     first_primary_subj, first_primary_bytes, first_primary_hdrs = js.stored[1]
 
+    # Lead receives and admits attempt 1, recording its (ReplayKey -> frame_digest) in the replay ledger.
     replay_ledger: dict[ReplayKey, str] = {}
     admitted_1 = _verify_wire(
         first_primary_bytes,
@@ -529,14 +543,17 @@ def test_c02_fault_injected_retry_past_duplicate_window_and_cert_renewal_is_reco
     )
     replay_ledger[admitted_1.replay_key] = admitted_1.frame_digest
 
+    # Advance 180s (past NATS's 120s duplicate window) AND renew gateway-1 to membership_epoch=2.
     clock.advance(180.0)
     renewed_cert = _renew_host_cert(store, "gateway-1", cert_id="cert_gateway_2", epoch=2, now=clock.now)
     current_identity["id"] = HostIdentity(gateway_keys, renewed_cert)
 
+    # Attempt 2 drains past the 120s window while gateway-1 holds epoch 2; exact saved epoch-1 bytes stay unchanged.
     assert asyncio.run(outbox.drain_once()) == 1 and len(js.stored) == 3
     retry_subj, retry_bytes, retry_hdrs = js.stored[2]
     assert (retry_subj, retry_bytes, retry_hdrs) == (first_primary_subj, first_primary_bytes, first_primary_hdrs)
 
+    # Receiver verifies retry against issue-time cert (epoch 1) and recognises exact duplicate via replay ledger.
     admitted_2 = _verify_wire(
         retry_bytes,
         retry_subj,
@@ -574,6 +591,7 @@ def test_outbox_size_header_and_kind_guardrails_and_prune(tmp_path: Path) -> Non
             kind="person.notify", team=TEAM, body=body, audience=_EDGE_AUDIENCE, agent="lead", tracestate="a" * 513
         )
 
+    # Patch MAX_FRAME_BYTES locally to verify DurableFrameTooLarge triggers cleanly.
     import custom_transport.protocol1.durable_outbox as outbox_mod
 
     orig_max = outbox_mod.MAX_FRAME_BYTES
@@ -615,6 +633,7 @@ def test_task_result_copy_before_primary_and_run_drainer_recovers_from_db_error(
     assert entry.copy_subject == f"ua.v1.{TEAM}.lead-host-1.work.team"
     assert entry.primary_subject == f"ua.v1.{TEAM}.lead-host-1.work.edge.gateway"
 
+    # Inject an unexpected RuntimeError on the first drain_once call; run_drainer must log and continue to drain.
     real_drain_once = outbox.drain_once
     stop = asyncio.Event()
     calls = {"n": 0}
@@ -680,6 +699,7 @@ def test_c14_unclassified_publish_error_is_contained_and_later_entries_still_pub
     assert first_row.last_error_code == REASON_UNEXPECTED_ERROR and first_row.attempt_count == 1
     assert repo.count_pending(outbox.owner_scope) == 1
 
+    # A fourth newly enqueued entry arrives at the front of list_due ahead of the backed-off first entry.
     clock.advance(0.2)
     fourth = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=_EDGE_AUDIENCE, agent="lead")
     assert [e.message_id for e in repo.list_due(outbox.owner_scope, now_utc=clock.now)] == [fourth.message_id]
@@ -706,6 +726,7 @@ def test_c15_failing_expiry_report_backs_off_skips_same_pass_and_serializes_conc
         kind="person.notify", team=TEAM, body=body, audience=_EDGE_AUDIENCE, agent="lead", lifetime_seconds=10
     )
 
+    # Expire the entry; drain 1 must invoke reporter ONCE (not twice via second loop) and schedule +1s backoff.
     clock.advance(11.0)
     with caplog.at_level(logging.ERROR):
         asyncio.run(outbox.drain_once())
@@ -715,6 +736,7 @@ def test_c15_failing_expiry_report_backs_off_skips_same_pass_and_serializes_conc
     assert row.report_attempt_count == 1
     assert row.next_report_at_utc == clock.now + timedelta(seconds=OUTBOX_BACKOFF_SECONDS[0])
 
+    # Before 1s backoff expires, drain does not call reporter; at +1s (attempt 2 -> +2s backoff) calls once, then stays silent at +1s.
     clock.advance(0.5)
     asyncio.run(outbox.drain_once())
     assert len(calls) == 1
@@ -725,6 +747,7 @@ def test_c15_failing_expiry_report_backs_off_skips_same_pass_and_serializes_conc
     asyncio.run(outbox.drain_once())
     assert len(calls) == 2
 
+    # Concurrent publish_entry + drain_once on the same expired entry reports only once (C15 _in_flight guard).
     clock.advance(2.0)
     fail_reporter["fail"] = False
     started, release = asyncio.Event(), asyncio.Event()
@@ -770,6 +793,7 @@ def test_c16_periodic_warning_continues_past_sixth_attempt_and_backlog_reports_o
     backlog = outbox.pending_backlog()
     assert backlog.pending_count == 1 and backlog.oldest_created_at_utc == created_at
 
+    # Exhaust attempts 1..6 (all 6 log warnings); attempt 7 inside the 10-minute periodic window stays quiet.
     for expected_delay in OUTBOX_BACKOFF_SECONDS:
         js.script.append(("work.edge.gateway", _stream_full_error(), False))
         asyncio.run(outbox.publish_entry(entry.message_id))
@@ -781,6 +805,7 @@ def test_c16_periodic_warning_continues_past_sixth_attempt_and_backlog_reports_o
         asyncio.run(outbox.publish_entry(entry.message_id))
     assert "event=protocol1_outbox_publish_deferred" not in caplog.text
 
+    # Advance past the 10-minute periodic interval: attempt 8 MUST emit a WARNING with attempt=8 and age_seconds.
     clock.advance(PERIODIC_WARNING_INTERVAL_SECONDS)
     caplog.clear()
     js.script.append(("work.edge.gateway", _stream_full_error(), False))
@@ -827,6 +852,8 @@ def test_f7_cross_thread_in_flight_coordination_no_premature_false_and_single_on
         )
         t_worker.start()
         assert publish_started.wait(timeout=3.0)
+        # Concurrently run drain_once on host loop while worker publish is in flight: drainer skips it,
+        # and a second publish_entry on another thread waits for the real outcome rather than returning published=False.
         assert asyncio.run_coroutine_threadsafe(outbox.drain_once(), host_loop).result(timeout=3.0) == 0
 
         entry_id = repo.list_due(scope, now_utc=clock.now)[0].message_id
@@ -842,6 +869,7 @@ def test_f7_cross_thread_in_flight_coordination_no_premature_false_and_single_on
         assert worker_result["res"].published is True and waiter_result["res"].published is True
         assert len(publish_calls) == 1
 
+        # Part B: Concurrent publish_entry across two threads on an expired entry invokes on_expired ONCE.
         expired_calls: list[str] = []
         exp_started, exp_release = threading.Event(), threading.Event()
 
@@ -880,11 +908,13 @@ def test_f14_and_f17_on_expired_none_avoids_hot_loop_prunes_and_deduplicates_uns
     body = _load_example_body("person.notify", "code.json")
     audience = {"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"}
 
+    # F17: deduplicate_unsent=True reuses existing unsent entry instead of creating duplicate message_ids.
     e1 = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, deduplicate_unsent=True)
     e2 = outbox.enqueue(kind="person.notify", team=TEAM, body=body, audience=audience, deduplicate_unsent=True)
     assert e1.message_id == e2.message_id
     assert repo.list_pending_owner_scopes(f"agent:{TEAM}:") == [f"agent:{TEAM}:old_worker"]
 
+    # F14: Advance past expiry with on_expired=None -> marks failure_reported_at_utc, next drain_once returns 0, prune deletes it.
     clock.advance(10 * 86400)
     assert asyncio.run(outbox.drain_once()) == 1
     assert asyncio.run(outbox.drain_once()) == 0
@@ -933,6 +963,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
         gateway.keys.application_key,
     )
 
+    # First publish fails -> retry_scheduled -> active lookup finds it, published lookup returns None.
     js.script.append(("work.team", _stream_full_error(), False))
     res1 = asyncio.run(
         outbox.enqueue_and_publish(
@@ -946,6 +977,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     assert repo.find_published_by_idempotency_key(_GW_SCOPE, kind="access.resolved", idempotency_key=idem_key) is None
     assert repo.find_active_by_idempotency_key(_GW_SCOPE, kind="task.request", idempotency_key=idem_key) is None
 
+    # After drainer publishes it -> active lookup returns None, published lookup returns the entry.
     clock.advance(1.0)
     assert asyncio.run(outbox.drain_once()) == 1
     assert repo.find_active_by_idempotency_key(_GW_SCOPE, kind="access.resolved", idempotency_key=idem_key) is None
@@ -954,6 +986,8 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     existing = repo.find_existing_by_idempotency_key(_GW_SCOPE, kind="access.resolved", idempotency_key=idem_key)
     assert existing is not None and existing.message_id == res1.entry.message_id
 
+    # F10 (CON-5): Transactional deduplication against 'published' inside enqueue() prevents a second row
+    # when a concurrent drainer publishes E1 between pre-check and enqueue.
     second_candidate = outbox.prepare_entry(
         kind="access.resolved", team=TEAM, body=body, audience=_TEAM_AUDIENCE, authority=authority
     )
@@ -961,6 +995,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     deduped = repo.enqueue(second_candidate, deduplicate_unsent=True, deduplicate_published=True)
     assert deduped.message_id == res1.entry.message_id and deduped.status == STATUS_PUBLISHED
 
+    # F10 (ARC-2 / CON-5): publish_or_enqueue_idempotent never calls build_entry when already published.
     build_calls = 0
 
     def _never_called() -> IdempotentOutboxEntry:
@@ -973,6 +1008,8 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     )
     assert res_already.published is True and res_already.entry.message_id == res1.entry.message_id and build_calls == 0
 
+    # Simulate TOCTOU race: pre-check returns None (fresh key), and while build_entry runs,
+    # a concurrent writer inserts & publishes the entry before repo.enqueue runs.
     body_race = dict(body, decision_id="dec:toctou_race_1")
     idem_race = outbox.prepare_entry(
         kind="access.resolved", team=TEAM, body=body_race, audience=_TEAM_AUDIENCE, authority=authority
@@ -1017,6 +1054,7 @@ def test_protocol1_durable_outbox_repository_postgres() -> None:
         repo = Protocol1DurableOutboxRepository(
             StorageSettings(backend="postgres", postgres=PostgresStorageSettings(dsn=dsn))
         )
+        # F12 (TST-5): verify idx_protocol1_durable_outbox_idem and idempotency lookups on PostgreSQL.
         with psycopg.connect(dsn) as pg_conn:
             pg_indexes = {
                 row[0]
@@ -1072,6 +1110,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     repo = _sqlite_repo(tmp_path, "c01_pending_sign.db")
     store = fixtures.trust_store()
     old_cert, old_session, initial_identity = _lead_store_bundle(store)
+    # Start clock AFTER old_cert and old_session have both expired (simulated multi-day cut-off).
     clock = FakeClock(max(old_cert.expires_at, old_session.ends_at) + timedelta(hours=2))
     js = FaultyJetStream()
     current_identity = {"id": initial_identity}
@@ -1091,12 +1130,14 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     assert fixed_copy_id is not None and res_pending.entry.primary_frame_text == ""
     assert res_pending.entry.pending_sign_payload is not None and repo.count_pending(_LEAD_SCOPE) == 1
 
+    # Drain-only outbox (for_draining, identity_provider=None) MUST skip pending_sign entries without failing.
     drainer = Protocol1DurableOutbox.for_draining(repo, js, owner_scope=_LEAD_SCOPE, clock=clock)
     clock.advance(0.5)
     assert asyncio.run(drainer.drain_once()) == 0
     direct_drainer_res = asyncio.run(drainer.publish_entry(fixed_msg_id))
     assert direct_drainer_res.status == STATUS_PENDING_SIGN and direct_drainer_res.published is False and js.stored == []
 
+    # Renew host cert (epoch 4), team_services cert (epoch 3, to sign new session), session, and revocations at clock.now.
     renewed_cert = _renew_host_cert(store, "lead-host-1", cert_id="cert_lead_host_4", epoch=4, now=clock.now)
     _renew_host_cert(store, "team-services-1", cert_id="cert_ts_3", epoch=3, now=clock.now)
     renewed_sess = _add_lead_session(
@@ -1114,6 +1155,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
         current_identity["id"].with_certificate(renewed_cert).with_session("lead", renewed_sess.session, record=renewed_sess)
     )
 
+    # Notify renewal -> immediately makes pending_sign due -> drain signs once atomically and publishes copy then primary.
     assert outbox.notify_identity_renewed() == 1
     assert asyncio.run(outbox.drain_once()) == 1 and len(js.stored) == 2
 
@@ -1125,6 +1167,7 @@ def test_c01_pending_sign_after_cert_and_session_expiry_signs_once_on_renewal_an
     assert prim_doc["message_id"] == fixed_msg_id and prim_doc["idempotency_key"] == fixed_idem
     assert copy_doc["message_id"] == fixed_copy_id and copy_doc["causation_id"] == fixed_msg_id
 
+    # Real verify_frame verifies BOTH copy and primary; finalized row clears pending_sign_payload and resists overwrite.
     at = clock.now + timedelta(seconds=1)
     assert _verify_wire(copy_bytes, copy_subj, copy_hdrs, receiver=_TS_RECEIVER, store=store, at=at).frame.causation_id == fixed_msg_id
     assert _verify_wire(prim_bytes, prim_subj, prim_hdrs, receiver=_EDGE_RECEIVER, store=store, at=at).frame.message_id == fixed_msg_id
@@ -1156,12 +1199,14 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
 
     store = fixtures.trust_store()
     old_cert, old_session, old_identity = _lead_store_bundle(store)
+    # Day 6.9: just before old_session ends (valid under old_cert + old_session); then advance past expiry and renew.
     day_6_9 = min(old_cert.expires_at, old_session.ends_at) - timedelta(hours=2)
     body = _load_example_body("task.result", "completed.json")
     signed_day69 = sign_durable_frame(
         identity=old_identity, kind="task.result", team=TEAM, body=body, audience=_EDGE_AUDIENCE, issued_at=day_6_9, agent="lead"
     )
 
+    # Keep within frame expiry (7d from day_6_9) if old_cert lasted longer than old_session.
     after_renewal = max(old_cert.expires_at, old_session.ends_at) + timedelta(hours=1)
     if after_renewal >= signed_day69.expires_at_utc:
         after_renewal = old_session.ends_at + timedelta(hours=1)
@@ -1173,6 +1218,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
         receiver_scope="edge:gateway",
     )
 
+    # Delivery 1 of exact day-6.9 saved bytes after renewal -> verifies against issue-time cert+session -> NEW.
     verified_1 = _verify_wire(
         signed_day69.frame_bytes,
         signed_day69.subject,
@@ -1185,6 +1231,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
     adm_1 = ReplayAdmission.from_verified("edge:gateway", verified_1, now=after_renewal)
     assert ledger.record_standalone(adm_1) is ReplayStatus.NEW
 
+    # Delivery 2 of exact day-6.9 saved bytes -> verifies and deduplicates -> DUPLICATE.
     t2 = after_renewal + timedelta(seconds=10)
     verified_2 = _verify_wire(
         signed_day69.frame_bytes,
@@ -1197,6 +1244,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
     )
     assert ledger.record_standalone(ReplayAdmission.from_verified("edge:gateway", verified_2, now=t2)) is ReplayStatus.DUPLICATE
 
+    # Tampered body under the SAME message_id & epoch -> refused by verify_frame as 'replayed' (and ledger CONFLICT).
     tampered_frame = sign_durable_frame(
         identity=old_identity,
         kind="task.result",
@@ -1256,12 +1304,14 @@ def test_c19_in_place_session_renewal_signs_immediately_and_unblocks_pending_sig
         can_sign=lambda ident, t, a, m: ident.can_sign_at(team=t, agent=a, moment=m, trust_store=persistent_trust),
     )
 
+    # Case 1: Before any renewal, day 8 really IS expired -> pending_sign (stale_snapshot_identity holds day-0 session).
     body_lapsed = _load_example_body("task.result", "completed.json")
     res_lapsed = asyncio.run(
         outbox.enqueue_and_publish(kind="task.result", team=TEAM, body=body_lapsed, audience=_EDGE_AUDIENCE, agent="lead")
     )
     assert res_lapsed.status == STATUS_PENDING_SIGN and js.stored == []
 
+    # Renew s-lead-1 IN PLACE (same session id, ends_at = day 6 + 7d); can_sign consults trust_store despite stale snapshot.
     _add_lead_session(
         store,
         session_id="s-lead-1",
@@ -1275,6 +1325,7 @@ def test_c19_in_place_session_renewal_signs_immediately_and_unblocks_pending_sig
     assert outbox.notify_identity_renewed() == 1
     assert asyncio.run(outbox.drain_once()) == 1 and len(js.stored) == 2
 
+    # Case 2: New frame enqueued at day 8 after in-place renewal signs AT ONCE (never pending_sign) and verifies.
     res_fresh = asyncio.run(
         outbox.enqueue_and_publish(
             kind="task.result",
@@ -1308,11 +1359,13 @@ def test_c20_wrong_team_raises_and_expired_pending_sign_runs_failure_handler(tmp
     clock, js = FakeClock(expired_now), FaultyJetStream()
     outbox = _make_outbox(repo, js, clock, identity=expired_identity)
 
+    # Wrong team must raise IdentityError immediately rather than silently entering pending_sign.
     body = _load_example_body("task.result", "completed.json")
     body["delivery_ref"] = "dr_c20_delivery_ref_0001"
     with pytest.raises(IdentityError, match="does not serve team"):
         outbox.enqueue(kind="task.result", team="wrong_team", body=body, audience=_EDGE_AUDIENCE, agent="lead")
 
+    # Omit delivery_ref from correlation so handle_agent_outbox_expired MUST read it from body_dict().
     entry = outbox.enqueue(
         kind="task.result",
         team=TEAM,
@@ -1389,12 +1442,14 @@ def test_pending_sign_unrecoverable_callback_expires_once_and_retries_report_cle
     )
     assert entry.status == STATUS_PENDING_SIGN
 
+    # While callback returns None, entry stays pending_sign and defers with backoff.
     with caplog.at_level(logging.INFO):
         assert asyncio.run(outbox.drain_once()) == 1
     still_pending = repo.get(entry.message_id)
     assert still_pending is not None and still_pending.status == STATUS_PENDING_SIGN and still_pending.attempt_count == 1
     assert expired_calls == [] and "event=protocol1_outbox_pending_sign_deferred" in caplog.text
 
+    # Once callback flags it unrecoverable, it expires immediately via _expire_entry and invokes on_expired.
     caplog.clear()
     clock.advance(2.0)
     unrecoverable_reason[0] = "Pending-sign agent 'retired-agent-1' is not hosted on 'lead-host-1'."
@@ -1408,6 +1463,7 @@ def test_pending_sign_unrecoverable_callback_expires_once_and_retries_report_cle
     assert "event=protocol1_outbox_expired" in caplog.text
     assert "event=protocol1_outbox_pending_sign_deferred" not in caplog.text and js.stored == []
 
+    # Next drain retries only the unreported expiry callback, then settles cleanly with 0 further work.
     caplog.clear()
     clock.advance(2.0)
     assert asyncio.run(outbox.drain_once()) == 1
@@ -1501,6 +1557,7 @@ def test_unrecoverable_pending_sign_real_handle_agent_outbox_expired_settles_wit
     clock.advance(600.0)
     assert asyncio.run(outbox.drain_once()) == 0
 
+    # When a live signer session IS open on the host, an unrecoverable task.result still enqueues person.notify.
     live_outbox_holder: list[Protocol1DurableOutbox] = []
 
     async def _on_expired_live(entry: DurableOutboxEntry) -> None:

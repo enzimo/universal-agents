@@ -860,6 +860,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     assert reopened_waits[0].wait_id == relay_wait_id("q-lead-relay-1")
     assert reopened_waits[0].target_id == worker_tid
 
+    # Non-gateway sender and mismatched root authority attempting to answer a relayed question must be refused.
     verified_answer = _make_fake_verified_answer(
         lead_question_id="q-lead-relay-1", root_task_id=root_tid, selected_choice_ids=["opt_b"]
     )
@@ -873,7 +874,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     with pytest.raises(DeliveryRefused):
         await try_forward_relayed_task_answer(bridge=reopened_bridge, verified=bad_auth_answer, sender_is_gateway=True)
 
-    # C13: While subtask is handed_back/unclaimed, record pending_delivery on the relay wait.
+    # C13: While subtask is handed_back/unclaimed, record pending_delivery and ack immediately (never DeferDelivery/DLQ).
     handled_pending = await try_forward_relayed_task_answer(
         bridge=reopened_bridge,
         verified=verified_answer,
@@ -885,7 +886,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     pending_waits = [w for w in reopened_ledger.list_waits(open_only=True) if w.wait_kind == RELAY_QUESTION_WAIT_KIND]
     assert len(pending_waits) == 1 and pending_waits[0].metadata["delivery_status"] == "pending_delivery"
 
-    # C06 + C13 + C19: Claim after handback delivers as trusted guidance steer.
+    # C06 + C13 + C19: Claim after handback (even same agent_id) delivers as guidance steer, never task.answer for old qid.
     assert (
         await deliver_pending_mediation_answers_for_subtask(
             bridge=reopened_bridge, subtask_id=worker_tid, holder_agent_id="worker-1"
@@ -934,6 +935,7 @@ async def test_bridge_handle_task_answer_intercepts_relay_before_waking_lead(
     lead_turn_calls = 0
     recorded_replays: list[Any] = []
 
+    # Real AgentProtocol1WorkBridge with NO injected thread_store attribute reads delegation_holder() from _thread_record_store().
     bridge = object.__new__(AgentProtocol1WorkBridge)
     bridge.team_id = "team-main"
     bridge.agent_id = "lead-1"
@@ -1066,6 +1068,7 @@ async def test_coordination_answer_from_completed_subtask_forwards_artifacts_to_
     ledger = _seed_two_subtask_coordination_ledger(tmp_path / "coord_immediate.db")
     bridge, lead = _mediation_env(ledger, root_tid, custody=_custody_repo({asker_sub_tid: _claimed("worker-asker-1", token=1)}))
 
+    # While S1 is still open, answer_coordination_from_subtask refuses and directs lead to wait_for_subtask.
     with pytest.raises(ValueError, match="wait_for_subtask"):
         await answer_coordination_from_subtask(lead, question_ref="Q1", source_subtask_label="S1", current_task_id=root_tid)
 
@@ -1143,6 +1146,7 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
         },
     )
 
+    # C13: While asking subtask S2 is handed_back, S1's task.result is NEVER deferred; record pending_delivery immediately.
     bridge_handed_back = _RecordingRelayBridge(
         ledger=reopened_ledger, thread_store=thread_store, team_custody_repo=_custody_repo({asker_sub_tid: _handed_back()})
     )
@@ -1156,6 +1160,7 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
     pending_coord = [w for w in reopened_ledger.list_waits(open_only=True) if w.wait_kind == COORDINATION_WAIT_KIND]
     assert len(pending_coord) == 1 and pending_coord[0].metadata["delivery_status"] == "pending_delivery"
 
+    # C19: Once S2 is claimed again after handback, S1's file-form answer delivers via guidance steer with blob attachment.
     bridge_claimed = _RecordingRelayBridge(
         ledger=reopened_ledger,
         thread_store=thread_store,
@@ -1249,6 +1254,7 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
     verified.raw["body"]["attachments"] = [att_wire]
     assert await try_forward_relayed_task_answer(bridge=bridge1, verified=verified, custody_repo=custody_hb, sender_is_gateway=True)
 
+    # Attempt 1: prepare does NOT close waits (simulating send failure); attempt 2 retry still sees exact pending answer + files.
     lines1, atts1, wait_ids1 = prepare_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid)
     assert len(wait_ids1) == 1 and len(atts1) == 2 and {a.filename for a in atts1} == {"person_answer.txt", "spec.pdf"}
     assert len(ledger1.list_waits(open_only=True)) >= 1
@@ -1259,6 +1265,7 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
     for token in ("<<<BEGIN PENDING MEDIATION ANSWER>>>", "Proceed with EU-West", "opt_a", "spec.pdf"):
         assert token in rendered
 
+    # Commit after publish succeeds -> closes waits once, idempotently.
     assert commit_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid, wait_ids=wait_ids2) == 1
     assert commit_pending_mediation_answers_for_redispatch(lead1, subtask_id=worker_tid, wait_ids=wait_ids2) == 0
     assert ledger1.list_waits(open_only=True) == []
@@ -1498,6 +1505,7 @@ async def test_c15_real_bridge_thread_record_store_resolves_person_route_and_rej
         ),
     )
 
+    # Real AgentProtocol1WorkBridge with NO injected thread_store attribute reads delegation_holder() from _thread_record_store().
     bridge = object.__new__(AgentProtocol1WorkBridge)
     bridge.team_id = "team-main"
     bridge.agent_id = "lead-1"
@@ -1528,6 +1536,7 @@ async def test_c15_real_bridge_thread_record_store_resolves_person_route_and_rej
     )
     assert (resolved.status, resolved.holder_agent_id) == ("claimed", "worker-live-9")
 
+    # C15: When neither custody nor thread store knows a live holder, NEVER return frozen fallback_agent_id.
     unknown = resolve_current_subtask_holder(
         team_id="team-main",
         subtask_id="subtask-with-no-live-holder",
@@ -1572,6 +1581,7 @@ async def test_c16_withdrawn_and_cancelled_subtask_cleans_up_open_relay_and_coor
     custody = _custody_repo({dep_sub_tid: _claimed("worker-s1"), asker_sub_tid: _claimed("worker-asker-1")})
     bridge, lead = _mediation_env(ledger, root_tid, custody=custody)
 
+    # S2 waits on S1 (Q1) and S1's own question (Q2) is relayed; stopping S1 closes both, idempotently.
     await link_coordination_wait_to_subtask(lead, question_ref="Q1", dependency_subtask_label="S1", current_task_id=root_tid)
     await relay_worker_question_to_person(
         lead, relay_question_label="Q2", current_task_id=root_tid, lead_question_id="q-lead-c16-s1"
@@ -1672,6 +1682,7 @@ async def test_f2_relayed_answer_and_coordination_after_handback_reclaim_deliver
     await relay_worker_question_to_person(
         lead_c, relay_question_label="Q1", current_task_id=root_tid, lead_question_id="q-lead-f2-c", bridge=bridge_c
     )
+    # Same agent_id re-claims on custody_token=2 -> still a DIFFERENT run; stale question.closed must be skipped.
     custody_c._records[("team-main", sub_tid)] = _claimed("worker-1", token=2)
     assert await try_propagate_relayed_question_closed(
         bridge=bridge_c, decoded_closed=SimpleNamespace(question_id="q-lead-f2-c", reason="expired"), custody_repo=custody_c
@@ -1724,6 +1735,7 @@ async def test_f7_outbound_escalation_encodes_typed_fields_and_routes_for_person
     from custom_agents.protocol1_delegation import build_escalation_task_question_body
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
 
+    # 1) needs_user_input defaults can_answer='person' and honors allow_free_text=False.
     body_input = build_escalation_task_question_body(
         question_id="q-f7-1",
         task_id="sub-f7",
@@ -1743,6 +1755,7 @@ async def test_f7_outbound_escalation_encodes_typed_fields_and_routes_for_person
         False,
     )
 
+    # 2) Explicit question_purpose_type='budget' + details + explicit can_answer='lead'.
     body_budget = build_escalation_task_question_body(
         question_id="q-f7-2",
         task_id="sub-f7",
@@ -1758,6 +1771,7 @@ async def test_f7_outbound_escalation_encodes_typed_fields_and_routes_for_person
     )
     assert body_budget["can_answer"] == "lead" and body_budget["purpose"] == {"type": "budget", "asked": "time"}
 
+    # 3) Non-blocking for_person=True notice escalation -> routed to send_task_report(notice_task=...), NOT task.question.
     reports_sent: list[dict[str, Any]] = []
     questions_sent: list[dict[str, Any]] = []
 
@@ -1860,6 +1874,7 @@ async def test_f8_answer_coordination_from_subtask_records_pending_delivery_when
         custody=_custody_repo({s1_tid: _claimed("worker-s1", token=1), s2_tid: _claimed("worker-s2", token=1)}),
         thread_store=thread_store,
     )
+    # First link S2 -> S1 succeeds; second link S1 -> S2 creates cycle S1 -> S2 -> S1 and MUST raise ValueError.
     assert (await link_coordination_wait_to_subtask(lead_c, question_ref="Q1", dependency_subtask_label="S1", current_task_id=root_tid))["linked"] is True
     with pytest.raises(ValueError, match="Circular coordination wait"):
         await link_coordination_wait_to_subtask(lead_c, question_ref="Q2", dependency_subtask_label="S2", current_task_id=root_tid)
@@ -1979,9 +1994,11 @@ def test_c49_model_escalation_action_validates_question_purpose_and_blocks_setup
     ok = ModelManagerEscalationAction.model_validate(_esc_payload("budget", {"asked": "time"}))
     assert ok.escalation.question_purpose_type == "budget"
 
+    # Model-forged 'setup' purpose is rejected at action validation time (not outbox dispatch).
     with pytest.raises(ValidationError, match="Unsupported escalation question_purpose_type"):
         ModelManagerEscalationAction.model_validate(_esc_payload("setup", {"service": "github", "need": "token"}))
 
+    # C51: 'type' inside question_purpose_details must NOT override question_purpose_type on escalation or delegation actions.
     for bad_details in ({"type": "setup", "service": "github", "need": "credentials"}, {"type": "recovery_checkpoint"}):
         with pytest.raises(ValidationError, match="must not contain a 'type' key"):
             ModelManagerEscalationAction.model_validate(
@@ -1999,6 +2016,7 @@ def test_c49_model_escalation_action_validates_question_purpose_and_blocks_setup
                 )
             )
 
+    # Extra/unknown purpose detail key (e.g. 'deadline') fails at action validation time.
     with pytest.raises(ValidationError):
         ModelManagerEscalationAction.model_validate(
             _esc_payload("budget", {"asked": "time", "deadline": "2026-12-07T00:00:00Z"})
