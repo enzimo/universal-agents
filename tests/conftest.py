@@ -35,6 +35,11 @@ import storage.sqlite_connection as _sqlite_connection  # noqa: E402
 # process; child processes the tests start keep the product's setting.
 _sqlite_connection.SQLITE_SYNCHRONOUS = "NORMAL"
 
+# Cross-check every single-task runtime snapshot write against a full snapshot
+# capture during pytest runs so any overlooked header/non-task mutation fails
+# immediately instead of drifting silently (Phase 1.5 / C02).
+os.environ.setdefault("UA_VERIFY_SINGLE_TASK_SAVES", "1")
+
 
 _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 

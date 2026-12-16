@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
+import os
 from custom_agents.runtime_snapshot_codec import (
     ALREADY_FINISHED,
     FINISHED_BY_ANOTHER_AGENT,
@@ -20,7 +22,14 @@ from custom_agents.runtime_snapshot_codec import (
 from custom_messages.contracts.runtime_snapshot_v3 import (
     TERMINALIZED_TASK_STATES,
     TaskSnapshotRecord,
+    TaskTerminalizationRecord,
     decode_runtime_snapshot,
+)
+from storage.runtime_snapshot_layout import (
+    canonical_json,
+    parse_storage_header,
+    payload_digest,
+    split_snapshot,
 )
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
@@ -86,6 +95,65 @@ def _needs_unnotified_failed_custody(info: Any, terminalization_records: Any) ->
 
 
 
+VERIFY_SINGLE_TASK_SAVES: bool = False
+
+# Map sections that ``save_task_runtime_task`` upserts (insert/update only; key
+# removals still require a full snapshot save).
+_SINGLE_TASK_UPSERT_LINK_SECTIONS: tuple[str, ...] = (
+    "task_to_plan_id",
+    "task_to_objective_id",
+    "plan_to_objective_id",
+)
+
+# Map sections never written by ``save_task_runtime_task``. Any digest change in
+# one of these forces a full snapshot save with a warning log.
+_SINGLE_TASK_IMMUTABLE_SECTIONS: tuple[str, ...] = (
+    "subtask_to_parent_map",
+    "task_queries",
+    "turn_action_batches",
+    "turn_action_outbox",
+    "runtime_leases",
+    "runtime_mailbox_events",
+    "task_state_projection_records",
+    "recovery_links",
+    "plan_step_task_links",
+    "recoverable_pause_records",
+    "partial_tool_call_limit_overrides",
+    "runtime_resume_directives",
+    "human_interaction_blockers",
+    "final_review_attempt_counts",
+)
+
+_EMPTY_SECTION_DIGEST = payload_digest("{}")
+
+
+def _verify_single_task_saves_enabled() -> bool:
+    """Return True when test verification should cross-check every single-task save."""
+    if VERIFY_SINGLE_TASK_SAVES:
+        return True
+    raw = os.environ.get("UA_VERIFY_SINGLE_TASK_SAVES", "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _serialize_digest_value(value: Any) -> Any:
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump(mode="json")
+    if isinstance(value, list):
+        return [_serialize_digest_value(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _serialize_digest_value(item) for key, item in value.items()}
+    return value
+
+
+def _digest_section_mapping(mapping: Mapping[str, Any]) -> str:
+    if not mapping:
+        return _EMPTY_SECTION_DIGEST
+    return payload_digest(
+        canonical_json({str(key): _serialize_digest_value(value) for key, value in mapping.items()})
+    )
+
+
 class RuntimeSnapshotCoordinator:
     """Persist and restore TaskManager active-runtime snapshots.
 
@@ -128,6 +196,235 @@ class RuntimeSnapshotCoordinator:
         self._holds_custody = False
         self._saved_task_ids: frozenset[str] = frozenset()
         self._custody_lost_listener: Optional[Callable[[tuple[str, ...]], None]] = None
+        self._last_header_digest: Optional[str] = None
+        self._last_immutable_section_digests: dict[str, str] = {}
+        self._last_link_key_sets: dict[str, frozenset[str]] = {}
+        self._last_terminalization_digests: dict[str, str] = {}
+
+    def _compute_header_digest(self) -> str:
+        plans_enabled = self.operations.plans_enabled()
+        return payload_digest(
+            canonical_json(
+                {
+                    "task_order": [info.task.task_id for info in self.task_state.tasks.values()],
+                    "task_queue": list(self.task_state.task_queue),
+                    "final_review_pending_task_ids": (
+                        sorted(self.plan_state.final_review_pending_task_ids) if plans_enabled else []
+                    ),
+                    "current_in_progress_task_id": self.task_state.current_in_progress_task_id,
+                    "waiting_top_level_task_ids": sorted(self.task_state.waiting_top_level_task_ids),
+                }
+            )
+        )
+
+    def _current_immutable_section_mappings(self) -> dict[str, Mapping[str, Any]]:
+        plans_enabled = self.operations.plans_enabled()
+        return {
+            "subtask_to_parent_map": self.task_state.subtask_to_parent_map,
+            "task_queries": self.task_state.task_to_taskquery_list,
+            "turn_action_batches": self.execution_state.turn_action_batches,
+            "turn_action_outbox": self.execution_state.turn_action_outbox,
+            "runtime_leases": self.execution_state.runtime_leases,
+            "runtime_mailbox_events": self.execution_state.runtime_mailbox_events,
+            "task_state_projection_records": self.execution_state.task_state_projection_records,
+            "recovery_links": self.plan_state.recovery_links if plans_enabled else {},
+            "plan_step_task_links": self.plan_state.plan_step_task_links if plans_enabled else {},
+            "recoverable_pause_records": self.task_state.recoverable_pause_records,
+            "partial_tool_call_limit_overrides": self.task_state.partial_tool_call_limit_overrides,
+            "runtime_resume_directives": self.task_state.runtime_resume_directives,
+            "human_interaction_blockers": self.task_state.human_interaction_blockers,
+            "final_review_attempt_counts": (
+                self.plan_state.final_review_attempt_counts if plans_enabled else {}
+            ),
+        }
+
+    def _current_link_key_sets(self) -> dict[str, frozenset[str]]:
+        plans_enabled = self.operations.plans_enabled()
+        objectives_enabled = self.operations.objectives_enabled()
+        return {
+            "task_to_plan_id": frozenset(self.plan_state.task_to_plan_id) if plans_enabled else frozenset(),
+            "task_to_objective_id": (
+                frozenset(self.objective_state.task_to_objective_id) if objectives_enabled else frozenset()
+            ),
+            "plan_to_objective_id": (
+                frozenset(self.objective_state.plan_to_objective_id) if objectives_enabled else frozenset()
+            ),
+        }
+
+    def _current_terminalization_digests(self) -> dict[str, str]:
+        digests: dict[str, str] = {}
+        for tid, record in self.execution_state.terminalization_records.items():
+            info = self.task_state.tasks.get(tid)
+            if info is not None and info.state == record.terminal_state:
+                digests[tid] = payload_digest(canonical_json(record.model_dump(mode="json")))
+        return digests
+
+    def _record_persisted_digests(self) -> None:
+        self._last_header_digest = self._compute_header_digest()
+        self._last_immutable_section_digests = {
+            section: _digest_section_mapping(mapping)
+            for section, mapping in self._current_immutable_section_mappings().items()
+        }
+        self._last_link_key_sets = self._current_link_key_sets()
+        self._last_terminalization_digests = self._current_terminalization_digests()
+
+    def _clear_persisted_digests(self) -> None:
+        self._last_header_digest = None
+        self._last_immutable_section_digests = {}
+        self._last_link_key_sets = {}
+        self._last_terminalization_digests = {}
+
+    def _find_single_task_fallback_section(self, task_id: str) -> Optional[str]:
+        """Return the first changed header/non-task section that disqualifies a single-task save."""
+        if self._last_header_digest is None or self._compute_header_digest() != self._last_header_digest:
+            return "header"
+        for section, mapping in self._current_immutable_section_mappings().items():
+            if _digest_section_mapping(mapping) != self._last_immutable_section_digests.get(section):
+                return section
+        for section, current_keys in self._current_link_key_sets().items():
+            previous_keys = self._last_link_key_sets.get(section, frozenset())
+            if not previous_keys.issubset(current_keys):
+                return section
+        current_term = self._current_terminalization_digests()
+        for tid in set(current_term) | set(self._last_terminalization_digests):
+            if tid == task_id:
+                if tid in self._last_terminalization_digests and tid not in current_term:
+                    return "terminalization_records"
+                continue
+            if current_term.get(tid) != self._last_terminalization_digests.get(tid):
+                return "terminalization_records"
+        return None
+
+    def _resolved_terminalization_record_for_task(
+        self, task_id: str, task_info: Any, *, phase: str
+    ) -> Optional[TaskTerminalizationRecord]:
+        terminalization_record = self.execution_state.terminalization_records.get(task_id)
+        if (
+            terminalization_record is not None
+            and task_info.state != terminalization_record.terminal_state
+        ):
+            self._logger.warning(
+                "Skipped terminalization record during task save whose task is not in its recorded terminal state. "
+                "event=terminalization_record_state_mismatch phase=%s task_id=%s record_state=%s task_state=%s",
+                phase,
+                task_id,
+                terminalization_record.terminal_state.value,
+                task_info.state.value,
+                extra={
+                    "event": "terminalization_record_state_mismatch",
+                    "phase": phase,
+                    "task_id": task_id,
+                    "record_state": terminalization_record.terminal_state.value,
+                    "task_state": task_info.state.value,
+                },
+            )
+            return None
+        return terminalization_record
+
+    def _verify_single_task_save_matches_full_snapshot(
+        self, owner_agent_id: str, task_id: str
+    ) -> None:
+        """Read back the stored row and verify byte-for-byte parity with a full snapshot."""
+        load_by_owner = getattr(self.runtime_state_store, "load_task_runtime_by_owner", None)
+        if not callable(load_by_owner):
+            return
+        rows = load_by_owner(owner_agent_id)
+        if (
+            not isinstance(rows, (list, tuple))
+            or not rows
+            or not isinstance(getattr(rows[0], "runtime_state_json", None), str)
+        ):
+            return
+        stored_snapshot = decode_runtime_snapshot(rows[0].runtime_state_json)
+        stored_parts = split_snapshot(stored_snapshot)
+        plans_enabled = self.operations.plans_enabled()
+        objectives_enabled = self.operations.objectives_enabled()
+        expected_snapshot = capture_runtime_snapshot(
+            self.state,
+            plans_enabled=plans_enabled,
+            objectives_enabled=objectives_enabled,
+            logger=self._logger,
+        )
+        expected_parts = split_snapshot(expected_snapshot)
+        if stored_parts.header_json != expected_parts.header_json:
+            stored_order = parse_storage_header(stored_parts.header_json)["task_order"]
+            expected_order = parse_storage_header(expected_parts.header_json)["task_order"]
+            removed_in_db = set(expected_order) - set(stored_order)
+            extra_in_db = set(stored_order) - set(expected_order)
+            # Partial takeover by another agent removes only moved tasks from the DB row while
+            # this agent still holds them in memory; verify full parity on the surviving slice.
+            if removed_in_db and not extra_in_db and task_id in stored_order:
+                remaining = extract_remaining_snapshot(
+                    expected_snapshot,
+                    removed_task_ids=removed_in_db,
+                    plans_enabled=plans_enabled,
+                    objectives_enabled=objectives_enabled,
+                )
+                if remaining is None:
+                    raise AssertionError(
+                        f"Single-task save verification failed: remaining snapshot empty for task={task_id!r}"
+                    )
+                expected_parts = split_snapshot(remaining)
+        if stored_parts.header_json != expected_parts.header_json:
+            raise AssertionError(
+                f"Single-task save verification header mismatch for owner={owner_agent_id!r} task={task_id!r}: "
+                f"stored={stored_parts.header_json} expected={expected_parts.header_json}"
+            )
+        if stored_parts.records != expected_parts.records:
+            stored_keys = set(stored_parts.records)
+            expected_keys = set(expected_parts.records)
+            missing = sorted(expected_keys - stored_keys)
+            extra = sorted(stored_keys - expected_keys)
+            changed = sorted(
+                key
+                for key in (stored_keys & expected_keys)
+                if stored_parts.records[key] != expected_parts.records[key]
+            )
+            raise AssertionError(
+                f"Single-task save verification record mismatch for owner={owner_agent_id!r} task={task_id!r}: "
+                f"missing={missing} extra={extra} changed={changed}"
+            )
+
+    def _save_single_task_runtime_state(
+        self,
+        owner_agent_id: str,
+        task_id: str,
+        handoff: Optional[DeferredHandoff],
+        work_ledger_changes: Optional[WorkLedgerChanges],
+    ) -> None:
+        task_info = self.task_state.tasks[task_id]
+        terminalization_record = self._resolved_terminalization_record_for_task(
+            task_id, task_info, phase="single_task_save"
+        )
+        plans_enabled = self.operations.plans_enabled()
+        objectives_enabled = self.operations.objectives_enabled()
+        task_plan_links = self.plan_state.task_to_plan_id if plans_enabled else {}
+        task_objective_links = self.objective_state.task_to_objective_id if objectives_enabled else {}
+        plan_objective_links = self.objective_state.plan_to_objective_id if objectives_enabled else {}
+        extra_kwargs: dict[str, Any] = {}
+        if work_ledger_changes is not None and not work_ledger_changes.is_empty:
+            extra_kwargs["work_ledger_changes"] = work_ledger_changes
+        self.runtime_state_store.save_task_runtime_task(
+            owner_agent_id=owner_agent_id,
+            task=capture_task(task_info),
+            task_plan_links=task_plan_links,
+            task_objective_links=task_objective_links,
+            plan_objective_links=plan_objective_links,
+            deferred_message_id=None if handoff is None else handoff.message_id,
+            terminalization_record=terminalization_record,
+            **extra_kwargs,
+        )
+        self._last_link_key_sets = {
+            "task_to_plan_id": frozenset(task_plan_links),
+            "task_to_objective_id": frozenset(task_objective_links),
+            "plan_to_objective_id": frozenset(plan_objective_links),
+        }
+        if terminalization_record is not None:
+            self._last_terminalization_digests[task_id] = payload_digest(
+                canonical_json(terminalization_record.model_dump(mode="json"))
+            )
+        if _verify_single_task_saves_enabled():
+            self._verify_single_task_save_matches_full_snapshot(owner_agent_id, task_id)
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
         """Called with the released task ids when a save finds the work taken over."""
@@ -165,6 +462,7 @@ class RuntimeSnapshotCoordinator:
             if self.operations.clear_waiting_activity_state is not None:
                 self.operations.clear_waiting_activity_state(drop_tree)
             self._saved_task_ids = frozenset(self.task_state.tasks)
+            self._clear_persisted_digests()
             if not self.task_state.tasks:
                 self._holds_custody = False
             notify_ids = released or tuple(sorted(lost.lost_task_ids))
@@ -198,6 +496,7 @@ class RuntimeSnapshotCoordinator:
         )
         self._holds_custody = False
         self._saved_task_ids = frozenset()
+        self._clear_persisted_digests()
         if self.operations.clear_waiting_activity_state is not None:
             self.operations.clear_waiting_activity_state(None)
         self._logger.warning(
@@ -240,6 +539,7 @@ class RuntimeSnapshotCoordinator:
         admission_intent_text: Optional[str] = None,
         admission_deadline_at: Optional[str] = None,
         admission_deadline_rule: Optional[str] = None,
+        single_task: bool = False,
     ) -> Optional[ReplayStatus]:
         owner_agent_id = self.identity.owner_agent_id
         if not owner_agent_id:
@@ -261,9 +561,13 @@ class RuntimeSnapshotCoordinator:
                 handoff,
                 deferred_admission_task_id,
                 replay_admission=replay_admission,
+                task_id=task_id,
                 thread_changes=thread_changes,
                 work_ledger_changes=work_ledger_changes,
                 admission_intent_text=admission_intent_text,
+                admission_deadline_at=admission_deadline_at,
+                admission_deadline_rule=admission_deadline_rule,
+                single_task=single_task,
             )
         except RuntimeCustodyLost as lost:
             if lost.store is CustodyStore.TASK_RUNTIME and lost.lost_task_ids:
@@ -279,9 +583,13 @@ class RuntimeSnapshotCoordinator:
                             handoff,
                             deferred_admission_task_id,
                             replay_admission=replay_admission,
+                            task_id=task_id,
                             thread_changes=thread_changes,
                             work_ledger_changes=work_ledger_changes,
                             admission_intent_text=admission_intent_text,
+                            admission_deadline_at=admission_deadline_at,
+                            admission_deadline_rule=admission_deadline_rule,
+                            single_task=False,
                         )
                     except Exception as retry_error:
                         self._note_failed_save(retry_error, handoff)
@@ -300,11 +608,13 @@ class RuntimeSnapshotCoordinator:
         handoff: Optional[DeferredHandoff], deferred_admission_task_id: Optional[str],
         *,
         replay_admission: Optional[ReplayAdmission] = None,
+        task_id: Optional[str] = None,
         thread_changes: Optional[ThreadRecordChanges] = None,
         work_ledger_changes: Optional[WorkLedgerChanges] = None,
         admission_intent_text: Optional[str] = None,
         admission_deadline_at: Optional[str] = None,
         admission_deadline_rule: Optional[str] = None,
+        single_task: bool = False,
     ) -> Optional[ReplayStatus]:
         if not self.task_state.tasks:
             if work_ledger_changes is not None and not work_ledger_changes.is_empty:
@@ -317,6 +627,7 @@ class RuntimeSnapshotCoordinator:
                 self.runtime_state_store.clear_task_runtime(owner_agent_id)
             self._holds_custody = False
             self._saved_task_ids = frozenset()
+            self._clear_persisted_digests()
             return None
         consume_message = (
             handoff is not None and deferred_admission_task_id is not None
@@ -341,10 +652,45 @@ class RuntimeSnapshotCoordinator:
                 deadline_at=admission_deadline_at,
                 deadline_rule=admission_deadline_rule,
             )
+        has_thread_changes = thread_changes is not None and not thread_changes.is_empty()
+        if (
+            single_task
+            and task_id is not None
+            and task_id in self.task_state.tasks
+            and self._holds_custody
+            and task_id in self._saved_task_ids
+            and schedule_admission is None
+            and replay_admission is None
+            and not consume_message
+            and not has_thread_changes
+            and self._last_header_digest is not None
+        ):
+            drifted_section = self._find_single_task_fallback_section(task_id)
+            if drifted_section is None:
+                self._save_single_task_runtime_state(
+                    owner_agent_id,
+                    task_id,
+                    handoff,
+                    effective_ledger_changes,
+                )
+                return None
+            self._logger.warning(
+                "Single-task snapshot save fell back to full save because another snapshot section changed. "
+                "event=single_task_save_fell_back owner_agent_id=%s task_id=%s section=%s",
+                owner_agent_id,
+                task_id,
+                drifted_section,
+                extra={
+                    "event": "single_task_save_fell_back",
+                    "owner_agent_id": owner_agent_id,
+                    "task_id": task_id,
+                    "section": drifted_section,
+                },
+            )
         extra_kwargs: dict[str, Any] = {}
         if schedule_admission is not None:
             extra_kwargs["schedule_admission"] = schedule_admission
-        if thread_changes is not None and not thread_changes.is_empty():
+        if has_thread_changes:
             extra_kwargs["thread_changes"] = thread_changes
         if effective_ledger_changes is not None and not effective_ledger_changes.is_empty:
             extra_kwargs["work_ledger_changes"] = effective_ledger_changes
@@ -377,6 +723,7 @@ class RuntimeSnapshotCoordinator:
             )
         self._holds_custody = True
         self._saved_task_ids = frozenset(self.task_state.tasks)
+        self._record_persisted_digests()
         if handoff is not None and consume_message:
             handoff.committed = True
         return ReplayStatus.NEW if replay_admission is not None else None
@@ -438,35 +785,38 @@ class RuntimeSnapshotCoordinator:
             if handoff is not None and isinstance(handoff.failure, RuntimeCustodyLost):
                 raise handoff.failure
             task_info = self.task_state.tasks[task_id]
-            terminalization_record = self.execution_state.terminalization_records.get(task_id)
-            if (
-                terminalization_record is not None
-                and task_info.state != terminalization_record.terminal_state
-            ):
-                self._logger.warning(
-                    "Skipped terminalization record during task history save whose task is not in its recorded terminal state. "
-                    "event=terminalization_record_state_mismatch phase=persist_task_history task_id=%s record_state=%s task_state=%s",
-                    task_id,
-                    terminalization_record.terminal_state.value,
-                    task_info.state.value,
-                    extra={
-                        "event": "terminalization_record_state_mismatch",
-                        "phase": "persist_task_history",
-                        "task_id": task_id,
-                        "record_state": terminalization_record.terminal_state.value,
-                        "task_state": task_info.state.value,
-                    },
-                )
-                terminalization_record = None
+            terminalization_record = self._resolved_terminalization_record_for_task(
+                task_id, task_info, phase="persist_task_history"
+            )
+            task_plan_links = self.plan_state.task_to_plan_id if self.operations.plans_enabled() else {}
+            task_objective_links = (
+                self.objective_state.task_to_objective_id if self.operations.objectives_enabled() else {}
+            )
+            plan_objective_links = (
+                self.objective_state.plan_to_objective_id if self.operations.objectives_enabled() else {}
+            )
             self.runtime_state_store.save_task_runtime_task(
                 owner_agent_id=self.identity.owner_agent_id,
                 task=capture_task(task_info),
-                task_plan_links=self.plan_state.task_to_plan_id if self.operations.plans_enabled() else {},
-                task_objective_links=self.objective_state.task_to_objective_id if self.operations.objectives_enabled() else {},
-                plan_objective_links=self.objective_state.plan_to_objective_id if self.operations.objectives_enabled() else {},
+                task_plan_links=task_plan_links,
+                task_objective_links=task_objective_links,
+                plan_objective_links=plan_objective_links,
                 deferred_message_id=None if handoff is None else handoff.message_id,
                 terminalization_record=terminalization_record,
             )
+            if self._last_header_digest is not None:
+                for section, links in (
+                    ("task_to_plan_id", task_plan_links),
+                    ("task_to_objective_id", task_objective_links),
+                    ("plan_to_objective_id", plan_objective_links),
+                ):
+                    current_keys = frozenset(links)
+                    if self._last_link_key_sets.get(section, frozenset()).issubset(current_keys):
+                        self._last_link_key_sets[section] = current_keys
+                if terminalization_record is not None:
+                    self._last_terminalization_digests[task_id] = payload_digest(
+                        canonical_json(terminalization_record.model_dump(mode="json"))
+                    )
             return True
         except RuntimeCustodyLost as lost:
             if handoff is not None:
@@ -538,6 +888,7 @@ class RuntimeSnapshotCoordinator:
             committed = True
             self._holds_custody = True
             self._saved_task_ids = frozenset(self.task_state.tasks)
+            self._record_persisted_digests()
             self._reconcile_restored_plans()
             self._persist_runtime_state()
             self._logger.info("Restored %s active tasks for %s", len(restored.task_state.tasks), self.identity.owner_agent_id)
@@ -880,6 +1231,7 @@ class RuntimeSnapshotCoordinator:
         )
         self._holds_custody = True
         self._saved_task_ids = frozenset(self.task_state.tasks)
+        self._record_persisted_digests()
         self._reconcile_restored_plans(only_task_ids=adopted_ids)
         if plans_enabled:
             self._persist_runtime_state()

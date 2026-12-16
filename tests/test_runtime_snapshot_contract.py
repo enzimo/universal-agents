@@ -48,3 +48,444 @@ def test_invalid_snapshot_rejects_whole_document_instead_of_dropping_records(cor
     corrupt(snapshot)
     with pytest.raises(ValueError):
         decode_runtime_snapshot(json.dumps(snapshot))
+
+
+def _make_single_task_test_manager(tmp_path: Path):
+    from custom_agents.task_manager import TaskManager
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
+    from custom_messages.enums import MessageMetaType
+    from storage.config import resolve_storage_settings
+
+    settings = resolve_storage_settings(
+        {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "single_task.db")}}
+    )
+    manager = TaskManager(storage_settings=settings, db_path=settings.sqlite_path or "unused.db")
+    manager.set_owner_identity("agent_single_1", "SingleWorker", "team_single", "Worker")
+    for task_id, size in (("small", 20), ("large", 500_000)):
+        task = Task(
+            task_id=task_id,
+            task_type=MessageMetaType.REQUEST,
+            execution_history=[TaskHistoryEntry(summary="x" * size)],
+        )
+        manager.add_task(task, MessageHeader(), MessageMeta(), owner_person_id=None)
+    return manager
+
+
+def test_single_task_digest_guard_covers_all_map_sections():
+    from custom_agents.task_manager_runtime_snapshots import (
+        _SINGLE_TASK_IMMUTABLE_SECTIONS,
+        _SINGLE_TASK_UPSERT_LINK_SECTIONS,
+    )
+    from storage.runtime_snapshot_layout import MAP_SECTIONS
+
+    immutable = set(_SINGLE_TASK_IMMUTABLE_SECTIONS)
+    links = set(_SINGLE_TASK_UPSERT_LINK_SECTIONS)
+    term = {"terminalization_records"}
+    assert immutable.isdisjoint(links)
+    assert immutable.isdisjoint(term)
+    assert links.isdisjoint(term)
+    assert immutable | links | term == set(MAP_SECTIONS)
+
+
+def test_audited_single_task_sites_use_save_task_runtime_task_without_writing_other_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from custom_agents.task_manager import (
+        advance_protocol1_custody_sequence,
+        confirm_protocol1_custody,
+        mark_protocol1_awaiting_custody,
+        mark_protocol1_stale_on_confirm,
+    )
+    from custom_messages.contracts.task_v1 import TaskQuery
+    from custom_messages.enums import MessageMetaType, ProgressState
+    from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerEventAppend
+
+    manager = _make_single_task_test_manager(tmp_path)
+    repo = manager.runtime_state_store._repository
+    orig_write = repo._write_task_records
+    orig_full = repo.save_task_runtime
+    orig_single = repo.save_task_runtime_task
+    writes: list[tuple[dict[tuple[str, str], str], bool]] = []
+    full_calls = 0
+    single_ledger_calls: list[object] = []
+
+    def observe_write(conn, owner, records, *, replace_all, team_id):
+        writes.append((dict(records), replace_all))
+        return orig_write(conn, owner, records, replace_all=replace_all, team_id=team_id)
+
+    def observe_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(*args, **kwargs)
+
+    def observe_single(*args, **kwargs):
+        single_ledger_calls.append(kwargs.get("work_ledger_changes"))
+        return orig_single(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "_write_task_records", observe_write)
+    monkeypatch.setattr(repo, "save_task_runtime", observe_full)
+    monkeypatch.setattr(repo, "save_task_runtime_task", observe_single)
+
+    # 1. set_task_plan(log_history=False) -> single-task save
+    manager.set_task_plan("small", task_plan="Focused single-task plan", log_history=False)
+    assert full_calls == 0
+    assert len(writes) == 1
+    records, replace_all = writes[-1]
+    assert replace_all is False
+    assert {key for section, key in records if section == "tasks"} == {"small"}
+    assert sum(len(payload) for payload in records.values()) < 20_000
+
+    # 2. Protocol 1 custody mutation helpers -> single-task saves
+    assert mark_protocol1_awaiting_custody(
+        manager,
+        "small",
+        awaiting_since="2026-12-15T00:00:00+00:00",
+        custody_token=1,
+    )
+    assert confirm_protocol1_custody(
+        manager,
+        "small",
+        custody_token=2,
+        sequence=3,
+        custody_window={"seconds": 300},
+    )
+    assert advance_protocol1_custody_sequence(manager, "small", sequence=4)
+    assert mark_protocol1_stale_on_confirm(manager, "small", enabled=True)
+    assert full_calls == 0
+    assert all(not ra for _, ra in writes)
+    assert all(
+        {key for section, key in rec if section == "tasks"} == {"small"}
+        for rec, _ in writes
+    )
+
+    # 3. Single-task save forwards work_ledger_changes directly to save_task_runtime_task
+    ledger_changes = WorkLedgerChanges(
+        events=(
+            WorkLedgerEventAppend(
+                event_id="evt-single-1",
+                kind="note",
+                effect="info",
+                summary="saved via single-task path",
+                task_id="small",
+                root_task_id="small",
+                now="2026-12-15T00:01:00+00:00",
+            ),
+        )
+    )
+    manager._persist_runtime_state(
+        task_id="small",
+        work_ledger_changes=ledger_changes,
+        single_task=True,
+    )
+    assert full_calls == 0
+    assert single_ledger_calls[-1] is ledger_changes
+
+    # 4. add_task_query: first save is full (task_queries changed), second save is single-task
+    writes.clear()
+    full_calls = 0
+    manager.add_task_query(
+        "small",
+        TaskQuery(
+            task_query_id="q-single-1",
+            parent_task_id="small",
+            query_type=MessageMetaType.REQUEST,
+            message="Need clarification",
+            timestamp="2026-12-15T00:02:00+00:00",
+        ),
+    )
+    assert full_calls == 1
+    assert writes[0][1] is True
+    assert writes[-1][1] is False
+    assert {key for section, key in writes[-1][0] if section == "tasks"} == {"small"}
+
+    # 5. Terminalization record updates use single-task save without writing "large"
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskTerminalizationRecord
+
+    writes.clear()
+    full_calls = 0
+    small_info = manager.get_task_info("small")
+    assert small_info is not None
+    small_info.state = ProgressState.COMPLETED
+    term_record = TaskTerminalizationRecord(
+        task_id="small",
+        terminal_state=ProgressState.COMPLETED,
+        timestamp="2026-12-15T00:03:00+00:00",
+    )
+    manager.execution_state.terminalization_records["small"] = term_record
+    manager._persist_terminalization_record(term_record, context="turn_finalized")
+    assert full_calls == 0
+    assert len(writes) == 1
+    assert writes[0][1] is False
+    assert {key for section, key in writes[0][0] if section == "tasks"} == {"small"}
+    assert ("terminalization_records", "small") in writes[0][0]
+
+    # Stored snapshot decodes cleanly with all single-task updates and untouched 500 KB task
+    stored = decode_runtime_snapshot(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    by_id = {item.task_id: item for item in stored.tasks}
+    assert by_id["small"].task.task_plan == "Focused single-task plan"
+    assert by_id["small"].custody_token == 2
+    assert by_id["small"].custody_sequence == 4
+    assert by_id["small"].fail_stale_on_custody_confirmed is True
+    assert by_id["small"].state == ProgressState.COMPLETED
+    assert "small" in stored.terminalization_records
+    assert len(by_id["large"].task.execution_history[0].summary) == 500_000
+
+
+def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskTerminalizationRecord
+    from custom_messages.enums import ProgressState
+
+    manager = _make_single_task_test_manager(tmp_path)
+    repo = manager.runtime_state_store._repository
+    orig_full = repo.save_task_runtime
+    orig_single = repo.save_task_runtime_task
+    full_calls = 0
+    single_calls = 0
+
+    def observe_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        return orig_full(*args, **kwargs)
+
+    def observe_single(*args, **kwargs):
+        nonlocal single_calls
+        single_calls += 1
+        return orig_single(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "save_task_runtime", observe_full)
+    monkeypatch.setattr(repo, "save_task_runtime_task", observe_single)
+
+    # (a) Header drift (task_queue mutated without a full save)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        manager.task_state.task_queue.append("small")
+        manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == 1 and single_calls == 0
+    assert any(
+        "event=single_task_save_fell_back" in rec.message and "section=header" in rec.message
+        for rec in caplog.records
+    )
+
+    # (b) Immutable non-task section drift (runtime_resume_directives mutated)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        manager.task_state.runtime_resume_directives["small"] = "resume note"
+        manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == 2 and single_calls == 0
+    assert any(
+        "event=single_task_save_fell_back" in rec.message
+        and "section=runtime_resume_directives" in rec.message
+        for rec in caplog.records
+    )
+
+    # (c) Link deletion (task_to_plan_id key removed when plans are enabled)
+    from dataclasses import replace
+
+    monkeypatch.setattr(
+        manager.runtime_snapshot_coordinator,
+        "operations",
+        replace(manager.runtime_snapshot_coordinator.operations, plans_enabled=lambda: True),
+    )
+    manager.plan_state.task_to_plan_id["small"] = "plan-1"
+    manager._persist_runtime_state(task_id="small", single_task=True)
+    assert single_calls == 1  # inserting a link stays single-task!
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        manager.plan_state.task_to_plan_id.pop("small")
+        manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == 3 and single_calls == 1
+    assert any(
+        "event=single_task_save_fell_back" in rec.message
+        and "section=task_to_plan_id" in rec.message
+        for rec in caplog.records
+    )
+
+    # (d) Terminalization record deleted for target task -> falls back to full save
+    small_info = manager.get_task_info("small")
+    assert small_info is not None
+    small_info.state = ProgressState.COMPLETED
+    manager.execution_state.terminalization_records["small"] = TaskTerminalizationRecord(
+        task_id="small",
+        terminal_state=ProgressState.COMPLETED,
+        timestamp="2026-12-15T00:05:00+00:00",
+    )
+    manager._persist_runtime_state(task_id="small", single_task=True)
+    assert single_calls == 2  # adding target task's terminalization record stays single-task!
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        manager.execution_state.terminalization_records.pop("small")
+        manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == 4 and single_calls == 2
+    assert any(
+        "event=single_task_save_fell_back" in rec.message
+        and "section=terminalization_records" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_single_task_save_verification_mode_catches_unpersisted_other_task_mutation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from custom_agents import task_manager_runtime_snapshots as snap_mod
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+
+    manager = _make_single_task_test_manager(tmp_path)
+    monkeypatch.setattr(snap_mod, "VERIFY_SINGLE_TASK_SAVES", True)
+
+    # Deliberately mutate an unrelated task in memory without persisting it;
+    # saving only "small" must fail verification immediately.
+    large_info = manager.get_task_info("large")
+    assert large_info is not None
+    large_info.task.execution_history.append(TaskHistoryEntry(summary="unpersisted mutation"))
+    with pytest.raises(AssertionError, match="Single-task save verification record mismatch"):
+        manager._persist_runtime_state(task_id="small", single_task=True)
+
+
+def test_single_task_save_partial_takeover_keeps_owned_task_and_rejects_taken_over_task(
+    tmp_path: Path,
+):
+    """C02: When another agent takes over task B while A remains owned, a single-task save of A
+    succeeds and keeps A, while the next single-task save touching B raises RuntimeCustodyLost
+    with lost_task_ids == ('large',) and drops only B."""
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from custom_agents.task_manager import (
+        advance_protocol1_custody_sequence,
+        confirm_protocol1_custody,
+    )
+    from storage.runtime_custody import RuntimeCustodyLost
+    from storage.team_custody_repository import (
+        CommandOutcome,
+        NewTaskCustodyRequest,
+        TeamCustodyRepository,
+    )
+
+    manager = _make_single_task_test_manager(tmp_path)
+    owner = manager.identity.owner_agent_id
+    team_id = manager.identity.team_id
+    assert owner and team_id
+    other_holder = owner + "_taker"
+    now = datetime.now(timezone.utc)
+    custody_repo = TeamCustodyRepository(manager.storage_settings)
+
+    for idx, tid in enumerate(("small", "large"), start=1):
+        custody_repo.record_task_request_copy(
+            NewTaskCustodyRequest(
+                team_id=team_id,
+                task_id=tid,
+                root_task_id=tid,
+                parent_task_id=None,
+                request_id=f"req_{tid}",
+                task_number=idx,
+                origin="delegation",
+                requester_id="lead_1",
+                requester_target="agent",
+                target_kind="pool",
+                target_id="Worker",
+                dispatch_message_id=f"msg_{tid}",
+                authority_token=None,
+                person_ref=None,
+                schedule_id=None,
+                objective_id=None,
+                copy_expires_at=now + timedelta(hours=1),
+                now=now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
+        )
+        claim = custody_repo.process_claim(
+            team_id=team_id,
+            task_id=tid,
+            claimant_agent_id=owner,
+            claimant_runtime_id="rt_owner",
+            claimant_agent_type="Worker",
+            claimant_roles=frozenset({"worker_host"}),
+            claimant_agent_types=frozenset({"Worker"}),
+            claimant_session_role="worker",
+            custody_window={"renewed_by": "host_record", "seconds": 300},
+            now=now + timedelta(seconds=1),
+        )
+        assert claim.decision == "confirmed"
+        assert confirm_protocol1_custody(
+            manager,
+            tid,
+            custody_token=1,
+            sequence=1,
+            custody_window={"seconds": 300},
+            ensure_protocol1_custody=True,
+        )
+
+    # Reassign ONLY "large" (task B) to other_holder and remove it from owner's saved row.
+    decided = custody_repo.decide_custody_reassign(
+        team_id=team_id,
+        task_id="large",
+        seen_custody_token=1,
+        target_kind="agent",
+        target_id=other_holder,
+        new_holder_runtime_id="rt_other",
+        new_holder_agent_type="Worker",
+        new_holder_session_id="sess_other",
+        new_custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now + timedelta(seconds=2),
+        command_outcome=CommandOutcome(
+            team_id=team_id,
+            retry_key=f"rk_{uuid4().hex}",
+            person_id="p_admin",
+            kind="custody.decide",
+            body_digest="bd_1",
+            now=now + timedelta(seconds=2),
+            reply_for=lambda r: r,
+        ),
+    )
+    assert decided.record is not None and decided.record.holder_agent_id == other_holder
+
+    from custom_agents.runtime_snapshot_codec import extract_remaining_snapshot
+
+    repo = manager.runtime_state_store._repository
+    source_row = repo.load_task_runtime_by_owner(owner)[0]
+    remaining_snap = extract_remaining_snapshot(
+        decode_runtime_snapshot(source_row.runtime_state_json),
+        removed_task_ids={"large"},
+        plans_enabled=False,
+        objectives_enabled=False,
+    )
+    assert remaining_snap is not None
+    repo.commit_incremental_task_adoption(
+        source=source_row,
+        remaining_source=replace(
+            source_row,
+            runtime_state_json=json.dumps(remaining_snap.model_dump(mode="json")),
+        ),
+        replacement=None,
+        adopted_task_ids=("large",),
+        expect_replacement_existing=False,
+    )
+
+    # Single-task save of A ("small") succeeds and keeps A intact (even with verification enabled).
+    assert advance_protocol1_custody_sequence(manager, "small", sequence=2)
+    assert manager.get_task_info("small") is not None
+    stored_after_a = decode_runtime_snapshot(repo.load_task_runtime_by_owner(owner)[0].runtime_state_json)
+    assert [t.task_id for t in stored_after_a.tasks] == ["small"]
+    assert stored_after_a.tasks[0].custody_sequence == 2
+
+    # Next single-task save touching B ("large") raises RuntimeCustodyLost for ONLY ("large",)
+    # and drops only B from memory while keeping A intact.
+    with pytest.raises(RuntimeCustodyLost) as exc_info:
+        advance_protocol1_custody_sequence(manager, "large", sequence=2)
+    assert exc_info.value.lost_task_ids == ("large",)
+    assert manager.get_task_info("large") is None
+    assert manager.get_task_info("small") is not None
+
+    # A remains writable cleanly after B was dropped.
+    assert advance_protocol1_custody_sequence(manager, "small", sequence=3)
+    stored_final = decode_runtime_snapshot(repo.load_task_runtime_by_owner(owner)[0].runtime_state_json)
+    assert [t.task_id for t in stored_final.tasks] == ["small"]
+    assert stored_final.tasks[0].custody_sequence == 3
