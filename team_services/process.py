@@ -633,11 +633,23 @@ def team_operations(
             repository=custody_repo,
             host=host,
             objective_repository=objective_repository,
+            schedule_store=schedule_store,
             people=people,
             allowed_topologies=tuple(config.agent.allowed_topologies),
             clock=clock,
             logger=_LOGGER,
         )
+        if scheduler is not None:
+            scheduler.set_on_run_signed(
+                lambda task_id, holder_id, moment: team_view_writer.sync_scheduled_occurrence(
+                    task_id=task_id,
+                    holder_agent_id=holder_id,
+                    state="in_progress",
+                    since=moment,
+                    now=moment,
+                    from_run_sign=True,
+                )
+            )
         families.append(team_view_writer.family())
         stream_withdrawal = StreamWithdrawalService(
             team_id=team_id,

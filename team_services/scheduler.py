@@ -32,7 +32,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Event
-from typing import Any, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
 
 from access_control.authority_verifier import AuthorityTokenVerifier
@@ -157,6 +157,14 @@ class SchedulerOperations:
         self._logger = logger
         self._custody_repository = custody_repository
         self._fixed_message_runner: Optional["FixedMessageScheduleRunner"] = None
+        self._on_run_signed: Optional[Callable[[str, str, datetime], Awaitable[Any]]] = None
+
+    def set_on_run_signed(
+        self, callback: Optional[Callable[[str, str, datetime], Awaitable[Any]]]
+    ) -> None:
+        """Attach an async hook called after a claim-bound ``run_context.sign`` succeeds."""
+
+        self._on_run_signed = callback
 
     def set_fixed_message_runner(self, runner: Optional["FixedMessageScheduleRunner"]) -> None:
         """Attach the dedicated 0-turn fixed-message runner loop (A5, C07, C34)."""
@@ -197,10 +205,39 @@ class SchedulerOperations:
                 cancelled.set()
                 cancellation = error
         try:
-            return running.result()
+            reply = running.result()
         finally:
             if cancellation is not None:
                 raise cancellation
+        if (
+            self._on_run_signed is not None
+            and isinstance(reply, dict)
+            and reply.get("outcome") == "ok"
+        ):
+            raw_body = verified.raw.get("body") if isinstance(verified.raw, dict) else None
+            raw_purpose = raw_body.get("claim_purpose") if isinstance(raw_body, dict) else None
+            claim_purpose = str(raw_purpose) if isinstance(raw_purpose, str) and raw_purpose else "claim"
+            authority = reply.get("authority")
+            bound_to = authority.get("bound_to") if isinstance(authority, dict) else None
+            signed_task_id = str(bound_to.get("id") or "").strip() if isinstance(bound_to, dict) else ""
+            asking_agent = str(verified.frame.issuer.agent or "").strip()
+            if claim_purpose == "claim" and signed_task_id and asking_agent:
+                try:
+                    await self._on_run_signed(
+                        signed_task_id,
+                        asking_agent,
+                        self._clock().astimezone(timezone.utc),
+                    )
+                except Exception:  # noqa: BLE001 - periodic team_view sync retries
+                    self._logger.warning(
+                        "Could not mirror signed scheduled run into UA1_TEAM_VIEW immediately; upkeep will retry. "
+                        "event=scheduler_run_context_team_view_sync_failed team=%s task_id=%s agent_id=%s",
+                        self._team_id,
+                        signed_task_id,
+                        asking_agent,
+                        exc_info=True,
+                    )
+        return reply
 
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
         """Answer one ``run_context.sign`` request frame (contract: run_context.sign.reply)."""
