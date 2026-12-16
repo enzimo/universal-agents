@@ -1768,7 +1768,11 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
             audience=audience,
             agent="lead_1",
         )
-        fake_verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        fake_verified = make_test_verified_frame(
+            kind,
+            body,
             frame=SimpleNamespace(
                 kind=kind,
                 issuer=SimpleNamespace(kind="agent", id="lead_1", agent="lead_1", team=TEAM),
@@ -1776,6 +1780,7 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
             ),
             session=SimpleNamespace(agent="lead_1", agent_role="lead", agent_type="TeamArchitect"),
             raw={"kind": kind, "body": body, "team": TEAM},
+            strict=False,
         )
         inbound_decision = await enforce_inbound_topology_on_agent(
             verified=fake_verified,  # type: ignore[arg-type]
@@ -2248,7 +2253,11 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
     for _subj, raw_bytes, _hdrs in worker_js.published:
         frame_dict = json.loads(raw_bytes.decode("utf-8"))
         assert frame_dict["body"]["task_id"] == "worker_sched_root"
-        fake_gw_verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        fake_gw_verified = make_test_verified_frame(
+            "person.notify",
+            frame_dict["body"],
             frame=SimpleNamespace(
                 kind="person.notify",
                 issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
@@ -2292,7 +2301,11 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
             "reason": {"source": "model", "text": "status_update"},
         },
     }
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "person.notify",
+        raw_frame["body"],
         frame=SimpleNamespace(
             kind="person.notify",
             message_id="msg_f1_omit",
@@ -2302,6 +2315,7 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
         session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
         authority=SimpleNamespace(token=lead_sched_token),
         raw=raw_frame,
+        strict=False,
     )
 
     class _LeadHeldView:
@@ -2354,16 +2368,16 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
 
     # 4. C38: A genuinely taskless person.notify with a non-root_task token (e.g. command-bound)
     # is refused immediately (never deferred with DeferDelivery) even when team_view_tasks is cold.
-    cmd_token_verified = SimpleNamespace(
-        frame=verified.frame,
-        session=verified.session,
-        authority=SimpleNamespace(
+    from dataclasses import replace as dc_replace
+
+    cmd_token_verified = dc_replace(
+        verified,
+        authority=SimpleNamespace(  # type: ignore[arg-type]
             token=SimpleNamespace(
                 schedule_id="sched_worker_f1",
                 bound_to=SimpleNamespace(type="command", id="cmd_f1"),
             )
         ),
-        raw=raw_frame,
     )
     with pytest.raises(DeliveryRefused) as exc4:
         await enforce_inbound_topology_on_gateway(
@@ -2575,7 +2589,17 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
     assert bridge._self_topology_role() == "worker"
 
     # F8(b): handle_control_delivery runs Layer 3 BEFORE calling _on_control_delivery.
-    ctrl_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    ctrl_body = {
+        "task_id": "sub_f8",
+        "stop_id": "stop_f8",
+        "reason": "sideways",
+        "cascade_to_subtasks": True,
+    }
+    ctrl_verified = make_test_verified_frame(
+        "task.stop",
+        ctrl_body,
         frame=SimpleNamespace(
             kind="task.stop",
             message_id="msg_f8_ctrl",
@@ -2583,16 +2607,7 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
             audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_on_lead_host"),
         ),
         session=SimpleNamespace(agent="worker_2", agent_role="worker", agent_type="Researcher"),
-        raw={
-            "kind": "task.stop",
-            "team": TEAM,
-            "body": {
-                "task_id": "sub_f8",
-                "stop_id": "stop_f8",
-                "reason": "sideways",
-                "cascade_to_subtasks": True,
-            },
-        },
+        raw={"kind": "task.stop", "team": TEAM, "body": ctrl_body},
     )
     ctrl_delivery = DurableDelivery(
         message=SimpleNamespace(),

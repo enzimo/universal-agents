@@ -23,20 +23,30 @@ from custom_agents.subtask_watchdog_runtime import _probe_subtask_task_status
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_messages.enums import ControlType, MessageMetaType, ProgressState
-from custom_messages.wire.frame import body_model
+from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_tools.providers._runtime import _send_control_instruction_payload
 from custom_transport.protocol1.live import ServiceUnavailable
 from tests.team_services_support import checked_reply
 
 
-def frame(body: dict, *, role: str = "lead", agent: str = "lead_1", runtime: str = "lead",
-          roles: tuple[str, ...] = ("lead_host", "worker_host"), session: bool = True) -> SimpleNamespace:
-    """What a handler reads from a verified request: its body, the sender's session and certificate."""
+def frame(body: dict, *, kind: str | None = None, role: str = "lead", agent: str = "lead_1", runtime: str = "lead",
+          roles: tuple[str, ...] = ("lead_host", "worker_host"), session: bool = True) -> VerifiedFrame:
+    """What a handler reads from a verified request: its typed body, the sender's session and certificate."""
 
+    resolved_kind = kind or ("agent.status" if "level" in body else ("task.probe" if "task_id" in body else "agent.pause"))
+    typed_body = body_model(resolved_kind)[0].validate_python(body)
     issuer = SimpleNamespace(runtime=runtime, agent=agent if session else None)
-    return SimpleNamespace(raw={"body": body}, session=SimpleNamespace(agent_role=role, agent=agent) if session else None,
-                           certificate=SimpleNamespace(roles=frozenset(roles)), frame=SimpleNamespace(issuer=issuer))
+    return VerifiedFrame(
+        frame=SimpleNamespace(kind=resolved_kind, message_id="msg-1", idempotency_key=f"{resolved_kind}:1", body_digest="0" * 43, issuer=issuer),  # type: ignore[arg-type]
+        body=typed_body,
+        raw={"body": body},
+        session=SimpleNamespace(agent_role=role, agent=agent) if session else None,  # type: ignore[arg-type]
+        certificate=SimpleNamespace(roles=frozenset(roles)),  # type: ignore[arg-type]
+        authority=None,
+        replay_key=ReplayKey(installation="inst", runtime=runtime, membership_epoch=1, message_id="msg-1"),
+        frame_digest="0" * 64,
+    )
 
 
 def stand_in_agent(**overrides) -> SimpleNamespace:

@@ -363,9 +363,12 @@ def build_thread_record_from_protocol1_request(
             f"Decoded protocol 1 task.request {task_id!r} is missing verified work.origin."
         )
 
-    body = verified.raw.get("body")
-    raw_work = body.get("work") if isinstance(body, Mapping) else None
-    work: Mapping[str, Any] = raw_work if isinstance(raw_work, Mapping) else {}
+    from custom_messages.wire.frame import wire_dump, wire_optional
+    from custom_messages.wire.models import TaskRequestBody
+
+    typed_body = verified.body
+    typed_work = typed_body.work if isinstance(typed_body, TaskRequestBody) else None
+    work: Mapping[str, Any] = wire_dump(typed_work) if typed_work is not None else {}
 
     requester_role = verified_sender_role_from_frame(verified)
     sender_id = str(
@@ -379,11 +382,11 @@ def build_thread_record_from_protocol1_request(
         allowed_topologies=allowed_topologies,
     )
 
-    raw_intent = work.get("intent")
+    raw_intent = wire_optional(typed_work.intent) if typed_work is not None else None
     intent_version = 0
-    if isinstance(raw_intent, Mapping):
+    if raw_intent is not None:
         try:
-            intent_version = max(0, int(raw_intent.get("version", 0)))
+            intent_version = max(0, int(raw_intent.version))
         except (TypeError, ValueError):
             intent_version = 0
 

@@ -66,14 +66,15 @@ class TopicOperations:
         return await asyncio.to_thread(self.answer, verified)
 
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
+        from custom_messages.wire.models import TopicsFindThreadsBody, TopicsTagThreadBody
+
         kind = verified.frame.kind
-        body = verified.raw["body"]
         check = command_person(verified, self._people, self._logger)
         once = None
         if kind == "topics.tag_thread" and check.person_id is not None:
             outcome = CommandOutcome(
-                team_id=self._people.team_id, retry_key=str(verified.raw["idempotency_key"]),
-                person_id=check.person_id, kind=kind, body_digest=str(verified.raw["body_digest"]),
+                team_id=self._people.team_id, retry_key=verified.frame.idempotency_key,
+                person_id=check.person_id, kind=kind, body_digest=verified.frame.body_digest,
                 now=self._clock(), reply_for=_tag_reply, logger=self._logger,
             )
             once = CommandOnce(
@@ -93,10 +94,12 @@ class TopicOperations:
         if kind == "topics.list_tags":
             return self._read(kind, person, lambda: self._list_tags(person))
         if kind == "topics.find_threads":
-            return self._read(kind, person, lambda: self._find_threads(person, body["tags"]))
+            find_body = verified.require_body(TopicsFindThreadsBody)
+            return self._read(kind, person, lambda: self._find_threads(person, find_body.tags))
         if once is None:
             raise RuntimeError("A topic change has no stored-outcome context.")
-        return once.run(lambda: self._tag_thread(person, body, once.outcome),
+        tag_body = verified.require_body(TopicsTagThreadBody)
+        return once.run(lambda: self._tag_thread(person, tag_body, once.outcome),
                         refusal_for=lambda error: self._refusal(kind, person, error))
 
     def _read(self, kind: str, person: CommandPerson, read: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -117,8 +120,8 @@ class TopicOperations:
                                                            canonical_user_id=person.person_id, limit=FIND_LIMIT)
         return {"outcome": "ok", "matches": [_match(item) for item in matches]}
 
-    def _tag_thread(self, person: CommandPerson, body: dict[str, Any], outcome: CommandOutcome) -> dict[str, Any]:
-        conversation_id = body["conversation_id"]
+    def _tag_thread(self, person: CommandPerson, body: Any, outcome: CommandOutcome) -> dict[str, Any]:
+        conversation_id = body.conversation_id
         thread = self._conversations.get_thread(conversation_id)
         owner = str((thread or {}).get("owner_canonical_user_id") or "").strip()
         decision = private_access(person_id=person.person_id, owner_id=owner, resource_type=RESOURCE_CONVERSATION,
@@ -126,8 +129,8 @@ class TopicOperations:
         if not thread or not decision.allowed:
             raise ThreadNotFound("That conversation was not found.")
         rows = self._conversations.tag_thread_with_tags(
-            conversation_id=conversation_id, tags=body["tags"], team_id=person.team_id,
-            canonical_user_id=person.person_id if body["private"] else None,
+            conversation_id=conversation_id, tags=body.tags, team_id=person.team_id,
+            canonical_user_id=person.person_id if body.private else None,
             source=TAG_SOURCE, created_by_agent_id=TAGGED_BY, command_outcome=outcome,
         )
         return _tag_reply(rows)

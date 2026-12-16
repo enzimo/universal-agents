@@ -438,9 +438,13 @@ async def test_scheduler_service_invokes_on_run_signed_before_returning() -> Non
         "system_work": False,
         "authority": {"bound_to": {"type": "root_task", "id": "task_sched_occ_99"}},
     }
-    verified = SimpleNamespace(
-        raw={"body": {"claim_purpose": "claim"}},
-        frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker_1")),
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "run_context.sign",
+        {"claim_purpose": "claim"},
+        frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="worker_1")),
+        strict=False,
     )
     reply = await svc.handle(verified)  # type: ignore[arg-type]
     assert reply["outcome"] == "ok"

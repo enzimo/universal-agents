@@ -1502,7 +1502,11 @@ def test_cp9_protocol1_wait_ended_decode_and_sender_audience_checks() -> None:
         audience_team: str = "team_sw",
         audience_id: str = "agent_1",
     ) -> Any:
-        return SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        return make_test_verified_frame(
+            "wait.ended",
+            body,
             raw={"body": body},
             frame=SimpleNamespace(
                 kind="wait.ended",
@@ -1512,6 +1516,7 @@ def test_cp9_protocol1_wait_ended_decode_and_sender_audience_checks() -> None:
             ),
             certificate=SimpleNamespace(installation="inst_1", roles=roles),
             session=session,
+            strict=False,
         )
 
     valid_body = {

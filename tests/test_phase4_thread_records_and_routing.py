@@ -248,12 +248,17 @@ def _fake_verified_request_frame(
     raw = {"body": body}
     if raw_authority is not None:
         raw["authority"] = raw_authority
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "task.request",
+        body,
         raw=raw,
         frame=frame_obj,
         session=session_obj,
         certificate=cert_obj,
         authority=authority_obj,
+        strict=False,
     )
     decoded = SimpleNamespace(
         task_id=task_id,
@@ -1534,15 +1539,17 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     )
 
     def _claimed_delivery(claimant: str, msg_id: str) -> DurableDelivery:
-        verified = SimpleNamespace(
-            raw={
-                "body": {
-                    "claim_id": f"claim-{msg_id}",
-                    "task_id": "sub-c16",
-                    "parent_task_id": "root-c16",
-                    "recovered": False,
-                }
-            },
+        from tests.team_services_support import make_test_verified_frame
+
+        claim_body = {
+            "claim_id": f"claim-{msg_id}",
+            "task_id": "sub-c16",
+            "parent_task_id": "root-c16",
+            "recovered": False,
+        }
+        verified = make_test_verified_frame(
+            "task.claimed",
+            claim_body,
             frame=SimpleNamespace(
                 message_id=msg_id,
                 idempotency_key=f"idem-{msg_id}",
@@ -1579,15 +1586,17 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-win"
 
     # 3a. Unrelated worker-loser handback is refused with not_holder and leaves worker-win intact.
-    stale_hb_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "handback_id": "hb-stale",
-                "task_id": "sub-c16",
-                "disposition": "not_started",
-                "launch_id": "launch-stale",
-                "reason": "shutting_down",
-            }
+    from tests.team_services_support import make_test_verified_frame
+
+    stale_hb_verified = make_test_verified_frame(
+        "task.handback",
+        {
+            "handback_id": "hb-stale",
+            "task_id": "sub-c16",
+            "disposition": "not_started",
+            "launch_id": "launch-stale",
+            "reason": "shutting_down",
+            "actions": [],
         },
         frame=SimpleNamespace(
             message_id="msg-hb-stale",
@@ -1599,6 +1608,7 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
         certificate=SimpleNamespace(roles=("worker_host",)),
         authority=None,
+        strict=False,
     )
     stale_hb_delivery = DurableDelivery(
         message=SimpleNamespace(),
@@ -1650,16 +1660,16 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     )
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
 
-    prior_hb_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "handback_id": "hb-prior",
-                "task_id": "sub-c16",
-                "disposition": "not_started",
-                "custody_token": 1,
-                "launch_id": "launch-prior",
-                "reason": "shutting_down",
-            }
+    prior_hb_verified = make_test_verified_frame(
+        "task.handback",
+        {
+            "handback_id": "hb-prior",
+            "task_id": "sub-c16",
+            "disposition": "not_started",
+            "custody_token": 1,
+            "launch_id": "launch-prior",
+            "reason": "shutting_down",
+            "actions": [],
         },
         frame=SimpleNamespace(
             message_id="msg-hb-prior",
@@ -1671,6 +1681,7 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
         certificate=SimpleNamespace(roles=("worker_host",)),
         authority=None,
+        strict=False,
     )
     prior_hb_delivery = DurableDelivery(
         message=SimpleNamespace(),
@@ -1688,14 +1699,13 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
 
     # 4. custody.moved delivered on control queue changes ZERO thread rows on the delegator!
-    moved_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "task_id": "sub-c16",
-                "custody_token": 2,
-                "sequence": 2,
-                "reason": "reassigned",
-            }
+    moved_verified = make_test_verified_frame(
+        "custody.moved",
+        {
+            "task_id": "sub-c16",
+            "custody_token": 2,
+            "sequence": 2,
+            "reason": "reassigned",
         },
         frame=SimpleNamespace(
             message_id="msg-moved-1",

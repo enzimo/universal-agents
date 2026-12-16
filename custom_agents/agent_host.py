@@ -113,8 +113,9 @@ import rfc8785
 from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.encoding import b64url, format_timestamp
+from custom_messages.wire.frame import wire_dump
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE, STATE_RECORDS
-from custom_messages.wire.models import RecordId
+from custom_messages.wire.models import RecordId, WireModel
 from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key, partition_owner_key
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_messages.contracts.worker_handback_v1 import (
@@ -1433,7 +1434,7 @@ class AgentProcessHost:
         assert self.host is not None and self.host.live is not None
         reply = await self._on_host_loop(self.host.live.request(kind, body, self._agent_audience(target_agent),
                                                                 team=self.team, agent=sender_agent, timeout=timeout))
-        return dict(reply.raw["body"])
+        return wire_dump(reply.require_body(WireModel))
 
     async def ask_scheduler(self, kind: str, body: Mapping[str, Any], *, sender_agent: str,
                             timeout: Optional[float] = None) -> dict[str, Any]:
@@ -1447,7 +1448,7 @@ class AgentProcessHost:
         assert self.host is not None and self.host.live is not None
         reply = await self._on_host_loop(self.host.live.request(kind, body, self._audience(),
                                                                 team=self.team, agent=sender_agent, timeout=timeout))
-        return dict(reply.raw["body"])
+        return wire_dump(reply.require_body(WireModel))
 
     async def ask_team(
         self,
@@ -1473,7 +1474,7 @@ class AgentProcessHost:
                 timeout=timeout,
             )
         )
-        return dict(reply.raw["body"])
+        return wire_dump(reply.require_body(WireModel))
 
     async def blob_store_handle(self) -> Any:
         """Return the ``OBJ_UA1_BLOBS`` handle once this process host has joined."""
@@ -1492,7 +1493,7 @@ class AgentProcessHost:
         reply = await self._on_host_loop(
             self.host.live.request("blobs.register", body, self._audience(), team=self.team, timeout=timeout)
         )
-        return dict(reply.raw["body"])
+        return wire_dump(reply.require_body(WireModel))
 
     async def announce(self, kind: str, body: Mapping[str, Any], *, sender_agent: str) -> None:
         """A team event, signed as ``sender_agent``."""
@@ -1517,7 +1518,7 @@ class AgentProcessHost:
             team=self.team,
             post_rotation_grace_seconds=SESSION_RPC_POST_ROTATION_GRACE_SECONDS,
         )
-        return dict(reply.raw["body"])
+        return wire_dump(reply.require_body(WireModel))
 
     async def _close_earlier_sessions(self) -> None:
         """Find earlier sessions by their verified records, never a placement's mutable KV revision."""

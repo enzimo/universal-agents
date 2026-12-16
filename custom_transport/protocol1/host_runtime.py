@@ -72,6 +72,7 @@ from custom_messages.wire.models import (
     HostRenewReplyOk,
     HostStateComponentsItem,
     ReplyErrorProtocolMismatchDetails,
+    WireModel,
 )
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import HostCertificate
@@ -972,8 +973,7 @@ class MessageHost:
                 else:
                     raise
 
-            body = reply.body
-            assert body is not None
+            body = reply.require_body(WireModel)
             outcome = str(getattr(body, "outcome", ""))
             message = str(wire_optional(getattr(body, "message", MISSING), "") or "")
             if self.state == "drained":

@@ -2256,8 +2256,26 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
             None,
         ),
     ]
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import (
+        RepliedMessage as WireRepliedMessage,
+        TaskSteerBody,
+        TaskSteerBodyActionGuidance,
+    )
+
     for raw_replied, expected_decoded in decode_cases:
-        raw_frame = SimpleNamespace(
+        steer_body = TaskSteerBody.model_construct(
+            task_id="sub_codec",
+            steer_id="steer_codec_dec",
+            action=TaskSteerBodyActionGuidance.model_construct(
+                type="guidance",
+                source="lead",
+                text="Still delivered",
+                replied_message=WireRepliedMessage.model_construct(**raw_replied),
+            ),
+        )
+        raw_frame = VerifiedFrame(
+            body=steer_body,
             raw={
                 "body": {
                     "task_id": "sub_codec",
@@ -2273,6 +2291,9 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
             certificate=delivery.verified.certificate,
             session=delivery.verified.session,
             frame=delivery.verified.frame,
+            authority=None,
+            replay_key=ReplayKey(installation="inst", runtime="rt", membership_epoch=1, message_id="m-codec"),
+            frame_digest="0" * 64,
         )
-        decoded_case = decode_task_steer(raw_frame)  # type: ignore[arg-type]
+        decoded_case = decode_task_steer(raw_frame)
         assert decoded_case.replied_message == expected_decoded, raw_replied

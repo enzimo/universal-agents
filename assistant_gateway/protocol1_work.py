@@ -138,6 +138,7 @@ from custom_messages.wire.frame import (
 from custom_messages.wire.models import (
     AccessResolvedBody,
     AccessReviewBody,
+    AnswerFile,
     CredentialFieldKind,
     CredentialFormRequestBody,
     CredentialVisibleKind,
@@ -148,6 +149,8 @@ from custom_messages.wire.models import (
     RecipientPerson,
     TaskQuestionBody,
     TaskResultBody,
+    TaskResultBodyOutcomeCompleted,
+    TaskResultBodyOutcomePartial,
     ToolSetupRequestBody,
 )
 from custom_messages.wire.queues import edge_consumer
@@ -2767,20 +2770,20 @@ class GatewayProtocol1WorkBridge:
 
     async def _resolve_result_blobs(
         self,
-        body: Mapping[str, Any],
+        body: TaskResultBody,
         *,
         person_id: Optional[str],
         task_id: str,
         message_id: str,
     ) -> tuple[Optional[str], list[UserNotificationAttachment]]:
-        outcome = body.get("outcome")
-        if not isinstance(outcome, Mapping) or outcome.get("state") not in {"completed", "partial"}:
+        outcome = body.outcome
+        if not isinstance(outcome, (TaskResultBodyOutcomeCompleted, TaskResultBodyOutcomePartial)):
             return None, []
         answer_text_override: Optional[str] = None
-        answer = outcome.get("answer")
-        if isinstance(answer, Mapping) and answer.get("form") == "file":
-            text_file = answer.get("text_file")
-            if self._blob_store is None or not isinstance(text_file, Mapping):
+        answer = outcome.answer
+        if isinstance(answer, AnswerFile):
+            text_file = wire_dump(answer.text_file)
+            if self._blob_store is None:
                 self._logger.warning(
                     "Gateway refused protocol 1 task.result file answer because UA1_BLOBS or text_file is missing. "
                     "event=gateway_edge_blob_store_unavailable kind=task.result task_id=%s message_id=%s",
@@ -2800,8 +2803,9 @@ class GatewayProtocol1WorkBridge:
                     exc,
                 )
                 raise DeliveryRefused("task_unknown", task_id=task_id or None) from exc
+        raw_artifacts = wire_optional(outcome.artifacts)
         staged_artifacts = await self._download_and_stage_blob_attachments(
-            outcome.get("artifacts"),
+            [wire_dump(item) for item in raw_artifacts] if raw_artifacts is not None else None,
             person_id=person_id,
             frame_kind="task.result",
             task_id=task_id,
@@ -2814,7 +2818,6 @@ class GatewayProtocol1WorkBridge:
         if not isinstance(verified.body, TaskResultBody):
             raise DeliveryRefused("task_unknown")
         typed_body = verified.body
-        body = wire_dump(typed_body)
         task_id = typed_body.task_id
         delivery_ref = (
             typed_body.delivery_ref
@@ -2893,7 +2896,7 @@ class GatewayProtocol1WorkBridge:
                     self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
                     return ReplayStatus.DUPLICATE
             answer_text_override, staged_artifacts = await self._resolve_result_blobs(
-                body,
+                typed_body,
                 person_id=resolved.owner_canonical_user_id,
                 task_id=task_id,
                 message_id=verified.frame.message_id,
@@ -3055,20 +3058,20 @@ class GatewayProtocol1WorkBridge:
         self,
         delivery: DurableDelivery,
         *,
-        body: Mapping[str, Any],
+        body: PersonNotifyBody,
         task_id: str,
     ) -> ReplayStatus:
         """Handle an administrator notice on an edge with no admin session without retrying to DLQ (C36)."""
 
-        notice_id = str(body.get("notice_id") or delivery.verified.frame.message_id)
+        notice_id = body.notice_id or delivery.verified.frame.message_id
         edge_id = str(delivery.verified.frame.audience.id or self.primary_edge)
         event = AdminNotifyNoTarget(
             team_id=self.team_id,
             edge_id=edge_id,
             notice_id=notice_id,
             message_id=delivery.verified.frame.message_id,
-            reason=_decode_notify_reason(body.get("reason")),
-            text=str(body.get("text") or ""),
+            reason=_decode_notify_reason(wire_dump(body.reason)),
+            text=body.text,
             observed_at_utc=self._clock(),
         )
         self._admin_notify_no_target_events.append(event)
@@ -3087,7 +3090,7 @@ class GatewayProtocol1WorkBridge:
         self,
         delivery: DurableDelivery,
         *,
-        body: Mapping[str, Any],
+        body: PersonNotifyBody,
         task_id: str,
     ) -> ReplayStatus:
         targets = list(self._admin_targets_resolver())
@@ -3102,8 +3105,9 @@ class GatewayProtocol1WorkBridge:
             already_sent = set()
             self._delivered_admin_targets[key] = already_sent
         delivery_refs = getattr(self._projection, "_delivery_refs", None)
+        raw_attachments = wire_optional(body.attachments)
         staged_attachments = await self._download_and_stage_blob_attachments(
-            body.get("attachments"),
+            [wire_dump(item) for item in raw_attachments] if raw_attachments is not None else None,
             person_id=None,
             frame_kind="person.notify",
             task_id=task_id,
@@ -3141,7 +3145,6 @@ class GatewayProtocol1WorkBridge:
         if not isinstance(verified.body, PersonNotifyBody):
             raise DeliveryRefused("task_unknown")
         typed_body = verified.body
-        body = wire_dump(typed_body)
         task_id = typed_body.task_id if typed_body.task_id is not MISSING else ""
         delivery_ref = (
             typed_body.recipient.delivery_ref
@@ -3212,7 +3215,7 @@ class GatewayProtocol1WorkBridge:
                     task_id=task_id,
                     known_request_exists=self._requests.get_by_task_id(task_id) is not None,
                 )
-            return await self._deliver_admin_notify(delivery, body=body, task_id=task_id)
+            return await self._deliver_admin_notify(delivery, body=typed_body, task_id=task_id)
         person_id, root_task_id = self._authority_context(
             verified,
             kind="person.notify",
@@ -3279,7 +3282,7 @@ class GatewayProtocol1WorkBridge:
             and bool(lookup_task_id)
             and view_entry is None
         )
-        raw_conv = body.get("conversation_id")
+        raw_conv = wire_optional(typed_body.conversation_id)
         resolved = self._resolve_delivery_or_refuse(
             kind="person.notify",
             delivery_ref=delivery_ref,
@@ -3292,8 +3295,9 @@ class GatewayProtocol1WorkBridge:
             scheduled_targets_only=restrict_scheduled_only,
             refusal_reason="not_holder" if restrict_scheduled_only else "task_unknown",
         )
+        raw_attachments = wire_optional(typed_body.attachments)
         staged_attachments = await self._download_and_stage_blob_attachments(
-            body.get("attachments"),
+            [wire_dump(item) for item in raw_attachments] if raw_attachments is not None else None,
             person_id=resolved.owner_canonical_user_id,
             frame_kind="person.notify",
             task_id=task_id,
@@ -3401,16 +3405,16 @@ class GatewayProtocol1WorkBridge:
 
     async def _resolve_template_variant_blob(
         self,
-        body: Mapping[str, Any],
+        body: CredentialFormRequestBody,
         *,
         task_id: str,
         message_id: str,
     ) -> Optional[dict[str, Any]]:
-        raw_variant = body.get("template_variant")
-        if not isinstance(raw_variant, Mapping):
+        raw_variant = wire_optional(body.template_variant)
+        if raw_variant is None:
             return None
-        template_blob = raw_variant.get("template")
-        if self._blob_store is None or not isinstance(template_blob, Mapping):
+        template_blob = wire_dump(raw_variant.template)
+        if self._blob_store is None:
             self._logger.warning(
                 "Gateway refused protocol 1 credential.form.request with template_variant because UA1_BLOBS is missing. "
                 "event=gateway_edge_blob_store_unavailable kind=credential.form.request task_id=%s message_id=%s",
@@ -3437,7 +3441,6 @@ class GatewayProtocol1WorkBridge:
         if not isinstance(verified.body, CredentialFormRequestBody):
             raise DeliveryRefused("task_unknown")
         typed_body = verified.body
-        body = wire_dump(typed_body)
         task_id = typed_body.task_id.strip()
         root_task_id = typed_body.root_task_id.strip()
         delivery_ref = (
@@ -3497,7 +3500,7 @@ class GatewayProtocol1WorkBridge:
             refusal_reason="not_holder" if scheduled_targets_only else "task_unknown",
         )
         template_dict = await self._resolve_template_variant_blob(
-            body,
+            typed_body,
             task_id=task_id,
             message_id=verified.frame.message_id,
         )

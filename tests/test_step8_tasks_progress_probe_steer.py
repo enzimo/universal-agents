@@ -511,21 +511,26 @@ def test_holder_refusal_of_accepted_guidance_tells_the_person_once(backend: str,
             accepted = await ops.handle(_verify(env, "tasks.steer", body, person_ref=env["alice_ref"], command_id="steer_late"))
             assert accepted["outcome"] == "ok"
             message_id = _outbox_entries(env["outbox_repo"], "task.steer")[0]["message_id"]
+            from tests.team_services_support import make_test_verified_frame
+
+            refusal_body = {
+                "refused_message_id": message_id, "refused_kind": "task.steer",
+                "reason": "task_closed", "task_id": "root_r",
+            }
             refusal = SimpleNamespace(
-                verified=SimpleNamespace(
-                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="lead_1")),
-                    raw={"body": {
-                        "refused_message_id": message_id, "refused_kind": "task.steer",
-                        "reason": "task_closed", "task_id": "root_r",
-                    }},
+                verified=make_test_verified_frame(
+                    "delivery.refused",
+                    refusal_body,
+                    frame=SimpleNamespace(kind="delivery.refused", issuer=SimpleNamespace(agent="lead_1")),
                 ),
                 admission="admission_1",
             )
             # SEC-4: forged refusal from a non-holder agent must be ignored and leave the record unclaimed!
             forged_refusal = SimpleNamespace(
-                verified=SimpleNamespace(
-                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="rogue_worker")),
-                    raw=refusal.verified.raw,
+                verified=make_test_verified_frame(
+                    "delivery.refused",
+                    refusal_body,
+                    frame=SimpleNamespace(kind="delivery.refused", issuer=SimpleNamespace(agent="rogue_worker")),
                 ),
                 admission="admission_forged",
             )

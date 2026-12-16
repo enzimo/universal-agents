@@ -47,8 +47,13 @@ def _fake_verified_request(
     }
     if attachments:
         body["attachments"] = attachments
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        "task.request",
+        body,
         frame=SimpleNamespace(
+            kind="task.request",
             message_id=f"msg-{task_id}",
             idempotency_key=f"idem-{task_id}",
             issuer=SimpleNamespace(
@@ -67,7 +72,7 @@ def _fake_verified_request(
             ),
             raw={"token_id": "tok-1"},
         ),
-        raw={"body": body},
+        strict=False,
     )
 
 
@@ -651,10 +656,16 @@ def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_
             caption="Q4 revenue chart",
         )
     ]
-    verified_result = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified_result = make_test_verified_frame(
+        "task.result",
+        wire_body,
         frame=SimpleNamespace(
+            kind="task.result",
             message_id="msg-root-res-1",
             idempotency_key="idem-root-res-1",
+            issued_at=now,
             issuer=SimpleNamespace(runtime="lead-rt", agent="lead-1"),
         ),
         raw={"body": wire_body, "issued_at": now},

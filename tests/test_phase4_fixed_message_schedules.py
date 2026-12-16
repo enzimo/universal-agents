@@ -200,9 +200,9 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
         },
         "deliver_to": {"delivery_ref": DELIVERY_REF_EX, "conversation_id": "conv_fm_1", "time_zone": "UTC"},
     }
-    body_model("schedules.install")[0].validate_python(install_body)
+    typed_install = body_model("schedules.install")[0].validate_python(install_body)
 
-    sched, dref = ops._build_schedule_from_install(actor, install_body, resolved_instruction=None)
+    sched, dref = ops._build_schedule_from_install(actor, typed_install, resolved_instruction=None)
     assert sched.action_type == "fixed_message"
     assert sched.fixed_message_text == "Daily standup starts in 5 minutes."
     assert sched.fixed_message_edge_id == "edge_gw_2"
@@ -222,7 +222,7 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
     )
     replaced, _ = ops._build_schedule_from_install(
         actor_no_rt,
-        dict(install_body, mode="replace"),
+        body_model("schedules.install")[0].validate_python(dict(install_body, mode="replace")),
         resolved_instruction=None,
         existing=sched,
     )
@@ -250,7 +250,11 @@ def test_schedules_install_and_list_support_fixed_message(tmp_path: Path) -> Non
     missing_ref = dict(install_body)
     missing_ref.pop("deliver_to")
     with pytest.raises(ScheduleInstallRefused) as ref_exc:
-        ops._build_schedule_from_install(actor, missing_ref, resolved_instruction=None)
+        ops._build_schedule_from_install(
+            actor,
+            body_model("schedules.install")[0].validate_python(missing_ref),
+            resolved_instruction=None,
+        )
     assert ref_exc.value.outcome == "invalid_request"
 
 
@@ -838,7 +842,7 @@ async def test_gateway_schedule_action_type_toggle_preserves_long_text_and_enfor
                 )
                 return ops._install(
                     actor,
-                    body,
+                    body_model("schedules.install")[0].validate_python(dict(body, request_id=outcome.retry_key)),
                     outcome,
                     None,
                     resolved_instruction=None,
@@ -1105,8 +1109,14 @@ async def test_c37_broken_fixed_message_row_does_not_starve_good_row_and_bad_att
         },
         "deliver_to": {"delivery_ref": DELIVERY_REF_EX, "time_zone": "UTC"},
     }
+    from tests.team_services_support import make_test_verified_frame
+
     with pytest.raises(ScheduleInstallRefused) as att_exc:
-        ops._build_schedule_from_install(actor, bad_attach_body, resolved_instruction=None)
+        ops._build_schedule_from_install(
+            actor,
+            make_test_verified_frame("schedules.install", bad_attach_body, strict=False).body,
+            resolved_instruction=None,
+        )
     assert att_exc.value.outcome == "invalid_request"
 
 
@@ -1340,7 +1350,14 @@ async def test_c39_toggle_from_different_session_preserves_original_delivery_ref
                     now=now,
                     reply_for=lambda write: {"outcome": "ok", "schedule_id": write.result.schedule_id, "state": write.result.state},
                 )
-                return ops._install(actor, body, outcome, None, resolved_instruction=None, captured=[])
+                return ops._install(
+                    actor,
+                    body_model("schedules.install")[0].validate_python(dict(body, request_id=outcome.retry_key)),
+                    outcome,
+                    None,
+                    resolved_instruction=None,
+                    captured=[],
+                )
             raise AssertionError(kind)
 
     web_session = SimpleNamespace(

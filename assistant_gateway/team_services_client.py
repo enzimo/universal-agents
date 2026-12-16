@@ -93,6 +93,7 @@ class MessageHostTeamServices:
         # which import this module too, should not load the protocol code (about half a second).
         from assistant_gateway.message_host import GatewayHostUnavailable
         from custom_messages.wire.frame import wire_dump
+        from custom_messages.wire.models import WireModel
         from custom_messages.wire.refusals import FrameRefused
         from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 
@@ -108,8 +109,7 @@ class MessageHostTeamServices:
                 not_sent_event="gateway_team_command_not_sent",
                 reply_refused_event="gateway_team_reply_refused",
             ) from error
-        assert verified.body is not None
-        return wire_dump(verified.body)
+        return wire_dump(verified.require_body(WireModel))
 
 
 class AccessStorePersonReferences:
@@ -171,6 +171,7 @@ def gateway_blob_store(
     async def _register(body: dict[str, Any]) -> dict[str, Any]:
         from assistant_gateway.message_host import GatewayHostUnavailable
         from custom_messages.wire.frame import wire_dump
+        from custom_messages.wire.models import WireModel
         from custom_messages.wire.refusals import FrameRefused
         from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 
@@ -186,8 +187,7 @@ def gateway_blob_store(
                 not_sent_event="gateway_blob_register_not_sent",
                 reply_refused_event="gateway_blob_register_reply_refused",
             ) from error
-        assert verified.body is not None
-        return wire_dump(verified.body)
+        return wire_dump(verified.require_body(WireModel))
 
     return ClientBlobStore(
         get_js=_get_js,

@@ -40,6 +40,8 @@ from custom_messages.contracts.routing_v1 import (
     PERSON_GUIDANCE_SOURCE,
     TIMEOUT_GUIDANCE_SOURCE,
 )
+from custom_messages.wire.frame import wire_dump, wire_optional
+from custom_messages.wire.models import TasksSteerBody
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from default_values import AGENT_DEFAULTS
 from storage.operation_outcomes import CommandOutcome
@@ -463,7 +465,7 @@ class PersonSteeringService:
         self,
         *,
         row: TeamTaskCustodyRecord,
-        body: Mapping[str, Any],
+        body: TasksSteerBody | Mapping[str, Any],
         command_outcome: CommandOutcome,
         waits_on_requester: bool = False,
     ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
@@ -473,11 +475,19 @@ class PersonSteeringService:
         """
 
         outbox, installation = self._outbox_and_installation()
-        steer_id = str(body["steer_id"])
-        text = str(body["text"])
-        attachments = [dict(item) for item in (body.get("attachments") or ()) if isinstance(item, Mapping)]
-        raw_replied = body.get("replied_message")
-        replied_message = dict(raw_replied) if isinstance(raw_replied, Mapping) else None
+        if isinstance(body, TasksSteerBody):
+            steer_id = str(body.steer_id)
+            text = str(body.text)
+            raw_attachments = wire_optional(body.attachments)
+            attachments = [wire_dump(item) for item in raw_attachments] if raw_attachments else []
+            raw_replied = wire_optional(body.replied_message)
+            replied_message = wire_dump(raw_replied) if raw_replied is not None else None
+        else:
+            steer_id = str(body["steer_id"])
+            text = str(body["text"])
+            attachments = [dict(item) for item in (body.get("attachments") or ()) if isinstance(item, Mapping)]
+            raw_replied = body.get("replied_message")
+            replied_message = dict(raw_replied) if isinstance(raw_replied, Mapping) else None
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
         now = self._clock()
 

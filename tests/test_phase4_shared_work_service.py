@@ -161,6 +161,7 @@ def _make_verified(
     frame = SimpleNamespace(
         message_id="019a0000-0000-7000-8000-000000000001",
         idempotency_key=idem_key,
+        body_digest=body_digest,
         kind=kind,
         issued_at="2026-12-07T19:00:00.000Z",
         expires_at="2026-12-07T19:05:00.000Z",
@@ -3296,9 +3297,11 @@ def test_cp7_tasks_inventory_claims_and_waiting_for(tmp_path: Path) -> None:
         coordination_repository=coord,
         clock=lambda: NOW,
     )
+    from custom_messages.wire.models import TasksInventoryBody
+
     reply = task_ops._build_inventory(
         CommandPerson(ALICE, TEAM, ("member",)),
-        {"offset": 0, "limit": 20, "child_offset": 0, "child_limit": 20},
+        TasksInventoryBody(request_id="req_inv_1", offset=0, limit=20, child_offset=0, child_limit=20),
     )
     assert reply["outcome"] == "ok"
     by_root = {r["root_task_id"]: r for r in reply["roots"]}

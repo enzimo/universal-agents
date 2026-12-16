@@ -50,9 +50,14 @@ from ua_kernel.person_roles import PERSON_ROLE_ADMIN, is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding
 from custom_messages.wire.encoding import b64url
-from custom_messages.wire.frame import Receiver, VerifiedFrame
+from custom_messages.wire.frame import Receiver, VerifiedFrame, wire_optional
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE
-from custom_messages.wire.models import PersonNotifyBodyReasonCode, RuntimeId
+from custom_messages.wire.models import (
+    DlqNoticeBody,
+    PersonNotifyBodyReasonCode,
+    RuntimeId,
+    TeamDeletePersonDataBody,
+)
 from custom_messages.wire.queues import (
     edge_from_work_subject,
     edge_stream_name,
@@ -1175,17 +1180,17 @@ class DeadLetterService:
         departed_delivery_refs: frozenset[str] = frozenset(),
         people_by_id: Mapping[str, PersonNow],
     ) -> _VerifiedNoticeItem:
-        body = verified.raw["body"]
+        body = verified.require_body(DlqNoticeBody)
         issuer_runtime = str(verified.frame.issuer.runtime)
-        copy_id = str(body["copy_id"])
-        reason = str(body["reason"])
-        original = body["original"]
-        raw_info = body["raw"]
-        claimed = body.get("claimed") if isinstance(body.get("claimed"), Mapping) else {}
+        copy_id = str(body.copy_id)
+        reason = str(body.reason)
+        original = body.original
+        raw_info = body.raw
+        claimed = wire_optional(body.claimed)
 
-        raw_stored = bool(raw_info["stored"])
-        raw_size = int(raw_info["size"])
-        raw_sha256 = str(raw_info["sha256"])
+        raw_stored = bool(raw_info.stored)
+        raw_size = int(raw_info.size)
+        raw_sha256 = str(raw_info.sha256)
         raw_status = "not_stored"
         old_envelope: Optional[OldEnvelopeSummary] = None
         is_admin_notify = False
@@ -1210,22 +1215,25 @@ class DeadLetterService:
             )
 
         displayed_subject = self._display_original_subject(
-            str(original["subject"]), reason=reason, issuer_runtime=issuer_runtime
+            str(original.subject), reason=reason, issuer_runtime=issuer_runtime
         )
 
+        claimed_kind = wire_optional(claimed.kind) if claimed is not None else None
+        claimed_message_id = wire_optional(claimed.message_id) if claimed is not None else None
+        pointer = wire_optional(body.pointer)
         return _VerifiedNoticeItem(
             issuer_runtime=issuer_runtime,
             copy_id=copy_id,
             reason=reason,
             original_subject=displayed_subject,
-            original_stream=str(original["stream"]),
-            original_stream_sequence=int(original["stream_sequence"]),
-            deliveries=int(original["deliveries"]),
-            release=str(body["release"]),
+            original_stream=str(original.stream),
+            original_stream_sequence=int(original.stream_sequence),
+            deliveries=int(original.deliveries),
+            release=str(body.release),
             issued_at=str(verified.frame.issued_at),
-            claimed_kind=str(claimed["kind"]) if "kind" in claimed else None,
-            claimed_message_id=str(claimed["message_id"]) if "message_id" in claimed else None,
-            pointer=str(body["pointer"]) if "pointer" in body else None,
+            claimed_kind=str(claimed_kind) if claimed_kind is not None else None,
+            claimed_message_id=str(claimed_message_id) if claimed_message_id is not None else None,
+            pointer=str(pointer) if pointer is not None else None,
             raw_stored=raw_stored,
             raw_size=raw_size,
             raw_status=raw_status,
@@ -2908,15 +2916,15 @@ class TeamPersonDataOperations:
                 "message": "Only an administrator may delete a departed person's team data.",
             }
 
-        body = verified.raw["body"]
-        raw_delivery_refs = body.get("delivery_refs")
+        body = verified.require_body(TeamDeletePersonDataBody)
+        raw_delivery_refs = wire_optional(body.delivery_refs)
         delivery_refs = (
             tuple(str(ref) for ref in raw_delivery_refs if isinstance(ref, str) and ref)
-            if isinstance(raw_delivery_refs, list)
+            if raw_delivery_refs
             else ()
         )
         try:
-            result = await self._departure.delete_person_data(str(body["person"]), delivery_refs=delivery_refs)
+            result = await self._departure.delete_person_data(str(body.person), delivery_refs=delivery_refs)
         except Exception as exc:
             self._logger.exception(
                 "Departed-person team data deletion failed unexpectedly. "

@@ -650,10 +650,17 @@ def test_handback_ledger_snapshot_roundtrip_and_250_delegation_bounds_c10(tmp_pa
     assert '"S250"' not in serialized_hb and '"Q1"' not in serialized_hb and '"T1"' not in serialized_hb
 
     # Decode handback -> TaskRedispatchNoticeV1 -> task.request.reassignment.ledger -> decode_reassignment_notice
-    fake_verified = SimpleNamespace(
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+
+    fake_verified = VerifiedFrame(
         raw={"body": handback_body},
-        frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker-old", runtime="rt-1")),
-        session=SimpleNamespace(agent_type="ResearchAgent"),
+        body=body_model("task.handback")[0].validate_python(handback_body),
+        frame=SimpleNamespace(kind="task.handback", issuer=SimpleNamespace(agent="worker-old", runtime="rt-1")),  # type: ignore[arg-type]
+        certificate=None,
+        authority=None,
+        session=SimpleNamespace(agent_type="ResearchAgent"),  # type: ignore[arg-type]
+        replay_key=ReplayKey(installation="inst", runtime="rt-1", membership_epoch=1, message_id="hb-1"),
+        frame_digest="0" * 64,
     )
     decoded_hb = decode_task_handback(fake_verified)  # type: ignore[arg-type]
     assert decoded_hb.ledger == snapshot

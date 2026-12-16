@@ -98,9 +98,17 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
+from pydantic import MISSING
+
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model
-from custom_messages.wire.models import AccessDecisionBody
+from custom_messages.wire.frame import FrameRefused, VerifiedFrame, wire_dump, wire_optional
+from custom_messages.wire.models import (
+    AccessDecisionBody,
+    LedgerFactBody,
+    TaskSteerBody,
+    TaskStopBody,
+    WaitEndedBody,
+)
 from custom_messages.wire.values import parse_timestamp
 from custom_transport.protocol1.blob_errors import MAX_TASK_ATTACHMENT_BYTES
 from custom_transport.protocol1.blobs import (
@@ -344,14 +352,12 @@ def build_task_stop_body(
 def decode_task_stop(verified: VerifiedFrame) -> DecodedTaskStop:
     """Decode a verified protocol 1 ``task.stop`` frame."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.stop frame body must be a mapping")
-    task_id = str(body["task_id"]).strip()
-    stop_id = str(body["stop_id"]).strip()
-    raw_reason = body.get("reason")
+    body = verified.require_body(TaskStopBody)
+    task_id = body.task_id.strip()
+    stop_id = body.stop_id.strip()
+    raw_reason = wire_optional(body.reason)
     reason = str(raw_reason).strip() if isinstance(raw_reason, str) and raw_reason.strip() else None
-    cascade = bool(body.get("cascade_to_subtasks", True))
+    cascade = bool(body.cascade_to_subtasks)
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
     return DecodedTaskStop(
@@ -426,21 +432,17 @@ def build_task_steer_body(
 def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
     """Decode a verified protocol 1 ``task.steer`` frame."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.steer frame body must be a mapping")
-    task_id = str(body["task_id"]).strip()
-    steer_id = str(body["steer_id"]).strip()
-    raw_person_steer = body.get("person_steering_id")
+    body = verified.require_body(TaskSteerBody)
+    task_id = body.task_id.strip()
+    steer_id = body.steer_id.strip()
+    raw_person_steer = wire_optional(body.person_steering_id)
     person_steering_id = (
         str(raw_person_steer).strip()
         if isinstance(raw_person_steer, str) and raw_person_steer.strip()
         else None
     )
-    action = body.get("action")
-    if not isinstance(action, Mapping):
-        raise ValueError("task.steer body must include action mapping")
-    action_type = str(action.get("type") or "").strip()
+    action = body.action
+    action_type = str(action.type).strip()
     if action_type not in VALID_STEER_ACTIONS:
         raise ValueError(f"Unsupported task.steer action.type: {action_type!r}")
     guidance_source: Optional[str] = None
@@ -448,14 +450,15 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
     attachments: tuple[dict[str, Any], ...] = ()
     replied_message: Optional[RepliedMessage] = None
     if action_type == "guidance":
-        raw_source = action.get("source")
+        raw_source = wire_optional(getattr(action, "source", MISSING))
         guidance_source = str(raw_source).strip() if isinstance(raw_source, str) else None
-        raw_text = action.get("text")
+        raw_text = wire_optional(getattr(action, "text", MISSING))
         guidance_text = str(raw_text) if isinstance(raw_text, str) else ""
-        raw_atts = action.get("attachments")
-        if isinstance(raw_atts, Sequence) and not isinstance(raw_atts, (str, bytes)):
-            attachments = tuple(dict(item) for item in raw_atts if isinstance(item, Mapping))
-        replied_message = decode_replied_message(action.get("replied_message"))
+        raw_atts = wire_optional(getattr(action, "attachments", MISSING))
+        if raw_atts is not None:
+            attachments = tuple(wire_dump(item) for item in raw_atts)
+        raw_replied = wire_optional(getattr(action, "replied_message", MISSING))
+        replied_message = decode_replied_message(wire_dump(raw_replied) if raw_replied is not None else None)
 
     sender_agent_id, sender_runtime, is_ts, is_lead = _verified_sender_flags(verified)
     expires_at = parse_timestamp(str(verified.frame.expires_at))
@@ -489,48 +492,41 @@ def _opt_str(value: Any) -> Optional[str]:
 def decode_access_decision(verified: VerifiedFrame) -> DecodedAccessDecision:
     """Decode a verified protocol 1 ``access.decision`` frame."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("access.decision frame body must be a mapping")
-    request_id = _opt_str(body.get("request_id"))
-    task_id = _opt_str(body.get("task_id"))
+    body = verified.require_body(AccessDecisionBody)
+    request_id = _opt_str(body.request_id)
+    task_id = _opt_str(body.task_id)
     if not request_id or not task_id:
         raise ValueError("access.decision body requires non-empty request_id and task_id")
-    status = body.get("status")
-    if not isinstance(status, Mapping):
-        raise ValueError("access.decision body must include status mapping")
-    state = _opt_str(status.get("state"))
+    status = body.status
+    state = _opt_str(status.state)
     if not state or state not in VALID_ACCESS_DECISION_STATES:
-        raise ValueError(f"Unsupported access.decision status.state: {status.get('state')!r}")
+        raise ValueError(f"Unsupported access.decision status.state: {status.state!r}")
     sender_agent_id, sender_runtime, is_ts, _is_lead = _verified_sender_flags(verified)
     expires_at_frame = parse_timestamp(str(verified.frame.expires_at))
     return DecodedAccessDecision(
         request_id=request_id,
         task_id=task_id,
         state=state,
-        level=_opt_str(status.get("level")),
-        lifetime=_opt_str(status.get("lifetime")),
-        expires_at=_opt_str(status.get("expires_at")),
-        note=_opt_str(status.get("note")),
-        withdrawn_by=_opt_str(status.get("by")),
-        refused_code=_opt_str(status.get("code")),
-        refused_message=_opt_str(status.get("message")),
-        decider=_opt_str(status.get("decider")),
+        level=_opt_str(wire_optional(getattr(status, "level", MISSING))),
+        lifetime=_opt_str(wire_optional(getattr(status, "lifetime", MISSING))),
+        expires_at=_opt_str(wire_optional(getattr(status, "expires_at", MISSING))),
+        note=_opt_str(wire_optional(getattr(status, "note", MISSING))),
+        withdrawn_by=_opt_str(wire_optional(getattr(status, "by", MISSING))),
+        refused_code=_opt_str(wire_optional(getattr(status, "code", MISSING))),
+        refused_message=_opt_str(wire_optional(getattr(status, "message", MISSING))),
+        decider=_opt_str(wire_optional(getattr(status, "decider", MISSING))),
         sender_agent_id=sender_agent_id,
         sender_runtime=sender_runtime,
         sender_is_team_services=is_ts,
         expires_at_frame=expires_at_frame,
-        choice=_opt_str(status.get("choice")),
-        seen_version=_opt_str(status.get("seen_version")),
+        choice=_opt_str(wire_optional(getattr(status, "choice", MISSING))),
+        seen_version=_opt_str(wire_optional(getattr(status, "seen_version", MISSING))),
     )
 
 
 def decode_ledger_fact(verified: VerifiedFrame) -> DecodedLedgerFact:
-    """Decode and schema-validate a verified protocol 1 ``ledger.fact`` frame (A2)."""
+    """Decode a verified protocol 1 ``ledger.fact`` frame (A2)."""
 
-    raw_body = verified.raw.get("body")
-    if not isinstance(raw_body, Mapping):
-        raise FrameRefused("invalid_body", "ledger.fact body must be an object", at="/body")
     sender_agent_id, sender_runtime, sender_is_team_services, _ = _verified_sender_flags(verified)
     if not sender_is_team_services:
         raise FrameRefused(
@@ -538,19 +534,17 @@ def decode_ledger_fact(verified: VerifiedFrame) -> DecodedLedgerFact:
             "ledger.fact must be sent by team_services without an agent session",
             at="/issuer",
         )
-    try:
-        adapter, _ = body_model("ledger.fact")
-        validated = adapter.validate_python(dict(raw_body))
-        normalized = validated.model_dump(mode="json", exclude_none=True)
-    except Exception as exc:
-        raise FrameRefused("invalid_body", f"Invalid ledger.fact body: {exc}", at="/body") from exc
-    fact = dict(normalized["fact"])
+    if not isinstance(verified.body, LedgerFactBody):
+        raise FrameRefused("invalid_body", "ledger.fact body must be a LedgerFactBody", at="/body")
+    body = verified.body
+    fact = wire_dump(body.fact)
+    task_id = wire_optional(body.task_id)
     return DecodedLedgerFact(
-        fact_id=str(normalized["fact_id"]),
-        task_id=str(normalized["task_id"]) if normalized.get("task_id") else None,
-        fact_type=str(fact["type"]),
+        fact_id=body.fact_id,
+        task_id=str(task_id) if task_id else None,
+        fact_type=body.fact.type,
         fact=fact,
-        body=normalized,
+        body=wire_dump(body),
         sender_agent_id=sender_agent_id,
         sender_runtime=sender_runtime,
         sender_is_team_services=sender_is_team_services,
@@ -619,11 +613,8 @@ def decode_wait_ended(
     delivery_attempt: int = 1,
     stored_at: Optional[datetime] = None,
 ) -> DecodedWaitEnded:
-    """Decode and schema-validate a verified protocol 1 ``wait.ended`` frame (A3, CP9)."""
+    """Decode a verified protocol 1 ``wait.ended`` frame (A3, CP9)."""
 
-    raw_body = verified.raw.get("body")
-    if not isinstance(raw_body, Mapping):
-        raise FrameRefused("invalid_body", "wait.ended body must be an object", at="/body")
     sender_agent_id, sender_runtime, sender_is_team_services, _ = _verified_sender_flags(verified)
     if not sender_is_team_services:
         raise FrameRefused(
@@ -631,18 +622,15 @@ def decode_wait_ended(
             "wait.ended must be sent by team_services without an agent session",
             at="/issuer",
         )
-    try:
-        adapter, _ = body_model("wait.ended")
-        validated = adapter.validate_python(dict(raw_body))
-        normalized = validated.model_dump(mode="json", exclude_none=True)
-    except Exception as exc:
-        raise FrameRefused("invalid_body", f"Invalid wait.ended body: {exc}", at="/body") from exc
+    if not isinstance(verified.body, WaitEndedBody):
+        raise FrameRefused("invalid_body", "wait.ended body must be a WaitEndedBody", at="/body")
+    body = verified.body
     return DecodedWaitEnded(
-        wait_id=str(normalized["wait_id"]),
-        task_id=str(normalized["task_id"]),
-        root_task_id=str(normalized["root_task_id"]),
-        ended=dict(normalized["ended"]),
-        body=normalized,
+        wait_id=body.wait_id,
+        task_id=body.task_id,
+        root_task_id=body.root_task_id,
+        ended=wire_dump(body.ended),
+        body=wire_dump(body),
         sender_agent_id=sender_agent_id,
         sender_runtime=sender_runtime,
         sender_is_team_services=sender_is_team_services,

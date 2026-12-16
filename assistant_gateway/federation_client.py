@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from custom_messages.wire.frame import wire_dump
 from custom_messages.wire.kinds import INSTALLATION_SCOPE
+from custom_messages.wire.models import WireModel
 from custom_transport.protocol1.joining import AUTHORITY_SERVICE_ID
 from custom_transport.protocol1.live import LiveHost
 
@@ -37,8 +38,7 @@ class FederationAuthorityClient:
             body=dict(body),
             timeout=self._timeout,
         )
-        assert verified.body is not None
-        return wire_dump(verified.body)
+        return wire_dump(verified.require_body(WireModel))
 
     # -- Federation pairings ---------------------------------------------------------------------
 

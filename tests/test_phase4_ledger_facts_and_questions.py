@@ -134,8 +134,12 @@ def _fake_verified_frame(
     message_id: str | None = None,
     idempotency_key: str = "idem-1",
 ) -> Any:
+    from tests.team_services_support import make_test_verified_frame
+
     session = SimpleNamespace(agent_role=session_role, agent_type="TeamArchitect") if session_role else None
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        kind,
+        body,
         raw={"body": body},
         frame=SimpleNamespace(
             kind=kind,
@@ -165,6 +169,7 @@ def _fake_verified_frame(
         ),
         session=session,
         authority=None,
+        strict=False,
     )
 
 
@@ -590,16 +595,21 @@ async def test_team_services_access_decision_commits_ledger_fact_transactionally
         audience_target="team_services",
         audience_id=TEAM_EX,
     )
-    gw_verified.authority = SimpleNamespace(
-        token=SimpleNamespace(
-            bound_to=SimpleNamespace(type="access_request", id="areq-tx-1"),
-            person="pref-1",
-            schedule_id=None,
-        ),
-        certificate=SimpleNamespace(
-            roles=("gateway",),
-            installation=INSTALL_EX,
-            runtime="rt-gw",
+    from dataclasses import replace as dc_replace
+
+    gw_verified = dc_replace(
+        gw_verified,
+        authority=SimpleNamespace(  # type: ignore[arg-type]
+            token=SimpleNamespace(
+                bound_to=SimpleNamespace(type="access_request", id="areq-tx-1"),
+                person="pref-1",
+                schedule_id=None,
+            ),
+            certificate=SimpleNamespace(
+                roles=("gateway",),
+                installation=INSTALL_EX,
+                runtime="rt-gw",
+            ),
         ),
     )
     delivery = DurableDelivery(

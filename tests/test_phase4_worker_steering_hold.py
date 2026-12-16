@@ -1321,7 +1321,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
                     "actions": [
                         {
                             "task_id": "sub_1",
-                            "action": {"type": "guidance", "text": "Use US Q4 figures."},
+                            "action": {"type": "guidance", "source": "lead", "text": "Use US Q4 figures."},
                         }
                     ],
                 },

@@ -176,12 +176,17 @@ def _make_delivery(
         issued_at=format_timestamp(now),
         expires_at=format_timestamp(now + timedelta(hours=1)),
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        kind,
+        body,
         frame=frame,
         raw={"body": body, "kind": kind, "message_id": msg_id},
         certificate=SimpleNamespace(installation=INSTALLATION, runtime=issuer_runtime, roles=cert_roles),
         session=session,
         authority=authority,
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=receiver_scope,
@@ -1496,18 +1501,24 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
         clock=lambda: now + timedelta(seconds=30),
     )
 
+    from tests.team_services_support import make_test_verified_frame
+
     steer_idem = f"tasks.steer:{_uuid7_like()}"
-    steer_frame = SimpleNamespace(
+    steer_body = {"steer_id": "steer-r2-1", "task_id": "root-1", "text": "Use the revised Q4 numbers instead."}
+    steer_frame = make_test_verified_frame(
+        "tasks.steer",
+        steer_body,
         frame=SimpleNamespace(
             message_id=_uuid7_like(),
             kind="tasks.steer",
             idempotency_key=steer_idem,
+            body_digest="0" * 64,
             issuer=SimpleNamespace(installation=INSTALLATION, team=TEAM, runtime="edge_main"),
         ),
         raw={
             "idempotency_key": steer_idem,
             "body_digest": "0" * 64,
-            "body": {"task_id": "root-1", "text": "Use the revised Q4 numbers instead."},
+            "body": steer_body,
         },
         certificate=SimpleNamespace(installation=INSTALLATION, runtime="edge_main", roles=("gateway",)),
         authority=SimpleNamespace(

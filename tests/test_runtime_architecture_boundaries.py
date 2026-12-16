@@ -2283,6 +2283,171 @@ def test_team_services_process_has_zero_non_root_importers() -> None:
     assert offenders == [], f"Non-root module(s) import team_services.process: {offenders}"
 
 
+# Typed VerifiedFrame.body invariants: production protocol 1 handlers read typed WireModel
+# attributes directly instead of verified.raw["body"] / verified.raw.get("body") or
+# dumping a whole typed body back into a dict for field re-parsing.
+_ALLOWED_RAW_FRAME_BODY_MODULES = frozenset(
+    {
+        "custom_messages/wire/frame.py",
+        "installation_authority/service.py",
+        "team_services/relays.py",
+    }
+)
+
+
+def _is_raw_body_access(node: ast.AST) -> bool:
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "raw"
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == "body"
+    ):
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "raw"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "body"
+    ):
+        return True
+    return False
+
+
+def _find_raw_frame_body_violations(tree: ast.AST, relative: str) -> list[str]:
+    if relative in _ALLOWED_RAW_FRAME_BODY_MODULES:
+        return []
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if _is_raw_body_access(node):
+            offenders.append(f"{relative}:{getattr(node, 'lineno', 0)} {ast.unparse(node)}")
+    return offenders
+
+
+def _is_whole_body_wire_dump_call(node: ast.AST, body_vars: set[str]) -> bool:
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "wire_dump"
+        and node.args
+    ):
+        return False
+    arg = node.args[0]
+    if isinstance(arg, ast.Attribute) and arg.attr == "body":
+        return True
+    if (
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Attribute)
+        and arg.func.attr == "require_body"
+    ):
+        return True
+    return isinstance(arg, ast.Name) and arg.id in body_vars
+
+
+def _find_whole_body_wire_dump_reparsing_violations(tree: ast.AST, relative: str) -> list[str]:
+    offenders: list[str] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body_vars: set[str] = set()
+        whole_dumped_vars: dict[str, int] = {}
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = node.value
+                if val is None:
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name)]
+                if (
+                    (isinstance(val, ast.Attribute) and val.attr == "body")
+                    or (
+                        isinstance(val, ast.Call)
+                        and isinstance(val.func, ast.Attribute)
+                        and val.func.attr == "require_body"
+                    )
+                ):
+                    body_vars.update(names)
+                elif _is_whole_body_wire_dump_call(val, body_vars):
+                    for name in names:
+                        whole_dumped_vars[name] = node.lineno
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Subscript):
+                if isinstance(node.value, ast.Name) and node.value.id in whole_dumped_vars:
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) subscripts whole-body wire_dump "
+                        f"variable {node.value.id!r} (assigned at line {whole_dumped_vars[node.value.id]})"
+                    )
+                elif _is_whole_body_wire_dump_call(node.value, body_vars):
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) subscripts inline whole-body wire_dump"
+                    )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+            ):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in whole_dumped_vars:
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) calls .get() on whole-body wire_dump "
+                        f"variable {node.func.value.id!r} (assigned at line {whole_dumped_vars[node.func.value.id]})"
+                    )
+                elif _is_whole_body_wire_dump_call(node.func.value, body_vars):
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) calls .get() on inline whole-body wire_dump"
+                    )
+    return offenders
+
+
+def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
+    """Enforce typed VerifiedFrame.body reads and forbid whole-body wire_dump dict re-parsing."""
+    frame_path = REPO_ROOT / "custom_messages/wire/frame.py"
+    frame_tree = _parsed_ast(frame_path)
+    verified_cls = next(
+        (
+            node
+            for node in frame_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "VerifiedFrame"
+        ),
+        None,
+    )
+    assert verified_cls is not None, "VerifiedFrame class missing from custom_messages/wire/frame.py"
+    member_names = {
+        node.name
+        for node in verified_cls.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    } | {
+        node.target.id
+        for node in verified_cls.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    assert {"body", "require_body"} <= member_names
+
+    raw_offenders: list[str] = []
+    reparsing_offenders: list[str] = []
+    active_raw_modules: set[str] = set()
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = _parsed_ast(path)
+        raw_offenders.extend(_find_raw_frame_body_violations(tree, relative))
+        if _find_raw_frame_body_violations(tree, "__probe__"):
+            active_raw_modules.add(relative)
+        reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
+
+    assert raw_offenders == [], f"Raw VerifiedFrame.raw['body'] read(s) outside allowlist: {raw_offenders}"
+    assert reparsing_offenders == [], (
+        f"Whole-body wire_dump dict re-parsing detected: {reparsing_offenders}"
+    )
+    _assert_shrink_only_set(
+        active_raw_modules,
+        _ALLOWED_RAW_FRAME_BODY_MODULES,
+        label="_ALLOWED_RAW_FRAME_BODY_MODULES",
+    )
+
+
 # Ratchet 11: Planted-violation self-tests proving every new ratchet actually catches regressions.
 def test_new_architecture_ratchets_catch_planted_violations() -> None:
     # 1. Raw NATS handle outside NATS_CLIENT_MODULES + deliver_group push consumer
@@ -2425,3 +2590,34 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("storage.sneaky", "runtime_settings.knowledge"),
         ("storage.sneaky", "custom_transport.nats_adapter"),
     }
+
+    # 14. Typed VerifiedFrame.body guard catches raw body reads and whole-body wire_dump re-parsing
+    planted_raw_body = ast.parse(
+        "def h(verified):\n"
+        "    a = verified.raw['body']\n"
+        "    b = verified.raw.get('body')\n"
+        "    return a, b\n"
+    )
+    assert len(_find_raw_frame_body_violations(planted_raw_body, "team_services/sneaky.py")) == 2
+
+    planted_whole_dump = ast.parse(
+        "def h1(verified):\n"
+        "    typed = verified.require_body(SomeBody)\n"
+        "    body = wire_dump(typed)\n"
+        "    return body.get('field')\n"
+        "def h2(verified):\n"
+        "    d = wire_dump(verified.body)\n"
+        "    return d['field']\n"
+        "def h3(verified):\n"
+        "    return wire_dump(verified.body).get('field')\n"
+        "def h_ok(verified):\n"
+        "    typed = verified.require_body(SomeBody)\n"
+        "    sub = wire_dump(typed.software)\n"
+        "    return sub.get('version')\n"
+    )
+    reparsing = _find_whole_body_wire_dump_reparsing_violations(planted_whole_dump, "team_services/sneaky.py")
+    assert len(reparsing) == 3
+    assert any("h1" in item for item in reparsing)
+    assert any("h2" in item for item in reparsing)
+    assert any("h3" in item for item in reparsing)
+    assert not any("h_ok" in item for item in reparsing)

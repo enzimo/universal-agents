@@ -137,8 +137,10 @@ class MemoryOperations:
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
         """The reply to one memory command (blocking: the store is synchronous)."""
 
+        from custom_messages.wire.models import WireModel
+
         action = verified.frame.kind.removeprefix("memory.")
-        body = verified.raw["body"]
+        body = verified.require_body(WireModel)
         check = command_person(verified, self._people, self._logger)
         replies: list[dict[str, Any]] = []
         outcome = None
@@ -162,11 +164,12 @@ class MemoryOperations:
         if person is None:
             return self._final(outcome, _message_reply("not_allowed", check.reason))
         decision = _memory_access(action, body, person)
+        bank = str(getattr(body, "bank", ""))
         if not decision.allowed:
             self._logger.warning("Refused a memory command. event=team_memory_command_denied person=%s bank=%s "
-                                 "action=%s reason=%s", person.person_id, body["bank"], action, decision.reason)
+                                 "action=%s reason=%s", person.person_id, bank, action, decision.reason)
             return self._final(outcome, _message_reply("not_allowed", "Only administrators change team memory."
-                                                       if body["bank"] == COREMEM_BANK else "This memory is not yours."))
+                                                       if bank == COREMEM_BANK else "This memory is not yours."))
         try:
             command = _service_command(action, body)
             result = self._service.execute(command, context=_context(person), command_outcome=outcome)
@@ -200,7 +203,7 @@ class MemoryOperations:
                                    outcome.kind, outcome.retry_key, reply.get("outcome"))
             return _message_reply("runtime_error", _RUNTIME_ERROR)
 
-    def _refusal(self, action: str, body: dict[str, Any], person: CommandPerson, error: Exception) -> dict[str, Any]:
+    def _refusal(self, action: str, body: Any, person: CommandPerson, error: Exception) -> dict[str, Any]:
         if isinstance(error, PinnedMemoryNotFoundError):
             return _message_reply("not_found", str(error))
         if isinstance(error, PinnedMemoryConflictError) or (
@@ -226,18 +229,18 @@ class MemoryOperations:
         if isinstance(error, PinnedMemoryInputError) and action in _CHANGES:
             return _message_reply("invalid_request", str(error))
         self._logger.error("A memory command failed. event=team_memory_command_failed person=%s bank=%s action=%s "
-                           "error_type=%s", person.person_id, body.get("bank"), action, type(error).__name__,
+                           "error_type=%s", person.person_id, getattr(body, "bank", None), action, type(error).__name__,
                            exc_info=error)
         return _message_reply("runtime_error", _RUNTIME_ERROR)
 
-    def _changed_since_read(self, action: str, body: dict[str, Any], person: CommandPerson,
+    def _changed_since_read(self, action: str, body: Any, person: CommandPerson,
                             message: str) -> dict[str, Any]:
         """``changed_since_read`` names the fact's version now, which the person's next try can name."""
 
         if action == "undo":
             return _message_reply("changed_since_read", message)
         try:
-            current = self._service.show(bank=body["bank"], context=_context(person), memory_id=int(body["memory_id"]))
+            current = self._service.show(bank=body.bank, context=_context(person), memory_id=int(body.memory_id))
         except PinnedMemoryNotFoundError as error:
             return _message_reply("not_found", str(error))
         return {"outcome": "changed_since_read", "current_version": current["fact"]["record_digest"],
@@ -261,8 +264,8 @@ def _outcome_for(verified: VerifiedFrame, action: str, person_id: str, team_id: 
         return None
     kind = verified.frame.kind
     return CommandOutcome(
-        team_id=team_id, retry_key=str(verified.raw["idempotency_key"]), person_id=person_id, kind=kind,
-        body_digest=str(verified.raw["body_digest"]), now=now,
+        team_id=team_id, retry_key=verified.frame.idempotency_key, person_id=person_id, kind=kind,
+        body_digest=verified.frame.body_digest, now=now,
         reply_for=lambda result: _kept(replies, _checked(kind, _change_reply(action, result))), logger=logger,
     )
 
@@ -272,16 +275,21 @@ def _kept(replies: list[dict[str, Any]], reply: dict[str, Any]) -> dict[str, Any
     return reply
 
 
-def _memory_access(action: str, body: dict[str, Any], person: CommandPerson) -> OwnershipDecision:
+def _memory_access(action: str, body: Any, person: CommandPerson) -> OwnershipDecision:
     """The rule the team lead's process applied (``_authorize_manager_memory_command`` until phase 2)."""
 
-    team_memory = body["bank"] == COREMEM_BANK
-    record = body.get("memory_id") or body.get("event_id") or "collection"
+    from pydantic import MISSING
+
+    from custom_messages.wire.frame import wire_optional
+
+    bank = body.bank
+    team_memory = bank == COREMEM_BANK
+    record = wire_optional(getattr(body, "memory_id", MISSING)) or wire_optional(getattr(body, "event_id", MISSING)) or "collection"
     return private_access(
         person_id=person.person_id,
         owner_id=None if team_memory else person.person_id,
         resource_type=RESOURCE_TEAM_MEMORY if team_memory else RESOURCE_USER_MEMORY,
-        resource_id=f"{body['bank']}:{record}",
+        resource_id=f"{bank}:{record}",
         action=_ACCESS.get(action, PRIVATE_UPDATE),
         team_id=person.team_id,
         roles=person.roles,
@@ -298,48 +306,57 @@ def _context(person: CommandPerson) -> PinnedMemoryRequestContext:
     )
 
 
-def _service_command(action: str, body: dict[str, Any]) -> PinnedMemoryCommand:
+def _service_command(action: str, body: Any) -> PinnedMemoryCommand:
     """The memory service's command for a contract body."""
 
+    from pydantic import MISSING
+
+    from custom_messages.wire.frame import wire_optional
+
     if action == "list":
-        offset, limit = int(body["offset"]), int(body["limit"])
-        return PinnedMemoryCommand(bank=body["bank"], action=action, sort=SERVICE_SORTS[body["sort"]],
+        offset, limit = int(body.offset), int(body.limit)
+        return PinnedMemoryCommand(bank=body.bank, action=action, sort=SERVICE_SORTS[body.sort],
                                    range_start=offset + 1, range_end=offset + limit)
-    if body.get("clear_expiry") and "expires" in body:
+    clear_expiry = bool(wire_optional(getattr(body, "clear_expiry", MISSING), False))
+    expires_val = getattr(body, "expires", MISSING)
+    if clear_expiry and expires_val is not MISSING:
         # The contract: "Do not also send expires"; which one was meant is unknown, so neither is guessed.
         raise PinnedMemoryInputError("Send either an expiry or clear_expiry, not both.")
     metadata = None
-    if "metadata_json" in body:
+    metadata_json = getattr(body, "metadata_json", MISSING)
+    if metadata_json is not MISSING:
         try:
-            metadata = json.loads(body["metadata_json"])
+            metadata = json.loads(metadata_json)
         except ValueError as error:
             raise PinnedMemoryInputError("metadata_json must hold JSON text.") from error
         if not isinstance(metadata, dict):
             raise PinnedMemoryInputError("metadata_json must hold a JSON object.")
+    fact_text_val = getattr(body, "fact_text", MISSING)
     return PinnedMemoryCommand(
-        bank=body["bank"],
+        bank=body.bank,
         action=action,
-        memory_id=body.get("memory_id"),
-        event_id=body.get("event_id"),
-        fact_text=_inline_text(body["fact_text"]) if "fact_text" in body else None,
-        tags=body.get("tags"),
+        memory_id=wire_optional(getattr(body, "memory_id", MISSING)),
+        event_id=wire_optional(getattr(body, "event_id", MISSING)),
+        fact_text=_inline_text(fact_text_val) if fact_text_val is not MISSING else None,
+        tags=wire_optional(getattr(body, "tags", MISSING)),
         metadata=metadata,
-        valid_from_utc=body.get("valid_from"),
-        invalid_after_utc=PINNED_MEMORY_CLEAR_EXPIRY if body.get("clear_expiry") else body.get("expires"),
-        expected_record_digest=body.get("seen_version"),
+        valid_from_utc=wire_optional(getattr(body, "valid_from", MISSING)),
+        invalid_after_utc=PINNED_MEMORY_CLEAR_EXPIRY if clear_expiry else wire_optional(expires_val),
+        expected_record_digest=wire_optional(getattr(body, "seen_version", MISSING)),
     )
 
 
-def _inline_text(content: dict[str, Any]) -> str:
-    if content.get("type") != INLINE_TEXT_TYPE:
+def _inline_text(content: Any) -> str:
+    content_type = content.get("type") if isinstance(content, dict) else getattr(content, "type", None)
+    if content_type != INLINE_TEXT_TYPE:
         raise PinnedMemoryInputError("Memory facts are sent inline.")
-    return str(content["text"])
+    return str(content["text"] if isinstance(content, dict) else content.text)
 
 
-def _read_reply(action: str, body: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+def _read_reply(action: str, body: Any, result: dict[str, Any]) -> dict[str, Any]:
     if action == "show":
         return {"outcome": "ok", "fact": carried_fact(result["fact"])}
-    return _list_reply(int(body["offset"]), result)
+    return _list_reply(int(body.offset), result)
 
 
 def _list_reply(offset: int, result: dict[str, Any]) -> dict[str, Any]:

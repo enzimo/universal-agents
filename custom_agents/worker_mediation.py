@@ -737,13 +737,16 @@ async def try_forward_relayed_task_answer(
     )
     from protocol1_durable.durable_receiver import DeliveryRefused
 
+    from custom_messages.wire.frame import wire_dump, wire_optional
+    from custom_messages.wire.models import TaskAnswerBody
+
     ledger = bridge._work_ledger() if hasattr(bridge, "_work_ledger") else None
     if ledger is None:
         return False
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
+    body = verified.body
+    if not isinstance(body, TaskAnswerBody):
         return False
-    lead_question_id = str(body.get("question_id") or "").strip()
+    lead_question_id = body.question_id.strip()
     if not lead_question_id:
         return False
     wait_row = await asyncio.to_thread(_find_wait_by_id, ledger, wait_id=relay_wait_id(lead_question_id), open_only=False)
@@ -775,21 +778,15 @@ async def try_forward_relayed_task_answer(
         )
         return True
 
-    raw_text = str(body.get("text") or "")
-    raw_text_file = dict(body["text_file"]) if isinstance(body.get("text_file"), Mapping) else None
-    body_attachments = body.get("attachments")
-    raw_attachments = (
-        tuple(dict(item) for item in body_attachments if isinstance(item, Mapping))
-        if isinstance(body_attachments, list)
-        else ()
-    )
-    body_choices = body.get("selected_choice_ids")
-    selected_choice_ids = (
-        tuple(str(cid) for cid in body_choices if isinstance(cid, str))
-        if isinstance(body_choices, list)
-        else ()
-    )
-    decision = str(body.get("decision") or "").strip() or None
+    raw_text = str(wire_optional(body.text, "") or "")
+    text_file_val = wire_optional(body.text_file)
+    raw_text_file = wire_dump(text_file_val) if text_file_val is not None else None
+    body_attachments = wire_optional(body.attachments)
+    raw_attachments = tuple(wire_dump(item) for item in body_attachments) if body_attachments is not None else ()
+    body_choices = wire_optional(body.selected_choice_ids)
+    selected_choice_ids = tuple(str(cid) for cid in body_choices) if body_choices is not None else ()
+    raw_decision = wire_optional(body.decision)
+    decision = str(raw_decision or "").strip() or None
 
     holder = await asyncio.to_thread(
         resolve_current_subtask_holder,
@@ -1650,17 +1647,21 @@ async def deliver_coordination_waits_for_subtask(
     if not matching:
         return 0
 
-    raw_body = verified.raw.get("body") if (verified is not None and hasattr(verified, "raw")) else None
-    raw_outcome = raw_body.get("outcome") if isinstance(raw_body, Mapping) else None
-    outcome: Mapping[str, Any] = raw_outcome if isinstance(raw_outcome, Mapping) else {}
-    raw_answer = outcome.get("answer")
-    result_answer = raw_answer if isinstance(raw_answer, Mapping) else None
-    raw_artifacts = outcome.get("artifacts")
-    result_artifacts = (
-        tuple(dict(item) for item in raw_artifacts if isinstance(item, Mapping))
-        if isinstance(raw_artifacts, list)
-        else ()
-    )
+    from pydantic import MISSING
+
+    from custom_messages.wire.frame import wire_dump, wire_optional
+    from custom_messages.wire.models import TaskResultBody
+
+    typed_body = getattr(verified, "body", None) if verified is not None else None
+    result_answer: Optional[Mapping[str, Any]] = None
+    result_artifacts: tuple[dict[str, Any], ...] = ()
+    if isinstance(typed_body, TaskResultBody):
+        ans = wire_optional(getattr(typed_body.outcome, "answer", MISSING))
+        if ans is not None:
+            result_answer = wire_dump(ans)
+        arts = wire_optional(getattr(typed_body.outcome, "artifacts", MISSING))
+        if arts is not None:
+            result_artifacts = tuple(wire_dump(item) for item in arts)
     result_message_id = (
         str(getattr(getattr(verified, "frame", None), "message_id", "") or "").strip() or None
         if verified is not None

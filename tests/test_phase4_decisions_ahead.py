@@ -124,12 +124,17 @@ def _fake_delivery(
     raw: dict[str, Any] = {"kind": kind, "message_id": msg_id, "body": body}
     if authority is not None:
         raw["authority"] = authority
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        kind,
+        body,
         frame=frame,
         raw=raw,
         certificate=SimpleNamespace(roles=cert_roles, agent_types=("Worker",), connection_class="connected"),
         session=session,
         authority=None,
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=receiver_scope,
@@ -1105,7 +1110,11 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
                 "produced_message_id": _uuid7_like(),
             },
         }
-        verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        verified = make_test_verified_frame(
+            "ledger.fact",
+            body,
             frame=SimpleNamespace(
                 message_id=msg_id,
                 kind="ledger.fact",
@@ -1467,10 +1476,10 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
         ],
         "deliver_to": {"delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0"},
     }
-    body_model("schedules.install")[0].validate_python(install_body)
+    install_model = body_model("schedules.install")[0].validate_python(install_body)
 
     # 1. Team lead installs schedule with decisions_ahead -> validated and persisted.
-    sched, _ = ops._build_schedule_from_install(lead_actor, install_body, resolved_instruction="Check status.")
+    sched, _ = ops._build_schedule_from_install(lead_actor, install_model, resolved_instruction="Check status.")
     assert sched.payload_meta is not None
     assert sched.payload_meta.decisions_ahead == [
         {"decision_id": "da_sched_res", "kind": DECISION_FORWARD_RESULT},
@@ -1491,7 +1500,7 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
     # 2. Worker and gateway actors are refused from setting decisions_ahead on schedules.install.
     for unauthorized in (worker_actor, gw_actor):
         with pytest.raises(ScheduleInstallRefused) as ref_exc:
-            ops._build_schedule_from_install(unauthorized, install_body, resolved_instruction="Check status.")
+            ops._build_schedule_from_install(unauthorized, install_model, resolved_instruction="Check status.")
         assert ref_exc.value.outcome == "not_allowed"
 
     # 3. Duplicate kind from lead is refused as invalid_request.
@@ -1500,8 +1509,9 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
         {"decision_id": "da_1", "kind": DECISION_FORWARD_RESULT},
         {"decision_id": "da_2", "kind": DECISION_FORWARD_RESULT},
     ]
+    bad_model = body_model("schedules.install")[0].validate_python(bad_body)
     with pytest.raises(ScheduleInstallRefused) as dup_exc:
-        ops._build_schedule_from_install(lead_actor, bad_body, resolved_instruction="Check status.")
+        ops._build_schedule_from_install(lead_actor, bad_model, resolved_instruction="Check status.")
     assert dup_exc.value.outcome == "invalid_request"
 
     # 4. Disabling the schedule atomically clears decisions_ahead; removing drops the schedule.

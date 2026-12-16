@@ -2826,7 +2826,6 @@ class InstallationAuthority:
             return None
         if not isinstance(parsed, HostRenewBody):
             return None
-        body_dict = wire_dump(parsed)
         if not (
             verified.frame.idempotency_key == expected_idempotency_key(verified.raw, KINDS["host.renew"], False, None)
             and parsed.certificate_id == certificate.certificate_id
@@ -2834,7 +2833,7 @@ class InstallationAuthority:
             and parsed.application_key_rotation is MISSING
         ):
             return None
-        if not wire_optional(parsed.partitions, ()) and _gives_up(certificate, body_dict):
+        if not wire_optional(parsed.partitions, ()) and _gives_up(certificate, parsed.profile_sha256):
             return parsed
         if (
             certificate.roles & _PARTITION_OWNING_ROLES
@@ -2843,9 +2842,6 @@ class InstallationAuthority:
             return parsed
         return None
 
-    def _readable_give_up(self, verified: VerifiedFrame) -> bool:
-        return self._parse_readable_give_up(verified) is not None
-
     async def answer_join(
         self,
         verified: VerifiedFrame,
@@ -2853,9 +2849,8 @@ class InstallationAuthority:
         deferred: Optional[list[Callable[[], Awaitable[None]]]] = None,
     ) -> dict[str, Any]:
         join_body = verified.require_body(HostJoinBody)
-        body = wire_dump(join_body)
         runtime = join_body.runtime
-        key = wire_dump(join_body.application_key)
+        key = {"key_id": join_body.application_key.key_id, "public_key": join_body.application_key.public_key}
         join_nats_key = _require_valid_nats_user_key(join_body.nats_public_key, at="/body/nats_public_key")
         now = self.clock()
         immediate_revocations: list[tuple[str, int]] = []
@@ -2869,16 +2864,21 @@ class InstallationAuthority:
                     "message": f"Host {runtime!r} has been retired by an administrator.",
                 }
             expected = all_expected.get(runtime)
-            effective_body: dict[str, Any] = dict(body)
+            effective_teams = list(join_body.teams)
+            effective_roles = list(join_body.roles)
+            effective_agent_types = list(join_body.agent_types)
+            effective_session_limit = int(join_body.session_limit)
+            raw_tools = wire_optional(join_body.tools)
             approved_remote_tools: Optional[tuple[str, ...]] = None
-            raw_invite = body.get("invite")
-            if expected is None and (raw_invite is not None or str(body.get("deployment") or "local") != "local"):
+            raw_invite = wire_optional(join_body.invite)
+            deployment = str(join_body.deployment or "local")
+            if expected is None and (raw_invite is not None or deployment != "local"):
                 if not remote_hosts_active():
                     self.logger.warning(
                         "Refusing remote host.join while Protocol 1.1 remote hosts are inactive. "
                         "event=remote_host_admission_inactive runtime=%s deployment=%s has_invite=%s",
                         runtime,
-                        body.get("deployment"),
+                        join_body.deployment,
                         raw_invite is not None,
                     )
                     return {
@@ -2887,19 +2887,20 @@ class InstallationAuthority:
                         "message": REMOTE_HOSTS_INACTIVE_MESSAGE,
                     }
                 requested_scope: dict[str, Any] = {
-                    "teams": list(body["teams"]),
-                    "roles": list(body["roles"]),
-                    "agent_types": list(body["agent_types"]),
-                    "session_limit": int(body["session_limit"]),
-                    "connection_class": str(body["connection_class"]),
-                    "deployment": str(body["deployment"]),
+                    "teams": list(join_body.teams),
+                    "roles": list(join_body.roles),
+                    "agent_types": list(join_body.agent_types),
+                    "session_limit": int(join_body.session_limit),
+                    "connection_class": str(join_body.connection_class),
+                    "deployment": str(join_body.deployment),
                 }
-                if "tools" in body and body["tools"] is not None:
-                    requested_scope["tools"] = list(body["tools"])
+                if raw_tools is not None:
+                    requested_scope["tools"] = list(raw_tools)
+                software_payload = wire_dump(join_body.software) if join_body.software is not MISSING else None
                 if raw_invite is not None:
                     inv_check = self._joins.verify_invite_for_join(
-                        invite_id=str(raw_invite["invite_id"]),
-                        secret=str(raw_invite["secret"]),
+                        invite_id=str(raw_invite.invite_id),
+                        secret=str(raw_invite.secret),
                         runtime=runtime,
                         public_key=str(key["public_key"]),
                         requested_scope=requested_scope,
@@ -2929,15 +2930,15 @@ class InstallationAuthority:
                             approved_remote_tools = tuple(requested_scope["tools"])
                     else:
                         pending = self._joins.open_or_reuse_pending_join(
-                            join_id=str(body["join_id"]),
+                            join_id=str(join_body.join_id),
                             runtime=runtime,
                             application_key=key,
                             nats_public_key=join_nats_key,
                             requested_scope=requested_scope,
-                            protocol=str(body["protocol"]),
-                            contract_sha256=str(body["contract_sha256"]),
-                            profile_sha256=str(body["profile_sha256"]),
-                            software=body.get("software"),
+                            protocol=str(join_body.protocol),
+                            contract_sha256=str(join_body.contract_sha256),
+                            profile_sha256=str(join_body.profile_sha256),
+                            software=software_payload,
                             now=now,
                             invite_id=inv_id,
                         )
@@ -2964,13 +2965,12 @@ class InstallationAuthority:
                     if existing_join is not None and existing_join["state"] == "approved":
                         expected = self._approved_remote_expected(runtime)
                         approved_scope = existing_join.get("approved_scope") or existing_join["requested"]
-                        effective_body["teams"] = list(approved_scope["teams"])
-                        effective_body["roles"] = list(approved_scope["roles"])
-                        effective_body["agent_types"] = list(approved_scope["agent_types"])
-                        effective_body["session_limit"] = int(approved_scope["session_limit"])
+                        effective_teams = list(approved_scope["teams"])
+                        effective_roles = list(approved_scope["roles"])
+                        effective_agent_types = list(approved_scope["agent_types"])
+                        effective_session_limit = int(approved_scope["session_limit"])
                         if "tools" in approved_scope and approved_scope["tools"] is not None:
                             approved_remote_tools = tuple(approved_scope["tools"])
-                            effective_body["tools"] = list(approved_remote_tools)
                     elif existing_join is not None and existing_join["state"] == "denied":
                         return {
                             "outcome": "denied",
@@ -2983,15 +2983,15 @@ class InstallationAuthority:
                             reason = "team_not_allowed" if "team" in bounds_err.lower() else "role_not_allowed"
                             return {"outcome": "denied", "reason": reason, "message": bounds_err}
                         pending = self._joins.open_or_reuse_pending_join(
-                            join_id=str(body["join_id"]),
+                            join_id=str(join_body.join_id),
                             runtime=runtime,
                             application_key=key,
                             nats_public_key=join_nats_key,
                             requested_scope=requested_scope,
-                            protocol=str(body["protocol"]),
-                            contract_sha256=str(body["contract_sha256"]),
-                            profile_sha256=str(body["profile_sha256"]),
-                            software=body.get("software"),
+                            protocol=str(join_body.protocol),
+                            contract_sha256=str(join_body.contract_sha256),
+                            profile_sha256=str(join_body.profile_sha256),
+                            software=software_payload,
                             now=now,
                         )
                         return {
@@ -3013,9 +3013,17 @@ class InstallationAuthority:
                         "message": REMOTE_HOSTS_INACTIVE_MESSAGE,
                     }
                 expected = self._approved_remote_expected(runtime)
-            if approved_remote_tools is None and "tools" in effective_body and effective_body["tools"] is not None:
-                approved_remote_tools = tuple(str(t) for t in effective_body["tools"])
-            body = effective_body
+            if approved_remote_tools is None and raw_tools is not None:
+                approved_remote_tools = tuple(str(t) for t in raw_tools)
+            effective_request: dict[str, Any] = {
+                "application_key": key,
+                "teams": effective_teams,
+                "roles": effective_roles,
+                "agent_types": effective_agent_types,
+                "session_limit": effective_session_limit,
+                "connection_class": str(join_body.connection_class),
+                "deployment": str(join_body.deployment),
+            }
             # verify_frame already refused a join presenting a revoked key (README "Joining").
             bootstrap_key = expected.bootstrap_nats_public_key if expected is not None else None
             if self._ledger.is_nats_key_revoked(join_nats_key) or self._ledger.is_bootstrap_nats_key(join_nats_key):
@@ -3028,20 +3036,20 @@ class InstallationAuthority:
             allowed = self._allowed_agent_types(expected) | _held_agent_types(stored, key, now)
             denial = _denial(
                 expected,
-                body,
+                effective_request,
                 allowed,
                 known_teams=self._known_teams(),
                 all_expected=all_expected,
             )
             if denial is not None:
                 edge_problem = (
-                    edge_conflict_for_host(expected, all_expected, served_teams=body["teams"])
+                    edge_conflict_for_host(expected, all_expected, served_teams=effective_teams)
                     if expected is not None and denial == "not_approved"
                     else None
                 )
                 self.logger.warning("A join was refused. event=host_join_denied runtime=%s reason=%s key_id=%s "
                                     "connection_class=%s deployment=%s detail=%s", runtime, denial, key["key_id"],
-                                    body["connection_class"], body["deployment"], edge_problem or "")
+                                    join_body.connection_class, join_body.deployment, edge_problem or "")
                 return {
                     "outcome": "denied",
                     "reason": denial,
@@ -3058,17 +3066,17 @@ class InstallationAuthority:
                 stored_epoch = int(stored_body["membership_epoch"])
                 stored_cert_id = str(stored_body["certificate_id"])
                 stored_parts = self._ledger.certificate_partitions(stored_cert_id)
-                if set(body["roles"]) & _PARTITION_OWNING_ROLES:
-                    _, released_by_team = await self._read_host_partition_ownership(runtime, body["teams"], now)
+                if set(effective_roles) & _PARTITION_OWNING_ROLES:
+                    _, released_by_team = await self._read_host_partition_ownership(runtime, effective_teams, now)
                     has_host_lost = any(
                         reason == "host_lost" and rel_epoch >= stored_epoch
                         for team_rel in released_by_team.values()
                         for rel_epoch, reason in team_rel.values()
                     )
                 narrowed_grants = (
-                    bool(set(stored_body["teams"]) - set(body["teams"]))
-                    or bool(set(stored_body["roles"]) - set(body["roles"]))
-                    or bool(set(stored_body["agent_types"]) - set(body["agent_types"]))
+                    bool(set(stored_body["teams"]) - set(effective_teams))
+                    or bool(set(stored_body["roles"]) - set(effective_roles))
+                    or bool(set(stored_body["agent_types"]) - set(effective_agent_types))
                 )
                 dropped_partitions = bool(stored_parts)
                 if (narrowed_grants or dropped_partitions or has_host_lost) and join_nats_key == stored_nats_key:
@@ -3082,7 +3090,7 @@ class InstallationAuthority:
                 not has_host_lost
                 and self._reusable(stored, key["key_id"], key["public_key"], join_nats_key, now)
                 and stored is not None
-                and _grants_exactly(stored["body"], body)
+                and _grants_exactly(stored["body"], effective_request)
             )
             cert_expires_at = (
                 parse_timestamp(str(stored["body"]["expires_at"]))
@@ -3091,9 +3099,9 @@ class InstallationAuthority:
             )
             connection, size_bytes, limit = self._prepare_connection_credential(
                 runtime=runtime,
-                teams=tuple(body["teams"]),
-                roles=tuple(body["roles"]),
-                agent_types=tuple(body["agent_types"]),
+                teams=tuple(effective_teams),
+                roles=tuple(effective_roles),
+                agent_types=tuple(effective_agent_types),
                 nats_public_key=join_nats_key,
                 partitions=(),
                 expected=expected,
@@ -3117,13 +3125,13 @@ class InstallationAuthority:
                     ),
                 }
 
-            await self._ensure_gateway_edges(expected, tuple(body["teams"]))
-            join_pool_types = set(body["agent_types"])
+            await self._ensure_gateway_edges(expected, tuple(effective_teams))
+            join_pool_types = set(effective_agent_types)
             if expected is not None and expected.agent_types_from_catalog:
                 join_pool_types.update(self._allowed_agent_types(expected))
             await self._ensure_pool_consumers(
-                tuple(body["roles"]),
-                tuple(body["teams"]),
+                tuple(effective_roles),
+                tuple(effective_teams),
                 join_pool_types,
             )
 
@@ -3168,13 +3176,13 @@ class InstallationAuthority:
                         immediate=immediate_revocations,
                     )
             else:
-                request = CertificateRequest(runtime=runtime, teams=tuple(body["teams"]), roles=tuple(body["roles"]),
-                                             agent_types=tuple(body["agent_types"]), session_limit=int(body["session_limit"]),
-                                             connection_class=str(body["connection_class"]), key_id=key["key_id"],
+                request = CertificateRequest(runtime=runtime, teams=tuple(effective_teams), roles=tuple(effective_roles),
+                                             agent_types=tuple(effective_agent_types), session_limit=effective_session_limit,
+                                             connection_class=str(join_body.connection_class), key_id=key["key_id"],
                                              public_key=key["public_key"], nats_public_key=join_nats_key,
-                                             deployment=str(body["deployment"]),
+                                             deployment=str(join_body.deployment),
                                              tools=approved_remote_tools)
-                if request.profile_sha256() != body["profile_sha256"]:
+                if request.profile_sha256() != join_body.profile_sha256:
                     self.logger.info("A join's profile digest differs from the profile granted; the certificate states the "
                                      "granted one. event=host_join_profile_differs runtime=%s", runtime)
                 replaces = stored["body"]["certificate_id"] if stored_unexpired and stored is not None else None
@@ -3237,7 +3245,7 @@ class InstallationAuthority:
         return await self._renew(
             verified,
             parsed_body=renew_body,
-            give_up=_gives_up(certificate, wire_dump(renew_body)),
+            give_up=_gives_up(certificate, renew_body.profile_sha256),
             deferred=deferred,
         )
 
@@ -3418,7 +3426,6 @@ class InstallationAuthority:
         them up; the stored answer when the renewal was already carried out."""
 
         renew_body = parsed_body if parsed_body is not None else verified.require_body(HostRenewBody)
-        body = wire_dump(renew_body)
         certificate = verified.certificate
         assert certificate is not None and self.live is not None  # a renewal is signed by the certificate it renews
         if renew_body.new_nats_public_key is not MISSING:
@@ -3444,7 +3451,7 @@ class InstallationAuthority:
             if expected is None:
                 expected = self._approved_remote_expected(certificate.runtime)
 
-            retry_key, body_sha256 = verified.frame.idempotency_key, _body_sha256(body)
+            retry_key, body_sha256 = verified.frame.idempotency_key, _body_sha256(wire_dump(renew_body))
             stored = self._ledger.renewal(retry_key, now)
             if stored is not None:
                 if stored.body_sha256 != body_sha256:
@@ -3463,7 +3470,7 @@ class InstallationAuthority:
                 }
             else:
                 reply = await self._renew_new_locked(
-                    body,
+                    renew_body,
                     certificate,
                     expected,
                     all_expected=all_expected,
@@ -3483,7 +3490,7 @@ class InstallationAuthority:
 
     async def _renew_new_locked(
         self,
-        body: Mapping[str, Any],
+        renew_body: HostRenewBody,
         certificate: HostCertificate,
         expected: Optional[ExpectedHost],
         *,
@@ -3499,25 +3506,31 @@ class InstallationAuthority:
     ) -> dict[str, Any]:
         """Issue a new renewal certificate while holding ``self._issue_lock`` (F1, F4, F5, F7, F15, A5/C05)."""
 
+        raw_partitions = wire_optional(renew_body.partitions)
         full_give_up = give_up or (
-            other_contract and not body.get("partitions") and _gives_up(certificate, body)
+            other_contract and not raw_partitions and _gives_up(certificate, renew_body.profile_sha256)
         )
         partial_give_up = other_contract and not full_give_up
 
-        rotation = body.get("application_key_rotation")
-        if rotation:
-            rot_new_nats = body.get("new_nats_public_key")
-            expected_nats_key = str(rot_new_nats) if rot_new_nats is not None else certificate.nats_public_key
+        rotation = wire_optional(renew_body.application_key_rotation)
+        supplied_new_nats = wire_optional(renew_body.new_nats_public_key)
+        rot_key = (
+            {"key_id": rotation.key.key_id, "public_key": rotation.key.public_key}
+            if rotation is not None
+            else None
+        )
+        if rot_key is not None:
+            expected_nats_key = str(supplied_new_nats) if supplied_new_nats is not None else certificate.nats_public_key
             issued = await self._rotation_already_issued(
                 certificate,
-                rotation["key"],
+                rot_key,
                 now,
                 expected_nats_key=expected_nats_key,
             )
             if issued is not None:
                 return {"outcome": "ok", "certificate": issued}
 
-        key = rotation["key"] if rotation else {"key_id": certificate.key_id, "public_key": _public_text(certificate)}
+        key = rot_key if rot_key is not None else {"key_id": certificate.key_id, "public_key": _public_text(certificate)}
         known_teams = self._known_teams()
         if full_give_up:
             # A full give-up retains zero grants, so only the one-team rule and known-teams check apply (FA-6).
@@ -3570,10 +3583,9 @@ class InstallationAuthority:
         }
         dropped_partitions: frozenset[int] = frozenset()
         if partial_give_up:
-            raw_asked = body.get("partitions")
-            if raw_asked is not None and not isinstance(raw_asked, list):
+            if raw_partitions is not None and not isinstance(raw_partitions, list):
                 return self._protocol_mismatch()
-            req_set = frozenset(raw_asked or ())
+            req_set = frozenset(raw_partitions or ())
             if prev_recorded is not None:
                 prev_set = frozenset(prev_recorded)
                 added_partitions = req_set - prev_set
@@ -3597,13 +3609,12 @@ class InstallationAuthority:
                 return self._protocol_mismatch()
         granted_partitions = self._validate_requested_partitions(
             certificate,
-            body.get("partitions"),
+            raw_partitions,
             give_up=full_give_up,
             owned_by_team=owned_by_team,
             released_by_team=released_by_team,
         )
 
-        supplied_new_nats = body.get("new_nats_public_key")
         if supplied_new_nats is not None:
             new_key_str = _require_valid_nats_user_key(str(supplied_new_nats), at="/body/new_nats_public_key")
             if self._ledger.is_nats_key_revoked(new_key_str) or self._ledger.is_bootstrap_nats_key(new_key_str):
@@ -3705,7 +3716,7 @@ class InstallationAuthority:
                                      nats_public_key=target_nats_key,
                                      deployment=expected.deployment if expected is not None else "local",
                                      tools=kept_tools)
-        if request.profile_sha256() != body["profile_sha256"]:
+        if request.profile_sha256() != renew_body.profile_sha256:
             self.logger.info("A renewal asked for another profile than the one it keeps; the certificate states the "
                              "granted one. event=host_renewal_profile_differs runtime=%s", certificate.runtime)
         latest = await self._latest_certificate(certificate.runtime, now)
@@ -3894,10 +3905,10 @@ def _granted_profile(certificate: HostCertificate) -> HostProfile:
     )
 
 
-def _gives_up(certificate: HostCertificate, body: Mapping[str, Any]) -> bool:
+def _gives_up(certificate: HostCertificate, profile_sha256: str) -> bool:
     """Whether a renewal asks for the certificate's profile without any agent (``HostProfile.giving_up``)."""
 
-    return body.get("profile_sha256") == _granted_profile(certificate).giving_up().digest()
+    return profile_sha256 == _granted_profile(certificate).giving_up().digest()
 
 
 def _public_text(certificate: HostCertificate) -> str:

@@ -877,15 +877,19 @@ def test_delegation_work_deadline_and_expected_offline_round_trip_c03() -> None:
     }
     assert body["work"]["expected_offline_until"] == "2026-12-01T20:00:00.000Z"
 
-    fake_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    fake_verified = make_test_verified_frame(
+        "task.request",
+        body,
         frame=SimpleNamespace(
+            kind="task.request",
             message_id="0193a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c",
             idempotency_key="task.request:" + "B" * 43,
             issuer=SimpleNamespace(agent="lead-1", runtime="rt-lead"),
         ),
         certificate=SimpleNamespace(roles=("lead_host",)),
         authority=None,
-        raw={"body": body},
     )
     decoded = decode_task_request_envelope(
         cast(Any, fake_verified),
@@ -932,9 +936,10 @@ def test_delegation_work_deadline_and_expected_offline_round_trip_c03() -> None:
         expected_finish=deadline_dt,
         steering_seen="steer-9",
     )
-    prog_verified = SimpleNamespace(
-        frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker-laptop", runtime="rt-lap")),
-        raw={"body": prog_body},
+    prog_verified = make_test_verified_frame(
+        "task.progress",
+        prog_body,
+        frame=SimpleNamespace(kind="task.progress", issuer=SimpleNamespace(agent="worker-laptop", runtime="rt-lap")),
     )
     dec_prog = decode_task_progress(cast(Any, prog_verified))
     assert dec_prog.sequence == 3

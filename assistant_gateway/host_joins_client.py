@@ -12,6 +12,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from custom_messages.wire.frame import wire_dump
 from custom_messages.wire.kinds import INSTALLATION_SCOPE
+from custom_messages.wire.models import WireModel
 from custom_transport.protocol1.joining import AUTHORITY_SERVICE_ID
 from custom_transport.protocol1.live import LiveHost
 
@@ -43,8 +44,7 @@ class HostJoinsAuthorityClient:
             body=dict(body),
             timeout=self._timeout,
         )
-        assert reply.body is not None
-        return wire_dump(reply.body)
+        return wire_dump(reply.require_body(WireModel))
 
     async def list_joins(
         self,

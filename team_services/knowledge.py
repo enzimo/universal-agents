@@ -38,9 +38,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Iterable, Optional, cast
+from typing import Any, Callable, Iterable, Mapping, Optional, cast
 
 from access_control.decisions import AccessService
 from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
@@ -48,10 +48,27 @@ from access_control.knowledge_access import knowledge_command_access
 from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
 from custom_messages.wire.ids import AGENT_ID
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import KINDS
+from custom_messages.wire.models import (
+    KnowledgeAddNoteBody,
+    KnowledgeArchiveBody,
+    KnowledgeHistoryBody,
+    KnowledgeListBody,
+    KnowledgeListContributionsBody,
+    KnowledgeMergeBody,
+    KnowledgePublishContributionBody,
+    KnowledgeReadBody,
+    KnowledgeReadContributionBody,
+    KnowledgeRevertBody,
+    KnowledgeWithdrawContributionBody,
+    KnowledgeWriteBody,
+    TextContentBlob,
+    TextContentInline,
+    WireModel,
+)
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES
 from custom_transport.protocol1.blobs import BlobOwner, BlobStoreFull, BlobTooLarge
 from custom_transport.protocol1.knowledge_blobs import (
@@ -59,7 +76,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     BlobStore,
     KnowledgeBlobUnavailable,
     TeamServicesBlobStore,
-    decode_request_body,
+    decode_text_content,
     fit_list_rows,
     fit_reply_body,
 )
@@ -141,12 +158,13 @@ class _Request:
     repository: Any
     actor: KnowledgeActor
     action: str
-    body: dict[str, Any]
+    body: WireModel
     editor: Callable[[str, str, str], dict[str, Any]]
+    decoded_texts: dict[str, str] = field(default_factory=dict)
 
     @property
     def reference(self) -> str:
-        return f"{self.body['space']}/{self.body['page']}"
+        return f"{getattr(self.body, 'space')}/{getattr(self.body, 'page')}"
 
 
 @dataclass
@@ -240,7 +258,7 @@ class KnowledgeOperations:
         """Decode request blobs, execute the command off-loop, and encode reply blobs for the wire."""
 
         action = verified.frame.kind.removeprefix("knowledge.")
-        raw_body = verified.raw["body"]
+        body = verified.require_body(WireModel)
         if self._service is None:
             return _message_reply("feature_off", KNOWLEDGE_OFF_TEXT)
 
@@ -248,16 +266,18 @@ class KnowledgeOperations:
         if resolved.refusal is not None:
             return resolved.refusal
 
-        pre_reply = await asyncio.to_thread(self._precheck_before_blobs, verified, action, raw_body, resolved)
+        pre_reply = await asyncio.to_thread(self._precheck_before_blobs, verified, action, body, resolved)
         if pre_reply is not None:
-            return await self._fit_wire_reply(action, raw_body, resolved, pre_reply)
+            return await self._fit_wire_reply(action, body, resolved, pre_reply)
 
-        decoded_body, decode_refusal = await self._decode_request_blobs(verified, action, raw_body, resolved)
+        decoded_texts, decode_refusal = await self._decode_request_blobs(verified, action, body, resolved)
         if decode_refusal is not None:
             return decode_refusal
 
-        reply = await asyncio.to_thread(self._execute_resolved, verified, action, decoded_body, resolved)
-        return await self._fit_wire_reply(action, decoded_body, resolved, reply)
+        reply = await asyncio.to_thread(
+            self._execute_resolved, verified, action, body, resolved, decoded_texts=decoded_texts
+        )
+        return await self._fit_wire_reply(action, body, resolved, reply)
 
     async def purge_outcomes(self) -> None:
         """Delete stored outcomes past their retention, also when no new command stores one."""
@@ -272,7 +292,7 @@ class KnowledgeOperations:
         """Synchronous handler for inline-only callers and unit tests."""
 
         action = verified.frame.kind.removeprefix("knowledge.")
-        body = verified.raw["body"]
+        body = verified.require_body(WireModel)
         if self._service is None:
             return _message_reply("feature_off", KNOWLEDGE_OFF_TEXT)
         resolved = self._resolve_actor(verified, action)
@@ -281,38 +301,49 @@ class KnowledgeOperations:
         pre_reply = self._precheck_before_blobs(verified, action, body, resolved)
         reply = pre_reply if pre_reply is not None else self._execute_resolved(verified, action, body, resolved)
         if reply.get("outcome") == "ok" and action in _LIST_ROWS:
-            return fit_list_rows(reply, _LIST_ROWS[action], offset=int(body["offset"]), max_bytes=REPLY_BODY_MAX_BYTES)
+            return fit_list_rows(
+                reply, _LIST_ROWS[action], offset=int(getattr(body, "offset", 0)), max_bytes=REPLY_BODY_MAX_BYTES
+            )
         return reply
 
     async def _decode_request_blobs(
         self,
         verified: VerifiedFrame,
         action: str,
-        raw_body: dict[str, Any],
+        body: WireModel,
         resolved: _ResolvedActor,
-    ) -> tuple[dict[str, Any], Optional[dict[str, Any]]]:
+    ) -> tuple[dict[str, str], Optional[dict[str, Any]]]:
+        decoded_texts: dict[str, str] = {}
+        cache: dict[tuple[str, int], bytes] = {}
         try:
-            decoded = await decode_request_body(
-                action,
-                raw_body,
-                self._blobs,
-                max_body_chars=self._settings.limits.max_body_chars,
-                max_note_chars=self._settings.limits.max_note_chars,
-            )
-            return decoded, None
+            for field_name in ("content", "note"):
+                value = wire_optional(getattr(body, field_name, None))
+                if not isinstance(value, TextContentBlob):
+                    continue
+                # publish_contribution carries payload.body in both content and note for edited page proposals,
+                # and KnowledgeService.publish_contribution enforces max_note_chars vs max_body_chars by kind.
+                limit = (
+                    self._settings.limits.max_note_chars
+                    if (field_name == "note" and action == "add_note")
+                    else self._settings.limits.max_body_chars
+                )
+                decoded_texts[field_name] = await decode_text_content(
+                    wire_dump(value), self._blobs, max_chars=limit, cache=cache
+                )
+            return decoded_texts, None
         except BlobTooLarge as exc:
             refusal = self._blob_too_large_refusal(action, exc)
             stored_refusal = await asyncio.to_thread(
-                self._store_final_refusal, verified, action, raw_body, resolved, refusal
+                self._store_final_refusal, verified, action, body, resolved, refusal
             )
-            return raw_body, stored_refusal
+            return {}, stored_refusal
         except Exception as exc:  # noqa: BLE001 - pre-execution blob/NATS errors must not become handler_failed
             self._logger.error(
                 "Could not read a Knowledge request blob; nothing was changed. "
                 "event=team_knowledge_request_blob_failed action=%s error_type=%s detail=%s",
                 action, type(exc).__name__, exc, exc_info=exc,
             )
-            return raw_body, _message_reply("runtime_error", _blob_failure_message(exc))
+            return {}, _message_reply("runtime_error", _blob_failure_message(exc))
 
     async def _fit_conflict_brief_reply(
         self,
@@ -344,7 +375,7 @@ class KnowledgeOperations:
     async def _fit_wire_reply(
         self,
         action: str,
-        body: dict[str, Any],
+        body: WireModel,
         resolved: _ResolvedActor,
         reply: dict[str, Any],
     ) -> dict[str, Any]:
@@ -360,7 +391,7 @@ class KnowledgeOperations:
                 resolved.blob_owner,
                 max_bytes=REPLY_BODY_MAX_BYTES,
                 list_key=_LIST_ROWS.get(action),
-                offset=int(body.get("offset", 0)),
+                offset=int(wire_optional(getattr(body, "offset", 0), 0)),
             )
         except Exception as exc:
             if action in _CHANGES:
@@ -388,7 +419,8 @@ class KnowledgeOperations:
             return _ResolvedActor(refusal=_message_reply("not_allowed", check.reason))
         assert verified.authority is not None and isinstance(verified.authority.token.person, str)
         actor = _person_actor(check.person_id, self._people.team_id)
-        owner = BlobOwner(request_id=str(verified.raw["body"]["request_id"]), person_ref=verified.authority.token.person)
+        body = verified.require_body(WireModel)
+        owner = BlobOwner(request_id=str(getattr(body, "request_id")), person_ref=verified.authority.token.person)
         return _ResolvedActor(
             actor=actor,
             person_check=check,
@@ -430,7 +462,7 @@ class KnowledgeOperations:
             task_id=work_id,
             consume=True,
             hand_on_for_task=False,
-            operation_id=f"knowledge_merge:{verified.raw['idempotency_key']}",
+            operation_id=f"knowledge_merge:{verified.frame.idempotency_key}",
         )
         if decision.allowed:
             return None
@@ -551,20 +583,20 @@ class KnowledgeOperations:
         self,
         verified: VerifiedFrame,
         action: str,
-        raw_body: dict[str, Any],
+        body: WireModel,
         resolved: _ResolvedActor,
     ) -> Optional[dict[str, Any]]:
         """Check stored retry outcomes and person standing/access before fetching request blobs."""
 
         assert self._service is not None and resolved.actor is not None
-        request = _Request(self._service, self._repository, resolved.actor, action, raw_body, self._editor)
+        request = _Request(self._service, self._repository, resolved.actor, action, body, self._editor)
         change = _Change(request) if action in _CHANGES else None
         once = self._once(verified, request, change, resolved.outcome_person_id) if change is not None else None
         if once is not None:
             stored = once.stored_reply()
             if stored is not None:
                 return stored
-        refused = self._refused_access(resolved, action, raw_body)
+        refused = self._refused_access(resolved, action, body)
         if refused is not None:
             return refused if once is None else once.final(refused)
         return None
@@ -573,14 +605,14 @@ class KnowledgeOperations:
         self,
         verified: VerifiedFrame,
         action: str,
-        raw_body: dict[str, Any],
+        body: WireModel,
         resolved: _ResolvedActor,
         refusal: dict[str, Any],
     ) -> dict[str, Any]:
         if action not in _CHANGES:
             return refusal
         assert self._service is not None and resolved.actor is not None
-        request = _Request(self._service, self._repository, resolved.actor, action, raw_body, self._editor)
+        request = _Request(self._service, self._repository, resolved.actor, action, body, self._editor)
         once = self._once(verified, request, _Change(request), resolved.outcome_person_id)
         return once.final(refusal)
 
@@ -588,11 +620,21 @@ class KnowledgeOperations:
         self,
         verified: VerifiedFrame,
         action: str,
-        body: dict[str, Any],
+        body: WireModel,
         resolved: _ResolvedActor,
+        *,
+        decoded_texts: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         assert self._service is not None and resolved.actor is not None
-        request = _Request(self._service, self._repository, resolved.actor, action, body, self._editor)
+        request = _Request(
+            self._service,
+            self._repository,
+            resolved.actor,
+            action,
+            body,
+            self._editor,
+            decoded_texts=dict(decoded_texts) if decoded_texts else {},
+        )
         if action not in _CHANGES:
             try:
                 return _READS[action](request)
@@ -607,7 +649,11 @@ class KnowledgeOperations:
             self._logger.info(
                 "Changed the knowledge base via team services. event=team_knowledge_changed "
                 "person=%s action=%s space=%s page=%s contribution_id=%s",
-                resolved.outcome_person_id, action, body.get("space"), body.get("page"), body.get("contribution_id"),
+                resolved.outcome_person_id,
+                action,
+                wire_optional(getattr(body, "space", None)),
+                wire_optional(getattr(body, "page", None)),
+                wire_optional(getattr(body, "contribution_id", None)),
             )
             if change.stored is None:
                 raise AnswerUnknown(f"knowledge.{action} changed the knowledge base without storing its receipt.")
@@ -624,8 +670,8 @@ class KnowledgeOperations:
     ) -> CommandOnce:
         kind = verified.frame.kind
         outcome = CommandOutcome(
-            team_id=self._people.team_id, retry_key=str(verified.raw["idempotency_key"]),
-            person_id=outcome_person_id, kind=kind, body_digest=str(verified.raw["body_digest"]),
+            team_id=self._people.team_id, retry_key=verified.frame.idempotency_key,
+            person_id=outcome_person_id, kind=kind, body_digest=verified.frame.body_digest,
             now=self._clock(), reply_for=change.receipt, logger=self._logger,
         )
         return CommandOnce(
@@ -638,7 +684,7 @@ class KnowledgeOperations:
         )
 
     def _refused_access(
-        self, resolved: _ResolvedActor, action: str, body: dict[str, Any]
+        self, resolved: _ResolvedActor, action: str, body: WireModel
     ) -> Optional[dict[str, Any]]:
         check = resolved.person_check
         if check is None:
@@ -650,7 +696,7 @@ class KnowledgeOperations:
             return None
         for space in _access_spaces(body):
             decision = knowledge_command_access(
-                access_payload(action, {**body, "space": space}),
+                access_payload(action, body, space=space),
                 person_id=person.person_id, team_id=person.team_id, roles=person.roles,
             )
             if not decision.allowed:
@@ -768,19 +814,32 @@ class KnowledgeOperations:
 # -- requests -----------------------------------------------------------------------
 
 
-def access_payload(action: str, body: dict[str, Any]) -> KnowledgeCommandPayload:
+def access_payload(
+    action: str,
+    body: WireModel | Mapping[str, Any],
+    *,
+    space: Optional[str] = None,
+) -> KnowledgeCommandPayload:
     """The request as the ownership rule reads it (``access_control.knowledge_access``), for one space."""
 
+    if isinstance(body, Mapping):
+        resolved_space = space if space is not None else body.get("space", "team")
+        page = body.get("page", "") or ""
+        contribution_id = body.get("contribution_id", "") or ""
+    else:
+        resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or "team")
+        page = wire_optional(getattr(body, "page", None)) or ""
+        contribution_id = wire_optional(getattr(body, "contribution_id", None)) or ""
     return KnowledgeCommandPayload(
         action=KnowledgeCommandAction(action),
-        space=body.get("space", "team"),
-        page=body.get("page", "") or "",
-        contribution_id=body.get("contribution_id", "") or "",
+        space=resolved_space,
+        page=page,
+        contribution_id=contribution_id,
     )
 
 
-def _access_spaces(body: dict[str, Any]) -> tuple[str, ...]:
-    space = body.get("space", "team")
+def _access_spaces(body: WireModel) -> tuple[str, ...]:
+    space = wire_optional(getattr(body, "space", None)) or "team"
     return (KnowledgeSpace.TEAM.value, KnowledgeSpace.PERSONAL.value) if space == "all" else (space,)
 
 
@@ -788,12 +847,15 @@ def _person_actor(person_id: str, team_id: str) -> KnowledgeActor:
     return KnowledgeActor(kind=ActorKind.PERSON, actor_id=person_id, team_id=team_id, work_person_id=person_id)
 
 
-def _text(content: Optional[dict[str, Any]]) -> str:
+def _request_text(request: _Request, field_name: str) -> str:
+    if field_name in request.decoded_texts:
+        return request.decoded_texts[field_name]
+    content = wire_optional(getattr(request.body, field_name, None))
     if content is None:
         return ""
-    if content.get("type") != "inline":
-        raise KnowledgeError(CODE_INVALID, "Knowledge text must be resolved before execution.")
-    return str(content["text"])
+    if isinstance(content, TextContentInline):
+        return str(content.text)
+    raise KnowledgeError(CODE_INVALID, "Knowledge text must be resolved before execution.")
 
 
 def _version(value: Any) -> int:
@@ -803,22 +865,25 @@ def _version(value: Any) -> int:
     return int(text)
 
 
-def _draft(body: dict[str, Any]) -> DraftInput:
+def _draft(request: _Request) -> DraftInput:
+    body = request.body
     return DraftInput(
-        title=body.get("title", ""), body=_text(body.get("content")),
-        summary=body.get("summary"), tags=body.get("tags"),
+        title=wire_optional(getattr(body, "title", None)) or "",
+        body=_request_text(request, "content"),
+        summary=wire_optional(getattr(body, "summary", None)),
+        tags=wire_optional(getattr(body, "tags", None)),
     )
 
 
 def _checked_fields(request: _Request) -> Iterable[tuple[str, str]]:
     body = request.body
     if request.action == "add_note":
-        return (("note", _text(body.get("note"))),)
+        return (("note", _request_text(request, "note")),)
     return (
-        ("title", body.get("title", "")),
-        ("summary", body.get("summary") or ""),
-        ("body", _text(body.get("content"))),
-        ("tags", ", ".join(body.get("tags") or ())),
+        ("title", wire_optional(getattr(body, "title", None)) or ""),
+        ("summary", wire_optional(getattr(body, "summary", None)) or ""),
+        ("body", _request_text(request, "content")),
+        ("tags", ", ".join(wire_optional(getattr(body, "tags", None)) or ())),
     )
 
 
@@ -826,22 +891,29 @@ def _checked_fields(request: _Request) -> Iterable[tuple[str, str]]:
 
 
 def _list(request: _Request) -> dict[str, Any]:
-    body = request.body
+    body = cast(KnowledgeListBody, request.body)
     hits, total = request.service.browse(
-        request.actor, query=body.get("query", ""), space=body["space"], limit=body["limit"],
-        offset=body["offset"], status=PageStatus(body["status"]), page_type=body.get("page_type", ""),
-        tag=body.get("tag", ""),
+        request.actor,
+        query=wire_optional(body.query, ""),
+        space=body.space,
+        limit=body.limit,
+        offset=body.offset,
+        status=PageStatus(body.status),
+        page_type=wire_optional(body.page_type, ""),
+        tag=wire_optional(body.tag, ""),
     )
     return _paged({"outcome": "ok", "pages": [_summary(hit.page, hit.snippet) for hit in hits]}, "pages",
-                  body["offset"], total)
+                  body.offset, total)
 
 
 def _read(request: _Request) -> dict[str, Any]:
-    return {"outcome": "ok", "page": _page(request, request.reference, revision=int(request.body.get("revision", 0)))}
+    body = cast(KnowledgeReadBody, request.body)
+    return {"outcome": "ok", "page": _page(request, request.reference, revision=int(wire_optional(body.revision, 0)))}
 
 
 def _history(request: _Request) -> dict[str, Any]:
-    offset, limit = int(request.body["offset"]), int(request.body["limit"])
+    body = cast(KnowledgeHistoryBody, request.body)
+    offset, limit = int(body.offset), int(body.limit)
     page, revisions = request.service.history(request.actor, request.reference, limit=min(HISTORY_MAX, offset + limit))
     shown = [_revision(request, revision) for revision in revisions[offset:offset + limit]]
     return _paged({"outcome": "ok", "page": _page(request, page.reference()), "revisions": shown}, "revisions",
@@ -849,10 +921,10 @@ def _history(request: _Request) -> dict[str, Any]:
 
 
 def _list_contributions(request: _Request) -> dict[str, Any]:
-    body = request.body
-    shown, total = request.service.browse_contributions(request.actor, limit=body["limit"], offset=body["offset"])
+    body = cast(KnowledgeListContributionsBody, request.body)
+    shown, total = request.service.browse_contributions(request.actor, limit=body.limit, offset=body.offset)
     return _paged({"outcome": "ok", "contributions": [_contribution(request, c) for c in shown]}, "contributions",
-                  body["offset"], total)
+                  body.offset, total)
 
 
 def _count_contributions(request: _Request) -> dict[str, Any]:
@@ -860,7 +932,8 @@ def _count_contributions(request: _Request) -> dict[str, Any]:
 
 
 def _read_contribution(request: _Request) -> dict[str, Any]:
-    contribution = request.service.get_contribution(request.actor, request.body["contribution_id"])
+    body = cast(KnowledgeReadContributionBody, request.body)
+    contribution = request.service.get_contribution(request.actor, body.contribution_id)
     return {"outcome": "ok", "contribution": _contribution(request, contribution, full=True)}
 
 
@@ -879,75 +952,78 @@ _READS: dict[str, Callable[[_Request], dict[str, Any]]] = {
 
 def _write(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
-    body = request.body
-    reference = f"{body['space']}/{body.get('page') or body.get('title', '')}"
-    base_revision = _version(body.get("seen_version"))
+    body = cast(KnowledgeWriteBody, request.body)
+    reference = f"{body.space}/{wire_optional(body.page) or wire_optional(body.title) or ''}"
+    base_revision = _version(wire_optional(body.seen_version))
     request.service.write(
-        request.actor, reference, _draft(body), base_revision=base_revision,
-        confirm_review=bool(body["confirm_review"]), command_outcome=outcome,
+        request.actor, reference, _draft(request), base_revision=base_revision,
+        confirm_review=bool(body.confirm_review), command_outcome=outcome,
     )
 
 
 def _add_note(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
+    body = cast(KnowledgeAddNoteBody, request.body)
     request.service.add_note(
-        request.actor, request.reference, _text(request.body["note"]),
-        confirm_review=bool(request.body["confirm_review"]), command_outcome=outcome,
+        request.actor, request.reference, _request_text(request, "note"),
+        confirm_review=bool(body.confirm_review), command_outcome=outcome,
     )
 
 
 def _archive(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
+    body = cast(KnowledgeArchiveBody, request.body)
     request.service.archive(
-        request.actor, request.reference, base_revision=_version(request.body["seen_version"]),
-        reason=request.body["reason"], command_outcome=outcome,
+        request.actor, request.reference, base_revision=_version(body.seen_version),
+        reason=body.reason, command_outcome=outcome,
     )
 
 
 def _revert(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
-    body = request.body
+    body = cast(KnowledgeRevertBody, request.body)
     request.service.revert(
-        request.actor, request.reference, to_revision=int(body["to_revision"]),
-        base_revision=_version(body["seen_version"]), reason=body["reason"],
+        request.actor, request.reference, to_revision=int(body.to_revision),
+        base_revision=_version(body.seen_version), reason=body.reason,
         command_outcome=outcome,
     )
 
 
 def _merge(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
-    body = request.body
-    source_ref = f"{body['space']}/{body['page']}"
-    target_ref = f"{body['space']}/{body['into']}"
+    body = cast(KnowledgeMergeBody, request.body)
+    source_ref = f"{body.space}/{body.page}"
+    target_ref = f"{body.space}/{body.into}"
     request.service.merge(
         request.actor,
         source_ref,
         target_ref,
-        _draft(body),
-        base_revision=_version(body["target_seen_version"]),
-        source_revision=_version(body["seen_version"]),
-        confirm_review=bool(body["confirm_review"]),
+        _draft(request),
+        base_revision=_version(body.target_seen_version),
+        source_revision=_version(body.seen_version),
+        confirm_review=bool(body.confirm_review),
         command_outcome=outcome,
     )
 
 
 def _publish_contribution(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
-    body = request.body
-    edited = bool(body["edited"])
+    body = cast(KnowledgePublishContributionBody, request.body)
+    edited = bool(body.edited)
     request.service.publish_contribution(
-        request.actor, body["contribution_id"],
-        draft=_draft(body) if edited else None,
-        note=(_text(body["note"]) if "note" in body else "") if edited else None,
-        base_revision=_version(body.get("seen_version")),
-        page=body.get("page", ""),
+        request.actor, body.contribution_id,
+        draft=_draft(request) if edited else None,
+        note=(_request_text(request, "note") if wire_optional(body.note) is not None else "") if edited else None,
+        base_revision=_version(wire_optional(body.seen_version)),
+        page=wire_optional(body.page, ""),
         command_outcome=outcome,
     )
 
 
 def _withdraw_contribution(change: _Change, outcome: CommandOutcome) -> None:
     request = change.request
-    request.service.withdraw_contribution(request.actor, request.body["contribution_id"], command_outcome=outcome)
+    body = cast(KnowledgeWithdrawContributionBody, request.body)
+    request.service.withdraw_contribution(request.actor, body.contribution_id, command_outcome=outcome)
 
 
 _CHANGERS: dict[str, Callable[[_Change, CommandOutcome], None]] = {

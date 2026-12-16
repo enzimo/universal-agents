@@ -452,12 +452,17 @@ def _fake_delivery(
         issued_at=format_timestamp(moment),
         expires_at=format_timestamp(moment + timedelta(hours=1)),
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        kind,
+        body,
         frame=frame,
         raw={"body": body, "kind": kind, "message_id": msg_id},
         certificate=SimpleNamespace(installation="install_example", roles=cert_roles),
         session=session,
         authority=authority,
+        strict=False,
     )
     from datetime import timedelta
 
@@ -2474,6 +2479,9 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         replay_ledger=replay,
         clock=lambda: now,
     )
+    from dataclasses import replace as dc_replace
+    from pydantic import MISSING
+
     resolved_d = _fake_delivery(
         kind="access.resolved",
         body={"request_id": "areq_stale_f4", "choice": "approve"},
@@ -2485,18 +2493,20 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         audience_id=TEAM,
     )
     resolved_d.verified.certificate.runtime = "gw-1"  # type: ignore[attr-defined]
-    resolved_d.verified.authority = SimpleNamespace(  # type: ignore[attr-defined]
-        certificate=resolved_d.verified.certificate,
-        token=SimpleNamespace(
-            person="pref_alice",
-            schedule_id=None,
-            bound_to=SimpleNamespace(type="access_request", id="areq_stale_f4"),
+    resolved_d = dc_replace(
+        resolved_d,
+        verified=dc_replace(
+            resolved_d.verified,
+            authority=SimpleNamespace(  # type: ignore[arg-type]
+                certificate=resolved_d.verified.certificate,
+                token=SimpleNamespace(
+                    person="pref_alice",
+                    schedule_id=MISSING,
+                    bound_to=SimpleNamespace(type="access_request", id="areq_stale_f4"),
+                ),
+            ),
         ),
     )
-    # Bypass _verify_authority_token's exact MISSING check on schedule_id by using pydantic.MISSING.
-    from pydantic import MISSING
-
-    resolved_d.verified.authority.token.schedule_id = MISSING  # type: ignore[attr-defined]
     st = await dec_svc.handle_access_resolved(resolved_d)
     assert st is ReplayStatus.NEW
     frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]

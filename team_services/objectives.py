@@ -767,14 +767,17 @@ class ObjectiveOperations:
         if caller.reason or (not caller.from_lead_host and caller.person is None):
             return _message_reply("runtime_error", caller.reason or "Authenticated person required.")
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        offset = max(0, int(body.get("offset", 0)))
-        limit = max(1, min(int(body.get("limit", 100)), 100))
-        statuses = {str(s) for s in body.get("statuses") or () if str(s)}
-        horizons = {str(h) for h in body.get("horizons") or () if str(h)}
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import ObjectivesListBody
+
+        body = verified.require_body(ObjectivesListBody)
+        request_id = body.request_id
+        offset = max(0, int(wire_optional(body.offset, 0)))
+        limit = max(1, min(int(wire_optional(body.limit, 100)), 100))
+        statuses = {str(s) for s in (wire_optional(body.statuses) or ()) if str(s)}
+        horizons = {str(h) for h in (wire_optional(body.horizons) or ()) if str(h)}
         # C18: Contract defaults include_closed to True for gateway callers and False for lead_host callers.
-        raw_include_closed = body.get("include_closed")
+        raw_include_closed = wire_optional(body.include_closed)
         default_include_closed = not caller.from_lead_host
         explicit_include_closed = (
             default_include_closed if raw_include_closed is None else bool(raw_include_closed)
@@ -1242,11 +1245,25 @@ class ObjectiveOperations:
             reply = _message_reply("not_allowed", check.reason)
             return await asyncio.to_thread(once.final, reply) if once is not None else reply
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        objective_id = str(body["objective_id"])
-        seen_version = str(body["seen_version"])
-        reason = str(body.get("reason") or "").strip() or None
+        from pydantic import MISSING
+
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import (
+            ObjectivesAbandonBody,
+            ObjectivesDeleteBody,
+            ObjectivesPauseBody,
+            ObjectivesResumeBody,
+            ObjectivesStopBody,
+        )
+
+        body = verified.require_body(
+            (ObjectivesPauseBody, ObjectivesResumeBody, ObjectivesStopBody, ObjectivesAbandonBody, ObjectivesDeleteBody)
+        )
+        request_id = body.request_id
+        objective_id = body.objective_id
+        seen_version = body.seen_version
+        raw_reason = wire_optional(getattr(body, "reason", MISSING))
+        reason = str(raw_reason or "").strip() or None
         kind = verified.frame.kind
 
         try:

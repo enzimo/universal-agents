@@ -1188,14 +1188,19 @@ async def test_c03_delivery_refused_task_closed_marks_notified_and_archives_with
         },
         issued_at=clock.now,
     )
+    from tests.team_services_support import make_test_verified_frame
+
     raw_frame = json.loads(refused_signed.frame_text)
-    verified = SimpleNamespace(
+    verified = make_test_verified_frame(
+        "delivery.refused",
+        raw_frame["body"],
         raw=raw_frame,
         frame=SimpleNamespace(
             kind="delivery.refused",
             message_id=refused_signed.message_id,
             idempotency_key=refused_signed.idempotency_key,
         ),
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"lead:{TEAM}",

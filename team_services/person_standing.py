@@ -343,10 +343,12 @@ class PersonStandingOperations:
             body_model("people.set_standing.reply")[0].validate_python(reply)
             return await asyncio.to_thread(once.final, reply) if once is not None else reply
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        target_ref = str(body["person"])
-        expected_standing = str(body["expected_standing"])
+        from custom_messages.wire.models import PeopleSetStandingBody
+
+        body = verified.require_body(PeopleSetStandingBody)
+        request_id = body.request_id
+        target_ref = body.person
+        expected_standing = body.expected_standing
 
         target = await asyncio.to_thread(self._people.person_by_ref, target_ref)
         if target is None:

@@ -2077,6 +2077,7 @@ def test_scheduler_sign_or_refuse_checks_and_binds_root_task_id_across_branches(
             "request_id": f"req_{schedule_id}_{root_task_id or 'omit'}",
             "schedule_id": schedule_id,
             "claim_token": claim_token,
+            "conversation_id": "conv_sched_bind",
             "scheduled_job_id": scheduled_job_id or schedule_id,
         }
         if root_task_id is not None:

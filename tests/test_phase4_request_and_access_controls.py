@@ -107,8 +107,12 @@ def _lead_verified_frame(
         if include_authority and token_root_task_id is not None
         else None
     )
+    from tests.team_services_support import make_test_verified_frame
+
     session = SimpleNamespace(agent_role=session_role, agent_type="TeamArchitect") if session_role else None
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        kind,
+        body,
         raw={
             "body": body,
             "idempotency_key": body["request_id"],
@@ -142,6 +146,7 @@ def _lead_verified_frame(
         ),
         session=session,
         authority=authority,
+        strict=False,
     )
 
 
@@ -811,7 +816,11 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
         installation_fn=lambda: INSTALL_EX,
         clock=lambda: now,
     )
-    claim_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    claim_verified = make_test_verified_frame(
+        "task.claimed",
+        {"task_id": "child-2"},
         frame=SimpleNamespace(
             id="claim-c34-1",
             kind="task.claimed",
@@ -847,6 +856,7 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
             expires_at=now + timedelta(hours=1),
         ),
         authority=None,
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"team_services:{TEAM_EX}",

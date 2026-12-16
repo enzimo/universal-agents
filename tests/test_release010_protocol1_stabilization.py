@@ -88,7 +88,11 @@ def _make_request_delivery(
         if session_role is not None
         else None
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "task.request",
+        body,
         frame=SimpleNamespace(
             kind="task.request",
             message_id=msg_id,
@@ -96,10 +100,10 @@ def _make_request_delivery(
             issuer=SimpleNamespace(runtime=runtime, agent=issuer_agent),
             audience=SimpleNamespace(target="team_services", id=TEAM_ID),
         ),
-        raw={"body": body},
         certificate=SimpleNamespace(roles=tuple(cert_roles)),
         session=session,
         authority=None,
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"team~{TEAM_ID}",
@@ -340,14 +344,17 @@ async def test_a1_3_worker_allowed_topologies_reads_live_team_view_without_fallb
                 reply_id="lead_1",
                 topology="all_peers",
             )
-            all_peers_verified = SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            all_peers_verified = make_test_verified_frame(
+                "task.request",
+                all_peers_req_body,
                 frame=SimpleNamespace(
                     kind="task.request",
                     message_id=str(uuid4()),
                     issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
                     audience=SimpleNamespace(target="agent", id="worker_topo_1"),
                 ),
-                raw={"body": all_peers_req_body},
                 certificate=SimpleNamespace(roles=("lead_host",)),
                 session=SimpleNamespace(agent_role="lead"),
                 authority=None,
@@ -1141,8 +1148,16 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
 
 def _make_stop_verified(task_id: str, *, stop_id: str, reason: str, requester: str = "lead_1") -> Any:
     from custom_messages.wire.encoding import format_timestamp
+    from tests.team_services_support import make_test_verified_frame
 
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        "task.stop",
+        {
+            "task_id": task_id,
+            "stop_id": stop_id,
+            "reason": reason,
+            "cascade_to_subtasks": True,
+        },
         frame=SimpleNamespace(
             kind="task.stop",
             message_id=str(uuid4()),
@@ -1150,14 +1165,6 @@ def _make_stop_verified(task_id: str, *, stop_id: str, reason: str, requester: s
             audience=SimpleNamespace(target="agent", id="worker_stop_1"),
             expires_at=format_timestamp(NOW + timedelta(hours=1)),
         ),
-        raw={
-            "body": {
-                "task_id": task_id,
-                "stop_id": stop_id,
-                "reason": reason,
-                "cascade": True,
-            }
-        },
         certificate=SimpleNamespace(roles=("lead_host",)),
         session=SimpleNamespace(agent_role="lead"),
         authority=None,
@@ -1205,7 +1212,11 @@ def _make_confirmed_verified(
                 person=None,
             )
         )
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        "custody.confirmed",
+        raw_doc["body"],
         frame=SimpleNamespace(
             kind="custody.confirmed",
             message_id=str(uuid4()),

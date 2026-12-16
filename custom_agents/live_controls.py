@@ -36,9 +36,17 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Any, Optional
 
+from pydantic import MISSING
+
 from custom_messages.enums import ControlType
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, wire_optional
+from custom_messages.wire.models import (
+    AgentStatusBody,
+    SkillsChangedBodyInstall,
+    SkillsChangedBodyUninstall,
+    TaskProbeBody,
+)
 from custom_messages.wire.refusals import FrameRefused
 
 _LOGGER = logging.getLogger(__name__)
@@ -166,7 +174,8 @@ async def status_reply_async(agent: Any, *, full: bool) -> dict[str, Any]:
 
 
 async def agent_status(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
-    full = verified.raw["body"]["level"] == "full"
+    body = verified.require_body(AgentStatusBody)
+    full = body.level == "full"
     if full and not _from_lead(verified):
         return {"outcome": "not_allowed", "message": "Only the team lead reads an agent's full status."}
     from custom_agents.skill_catalog_runtime import repair_agent_skill_catalog
@@ -220,7 +229,7 @@ async def agent_exit(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
 def _log_control(agent: Any, verified: VerifiedFrame, action: str) -> None:
     issuer = verified.frame.issuer
-    reason = verified.raw["body"].get("reason")
+    reason = wire_optional(getattr(verified.body, "reason", MISSING))
     agent._logger.info("[%s] An agent control arrived. event=agent_control_received action=%s from_runtime=%s "
                        "from_agent=%s reason=%s", agent.id, action, issuer.runtime, getattr(issuer, "agent", None),
                        reason)
@@ -231,7 +240,8 @@ async def task_probe(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
     from custom_agents.turn_registry import executing_task_ids
 
-    task_id = str(verified.raw["body"]["task_id"])
+    body = verified.require_body(TaskProbeBody)
+    task_id = body.task_id
     task_manager = agent.task_manager
     task_info = await task_manager.operations_runtime.run(task_manager.get_task_info, task_id)
     if not await task_manager.operations_runtime.run(partial(_may_probe_task, agent, verified, task_id, task_info)):
@@ -318,15 +328,15 @@ async def skills_changed(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     from custom_agents.skill_catalog_runtime import apply_managed_skill_catalog_change
     from custom_messages.skill_catalog import ManagedSkillCatalogChangedV1
 
-    body = verified.raw["body"]
+    body = verified.require_body((SkillsChangedBodyInstall, SkillsChangedBodyUninstall))
     if not _from_lead(verified) or verified.session is None:
         agent._logger.warning("[%s] A skill change event not sent by the team lead was ignored. "
-                              "event=skills_changed_sender_rejected change_id=%s", agent.id, body.get("change_id"))
+                              "event=skills_changed_sender_rejected change_id=%s", agent.id, body.change_id)
         return {}
     notification = ManagedSkillCatalogChangedV1(
         team_id=str(verified.session.team), source_agent_id=str(verified.session.agent),
-        operation=body["operation"], change_id=body["change_id"], skill_name=body["skill_name"],
-        installed_tree_sha256=body["installed_tree_sha256"],
+        operation=body.operation, change_id=body.change_id, skill_name=body.skill_name,
+        installed_tree_sha256=body.installed_tree_sha256,
     )
     await apply_managed_skill_catalog_change(agent, notification)
     return {}
