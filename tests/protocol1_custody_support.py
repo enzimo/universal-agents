@@ -632,7 +632,9 @@ def make_full_trust_env(tmp_path: Path, clock: _FakeClock) -> dict[str, Any]:
 
     ts_id, ts_cert_doc = _issue_host("team-services-1", roles=["team_services", "scheduler"], agent_types=[])
     gw_id, gw_cert_doc = _issue_host("gateway-1", roles=["gateway"], agent_types=[])
-    lead_id, lead_cert_doc = _issue_host("lead-host-1", roles=["lead_host"], agent_types=["TeamArchitect", "Researcher"])
+    lead_id, lead_cert_doc = _issue_host(
+        "lead-host-1", roles=["lead_host"], agent_types=["TeamArchitect", "Researcher"]
+    )
     w1_id, w1_cert_doc = _issue_host("worker-host-1", roles=["worker_host"], agent_types=["Researcher"])
     w2_id, w2_cert_doc = _issue_host("worker-host-2", roles=["worker_host"], agent_types=["Researcher"])
     w_int_id, w_int_cert_doc = _issue_host(
@@ -1792,4 +1794,3 @@ def lead_to_worker_delivery(
         verify_now=verify_now,
         subject_kind=subject_kind,
     )
-

@@ -131,9 +131,31 @@ def test_a4_gone_holder_takeover_moves_custody_interrupts_former_holder_and_upda
 
         # Seed claimed custody on worker_1 in team_services.
         env["custody_repo"].record_task_request_copy(
-            make_new_custody_request(task_id, root_task_id=task_id, parent_task_id=None, request_id=req_id, requester_id='lead_1', dispatch_message_id='msg_a4_1', authority_token=auth, person_ref=env['alice_ref'], copy_expires_at=clock.now + timedelta(hours=1), now=clock.now - timedelta(minutes=20), sender_roles=frozenset({'lead_host'}), sender_agent_id='lead_1', sender_session_role='lead')
+            make_new_custody_request(
+                task_id,
+                root_task_id=task_id,
+                parent_task_id=None,
+                request_id=req_id,
+                requester_id="lead_1",
+                dispatch_message_id="msg_a4_1",
+                authority_token=auth,
+                person_ref=env["alice_ref"],
+                copy_expires_at=clock.now + timedelta(hours=1),
+                now=clock.now - timedelta(minutes=20),
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
         )
-        claim_outcome = claim_custody_record(env['custody_repo'], task_id, 'worker_1', claimant_runtime_id=env['w1_id'].runtime, claimant_agent_type='Researcher', claimant_session_id='s-w1', now=clock.now - timedelta(minutes=20))
+        claim_outcome = claim_custody_record(
+            env["custody_repo"],
+            task_id,
+            "worker_1",
+            claimant_runtime_id=env["w1_id"].runtime,
+            claimant_agent_type="Researcher",
+            claimant_session_id="s-w1",
+            now=clock.now - timedelta(minutes=20),
+        )
         assert claim_outcome.record is not None and claim_outcome.record.holder_agent_id == "worker_1"
         await env["team_view"].flush_dirty_and_expired(now=clock.now)
 
@@ -360,9 +382,30 @@ def test_a4_takeover_window_open_retries_with_fresh_request_id_and_terminal_refu
 
         # Seed task_win_open in team_services with worker_1 holding a fresh custody window.
         env["custody_repo"].record_task_request_copy(
-            make_new_custody_request('task_win_open', root_task_id='task_win_open', parent_task_id=None, request_id='req_win_open', requester_id='lead_1', dispatch_message_id='msg_win_open', person_ref=env['alice_ref'], copy_expires_at=clock.now + timedelta(hours=1), now=clock.now, sender_roles=frozenset({'lead_host'}), sender_agent_id='lead_1', sender_session_role='lead')
+            make_new_custody_request(
+                "task_win_open",
+                root_task_id="task_win_open",
+                parent_task_id=None,
+                request_id="req_win_open",
+                requester_id="lead_1",
+                dispatch_message_id="msg_win_open",
+                person_ref=env["alice_ref"],
+                copy_expires_at=clock.now + timedelta(hours=1),
+                now=clock.now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
         )
-        claim_custody_record(env['custody_repo'], 'task_win_open', 'worker_1', claimant_runtime_id=env['w1_id'].runtime, claimant_agent_type='Researcher', claimant_session_id='s-w1', now=clock.now)
+        claim_custody_record(
+            env["custody_repo"],
+            "task_win_open",
+            "worker_1",
+            claimant_runtime_id=env["w1_id"].runtime,
+            claimant_agent_type="Researcher",
+            claimant_session_id="s-w1",
+            now=clock.now,
+        )
 
         seen_request_ids: list[str] = []
 
@@ -734,7 +777,21 @@ def _seed_claimed_task(
     requester_id: str = "lead_1",
 ) -> None:
     env["custody_repo"].record_task_request_copy(
-        make_new_custody_request(task_id, root_task_id=root_task_id or task_id, parent_task_id=parent_task_id, request_id=f'req_{task_id}', requester_id=requester_id, dispatch_message_id=f'msg_{task_id}', authority_token=authority_token, person_ref=env['alice_ref'], copy_expires_at=claimed_at + timedelta(hours=2), now=claimed_at, sender_roles=frozenset({'lead_host'}), sender_agent_id='lead_1', sender_session_role='lead')
+        make_new_custody_request(
+            task_id,
+            root_task_id=root_task_id or task_id,
+            parent_task_id=parent_task_id,
+            request_id=f"req_{task_id}",
+            requester_id=requester_id,
+            dispatch_message_id=f"msg_{task_id}",
+            authority_token=authority_token,
+            person_ref=env["alice_ref"],
+            copy_expires_at=claimed_at + timedelta(hours=2),
+            now=claimed_at,
+            sender_roles=frozenset({"lead_host"}),
+            sender_agent_id="lead_1",
+            sender_session_role="lead",
+        )
     )
     env["custody_repo"].process_claim(
         team_id=TEAM,
@@ -903,7 +960,7 @@ def test_c26_takeover_loop_survives_window_open_over_six_tries_and_session_not_r
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
 
         tid = "task_c26_win_loop"
-        auth = make_root_token(env, tid, clock=clock, request_id='req_win_loop', lifetime_seconds=36000)
+        auth = make_root_token(env, tid, clock=clock, request_id="req_win_loop", lifetime_seconds=36000)
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
             holder_session_id="s-w1", claimed_at=clock.now, authority_token=auth,
@@ -1230,7 +1287,7 @@ def test_c26_c03_gate_live_holder_with_open_custody_window_keeps_active_runtime_
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
 
         tid = "task_c26_live_holder"
-        auth = make_root_token(env, tid, clock=clock, request_id='req_c03', lifetime_seconds=7200)
+        auth = make_root_token(env, tid, clock=clock, request_id="req_c03", lifetime_seconds=7200)
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
             holder_session_id="s-w1", claimed_at=clock.now, authority_token=auth,
@@ -1743,7 +1800,17 @@ def test_c30_probe_f_same_runtime_restart_with_real_message_host_takes_over_imme
         )
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         tid = "task_c30_same_runtime"
-        auth = make_root_token(env, tid, clock=clock, request_id=request_context_id(Task(task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement='work before same-runtime restart')), lifetime_seconds=7200)
+        auth = make_root_token(
+            env,
+            tid,
+            clock=clock,
+            request_id=request_context_id(
+                Task(
+                    task_id=tid, task_type=MessageMetaType.REQUEST, problem_statement="work before same-runtime restart"
+                )
+            ),
+            lifetime_seconds=7200,
+        )
         _seed_claimed_task(
             env, task_id=tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
             holder_session_id="s-w1", claimed_at=clock.now, authority_token=auth,
@@ -1864,7 +1931,7 @@ def test_c31_probe_e_delayed_takeover_on_running_agent_never_clobbers_executing_
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
 
         gone_tid = "task_c31_gone_holder"
-        auth = make_root_token(env, gone_tid, clock=clock, request_id='req_probe_e', lifetime_seconds=7200)
+        auth = make_root_token(env, gone_tid, clock=clock, request_id="req_probe_e", lifetime_seconds=7200)
         _seed_claimed_task(
             env, task_id=gone_tid, holder_agent_id="worker_1", holder_host_id=env["w1_id"],
             holder_session_id="s-w1", claimed_at=clock.now, authority_token=auth,
@@ -2456,7 +2523,7 @@ async def _prepare_same_runtime_takeover_pair(
     )
     await env["write_host_record"](env["w1_id"], issued_at=clock.now)
     for tid in task_ids:
-        auth = make_root_token(env, tid, clock=clock, request_id=f'req_{tid}', lifetime_seconds=7200)
+        auth = make_root_token(env, tid, clock=clock, request_id=f"req_{tid}", lifetime_seconds=7200)
         _seed_claimed_task(
             env,
             task_id=tid,
@@ -2632,7 +2699,18 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
         # in the bridge so they remain durable in JetStream while takeover is pending.
         from custom_transport.protocol1.durable_receiver import DeferDelivery
 
-        answer_delivery = lead_to_worker_delivery(env, clock, 'task.answer', {'task_id': q_parent, 'question_id': q_id, 'text': 'Yes, proceed.'}, sender_key='gw_id', sender_agent=None, sender_session=None, receiver_agent='worker_2', authority=make_root_token(env, q_parent, clock=clock, request_id=f'req_{q_parent}', lifetime_seconds=7200), subject_kind='agent')
+        answer_delivery = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.answer",
+            {"task_id": q_parent, "question_id": q_id, "text": "Yes, proceed."},
+            sender_key="gw_id",
+            sender_agent=None,
+            sender_session=None,
+            receiver_agent="worker_2",
+            authority=make_root_token(env, q_parent, clock=clock, request_id=f"req_{q_parent}", lifetime_seconds=7200),
+            subject_kind="agent",
+        )
         with pytest.raises(DeferDelivery):
             await bridge.handle_inbox_delivery(answer_delivery)
 
@@ -2644,12 +2722,44 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
             agent_role="worker",
             sess_id="s-helper1",
         )
-        result_delivery = lead_to_worker_delivery(env, clock, 'task.result', {'task_id': child, 'sequence': 1, 'outcome': {'state': 'completed', 'answer': {'form': 'text', 'text': 'delegated part completed'}, 'custody_token': 1}}, sender_key='w1_id', sender_agent='helper_1', sender_session='s-helper1', receiver_agent='worker_2', subject_kind='agent')
+        result_delivery = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.result",
+            {
+                "task_id": child,
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "answer": {"form": "text", "text": "delegated part completed"},
+                    "custody_token": 1,
+                },
+            },
+            sender_key="w1_id",
+            sender_agent="helper_1",
+            sender_session="s-helper1",
+            receiver_agent="worker_2",
+            subject_kind="agent",
+        )
         with pytest.raises(DeferDelivery):
             await bridge.handle_inbox_delivery(result_delivery)
 
         # Protocol 1 task.steer also raises DeferDelivery while q_parent has pending takeover!
-        steer_delivery = lead_to_worker_delivery(env, clock, 'task.steer', {'task_id': q_parent, 'steer_id': 'steer_c35_early', 'action': {'type': 'guidance', 'source': 'person_as_is', 'text': 'Keep it concise.'}}, sender_key='ts_id', sender_agent=None, sender_session=None, receiver_agent='worker_2', subject_kind='control')
+        steer_delivery = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.steer",
+            {
+                "task_id": q_parent,
+                "steer_id": "steer_c35_early",
+                "action": {"type": "guidance", "source": "person_as_is", "text": "Keep it concise."},
+            },
+            sender_key="ts_id",
+            sender_agent=None,
+            sender_session=None,
+            receiver_agent="worker_2",
+            subject_kind="control",
+        )
         with caplog.at_level(logging.ERROR):
             with pytest.raises(DeferDelivery):
                 await bridge.handle_control_delivery(steer_delivery)
@@ -3170,7 +3280,21 @@ def test_c42_probe_t_leftover_queued_admitted_task_is_adopted_not_deleted(
         )
         _add_confirmed_task(worker_1, claimed, "claimed work of gone holder")
         env["custody_repo"].record_task_request_copy(
-            make_new_custody_request(admitted, root_task_id=admitted, parent_task_id=None, request_id=f'req_{admitted}', task_number=2, requester_id='lead_1', dispatch_message_id=f'msg_{admitted}', person_ref=env['alice_ref'], copy_expires_at=clock.now + timedelta(hours=2), now=clock.now, sender_roles=frozenset({'lead_host'}), sender_agent_id='lead_1', sender_session_role='lead')
+            make_new_custody_request(
+                admitted,
+                root_task_id=admitted,
+                parent_task_id=None,
+                request_id=f"req_{admitted}",
+                task_number=2,
+                requester_id="lead_1",
+                dispatch_message_id=f"msg_{admitted}",
+                person_ref=env["alice_ref"],
+                copy_expires_at=clock.now + timedelta(hours=2),
+                now=clock.now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
         )
         worker_1.task_manager.add_task(
             Task(task_id=admitted, task_type=MessageMetaType.REQUEST, problem_statement="admitted unclaimed"),
@@ -3236,7 +3360,18 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         assert coord_2.has_pending_pre_adoption_takeover(q_parent) is True
 
         # 1. Gateway task.answer reaches worker_2 while takeover is still pending -> MUST raise DeferDelivery!
-        delivery_2 = lead_to_worker_delivery(env, clock, 'task.answer', {'task_id': q_parent, 'question_id': q_id, 'text': 'Yes, proceed.'}, sender_key='gw_id', sender_agent=None, sender_session=None, receiver_agent='worker_2', authority=make_root_token(env, q_parent, clock=clock, request_id=f'req_{q_parent}', lifetime_seconds=7200), subject_kind='agent')
+        delivery_2 = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.answer",
+            {"task_id": q_parent, "question_id": q_id, "text": "Yes, proceed."},
+            sender_key="gw_id",
+            sender_agent=None,
+            sender_session=None,
+            receiver_agent="worker_2",
+            authority=make_root_token(env, q_parent, clock=clock, request_id=f"req_{q_parent}", lifetime_seconds=7200),
+            subject_kind="agent",
+        )
         with pytest.raises(DeferDelivery):
             await bridge_2.handle_inbox_delivery(delivery_2)
 
@@ -3248,7 +3383,20 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
             agent_role="lead",
             sess_id="s-lead-other",
         )
-        steer_delivery = lead_to_worker_delivery(env, clock, 'task.steer', {'task_id': q_parent, 'steer_id': 'steer_c43_1', 'action': {'type': 'guidance', 'source': 'lead', 'text': 'Stay focused.'}}, sender_agent='lead_other', sender_session='s-lead-other', receiver_agent='worker_2', subject_kind='control')
+        steer_delivery = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.steer",
+            {
+                "task_id": q_parent,
+                "steer_id": "steer_c43_1",
+                "action": {"type": "guidance", "source": "lead", "text": "Stay focused."},
+            },
+            sender_agent="lead_other",
+            sender_session="s-lead-other",
+            receiver_agent="worker_2",
+            subject_kind="control",
+        )
         with pytest.raises(DeferDelivery):
             await bridge_2.handle_control_delivery(steer_delivery)
 
@@ -3318,7 +3466,18 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
 
         assert worker_3.task_manager.get_task_info(q_parent) is not None
         # Redelivered answer now succeeds on worker_3!
-        delivery_3 = lead_to_worker_delivery(env, clock, 'task.answer', {'task_id': q_parent, 'question_id': q_id, 'text': 'Yes, proceed.'}, sender_key='gw_id', sender_agent=None, sender_session=None, receiver_agent='worker_3', authority=make_root_token(env, q_parent, clock=clock, request_id=f'req_{q_parent}', lifetime_seconds=7200), subject_kind='agent')
+        delivery_3 = lead_to_worker_delivery(
+            env,
+            clock,
+            "task.answer",
+            {"task_id": q_parent, "question_id": q_id, "text": "Yes, proceed."},
+            sender_key="gw_id",
+            sender_agent=None,
+            sender_session=None,
+            receiver_agent="worker_3",
+            authority=make_root_token(env, q_parent, clock=clock, request_id=f"req_{q_parent}", lifetime_seconds=7200),
+            subject_kind="agent",
+        )
         status_3 = await bridge_3.handle_inbox_delivery(delivery_3)
         assert status_3 is ReplayStatus.NEW
         assert len(admitted_3) == 1
@@ -3641,7 +3800,21 @@ def test_c47_probe_w_leftover_queued_without_waiting_mark_is_prepared_rearmed_an
             awaiting_custody=False,
         )
         env["custody_repo"].record_task_request_copy(
-            make_new_custody_request(queued_no_mark, root_task_id=queued_no_mark, parent_task_id=None, request_id=f'req_{queued_no_mark}', task_number=3, requester_id='lead_1', dispatch_message_id=f'msg_{queued_no_mark}', person_ref=env['alice_ref'], copy_expires_at=clock.now + timedelta(hours=2), now=clock.now, sender_roles=frozenset({'lead_host'}), sender_agent_id='lead_1', sender_session_role='lead')
+            make_new_custody_request(
+                queued_no_mark,
+                root_task_id=queued_no_mark,
+                parent_task_id=None,
+                request_id=f"req_{queued_no_mark}",
+                task_number=3,
+                requester_id="lead_1",
+                dispatch_message_id=f"msg_{queued_no_mark}",
+                person_ref=env["alice_ref"],
+                copy_expires_at=clock.now + timedelta(hours=2),
+                now=clock.now,
+                sender_roles=frozenset({"lead_host"}),
+                sender_agent_id="lead_1",
+                sender_session_role="lead",
+            )
         )
 
         order: list[str] = []

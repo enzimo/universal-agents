@@ -400,7 +400,22 @@ async def test_pool_delegation_decision43_and_custody_confirmed_handshake(tmp_pa
     assert claimed_body["parent_task_id"] == "task_root_4b"
 
     # Reject wrong custody_window kind for connected host (intermittent window).
-    bad_win_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_pool_4b', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'reconnection', 'ends_at': format_timestamp(clock.now + timedelta(minutes=5))}}, clock.now, authority=root_auth)
+    bad_win_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_pool_4b",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {
+                "renewed_by": "reconnection",
+                "ends_at": format_timestamp(clock.now + timedelta(minutes=5)),
+            },
+        },
+        clock.now,
+        authority=root_auth,
+    )
     bad_win_delivery = _make_delivery(
         trust,
         bad_win_signed,
@@ -414,7 +429,18 @@ async def test_pool_delegation_decision43_and_custody_confirmed_handshake(tmp_pa
     assert win_exc.value.known_at == "/body/custody_window"
 
     # Reject custody.confirmed missing authority for a non-system_work pool task.
-    no_auth_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_pool_4b', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now)
+    no_auth_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_pool_4b",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+    )
     no_auth_delivery = _make_delivery(
         trust,
         no_auth_signed,
@@ -427,7 +453,19 @@ async def test_pool_delegation_decision43_and_custody_confirmed_handshake(tmp_pa
     assert no_auth_exc.value.reason == "not_holder"
 
     # Valid custody.confirmed attaches Decision 43 authority & owner_person_id and unlocks model turn.
-    ok_conf_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_pool_4b', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    ok_conf_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_pool_4b",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     ok_conf_delivery = _make_delivery(
         trust,
         ok_conf_signed,
@@ -538,7 +576,19 @@ async def test_early_custody_buffer_moved_drop_timeout_handback_and_startup_rear
     )
 
     # 1. Early custody.confirmed arrives BEFORE task.request admission.
-    early_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'task_early_ok', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    early_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "task_early_ok",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     early_conf_delivery = _make_delivery(
         trust,
         early_conf,
@@ -572,7 +622,12 @@ async def test_early_custody_buffer_moved_drop_timeout_handback_and_startup_rear
     assert worker_tm.get_task_info("task_early_ok").awaiting_custody is False
 
     # 2. Early custody.moved arrives BEFORE admission -> dropped immediately on registration.
-    early_moved = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 'task_early_lost', 'custody_token': 1, 'sequence': 2, 'reason': 'claimed_elsewhere'}, clock.now)
+    early_moved = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "task_early_lost", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     early_moved_delivery = _make_delivery(
         trust,
         early_moved,
@@ -681,7 +736,18 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
 
     # Insert queued copy in team_services_task_custody.
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_h1', root_task_id='root_h1', parent_task_id='root_h1', request_id='req_h1', requester_id=lead_agent, target_id=worker_type, dispatch_message_id='msg_req_h1', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now),
+        make_new_custody_request(
+            "sub_h1",
+            root_task_id="root_h1",
+            parent_task_id="root_h1",
+            request_id="req_h1",
+            requester_id=lead_agent,
+            target_id=worker_type,
+            dispatch_message_id="msg_req_h1",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        ),
     )
 
     # 1. verify_requester_task_claimed defers while queued.
@@ -698,7 +764,7 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
         verify_requester_task_claimed(custody_repo, del_repo, team_id=TEAM, decoded=w1_claim, now=clock.now)
 
     # team_services commits worker_1 as winner.
-    claim_res = claim_custody_record(custody_repo, 'sub_h1', 'worker_1', claimant_agent_type=worker_type, now=clock.now)
+    claim_res = claim_custody_record(custody_repo, "sub_h1", "worker_1", claimant_agent_type=worker_type, now=clock.now)
     assert claim_res.decision == "confirmed"
 
     # Loser claim from worker_2 is ignored; winner worker_1 updates DelegatedTaskRepository.
@@ -764,9 +830,22 @@ async def test_requester_holder_verification_helpers_and_bridge_routing(tmp_path
 
     # Redispatch (transitions handed_back -> queued), re-claim, and complete so we verify post-task.result report provenance check (C03).
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_h1', root_task_id='root_h1', parent_task_id='root_h1', request_id='req_h1', requester_id=lead_agent, target_id=worker_type, dispatch_message_id='msg_req_h2', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now, has_reassignment=True, reassignment_prior_holder='worker_1'),
+        make_new_custody_request(
+            "sub_h1",
+            root_task_id="root_h1",
+            parent_task_id="root_h1",
+            request_id="req_h1",
+            requester_id=lead_agent,
+            target_id=worker_type,
+            dispatch_message_id="msg_req_h2",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+        ),
     )
-    claim_custody_record(custody_repo, 'sub_h1', 'worker_1', claimant_agent_type=worker_type, now=clock.now)
+    claim_custody_record(custody_repo, "sub_h1", "worker_1", claimant_agent_type=worker_type, now=clock.now)
     custody_repo.record_task_result_copy(
         team_id=TEAM,
         task_id="sub_h1",
@@ -1189,7 +1268,12 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     )
     rx._hold_tracker = _FakeHoldTracker()  # type: ignore[assignment]
 
-    signed = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 't_dlq', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed_elsewhere'}, clock.now)
+    signed = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "t_dlq", "custody_token": 1, "sequence": 1, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     delivery = _make_delivery(
         trust,
         signed,
@@ -1369,7 +1453,19 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
         request_id="req_rearm",
         issued=clock.now,
     )
-    pool_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_rearm_pool', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    pool_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_rearm_pool",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1385,7 +1481,18 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
     assert "sub_rearm_pool" in confirmed
 
     # 2. Deliver valid tokenless custody.confirmed for the restarted system_work task.
-    sys_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sys_rearm_1', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now)
+    sys_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sys_rearm_1",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1416,7 +1523,19 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
         awaiting_custody=True,
         awaiting_custody_since=format_timestamp(clock.now),
     )
-    win_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_admit_win', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    win_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_admit_win",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1583,7 +1702,19 @@ async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatch
     assert ("sub_c25_conf", CONFIRMATION_TIMEOUT_REASON) in dropped
 
     # Delayed attempt-1 custody.confirmed (token=1, seq=1) arrives AFTER drop -> discarded, NOT buffered!
-    late_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_c25_conf', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    late_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_c25_conf",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1605,7 +1736,19 @@ async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatch
     assert "sub_c25_conf" not in confirmed
 
     # Attempt-2 custody.confirmed (token=2, seq=4) succeeds cleanly.
-    a2_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_c25_conf', 'custody_token': 2, 'sequence': 4, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_auth)
+    a2_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_c25_conf",
+            "custody_token": 2,
+            "sequence": 4,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_auth,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1624,7 +1767,12 @@ async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatch
     await asyncio.sleep(0.06)
     assert worker_tm.get_task_info("sub_c25_moved") is None
 
-    late_moved = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 'sub_c25_moved', 'custody_token': 1, 'sequence': 2, 'reason': 'claimed_elsewhere'}, clock.now)
+    late_moved = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "sub_c25_moved", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1638,7 +1786,12 @@ async def test_c25_late_custody_after_drop_does_not_corrupt_or_strand_redispatch
 
     # Also test a stale custody.moved that WAS buffered (e.g. after restart when _dropped_at is empty)
     # before a fresh pool admission arrives -> fresh_admission=True discards it and still sends task.claimed!
-    pre_moved = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 'sub_c25_moved_restart', 'custody_token': 1, 'sequence': 2, 'reason': 'claimed_elsewhere'}, clock.now)
+    pre_moved = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "sub_c25_moved_restart", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     assert await worker_bridge.handle_control_delivery(
         _make_delivery(
             trust,
@@ -1685,7 +1838,17 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
     )
 
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_c26', root_task_id='root_c26', parent_task_id='root_c26', request_id='req_c26', requester_id='lead_1', dispatch_message_id='msg_c26_1', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now)
+        make_new_custody_request(
+            "sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            requester_id="lead_1",
+            dispatch_message_id="msg_c26_1",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
     )
 
     def _hb(
@@ -1719,7 +1882,14 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
     assert q_bad.value.reason == "not_holder"
 
     # Worker 1 claims (token=1), hands back (STATE_HANDED_BACK, prior_holder='worker_1'), requester redispatches -> STATE_QUEUED.
-    claim_custody_record(custody_repo, 'sub_c26', 'worker_1', claimant_runtime_id='host-worker_1', claimant_agent_type='Researcher', now=clock.now)
+    claim_custody_record(
+        custody_repo,
+        "sub_c26",
+        "worker_1",
+        claimant_runtime_id="host-worker_1",
+        claimant_agent_type="Researcher",
+        now=clock.now,
+    )
     custody_repo.record_task_handback_copy(
         team_id=TEAM,
         task_id="sub_c26",
@@ -1730,7 +1900,20 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
         now=clock.now,
     )
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_c26', root_task_id='root_c26', parent_task_id='root_c26', request_id='req_c26', requester_id='lead_1', dispatch_message_id='msg_c26_2', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now, has_reassignment=True, reassignment_prior_holder='worker_1', reassignment_handback_id='hb_worker_1_None')
+        make_new_custody_request(
+            "sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            requester_id="lead_1",
+            dispatch_message_id="msg_c26_2",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_worker_1_None",
+        )
     )
 
     # Case 2: After redispatch back to STATE_QUEUED (prior_holder='worker_1'), redelivered handback returns False.
@@ -1738,7 +1921,14 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
 
     # Case 3: Worker 2 claims attempt 2 (STATE_CLAIMED, holder='worker_2', prior_holder='worker_1', token=2).
     # Prior holder redelivery returns False; unrelated worker_3 is refused as not_holder!
-    claim_custody_record(custody_repo, 'sub_c26', 'worker_2', claimant_runtime_id='host-worker_2', claimant_agent_type='Researcher', now=clock.now)
+    claim_custody_record(
+        custody_repo,
+        "sub_c26",
+        "worker_2",
+        claimant_runtime_id="host-worker_2",
+        claimant_agent_type="Researcher",
+        now=clock.now,
+    )
     assert verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_1", token=1)) is False
     with pytest.raises(DeliveryRefused) as spoof_exc:
         verify_requester_task_handback(custody_repo, del_repo, team_id=TEAM, decoded=_hb("worker_3", token=2))
@@ -1790,9 +1980,28 @@ async def test_c26_verify_requester_task_handback_queued_redispatch_spoof_and_st
 
     # Attempt 3: redispatch and claim by worker_3 (custody_token=3), then advance progress_state to 'in_progress'.
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_c26', root_task_id='root_c26', parent_task_id='root_c26', request_id='req_c26', requester_id='lead_1', dispatch_message_id='msg_c26_3', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now, has_reassignment=True, reassignment_prior_holder='worker_2')
+        make_new_custody_request(
+            "sub_c26",
+            root_task_id="root_c26",
+            parent_task_id="root_c26",
+            request_id="req_c26",
+            requester_id="lead_1",
+            dispatch_message_id="msg_c26_3",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+            has_reassignment=True,
+            reassignment_prior_holder="worker_2",
+        )
     )
-    claim_custody_record(custody_repo, 'sub_c26', 'worker_3', claimant_runtime_id='host-worker_3', claimant_agent_type='Researcher', now=clock.now)
+    claim_custody_record(
+        custody_repo,
+        "sub_c26",
+        "worker_3",
+        claimant_runtime_id="host-worker_3",
+        claimant_agent_type="Researcher",
+        now=clock.now,
+    )
     custody_repo.record_task_progress_or_account_copy(
         team_id=TEAM,
         task_id="sub_c26",
@@ -2196,7 +2405,19 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
     ) == "awaiting"
 
     # Attempt 1's delayed custody.confirmed (token=1, seq=1) must be discarded as stale.
-    late_conf_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_c29', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_tok)
+    late_conf_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_c29",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_tok,
+    )
     late_conf_v = _make_delivery(
         trust,
         late_conf_signed,
@@ -2214,7 +2435,12 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
     assert confirmed == []
 
     # Attempt 1's delayed custody.moved (token=1, seq=2) must also be discarded and must NOT drop attempt 2.
-    late_moved_signed = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 'sub_c29', 'custody_token': 1, 'sequence': 2, 'reason': 'claimed_elsewhere'}, clock.now)
+    late_moved_signed = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "sub_c29", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     late_moved_v = _make_delivery(
         trust,
         late_moved_signed,
@@ -2227,7 +2453,19 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
     assert manager.get_task_info("sub_c29").awaiting_custody is True
 
     # Attempt 2's genuine custody.confirmed (token=2, seq=3) confirms cleanly with token=2.
-    conf2_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'sub_c29', 'custody_token': 2, 'sequence': 3, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_tok)
+    conf2_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "sub_c29",
+            "custody_token": 2,
+            "sequence": 3,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_tok,
+    )
     conf2_v = _make_delivery(
         trust,
         conf2_signed,
@@ -2291,7 +2529,19 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
     root_tok = root_task_token(
         gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="root_f7", request_id="req_f7", issued=clock.now
     )
-    conf_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'task_f7_1', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_tok)
+    conf_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "task_f7_1",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_tok,
+    )
     conf_v = _make_delivery(
         trust,
         conf_signed,
@@ -2310,7 +2560,12 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
 
     # Moved drop also executes inside operations_runtime.
     inside_flags.clear()
-    moved_signed = _sign_worker_frame(ts_id, 'custody.moved', {'task_id': 'task_f7_1', 'custody_token': 1, 'sequence': 2, 'reason': 'claimed_elsewhere'}, clock.now)
+    moved_signed = _sign_worker_frame(
+        ts_id,
+        "custody.moved",
+        {"task_id": "task_f7_1", "custody_token": 1, "sequence": 2, "reason": "claimed_elsewhere"},
+        clock.now,
+    )
     moved_v = _make_delivery(
         trust,
         moved_signed,
@@ -2579,7 +2834,17 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
 
     # 2. Early not_started handback on STATE_QUEUED transitions row -> STATE_HANDED_BACK and blocks late claim.
     custody_repo.record_task_request_copy(
-        make_new_custody_request('task_f12_2', root_task_id='root_f12', parent_task_id='root_f12', request_id='req_f12', requester_id='lead_1', dispatch_message_id='msg_f12_1', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now)
+        make_new_custody_request(
+            "task_f12_2",
+            root_task_id="root_f12",
+            parent_task_id="root_f12",
+            request_id="req_f12",
+            requester_id="lead_1",
+            dispatch_message_id="msg_f12_1",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
     )
     early_hb = custody_repo.record_task_handback_copy(
         team_id=TEAM,
@@ -2600,13 +2865,33 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
     assert early_hb.record.prior_holder_agent_id == "worker_1"
     assert early_hb.record.last_handback_id == "hb_f12_1"
 
-    delayed_claim = claim_custody_record(custody_repo, 'task_f12_2', 'worker_1', claimant_runtime_id=worker_id.runtime, claimant_agent_type='Researcher', now=clock.now + timedelta(seconds=61))
+    delayed_claim = claim_custody_record(
+        custody_repo,
+        "task_f12_2",
+        "worker_1",
+        claimant_runtime_id=worker_id.runtime,
+        claimant_agent_type="Researcher",
+        now=clock.now + timedelta(seconds=61),
+    )
     assert delayed_claim.decision == "claimed_elsewhere"
 
     # 3. F24 (CON-7): Redispatch attempt 2 -> same worker_1 sends fresh attempt-2 handback H2 while STATE_QUEUED ->
     # verify_requester_task_handback raises DeferDelivery (NOT False), while redelivered H1 returns False!
     custody_repo.record_task_request_copy(
-        make_new_custody_request('task_f12_2', root_task_id='root_f12', parent_task_id='root_f12', request_id='req_f12', requester_id='lead_1', dispatch_message_id='msg_f12_2', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=20), now=clock.now + timedelta(seconds=62), has_reassignment=True, reassignment_prior_holder='worker_1', reassignment_handback_id='hb_f12_1')
+        make_new_custody_request(
+            "task_f12_2",
+            root_task_id="root_f12",
+            parent_task_id="root_f12",
+            request_id="req_f12",
+            requester_id="lead_1",
+            dispatch_message_id="msg_f12_2",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=20),
+            now=clock.now + timedelta(seconds=62),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_f12_1",
+        )
     )
     dup_h1 = DecodedTaskHandback(
         handback_id="hb_f12_1",
@@ -2672,7 +2957,19 @@ async def test_f12_f24_timeout_handback_cancels_claim_handles_early_queued_compe
     root_tok = root_task_token(
         gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="root_f12", request_id="req_f12", issued=clock.now
     )
-    late_conf = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'task_f12_comp', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_tok)
+    late_conf = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "task_f12_comp",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_tok,
+    )
     late_v = _make_delivery(
         trust,
         late_conf,
@@ -2953,7 +3250,19 @@ async def test_f22_confirmation_keeps_pool_root_gated_during_finalization_and_re
     root_tok = root_task_token(
         gw_id, team=TEAM, person_ref="p-alice11111111111111111", root_task_id="pool_root_f22", request_id="req_f22", issued=clock.now
     )
-    conf_signed = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'pool_root_f22', 'custody_token': 1, 'sequence': 1, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now, authority=root_tok)
+    conf_signed = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "pool_root_f22",
+            "custody_token": 1,
+            "sequence": 1,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now,
+        authority=root_tok,
+    )
     conf_v = _make_delivery(
         trust,
         conf_signed,
@@ -3015,9 +3324,21 @@ def test_f26_sec4_sec5_recipient_role_and_cancelled_custody_refusal(tmp_path: Pa
     del_repo = DelegatedTaskRepository(storage)
 
     custody_repo.record_task_request_copy(
-        make_new_custody_request('sub_f26', root_task_id='root_f26', parent_task_id='root_f26', request_id='req_f26', requester_id='lead_1', target_kind='agent', target_id='researcher_2', dispatch_message_id='msg_f26_1', person_ref='p-victim111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now)
+        make_new_custody_request(
+            "sub_f26",
+            root_task_id="root_f26",
+            parent_task_id="root_f26",
+            request_id="req_f26",
+            requester_id="lead_1",
+            target_kind="agent",
+            target_id="researcher_2",
+            dispatch_message_id="msg_f26_1",
+            person_ref="p-victim111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
     )
-    claim_custody_record(custody_repo, 'sub_f26', 'researcher_2', claimant_agent_type='Researcher', now=clock.now)
+    claim_custody_record(custody_repo, "sub_f26", "researcher_2", claimant_agent_type="Researcher", now=clock.now)
 
     # Unrelated non-lead specialist 'surveyor_1' refuses worker_result report, escalation question, and task.result!
     with pytest.raises(DeliveryRefused) as exc_rep:
@@ -3153,7 +3474,20 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
 
     # 1. Attempt 1 dispatched to named worker_1 (STATE_QUEUED, custody_token=0).
     custody_repo.record_task_request_copy(
-        make_new_custody_request('task_c43', root_task_id='root_c43', parent_task_id='root_c43', request_id='req_c43', requester_id='lead_1', target_kind='agent', target_id='worker_1', dispatch_message_id='msg_c43_1', authority_token=root_auth, person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now)
+        make_new_custody_request(
+            "task_c43",
+            root_task_id="root_c43",
+            parent_task_id="root_c43",
+            request_id="req_c43",
+            requester_id="lead_1",
+            target_kind="agent",
+            target_id="worker_1",
+            dispatch_message_id="msg_c43_1",
+            authority_token=root_auth,
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
     )
 
     # Worker admits attempt 1 locally (awaiting_custody=True), and times out BEFORE task.claimed reaches team_services.
@@ -3209,7 +3543,23 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
 
     # 2. Requester redispatches attempt 2 -> same worker_1 admits and claims it -> custody_token=2.
     custody_repo.record_task_request_copy(
-        make_new_custody_request('task_c43', root_task_id='root_c43', parent_task_id='root_c43', request_id='req_c43', requester_id='lead_1', target_kind='agent', target_id='worker_1', dispatch_message_id='msg_c43_2', authority_token=root_auth, person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=20), now=clock.now + timedelta(seconds=65), has_reassignment=True, reassignment_prior_holder='worker_1', reassignment_handback_id='hb_c43_1')
+        make_new_custody_request(
+            "task_c43",
+            root_task_id="root_c43",
+            parent_task_id="root_c43",
+            request_id="req_c43",
+            requester_id="lead_1",
+            target_kind="agent",
+            target_id="worker_1",
+            dispatch_message_id="msg_c43_2",
+            authority_token=root_auth,
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=20),
+            now=clock.now + timedelta(seconds=65),
+            has_reassignment=True,
+            reassignment_prior_holder="worker_1",
+            reassignment_handback_id="hb_c43_1",
+        )
     )
     manager.add_task(
         Task(task_id="task_c43", parent_task_id="root_c43", task_type=MessageMetaType.REQUEST, problem_statement="Attempt 2"),
@@ -3230,12 +3580,31 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
         fresh_admission=True,
         arm_timer=False,
     )
-    claim2 = claim_custody_record(custody_repo, 'task_c43', 'worker_1', claimant_runtime_id=worker_id.runtime, claimant_agent_type='Researcher', now=clock.now + timedelta(seconds=66))
+    claim2 = claim_custody_record(
+        custody_repo,
+        "task_c43",
+        "worker_1",
+        claimant_runtime_id=worker_id.runtime,
+        claimant_agent_type="Researcher",
+        now=clock.now + timedelta(seconds=66),
+    )
     assert claim2.decision == "confirmed" and claim2.record is not None
     assert claim2.record.custody_token == 2
     assert claim2.record.custody_sequence == 1
 
-    conf_frame = _sign_worker_frame(ts_id, 'custody.confirmed', {'task_id': 'task_c43', 'custody_token': claim2.record.custody_token, 'sequence': claim2.record.custody_sequence, 'reason': 'claimed', 'custody_window': {'renewed_by': 'host_record', 'seconds': 300}}, clock.now + timedelta(seconds=66), authority=root_auth)
+    conf_frame = _sign_worker_frame(
+        ts_id,
+        "custody.confirmed",
+        {
+            "task_id": "task_c43",
+            "custody_token": claim2.record.custody_token,
+            "sequence": claim2.record.custody_sequence,
+            "reason": "claimed",
+            "custody_window": {"renewed_by": "host_record", "seconds": 300},
+        },
+        clock.now + timedelta(seconds=66),
+        authority=root_auth,
+    )
     verified = _make_delivery(
         trust,
         conf_frame,
@@ -3257,7 +3626,21 @@ async def test_c43_early_queued_timeout_handback_advances_custody_token_for_atte
 
     # 3. Early queued edge-bound named-agent confirmation timeout (STATE_FAILED) also advances custody_token 0 -> 1.
     custody_repo.record_task_request_copy(
-        make_new_custody_request('task_c43_edge', root_task_id='task_c43_edge', parent_task_id=None, request_id='req_c43_edge', origin='person_request', requester_id='web', requester_target='edge', target_kind='agent', target_id='lead_1', dispatch_message_id='msg_c43_edge_1', person_ref='p-alice11111111111111111', copy_expires_at=clock.now + timedelta(minutes=10), now=clock.now)
+        make_new_custody_request(
+            "task_c43_edge",
+            root_task_id="task_c43_edge",
+            parent_task_id=None,
+            request_id="req_c43_edge",
+            origin="person_request",
+            requester_id="web",
+            requester_target="edge",
+            target_kind="agent",
+            target_id="lead_1",
+            dispatch_message_id="msg_c43_edge_1",
+            person_ref="p-alice11111111111111111",
+            copy_expires_at=clock.now + timedelta(minutes=10),
+            now=clock.now,
+        )
     )
     edge_early_hb = custody_repo.record_task_handback_copy(
         team_id=TEAM,

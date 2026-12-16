@@ -181,9 +181,19 @@ async def _setup_reassigned_subtask(
     await env["write_host_record"](env["w1_id"], issued_at=clock.now)
     await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
-    lead_auth = make_root_token(env, root_task_id, clock=clock, request_id=f'req_{root_task_id}', lifetime_seconds=3600)
-    await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': task_id, 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': root_task_id, 'parent_task_id': root_task_id, 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'collect data'}, agent='lead_1', session='s-lead', authority=lead_auth)
-    await claim_delegated_task(env, task_id, claim_id=f'clm_{task_id}_1')
+    lead_auth = make_root_token(env, root_task_id, clock=clock, request_id=f"req_{root_task_id}", lifetime_seconds=3600)
+    await send_team_work(
+        env,
+        "lead_id",
+        kind="task.request",
+        body=make_task_request_body(
+            task_id, target_id="Researcher", target_kind="pool", root_task_id=root_task_id, instructions="collect data"
+        ),
+        agent="lead_1",
+        session="s-lead",
+        authority=lead_auth,
+    )
+    await claim_delegated_task(env, task_id, claim_id=f"clm_{task_id}_1")
     # Advance past worker_1's 300s + 30s connected custody window so lead can reassign.
     clock.advance(335)
     await env["write_host_record"](env["w2_id"], issued_at=clock.now)
@@ -191,7 +201,19 @@ async def _setup_reassigned_subtask(
     decision: dict[str, Any] = {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}}
     if from_checkpoint is not None:
         decision["from_checkpoint"] = dict(from_checkpoint)
-    reassign_reply = await call_custody_decide(env, 'lead_id', body={'request_id': f'dec_reassign_{task_id}', 'task_id': task_id, 'seen_custody_token': 1, 'decision': decision}, agent='lead_1', session='s-lead', authority=lead_auth)
+    reassign_reply = await call_custody_decide(
+        env,
+        "lead_id",
+        body={
+            "request_id": f"dec_reassign_{task_id}",
+            "task_id": task_id,
+            "seen_custody_token": 1,
+            "decision": decision,
+        },
+        agent="lead_1",
+        session="s-lead",
+        authority=lead_auth,
+    )
     assert reassign_reply == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
     return {"lead_auth": lead_auth, "task_id": task_id, "root_task_id": root_task_id}
 
@@ -360,21 +382,68 @@ def test_former_holder_late_result_storage_non_holder_refusal_and_adopt_late_wor
 
         # Auth & validation guards on custody.decide(adopt_late_work):
         # 1) Worker cannot adopt late work -> not_allowed.
-        worker_adopt = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_adopt_worker', 'task_id': 'sub_lw1', 'seen_custody_token': 2, 'decision': {'type': 'adopt_late_work', 'late_message_id': primary_mid, 'stop_current': True}}, agent='worker_2', session='s-w2')
+        worker_adopt = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_adopt_worker",
+                "task_id": "sub_lw1",
+                "seen_custody_token": 2,
+                "decision": {"type": "adopt_late_work", "late_message_id": primary_mid, "stop_current": True},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert worker_adopt["outcome"] == "not_allowed"
 
         # 2) Wrong root_task authority -> not_own_request.
-        wrong_auth = make_root_token(env, 'other_root', clock=clock, request_id='req_other', lifetime_seconds=3600)
-        wrong_root_reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_adopt_wrong_root', 'task_id': 'sub_lw1', 'seen_custody_token': 2, 'decision': {'type': 'adopt_late_work', 'late_message_id': primary_mid, 'stop_current': True}}, agent='lead_1', session='s-lead', authority=wrong_auth)
+        wrong_auth = make_root_token(env, "other_root", clock=clock, request_id="req_other", lifetime_seconds=3600)
+        wrong_root_reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_adopt_wrong_root",
+                "task_id": "sub_lw1",
+                "seen_custody_token": 2,
+                "decision": {"type": "adopt_late_work", "late_message_id": primary_mid, "stop_current": True},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=wrong_auth,
+        )
         assert wrong_root_reply["outcome"] == "not_own_request"
 
         # 3) Stale custody_token -> stale_custody.
-        stale_reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_adopt_stale', 'task_id': 'sub_lw1', 'seen_custody_token': 1, 'decision': {'type': 'adopt_late_work', 'late_message_id': primary_mid, 'stop_current': True}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        stale_reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_adopt_stale",
+                "task_id": "sub_lw1",
+                "seen_custody_token": 1,
+                "decision": {"type": "adopt_late_work", "late_message_id": primary_mid, "stop_current": True},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert stale_reply["outcome"] == "stale_custody"
         assert stale_reply["current_custody_token"] == 2
 
         # 4) Unknown late_message_id -> late_work_not_found.
-        missing_reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_adopt_missing', 'task_id': 'sub_lw1', 'seen_custody_token': 2, 'decision': {'type': 'adopt_late_work', 'late_message_id': new_message_id(), 'stop_current': True}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        missing_reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_adopt_missing",
+                "task_id": "sub_lw1",
+                "seen_custody_token": 2,
+                "decision": {"type": "adopt_late_work", "late_message_id": new_message_id(), "stop_current": True},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert missing_reply["outcome"] == "late_work_not_found"
 
         # 5) Valid adopt_late_work(stop_current=True) adopts W1's result and stops current holder W2!
@@ -443,9 +512,17 @@ def test_reassign_custody_window_open_and_gateway_override_with_checkpoint(tmp_p
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
-        lead_auth = make_root_token(env, 'root_ov1', clock=clock, request_id='req_ov1', lifetime_seconds=3600)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_ov1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_ov1', 'parent_task_id': 'root_ov1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead', authority=lead_auth)
-        await claim_delegated_task(env, 'sub_ov1', claim_id='clm_ov1')
+        lead_auth = make_root_token(env, "root_ov1", clock=clock, request_id="req_ov1", lifetime_seconds=3600)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body("sub_ov1", target_id="Researcher", target_kind="pool", root_task_id="root_ov1"),
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
+        await claim_delegated_task(env, "sub_ov1", claim_id="clm_ov1")
 
         cp = {
             "sha256": "b" * 43,
@@ -454,7 +531,19 @@ def test_reassign_custody_window_open_and_gateway_override_with_checkpoint(tmp_p
             "name": "v1.json",
         }
         # Lead reassign while window open is refused with custody_window_open.
-        reply_open = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_ov_open', 'task_id': 'sub_ov1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}, 'from_checkpoint': cp}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        reply_open = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_ov_open",
+                "task_id": "sub_ov1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}, "from_checkpoint": cp},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert reply_open["outcome"] == "custody_window_open"
         assert "window_ends_at" in reply_open
 
@@ -466,7 +555,18 @@ def test_reassign_custody_window_open_and_gateway_override_with_checkpoint(tmp_p
             person_ref=env["alice_ref"],
             issued=clock.now,
         )
-        reply_gw = await call_custody_decide(env, 'gw_id', body={'request_id': 'dec_ov_gw', 'task_id': 'sub_ov1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}, 'from_checkpoint': cp}, 'override': {'warning_shown': 'both_holders_may_act'}}, authority=alice_cmd)
+        reply_gw = await call_custody_decide(
+            env,
+            "gw_id",
+            body={
+                "request_id": "dec_ov_gw",
+                "task_id": "sub_ov1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}, "from_checkpoint": cp},
+                "override": {"warning_shown": "both_holders_may_act"},
+            },
+            authority=alice_cmd,
+        )
         assert reply_gw == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
         updated = env["custody_repo"].get(TEAM, "sub_ov1")
         assert updated is not None and updated.from_checkpoint == cp
@@ -795,9 +895,23 @@ def test_fn_custody_catalog_and_tools_with_short_labels(tmp_path: Path, monkeypa
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
-        lead_auth = make_root_token(env, 'root_tool1', clock=clock, request_id='req_tool1', lifetime_seconds=3600)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_tool1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_tool1', 'parent_task_id': 'root_tool1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'analyze logs'}, agent='lead_1', session='s-lead', authority=lead_auth)
-        await claim_delegated_task(env, 'sub_tool1', claim_id='clm_tool1')
+        lead_auth = make_root_token(env, "root_tool1", clock=clock, request_id="req_tool1", lifetime_seconds=3600)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_tool1",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_tool1",
+                instructions="analyze logs",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
+        await claim_delegated_task(env, "sub_tool1", claim_id="clm_tool1")
         clock.advance(335)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
@@ -1434,7 +1548,19 @@ def test_c35_adopt_late_work_stop_current_false_still_sends_custody_moved(tmp_pa
         )
 
         env["js"].published.clear()
-        reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_adopt_no_stop', 'task_id': 'sub_c35', 'seen_custody_token': 2, 'decision': {'type': 'adopt_late_work', 'late_message_id': late_mid, 'stop_current': False}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_adopt_no_stop",
+                "task_id": "sub_c35",
+                "seen_custody_token": 2,
+                "decision": {"type": "adopt_late_work", "late_message_id": late_mid, "stop_current": False},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert reply == {"outcome": "ok", "custody_token": 3, "holder": "worker_1"}
         published = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         moved_w2 = [
@@ -1589,7 +1715,19 @@ def test_r1_1_reassigned_back_former_holder_late_work_emits_old_custody_token(tm
         # Step 2: Advance past W2's custody window and reassign back to W1(token 3).
         clock.advance(400)
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
-        reply_back = await call_custody_decide(env, 'lead_id', body={'request_id': 'req_back_to_w1', 'task_id': 'sub_r11', 'seen_custody_token': 2, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_1'}}}, agent='lead_1', session='s-lead', authority=setup['lead_auth'])
+        reply_back = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "req_back_to_w1",
+                "task_id": "sub_r11",
+                "seen_custody_token": 2,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_1"}},
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=setup["lead_auth"],
+        )
         assert reply_back["outcome"] == "ok"
         assert reply_back["custody_token"] == 3
         assert reply_back["holder"] == "worker_1"
@@ -1721,9 +1859,23 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
-        lead_auth = make_root_token(env, 'root_cp1', clock=clock, request_id='req_cp1', lifetime_seconds=3600)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_cp1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_cp1', 'parent_task_id': 'root_cp1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'Collect quarterly metrics'}, agent='lead_1', session='s-lead', authority=lead_auth)
-        await claim_delegated_task(env, 'sub_cp1', claim_id='clm_cp1')
+        lead_auth = make_root_token(env, "root_cp1", clock=clock, request_id="req_cp1", lifetime_seconds=3600)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_cp1",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_cp1",
+                instructions="Collect quarterly metrics",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
+        await claim_delegated_task(env, "sub_cp1", claim_id="clm_cp1")
 
         # Store real checkpoint JSON in UA1_BLOBS and reassign to worker_2 with from_checkpoint.
         blobs = _MemBlobStore()
@@ -1740,7 +1892,23 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
         clock.advance(400)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
         env["js"].published.clear()
-        reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'req_reassign_cp1', 'task_id': 'sub_cp1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}, 'from_checkpoint': cp_ref}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "req_reassign_cp1",
+                "task_id": "sub_cp1",
+                "seen_custody_token": 1,
+                "decision": {
+                    "type": "reassign",
+                    "to": {"target": "agent", "agent": "worker_2"},
+                    "from_checkpoint": cp_ref,
+                },
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert reply["outcome"] == "ok"
 
         # team_services published a contract-valid signed task.steer(guidance) to worker_2's control subject!
@@ -1973,7 +2141,13 @@ def test_c41_reassignment_checkpoint_is_cleared_across_reassignments_pool_claims
             env_d["verify_to_team_work"](
                 env_d["lead_id"],
                 kind="task.request",
-                body=make_task_request_body('sub_c41d', target_id='Researcher', target_kind='pool', root_task_id='root_c41d', instructions='Pool reassign checkpoint once'),
+                body=make_task_request_body(
+                    "sub_c41d",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    root_task_id="root_c41d",
+                    instructions="Pool reassign checkpoint once",
+                ),
                 agent="lead_1",
                 session="s-lead",
                 authority=lead_auth_d,
@@ -2121,24 +2295,90 @@ def test_c42_early_queued_not_started_handback_preserves_pool_reassignment_check
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
 
-        lead_auth = make_root_token(env, 'root_c42', clock=clock, request_id='req_c42', lifetime_seconds=3600)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c42', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c42', 'parent_task_id': 'root_c42', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'Collect metrics'}, agent='lead_1', session='s-lead', authority=lead_auth)
-        await claim_delegated_task(env, 'sub_c42', claim_id='clm_c42_w1')
+        lead_auth = make_root_token(env, "root_c42", clock=clock, request_id="req_c42", lifetime_seconds=3600)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_c42",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_c42",
+                instructions="Collect metrics",
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
+        await claim_delegated_task(env, "sub_c42", claim_id="clm_c42_w1")
         # Reassign to pool("Researcher") with from_checkpoint=CP1 (after custody window expires).
         clock.advance(400)
         await env["write_host_record"](env["w2_id"], issued_at=clock.now)
-        reply = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_c42_pool_cp1', 'task_id': 'sub_c42', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'pool', 'pool': 'Researcher'}, 'from_checkpoint': cp1}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        reply = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_c42_pool_cp1",
+                "task_id": "sub_c42",
+                "seen_custody_token": 1,
+                "decision": {
+                    "type": "reassign",
+                    "to": {"target": "pool", "pool": "Researcher"},
+                    "from_checkpoint": cp1,
+                },
+            },
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         assert reply == {"outcome": "ok", "custody_token": 2}
         # Redispatch task.request to pool so row transitions STATE_HANDED_BACK -> STATE_QUEUED while keeping CP1.
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c42', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c42', 'parent_task_id': 'root_c42', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'Collect metrics', 'reassignment': {'prior_holder': 'worker_1', 'prior_disposition': 'interrupted', 'interruption_count': 1, 'actions': []}}, agent='lead_1', session='s-lead', authority=lead_auth)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_c42",
+                target_id="Researcher",
+                target_kind="pool",
+                root_task_id="root_c42",
+                instructions="Collect metrics",
+                extra={
+                    "reassignment": {
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "interrupted",
+                        "interruption_count": 1,
+                        "actions": [],
+                    }
+                },
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=lead_auth,
+        )
         # F12: W2 sends early-queued not_started confirmation-timeout handback (no custody_token)!
         env["js"].published.clear()
-        await send_team_work(env, 'w2_id', kind='task.handback', body={'handback_id': 'hb_c42_f12_early', 'task_id': 'sub_c42', 'disposition': 'not_started', 'launch_id': 'launch_c42_w2', 'reason': 'custody_confirmation_timeout', 'actions': []}, agent='worker_2', session='s-w2')
+        await send_team_work(
+            env,
+            "w2_id",
+            kind="task.handback",
+            body={
+                "handback_id": "hb_c42_f12_early",
+                "task_id": "sub_c42",
+                "disposition": "not_started",
+                "launch_id": "launch_c42_w2",
+                "reason": "custody_confirmation_timeout",
+                "actions": [],
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         row_after_f12 = env["custody_repo"].get(TEAM, "sub_c42")
         assert row_after_f12 is not None and row_after_f12.from_checkpoint == cp1
 
         # Next pool claimant (worker_1) claims -> receives EXACTLY ONE reassign_cp_ steer carrying CP1!
-        await claim_delegated_task(env, 'sub_c42', claim_id='clm_c42_w1_final')
+        await claim_delegated_task(env, "sub_c42", claim_id="clm_c42_w1_final")
         cp_steers = [
             json.loads(payload.decode("utf-8"))
             for _subj, payload, _headers in env["js"].published

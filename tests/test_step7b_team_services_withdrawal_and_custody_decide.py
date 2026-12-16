@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from tests.protocol1_custody_support import (
+    make_task_request_body,
     call_custody_decide,
 )
 
@@ -221,12 +222,29 @@ def test_task_stop_withdraws_queued_pool_task_and_rejects_late_claimant(tmp_path
             subject=f"ua.v1.{TEAM}.lead-host-1.work.pool.Researcher",
             frame={"kind": "task.request", "body": {"task_id": "sub_q1"}},
         )
-        auth = make_root_token(env, 'root_1', clock=clock, request_id='req_1')
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_q1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_1', 'parent_task_id': 'root_1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'research'}, agent='lead_1', session='s-lead', authority=auth)
+        auth = make_root_token(env, "root_1", clock=clock, request_id="req_1")
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_q1", target_id="Researcher", target_kind="pool", root_task_id="root_1", instructions="research"
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=auth,
+        )
         assert await env["records"].read_report("team_view", team_view_task_key(TEAM, "sub_q1"), now=clock.now) is not None
 
         # Lead stops the unclaimed pool task.
-        status = await send_team_work(env, 'lead_id', kind='task.stop', body={'task_id': 'sub_q1', 'stop_id': 'stop_q1', 'reason': 'user cancelled', 'cascade_to_subtasks': True}, agent='lead_1', session='s-lead')
+        status = await send_team_work(
+            env,
+            "lead_id",
+            kind="task.stop",
+            body={"task_id": "sub_q1", "stop_id": "stop_q1", "reason": "user cancelled", "cascade_to_subtasks": True},
+            agent="lead_1",
+            session="s-lead",
+        )
         assert status is ReplayStatus.NEW
         row = env["custody_repo"].get(TEAM, "sub_q1")
         assert row is not None and row.state == STATE_WITHDRAWN and row.authority_token_json is None
@@ -234,7 +252,7 @@ def test_task_stop_withdraws_queued_pool_task_and_rejects_late_claimant(tmp_path
         assert await env["records"].read_report("team_view", team_view_task_key(TEAM, "sub_q1"), now=clock.now) is None
 
         # Late claimant that already pulled sub_q1 sends task.claimed -> gets custody.moved(reason='withdrawn').
-        await claim_delegated_task(env, 'sub_q1', claim_id='clm_late_1')
+        await claim_delegated_task(env, "sub_q1", claim_id="clm_late_1")
         published_frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         moved = [f for f in published_frames if f["kind"] == "custody.moved" and f["body"]["task_id"] == "sub_q1"]
         assert len(moved) == 1
@@ -253,19 +271,41 @@ def test_c01_task_stop_on_claimed_task_keeps_holder_until_cancelled_result(tmp_p
 
     async def _run() -> None:
         await open_standard_sessions(env)
-        auth = make_root_token(env, 'root_c01', clock=clock, request_id='req_c01')
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c01', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c01', 'parent_task_id': 'root_c01', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead', authority=auth)
-        await claim_delegated_task(env, 'sub_c01', claim_id='clm_c01')
+        auth = make_root_token(env, "root_c01", clock=clock, request_id="req_c01")
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body("sub_c01", target_id="Researcher", target_kind="pool", root_task_id="root_c01"),
+            agent="lead_1",
+            session="s-lead",
+            authority=auth,
+        )
+        await claim_delegated_task(env, "sub_c01", claim_id="clm_c01")
         # Unauthorized non-lead worker cannot stop another task.
         await env["place_and_open_session"](
             "non_lead_on_lh", host_identity=env["lead_id"], agent_type="Researcher", agent_role="worker", sess_id="s-nl"
         )
         with pytest.raises(DeliveryRefused) as exc_unauth:
-            await send_team_work(env, 'lead_id', kind='task.stop', body={'task_id': 'sub_c01', 'stop_id': 'stop_bad', 'cascade_to_subtasks': True}, agent='non_lead_on_lh', session='s-nl')
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.stop",
+                body={"task_id": "sub_c01", "stop_id": "stop_bad", "cascade_to_subtasks": True},
+                agent="non_lead_on_lh",
+                session="s-nl",
+            )
         assert exc_unauth.value.reason == "not_holder"
 
         # Lead sends task.stop -> row stays STATE_CLAIMED with stop_requested_at set, task.stop forwarded to worker_1.
-        await send_team_work(env, 'lead_id', kind='task.stop', body={'task_id': 'sub_c01', 'stop_id': 'stop_c01', 'reason': 'stop now', 'cascade_to_subtasks': True}, agent='lead_1', session='s-lead')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.stop",
+            body={"task_id": "sub_c01", "stop_id": "stop_c01", "reason": "stop now", "cascade_to_subtasks": True},
+            agent="lead_1",
+            session="s-lead",
+        )
         row_stopping = env["custody_repo"].get(TEAM, "sub_c01")
         assert row_stopping is not None
         assert row_stopping.state == STATE_CLAIMED
@@ -283,7 +323,9 @@ def test_c01_task_stop_on_claimed_task_keeps_holder_until_cancelled_result(tmp_p
         assert forwarded[0]["body"]["stop_id"] == forwarded_stop_id("stop_c01", "worker_1")
 
         # Racing claim while stop_requested is refused with custody.moved(reason='cancelled').
-        await claim_delegated_task(env, 'sub_c01', claim_id='clm_c01_race', agent='worker_2', host_key='w2_id', session='s-w2')
+        await claim_delegated_task(
+            env, "sub_c01", claim_id="clm_c01_race", agent="worker_2", host_key="w2_id", session="s-w2"
+        )
         published_frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         moved_cancel = [
             f for f in published_frames if f["kind"] == "custody.moved" and f["audience"]["id"] == "worker_2"
@@ -291,12 +333,34 @@ def test_c01_task_stop_on_claimed_task_keeps_holder_until_cancelled_result(tmp_p
         assert len(moved_cancel) == 1 and moved_cancel[0]["body"]["reason"] == "cancelled"
 
         # Holder sends cancelled task.result -> accepted cleanly, transitions to STATE_CANCELLED!
-        await send_team_work(env, 'w1_id', kind='task.result', body={'task_id': 'sub_c01', 'sequence': 1, 'outcome': {'state': 'cancelled', 'custody_token': 1, 'reason': 'stopped'}}, agent='worker_1', session='s-w1')
+        await send_team_work(
+            env,
+            "w1_id",
+            kind="task.result",
+            body={
+                "task_id": "sub_c01",
+                "sequence": 1,
+                "outcome": {"state": "cancelled", "custody_token": 1, "reason": "stopped"},
+            },
+            agent="worker_1",
+            session="s-w1",
+        )
         row_done = env["custody_repo"].get(TEAM, "sub_c01")
         assert row_done is not None and row_done.state == STATE_CANCELLED and row_done.authority_token_json is None
 
         # A second idempotent cancelled task.result from the same holder with matching token is NOT dead-lettered!
-        status_dup = await send_team_work(env, 'w1_id', kind='task.result', body={'task_id': 'sub_c01', 'sequence': 2, 'outcome': {'state': 'cancelled', 'custody_token': 1, 'reason': 'stopped'}}, agent='worker_1', session='s-w1')
+        status_dup = await send_team_work(
+            env,
+            "w1_id",
+            kind="task.result",
+            body={
+                "task_id": "sub_c01",
+                "sequence": 2,
+                "outcome": {"state": "cancelled", "custody_token": 1, "reason": "stopped"},
+            },
+            agent="worker_1",
+            session="s-w1",
+        )
         assert status_dup is ReplayStatus.NEW
 
     asyncio.run(_run())
@@ -373,11 +437,41 @@ def test_c02_schedule_occurrence_handback_seeds_row_and_enforces_reassignment(tm
 
         # Spoofed handback from worker_2 (not occurrence.agent_id) is refused as task_unknown.
         with pytest.raises(DeliveryRefused) as exc_spoof:
-            await send_team_work(env, 'w2_id', kind='task.handback', body={'handback_id': 'hb_spoof', 'task_id': 'task_sched_c02', 'disposition': 'interrupted', 'custody_token': 1, 'launch_id': 'launch-w2', 'reason': 'lease_lost', 'actions': []}, agent='worker_2', session='s-w2')
+            await send_team_work(
+                env,
+                "w2_id",
+                kind="task.handback",
+                body={
+                    "handback_id": "hb_spoof",
+                    "task_id": "task_sched_c02",
+                    "disposition": "interrupted",
+                    "custody_token": 1,
+                    "launch_id": "launch-w2",
+                    "reason": "lease_lost",
+                    "actions": [],
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
         assert exc_spoof.value.reason == "task_unknown"
 
         # Real worker_1 handback seeds STATE_HANDED_BACK row!
-        await send_team_work(env, 'w1_id', kind='task.handback', body={'handback_id': 'hb_sched_1', 'task_id': 'task_sched_c02', 'disposition': 'interrupted', 'custody_token': 1, 'launch_id': 'launch-w1', 'reason': 'lease_lost', 'actions': []}, agent='worker_1', session='s-w1')
+        await send_team_work(
+            env,
+            "w1_id",
+            kind="task.handback",
+            body={
+                "handback_id": "hb_sched_1",
+                "task_id": "task_sched_c02",
+                "disposition": "interrupted",
+                "custody_token": 1,
+                "launch_id": "launch-w1",
+                "reason": "lease_lost",
+                "actions": [],
+            },
+            agent="worker_1",
+            session="s-w1",
+        )
         seeded = env["custody_repo"].get(TEAM, "task_sched_c02")
         assert seeded is not None
         assert seeded.state == STATE_HANDED_BACK
@@ -400,17 +494,88 @@ def test_c02_schedule_occurrence_handback_seeds_row_and_enforces_reassignment(tm
 
         # Redispatch with wrong prior_holder is refused.
         with pytest.raises(DeliveryRefused) as exc_bad_prior:
-            await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_sched_c02', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'schedule_run', 'root_task_id': 'task_sched_c02', 'reply_to': {'target': 'edge', 'id': 'gateway-1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'redispatch', 'reassignment': {'handback_id': 'hb_sched_1', 'prior_holder': 'worker_2', 'prior_disposition': 'interrupted', 'interruption_count': 1, 'actions': []}}, agent='lead_1', session='s-lead', authority=sched_auth)
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.request",
+                body=make_task_request_body(
+                    "task_sched_c02",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    origin="schedule_run",
+                    reply_to_target="edge",
+                    reply_to_id="gateway-1",
+                    instructions="redispatch",
+                    extra={
+                        "reassignment": {
+                            "handback_id": "hb_sched_1",
+                            "prior_holder": "worker_2",
+                            "prior_disposition": "interrupted",
+                            "interruption_count": 1,
+                            "actions": [],
+                        }
+                    },
+                ),
+                agent="lead_1",
+                session="s-lead",
+                authority=sched_auth,
+            )
         assert exc_bad_prior.value.reason == "not_holder"
 
         # Valid lead pool redispatch with matching body.reassignment transitions to STATE_QUEUED!
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_sched_c02', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'schedule_run', 'root_task_id': 'task_sched_c02', 'reply_to': {'target': 'edge', 'id': 'gateway-1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'redispatch', 'reassignment': {'handback_id': 'hb_sched_1', 'prior_holder': 'worker_1', 'prior_disposition': 'interrupted', 'interruption_count': 1, 'actions': []}}, agent='lead_1', session='s-lead', authority=sched_auth)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "task_sched_c02",
+                target_id="Researcher",
+                target_kind="pool",
+                origin="schedule_run",
+                reply_to_target="edge",
+                reply_to_id="gateway-1",
+                instructions="redispatch",
+                extra={
+                    "reassignment": {
+                        "handback_id": "hb_sched_1",
+                        "prior_holder": "worker_1",
+                        "prior_disposition": "interrupted",
+                        "interruption_count": 1,
+                        "actions": [],
+                    }
+                },
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=sched_auth,
+        )
         requeued = env["custody_repo"].get(TEAM, "task_sched_c02")
         assert requeued is not None and requeued.state == STATE_QUEUED and requeued.requester_id == "gateway-1"
 
         # Sending body.reassignment on a brand-new or non-handed_back task is refused.
         with pytest.raises(DeliveryRefused) as exc_brand_new:
-            await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_brand_new_reass', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_new', 'parent_task_id': 'root_new', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'invalid', 'reassignment': {'prior_holder': 'worker_1', 'prior_disposition': 'not_started', 'interruption_count': 1, 'actions': []}}, agent='lead_1', session='s-lead')
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.request",
+                body=make_task_request_body(
+                    "task_brand_new_reass",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    root_task_id="root_new",
+                    instructions="invalid",
+                    extra={
+                        "reassignment": {
+                            "prior_holder": "worker_1",
+                            "prior_disposition": "not_started",
+                            "interruption_count": 1,
+                            "actions": [],
+                        }
+                    },
+                ),
+                agent="lead_1",
+                session="s-lead",
+            )
         assert exc_brand_new.value.reason == "not_holder"
 
     asyncio.run(_run())
@@ -434,35 +599,101 @@ def test_custody_decide_windows_liveness_worker_takeover_and_c04_guards(tmp_path
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
 
         # Short-lived authority token (expires in 120s < 330s custody window!) to test C04 expired authority omission.
-        short_auth = make_root_token(env, 'root_dec1', clock=clock, request_id='req_dec1', lifetime_seconds=120)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_dec1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_dec1', 'parent_task_id': 'root_dec1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead', authority=short_auth)
-        await claim_delegated_task(env, 'sub_dec1', claim_id='clm_dec1')
+        short_auth = make_root_token(env, "root_dec1", clock=clock, request_id="req_dec1", lifetime_seconds=120)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_dec1", target_id="Researcher", target_kind="pool", root_task_id="root_dec1"
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=short_auth,
+        )
+        await claim_delegated_task(env, "sub_dec1", claim_id="clm_dec1")
         row1 = env["custody_repo"].get(TEAM, "sub_dec1")
         assert row1 is not None and row1.holder_session_id == "s-w1" and row1.custody_token == 1
 
         # (a) While worker_1's host_record window is open, worker_2 self-takeover gets custody_window_open.
-        reply_open = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_open_1', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply_open = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_open_1",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_open["outcome"] == "custody_window_open"
         expected_end = format_timestamp(NOW + timedelta(seconds=300 + CLOCK_SKEW_SECONDS))
         assert reply_open["window_ends_at"] == expected_end
 
         # (b) worker_2 trying to reassign to someone else or to a pool is refused not_allowed.
-        reply_other_target = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_w2_other', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'pool', 'pool': 'Researcher'}}}, agent='worker_2', session='s-w2')
+        reply_other_target = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_w2_other",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "pool", "pool": "Researcher"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_other_target["outcome"] == "not_allowed"
 
         # (c) Non-gateway override is refused not_allowed.
-        reply_bad_ovr = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_bad_ovr', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}, 'override': {'warning_shown': 'both_holders_may_act'}}, agent='lead_1', session='s-lead')
+        reply_bad_ovr = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_bad_ovr",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                "override": {"warning_shown": "both_holders_may_act"},
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert reply_bad_ovr["outcome"] == "not_allowed"
 
         # (d) Advance clock past custody window (335s > 330s) AND past short_auth expiry (120s)!
         clock.advance(335.0)
         # Re-sending the SAME request_id ('dec_open_1') returns the stored custody_window_open final outcome!
-        reply_open_retry = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_open_1', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply_open_retry = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_open_1",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_open_retry == reply_open
 
         # (e) C04: Fresh request_id after window_ends_at succeeds even though stored authority expired!
         env["js"].published.clear()
-        reply_takeover = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_takeover_2', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply_takeover = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_takeover_2",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_takeover == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
         row2 = env["custody_repo"].get(TEAM, "sub_dec1")
         assert row2 is not None and row2.holder_agent_id == "worker_2" and row2.custody_token == 2
@@ -488,7 +719,18 @@ def test_custody_decide_windows_liveness_worker_takeover_and_c04_guards(tmp_path
         assert "authority" not in confirmed[0]  # C04: expired authority omitted!
 
         # (f) Retry of dec_takeover_2 returns exact stored ok reply without mutating token!
-        reply_takeover_retry = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_takeover_2', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply_takeover_retry = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_takeover_2",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_takeover_retry == reply_takeover
         assert env["custody_repo"].get(TEAM, "sub_dec1").custody_token == 2
 
@@ -510,12 +752,34 @@ def test_custody_decide_windows_liveness_worker_takeover_and_c04_guards(tmp_path
         closed_bytes = json.dumps(closed_s2).encode("utf-8")
         await (await env["js"].key_value("UA1_CERTS")).put(session_key(INSTALLATION, TEAM, "s-w2"), closed_bytes)
 
-        reply_unplaced = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_unplaced', 'task_id': 'sub_dec1', 'seen_custody_token': 2, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'ghost_worker'}}}, agent='lead_1', session='s-lead')
+        reply_unplaced = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_unplaced",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 2,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "ghost_worker"}},
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert reply_unplaced["outcome"] == "not_allowed"
 
         # (h) C04: Lead reassigning to intermittent target host assigns reconnection custody_window!
         env["js"].published.clear()
-        reply_int = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_to_int', 'task_id': 'sub_dec1', 'seen_custody_token': 2, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_int'}}}, agent='lead_1', session='s-lead')
+        reply_int = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_to_int",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 2,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_int"}},
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert reply_int == {"outcome": "ok", "custody_token": 3, "holder": "worker_int"}
         frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         confirmed_int = [f for f in frames if f["kind"] == "custody.confirmed"]
@@ -526,23 +790,71 @@ def test_custody_decide_windows_liveness_worker_takeover_and_c04_guards(tmp_path
         bob_cmd = command_token(
             env["gw_id"], team=TEAM, command_id="dec_bob_ovr", person_ref=env["bob_ref"], issued=clock.now
         )
-        reply_bob = await call_custody_decide(env, 'gw_id', body={'request_id': 'dec_bob_ovr', 'task_id': 'sub_dec1', 'seen_custody_token': 3, 'decision': {'type': 'reassign', 'to': {'target': 'pool', 'pool': 'Researcher'}}, 'override': {'warning_shown': 'both_holders_may_act'}}, authority=bob_cmd)
+        reply_bob = await call_custody_decide(
+            env,
+            "gw_id",
+            body={
+                "request_id": "dec_bob_ovr",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 3,
+                "decision": {"type": "reassign", "to": {"target": "pool", "pool": "Researcher"}},
+                "override": {"warning_shown": "both_holders_may_act"},
+            },
+            authority=bob_cmd,
+        )
         assert reply_bob["outcome"] == "not_allowed"
 
         alice_cmd = command_token(
             env["gw_id"], team=TEAM, command_id="dec_alice_ovr", person_ref=env["alice_ref"], issued=clock.now
         )
         env["js"].published.clear()
-        reply_alice = await call_custody_decide(env, 'gw_id', body={'request_id': 'dec_alice_ovr', 'task_id': 'sub_dec1', 'seen_custody_token': 3, 'decision': {'type': 'reassign', 'to': {'target': 'pool', 'pool': 'Researcher'}}, 'override': {'warning_shown': 'both_holders_may_act'}}, authority=alice_cmd)
+        reply_alice = await call_custody_decide(
+            env,
+            "gw_id",
+            body={
+                "request_id": "dec_alice_ovr",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 3,
+                "decision": {"type": "reassign", "to": {"target": "pool", "pool": "Researcher"}},
+                "override": {"warning_shown": "both_holders_may_act"},
+            },
+            authority=alice_cmd,
+        )
         assert reply_alice == {"outcome": "ok", "custody_token": 4}
         row_pool = env["custody_repo"].get(TEAM, "sub_dec1")
         assert row_pool is not None and row_pool.state == STATE_HANDED_BACK and row_pool.target_kind == "pool"
 
         # (j) stale_custody and adopt_late_work -> late_work_not_found.
-        reply_stale = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_stale', 'task_id': 'sub_dec1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_1'}}}, agent='lead_1', session='s-lead')
+        reply_stale = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_stale",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_1"}},
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert reply_stale["outcome"] == "stale_custody" and reply_stale["current_custody_token"] == 4
 
-        reply_late = await call_custody_decide(env, 'lead_id', body={'request_id': 'dec_late', 'task_id': 'sub_dec1', 'seen_custody_token': 4, 'decision': {'type': 'adopt_late_work', 'late_message_id': '01960000-0000-7000-8000-000000000001', 'stop_current': False}}, agent='lead_1', session='s-lead')
+        reply_late = await call_custody_decide(
+            env,
+            "lead_id",
+            body={
+                "request_id": "dec_late",
+                "task_id": "sub_dec1",
+                "seen_custody_token": 4,
+                "decision": {
+                    "type": "adopt_late_work",
+                    "late_message_id": "01960000-0000-7000-8000-000000000001",
+                    "stop_current": False,
+                },
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert reply_late["outcome"] == "late_work_not_found"
 
     asyncio.run(_run())
@@ -558,14 +870,35 @@ def test_custody_decide_host_revocation_bypasses_window_and_carries_live_authori
         await open_standard_sessions(env)
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
 
-        live_auth = make_root_token(env, 'root_rev1', clock=clock, request_id='req_rev1', lifetime_seconds=3600)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_rev1', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_rev1', 'parent_task_id': 'root_rev1', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead', authority=live_auth)
-        await claim_delegated_task(env, 'sub_rev1', claim_id='clm_rev1')
+        live_auth = make_root_token(env, "root_rev1", clock=clock, request_id="req_rev1", lifetime_seconds=3600)
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_rev1", target_id="Researcher", target_kind="pool", root_task_id="root_rev1"
+            ),
+            agent="lead_1",
+            session="s-lead",
+            authority=live_auth,
+        )
+        await claim_delegated_task(env, "sub_rev1", claim_id="clm_rev1")
 
         # Revoke worker-host-1 certificate -> immediate takeover succeeds despite fresh host_record!
         env["revoke_host"](env["w1_id"])
         env["js"].published.clear()
-        reply = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_rev_takeover', 'task_id': 'sub_rev1', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply = await call_custody_decide(
+            env,
+            "w2_id",
+            body={
+                "request_id": "dec_rev_takeover",
+                "task_id": "sub_rev1",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
         frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         confirmed = [f for f in frames if f["kind"] == "custody.confirmed"]
@@ -599,8 +932,21 @@ def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp
 
         try:
             # Claim task_long at T=0 and heartbeat every 30s up to T=600s (> 330s!).
-            await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_long', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c10', 'parent_task_id': 'root_c10', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'long work'}, agent='lead_1', session='s-lead')
-            await claim_delegated_task(env, 'task_long', claim_id='clm_long')
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.request",
+                body=make_task_request_body(
+                    "task_long",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    root_task_id="root_c10",
+                    instructions="long work",
+                ),
+                agent="lead_1",
+                session="s-lead",
+            )
+            await claim_delegated_task(env, "task_long", claim_id="clm_long")
             for step in range(0, 601, 30):
                 clock.now = NOW + timedelta(seconds=step)
                 await env["write_host_record"](env["w1_id"], issued_at=clock.now)
@@ -614,7 +960,18 @@ def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp
             assert await env["records"].read_report("host", env["w1_id"].runtime, now=clock.now) is None
 
             # At T=635s, 295s remain on worker_1's window (ends at T=600+330=930s) -> MUST refuse!
-            reply_still_open = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_c10_open', 'task_id': 'task_long', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+            reply_still_open = await call_custody_decide(
+                env,
+                "w2_id",
+                body={
+                    "request_id": "dec_c10_open",
+                    "task_id": "task_long",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
             assert reply_still_open["outcome"] == "custody_window_open"
             assert reply_still_open["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=930))
 
@@ -629,25 +986,72 @@ def test_c10_host_watch_survives_30s_ttl_restart_and_prevents_window_revival(tmp
                 clock=lambda: clock.now,
             )
             await restarted_ops.prepare()
-            reply_after_restart = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_c10_restart', 'task_id': 'task_long', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2', ops=restarted_ops)
+            reply_after_restart = await call_custody_decide(
+                env,
+                "w2_id",
+                body={
+                    "request_id": "dec_c10_restart",
+                    "task_id": "task_long",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="worker_2",
+                session="s-w2",
+                ops=restarted_ops,
+            )
             assert reply_after_restart["outcome"] == "custody_window_open"
             assert reply_after_restart["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=635 + 330))
 
             # (3a) Decide between T=930 and T=950 while host has NO record (T=935 > 600+330) -> approved (C14).
             clock.now = NOW + timedelta(seconds=935)
-            reply_during_gap = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_c14_during_gap', 'task_id': 'task_long', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+            reply_during_gap = await call_custody_decide(
+                env,
+                "w2_id",
+                body={
+                    "request_id": "dec_c14_during_gap",
+                    "task_id": "task_long",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
             assert reply_during_gap == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
 
             # (3b) Separate task claimed at T=0, heartbeating until T=600, gap until T=950, then host record
             # returns at T=950: decide at T=955 MUST be refused with window_ends_at=T=1280 (C14 lead ruling).
             clock.now = NOW
-            await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_long_resumed', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c14', 'parent_task_id': 'root_c14', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'long work resumed after pause'}, agent='lead_1', session='s-lead')
-            await claim_delegated_task(env, 'task_long_resumed', claim_id='clm_long_resumed')
+            await send_team_work(
+                env,
+                "lead_id",
+                kind="task.request",
+                body=make_task_request_body(
+                    "task_long_resumed",
+                    target_id="Researcher",
+                    target_kind="pool",
+                    root_task_id="root_c14",
+                    instructions="long work resumed after pause",
+                ),
+                agent="lead_1",
+                session="s-lead",
+            )
+            await claim_delegated_task(env, "task_long_resumed", claim_id="clm_long_resumed")
             clock.now = NOW + timedelta(seconds=950)
             await env["write_host_record"](env["w1_id"], issued_at=clock.now)
             await asyncio.sleep(0)
             clock.now = NOW + timedelta(seconds=955)
-            reply_after_return = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_c14_after_return', 'task_id': 'task_long_resumed', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+            reply_after_return = await call_custody_decide(
+                env,
+                "w2_id",
+                body={
+                    "request_id": "dec_c14_after_return",
+                    "task_id": "task_long_resumed",
+                    "seen_custody_token": 1,
+                    "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                },
+                agent="worker_2",
+                session="s-w2",
+            )
             assert reply_after_return["outcome"] == "custody_window_open"
             assert reply_after_return["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=1280))
         finally:
@@ -671,8 +1075,17 @@ def test_c11_forwarded_task_stop_distinct_idempotency_keys_and_loopback(tmp_path
         assert forwarded_stop_id("stop_1", "worker_1") != forwarded_stop_id("stop_1", "worker_2")
         assert forwarded_stop_id("stop_1", "worker_1") != "stop_1"
 
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c11', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c11', 'parent_task_id': 'root_c11', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead')
-        await claim_delegated_task(env, 'sub_c11', claim_id='clm_c11', agent='worker_2', host_key='w2_id', session='s-w2')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body("sub_c11", target_id="Researcher", target_kind="pool", root_task_id="root_c11"),
+            agent="lead_1",
+            session="s-lead",
+        )
+        await claim_delegated_task(
+            env, "sub_c11", claim_id="clm_c11", agent="worker_2", host_key="w2_id", session="s-w2"
+        )
 
         # Lead sends primary task.stop to former holder worker_1 + work.team copy with stop_id='stop_c11'.
         lead_primary_frame = sign_frame(
@@ -765,11 +1178,42 @@ def test_c12_handback_after_stop_and_claim_retry_on_stop_requested(tmp_path: Pat
             subject=f"ua.v1.{TEAM}.lead-host-1.work.pool.Researcher",
             frame={"kind": "task.request", "body": {"task_id": "sub_c12_hb"}},
         )
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c12_hb', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c12', 'parent_task_id': 'root_c12', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead')
-        await claim_delegated_task(env, 'sub_c12_hb', claim_id='clm_c12_1')
-        await send_team_work(env, 'lead_id', kind='task.stop', body={'task_id': 'sub_c12_hb', 'stop_id': 'stop_c12_hb', 'reason': 'stop', 'cascade_to_subtasks': True}, agent='lead_1', session='s-lead')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_c12_hb", target_id="Researcher", target_kind="pool", root_task_id="root_c12"
+            ),
+            agent="lead_1",
+            session="s-lead",
+        )
+        await claim_delegated_task(env, "sub_c12_hb", claim_id="clm_c12_1")
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.stop",
+            body={"task_id": "sub_c12_hb", "stop_id": "stop_c12_hb", "reason": "stop", "cascade_to_subtasks": True},
+            agent="lead_1",
+            session="s-lead",
+        )
         # worker_1 hands the task back (e.g. lease loss) before receiving task.stop.
-        await send_team_work(env, 'w1_id', kind='task.handback', body={'handback_id': 'hb_c12_after_stop', 'task_id': 'sub_c12_hb', 'disposition': 'interrupted', 'custody_token': 1, 'launch_id': 'launch-w1', 'reason': 'lease_lost', 'actions': []}, agent='worker_1', session='s-w1')
+        await send_team_work(
+            env,
+            "w1_id",
+            kind="task.handback",
+            body={
+                "handback_id": "hb_c12_after_stop",
+                "task_id": "sub_c12_hb",
+                "disposition": "interrupted",
+                "custody_token": 1,
+                "launch_id": "launch-w1",
+                "reason": "lease_lost",
+                "actions": [],
+            },
+            agent="worker_1",
+            session="s-w1",
+        )
         row_hb = env["custody_repo"].get(TEAM, "sub_c12_hb")
         assert row_hb is not None
         assert row_hb.state == STATE_WITHDRAWN
@@ -780,20 +1224,45 @@ def test_c12_handback_after_stop_and_claim_retry_on_stop_requested(tmp_path: Pat
 
         # A redelivered claim by worker_2 MUST get custody.moved(reason='withdrawn'), never custody.confirmed!
         env["js"].published.clear()
-        await claim_delegated_task(env, 'sub_c12_hb', claim_id='clm_c12_late', agent='worker_2', host_key='w2_id', session='s-w2')
+        await claim_delegated_task(
+            env, "sub_c12_hb", claim_id="clm_c12_late", agent="worker_2", host_key="w2_id", session="s-w2"
+        )
         frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
         assert not any(f["kind"] == "custody.confirmed" for f in frames)
         moved = [f for f in frames if f["kind"] == "custody.moved" and f["audience"]["id"] == "worker_2"]
         assert len(moved) == 1 and moved[0]["body"]["reason"] == "withdrawn"
 
         # --- Path 2: Current holder retries task.claimed while stop_requested (edge-bound) ---
-        auth_edge = make_root_token(env, 'root_c12_edge', clock=clock, request_id='req_c12_edge')
-        await send_team_work(env, 'gw_id', kind='task.request', body={'task_id': 'root_c12_edge', 'target': {'kind': 'agent', 'id': 'lead_1'}, 'work': {'origin': 'person_request', 'root_task_id': 'root_c12_edge', 'reply_to': {'target': 'edge', 'id': 'gateway-1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'edge task'}, authority=auth_edge)
-        await claim_delegated_task(env, 'root_c12_edge', claim_id='clm_edge_1', agent='lead_1', host_key='lead_id', session='s-lead')
-        await send_team_work(env, 'lead_id', kind='task.stop', body={'task_id': 'root_c12_edge', 'stop_id': 'stop_edge', 'reason': 'stop', 'cascade_to_subtasks': True}, agent='lead_1', session='s-lead')
+        auth_edge = make_root_token(env, "root_c12_edge", clock=clock, request_id="req_c12_edge")
+        await send_team_work(
+            env,
+            "gw_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "root_c12_edge",
+                target_id="lead_1",
+                origin="person_request",
+                reply_to_id="gateway-1",
+                instructions="edge task",
+            ),
+            authority=auth_edge,
+        )
+        await claim_delegated_task(
+            env, "root_c12_edge", claim_id="clm_edge_1", agent="lead_1", host_key="lead_id", session="s-lead"
+        )
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.stop",
+            body={"task_id": "root_c12_edge", "stop_id": "stop_edge", "reason": "stop", "cascade_to_subtasks": True},
+            agent="lead_1",
+            session="s-lead",
+        )
         # Holder retries task.claimed -> atomically transitions to STATE_CANCELLED with EDGE_TERMINAL_VIEW_TTL_SECONDS!
         env["js"].published.clear()
-        await claim_delegated_task(env, 'root_c12_edge', claim_id='clm_edge_retry', agent='lead_1', host_key='lead_id', session='s-lead')
+        await claim_delegated_task(
+            env, "root_c12_edge", claim_id="clm_edge_retry", agent="lead_1", host_key="lead_id", session="s-lead"
+        )
         row_edge = env["custody_repo"].get(TEAM, "root_c12_edge")
         assert row_edge is not None
         assert row_edge.state == STATE_CANCELLED
@@ -807,11 +1276,31 @@ def test_c12_handback_after_stop_and_claim_retry_on_stop_requested(tmp_path: Pat
         assert len(moved_holder) == 1 and moved_holder[0]["body"]["reason"] == "cancelled"
 
         # If lead_1 still sends a racing cancelled task.result with matching custody_token, it is accepted idempotently!
-        status_res = await send_team_work(env, 'lead_id', kind='task.result', body={'task_id': 'root_c12_edge', 'sequence': 1, 'outcome': {'state': 'cancelled', 'custody_token': 1, 'reason': 'stopped'}}, agent='lead_1', session='s-lead')
+        status_res = await send_team_work(
+            env,
+            "lead_id",
+            kind="task.result",
+            body={
+                "task_id": "root_c12_edge",
+                "sequence": 1,
+                "outcome": {"state": "cancelled", "custody_token": 1, "reason": "stopped"},
+            },
+            agent="lead_1",
+            session="s-lead",
+        )
         assert status_res is ReplayStatus.NEW
 
         # --- Path 3: Defensive guard: STATE_HANDED_BACK row with stop_requested_at set can never be confirmed ---
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c12_def', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c12', 'parent_task_id': 'root_c12', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "sub_c12_def", target_id="Researcher", target_kind="pool", root_task_id="root_c12"
+            ),
+            agent="lead_1",
+            session="s-lead",
+        )
         with env["custody_repo"]._connect() as conn:
             conn.execute(
                 "UPDATE team_services_task_custody SET state = ?, stop_requested_at = ? "
@@ -820,7 +1309,9 @@ def test_c12_handback_after_stop_and_claim_retry_on_stop_requested(tmp_path: Pat
             )
             conn.commit()
         env["js"].published.clear()
-        await claim_delegated_task(env, 'sub_c12_def', claim_id='clm_c12_def', agent='worker_2', host_key='w2_id', session='s-w2')
+        await claim_delegated_task(
+            env, "sub_c12_def", claim_id="clm_c12_def", agent="worker_2", host_key="w2_id", session="s-w2"
+        )
         row_def = env["custody_repo"].get(TEAM, "sub_c12_def")
         assert row_def is not None and row_def.state == STATE_WITHDRAWN
         frames = [json.loads(data.decode("utf-8")) for _, data, _ in env["js"].published]
@@ -846,8 +1337,15 @@ def test_c13_fresh_revocations_renewed_target_cert_and_public_session_lookup(tmp
         assert [s.session for s in w2_sessions] == ["s-w2"]
 
         await env["write_host_record"](env["w1_id"], issued_at=clock.now)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'sub_c13', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c13', 'parent_task_id': 'root_c13', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'work'}, agent='lead_1', session='s-lead')
-        await claim_delegated_task(env, 'sub_c13', claim_id='clm_c13')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body("sub_c13", target_id="Researcher", target_kind="pool", root_task_id="root_c13"),
+            agent="lead_1",
+            session="s-lead",
+        )
+        await claim_delegated_task(env, "sub_c13", claim_id="clm_c13")
 
         # (1) Write a fresh revocations.<installation> listing worker-host-1 ONLY to UA1_CERTS (NOT in memory!),
         # and build a cold TrustStore missing worker-host-1's cert (simulating a fresh team_services restart).
@@ -929,7 +1427,18 @@ def test_c13_fresh_revocations_renewed_target_cert_and_public_session_lookup(tmp
         # Call custody.decide signed with worker-host-2's renewed epoch-2 identity -> MUST:
         # 1. Refresh revocations.<installation> from UA1_CERTS and recognize worker-host-1 is retired!
         # 2. Fall back from expired/replaced worker-host-2 epoch-1 cert (from placement) to valid epoch-2 cert!
-        reply_ok = await call_custody_decide(env, w2_e2_id, body={'request_id': 'dec_c13_renewed_and_revoked', 'task_id': 'sub_c13', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2')
+        reply_ok = await call_custody_decide(
+            env,
+            w2_e2_id,
+            body={
+                "request_id": "dec_c13_renewed_and_revoked",
+                "task_id": "sub_c13",
+                "seen_custody_token": 1,
+                "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+            },
+            agent="worker_2",
+            session="s-w2",
+        )
         assert reply_ok == {"outcome": "ok", "custody_token": 2, "holder": "worker_2"}
 
         # (3) Also verify cold_store missing holder cert fetches host.<inst>.<runtime>.* from UA1_CERTS!
@@ -1014,8 +1523,17 @@ def test_c15_host_watch_reopen_silence_and_refused_record_logging(
 
     async def _run() -> None:
         await open_standard_sessions(env)
-        await send_team_work(env, 'lead_id', kind='task.request', body={'task_id': 'task_c15', 'target': {'kind': 'pool', 'id': 'Researcher'}, 'work': {'origin': 'delegation', 'root_task_id': 'root_c15', 'parent_task_id': 'root_c15', 'reply_to': {'target': 'agent', 'id': 'lead_1'}, 'topology': 'hub_and_spoke'}, 'instructions': 'c15 work'}, agent='lead_1', session='s-lead')
-        await claim_delegated_task(env, 'task_c15', claim_id='clm_c15')
+        await send_team_work(
+            env,
+            "lead_id",
+            kind="task.request",
+            body=make_task_request_body(
+                "task_c15", target_id="Researcher", target_kind="pool", root_task_id="root_c15", instructions="c15 work"
+            ),
+            agent="lead_1",
+            session="s-lead",
+        )
+        await claim_delegated_task(env, "task_c15", claim_id="clm_c15")
         await env["write_host_record"](env["w1_id"], issued_at=NOW)
 
         ops = CustodyOperations(
@@ -1046,7 +1564,19 @@ def test_c15_host_watch_reopen_silence_and_refused_record_logging(
                 # Even though last observed host record was at T=0 and KV is empty at T=405,
                 # reopening the watch raised _started_at to T=400 -> window ends at T=730!
                 clock.now = NOW + timedelta(seconds=405)
-                reply = await call_custody_decide(env, 'w2_id', body={'request_id': 'dec_c15_after_close', 'task_id': 'task_c15', 'seen_custody_token': 1, 'decision': {'type': 'reassign', 'to': {'target': 'agent', 'agent': 'worker_2'}}}, agent='worker_2', session='s-w2', ops=ops)
+                reply = await call_custody_decide(
+                    env,
+                    "w2_id",
+                    body={
+                        "request_id": "dec_c15_after_close",
+                        "task_id": "task_c15",
+                        "seen_custody_token": 1,
+                        "decision": {"type": "reassign", "to": {"target": "agent", "agent": "worker_2"}},
+                    },
+                    agent="worker_2",
+                    session="s-w2",
+                    ops=ops,
+                )
                 assert reply["outcome"] == "custody_window_open"
                 assert reply["window_ends_at"] == format_timestamp(NOW + timedelta(seconds=400 + 330))
 
