@@ -1241,8 +1241,6 @@ OBJECTIVE_RECORD_WRITERS = {
     "storage/objective_repository.py",
     "custom_agents/task_manager_objectives.py",
     "team_transfer/objectives.py",
-    # Standalone Phase 4 benchmark harness seeds synthetic objective rows directly.
-    "scripts/benchmark_phase4_coordination.py",
 }
 _OBJECTIVE_WRITES = {"insert_objective", "_insert_objective", "_commit_change"}
 

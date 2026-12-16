@@ -11,7 +11,7 @@ const OPEN_LINK = ".broker-card-open";
 const MESSAGE_BOX = "#message-input";
 const DONE = "Done. This secure page is closed.";
 // The preview conversation that holds the broker cards. The thread list also has sample threads
-// (scripts/preview_web_chat_threads.py) and opens the first of them, so the probe picks this row
+// (tests/web_chat_browser_fixture.py) and opens the first of them, so the probe picks this row
 // by its session key.
 const PREVIEW_THREAD_ROW = '.thread-row[data-session-key="website:web-chat:dev"] .thread-button';
 

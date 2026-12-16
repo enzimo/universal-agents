@@ -1,6 +1,6 @@
 // Browser checks for Web Chat's thread list against the aesthetic preview:
 //   node web_chat_thread_list_probe.cjs <base url> [screenshot folder]
-// The preview serves sample threads in every section (preview_web_chat_threads.py).
+// The fixture serves sample threads in every section (tests/web_chat_browser_fixture.py).
 // Checks A1 (layout and rows in view), A8 (menu by right-click, keyboard and long
 // press; Rename and Delete), A9 (hover preview) and the review points on narrow
 // screens (C22), waiting labels (C24) and the card over the open chat (C30).

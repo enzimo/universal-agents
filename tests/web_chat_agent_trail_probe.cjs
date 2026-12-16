@@ -2,7 +2,7 @@
 //   node web_chat_agent_trail_probe.cjs <base url> [screenshot folder]
 // The preview serves rows with trails, two agents working, a busy row nobody has
 // reported on, twenty turns, a Needs you row and specialists in blue, violet,
-// yellow and lime (scripts/preview_web_chat_threads.py).
+// yellow and lime (tests/web_chat_browser_fixture.py).
 // - Contrast: every triangle against the pixels drawn behind it (the trail hidden,
 //   the box captured), in normal, hovered, active and Needs you rows, light and
 //   dark, with motion off so the mesh holds still. At least 3:1 everywhere.
