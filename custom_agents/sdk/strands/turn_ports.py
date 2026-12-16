@@ -393,12 +393,8 @@ def _noop_telemetry_emit(_record: Dict[str, Any]) -> None:
     return None
 
 
-def _noop_telemetry_span_attrs(**_kwargs: Any) -> Dict[str, str]:
-    return {}
-
-
-def _noop_telemetry_visibility(**_kwargs: Any) -> tuple[str, Optional[str]]:
-    return ("private_unowned", None)
+def _noop_telemetry_context(**_kwargs: Any) -> Any:
+    return None
 
 
 class WaitForSteeringHoldBeforeCommitOperation(Protocol):
@@ -466,13 +462,7 @@ class TurnRuntimeEffects:
         _noop_refresh_shared_work_count
     )
     emit_telemetry_turn: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
-    emit_telemetry_action: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
-    build_telemetry_span_attributes: Callable[..., Dict[str, str]] = (
-        _noop_telemetry_span_attrs
-    )
-    resolve_telemetry_visibility: Callable[..., tuple[str, Optional[str]]] = (
-        _noop_telemetry_visibility
-    )
+    resolve_telemetry_context: Callable[..., Any] = _noop_telemetry_context
     telemetry_capture_settings: Any = None
 
 

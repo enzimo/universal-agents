@@ -1,4 +1,4 @@
-"""OpenTelemetry helpers layered onto the existing Strands telemetry surface (C10, C79).
+"""OpenTelemetry helpers layered onto the existing Strands telemetry surface (C10, C79, C90).
 
 Security and operability invariants:
 - One decision point (`resolve_otlp_trace_export_target`) resolves `(endpoint, headers)` together:
@@ -11,9 +11,12 @@ Security and operability invariants:
     config, or manifests) and NEVER on an operator's external endpoint.
   - Metrics stay on their existing `StrandsTelemetry.setup_meter` destination and NEVER receive the
     activity collector ingest token.
-- Enables gzip compression (`Compression.Gzip`), bounded batch export (`max_export_batch_size=128`),
-  SDK GenAI content redaction (`gen_ai_unredacted_attributes=` appended to any existing
-  `OTEL_SEMCONV_STABILITY_OPT_IN`, C79), and non-blocking `atexit` shutdown.
+- Local-collector trace export ONLY enables gzip compression (`Compression.Gzip`), bounded batch
+  export (`max_export_batch_size=128`), a 5-second timeout, and SDK GenAI content redaction
+  (`gen_ai_unredacted_attributes=` appended to `OTEL_SEMCONV_STABILITY_OPT_IN`). Operator-configured
+  external OTLP endpoints keep their existing Strands/OTel behavior untouched (C90).
+- Logged destination labels include only `scheme://host[:port]` (never credentials, paths, or query
+  parameters, C90).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import os
 import threading
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, Mapping, MutableMapping, Optional
+from urllib.parse import urlsplit
 
 from opentelemetry import trace as trace_api
 
@@ -53,6 +57,30 @@ class OtlpTraceExportTarget:
     routed_to_local_collector: bool
     warning_reason: Optional[str] = None
     destination_label: str = "default-otlp-environment"
+
+
+def sanitize_endpoint_for_log(url: Optional[str]) -> str:
+    """Return only ``scheme://host[:port]`` so URL credentials/query keys are never logged (C90)."""
+
+    raw = str(url or "").strip()
+    if not raw:
+        return "default-otlp-environment"
+    try:
+        parsed = urlsplit(raw)
+        scheme = (parsed.scheme or "").strip().lower()
+        hostname = (parsed.hostname or "").strip()
+        if not scheme or not hostname:
+            return "<configured-endpoint>"
+        host_repr = f"[{hostname}]" if ":" in hostname else hostname
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port is not None:
+            return f"{scheme}://{host_repr}:{port}"
+        return f"{scheme}://{host_repr}"
+    except Exception:  # noqa: BLE001
+        return "<configured-endpoint>"
 
 
 def ensure_otel_content_redaction_opt_in(
@@ -96,7 +124,7 @@ def resolve_otlp_trace_export_target(
             endpoint=explicit_endpoint,
             headers=base_headers,
             routed_to_local_collector=False,
-            destination_label=explicit_endpoint,
+            destination_label=sanitize_endpoint_for_log(explicit_endpoint),
         )
 
     env_traces_endpoint = str(
@@ -107,7 +135,7 @@ def resolve_otlp_trace_export_target(
             endpoint=env_traces_endpoint,
             headers=base_headers,
             routed_to_local_collector=False,
-            destination_label=env_traces_endpoint,
+            destination_label=sanitize_endpoint_for_log(env_traces_endpoint),
         )
 
     if not activity_collector_otlp_ingest_enabled:
@@ -157,7 +185,7 @@ def resolve_otlp_trace_export_target(
         endpoint=local_endpoint,
         headers=local_headers,
         routed_to_local_collector=True,
-        destination_label=local_endpoint,
+        destination_label=sanitize_endpoint_for_log(local_endpoint),
     )
 
 
@@ -214,7 +242,7 @@ def configure_strands_otel(
     activity_collector_otlp_ingest_enabled: bool = True,
     tracer_provider: Any = None,
 ) -> bool:
-    """Initialize Strands/OpenTelemetry exporters once per process when enabled (C10, C79)."""
+    """Initialize Strands/OpenTelemetry exporters once per process when enabled (C10, C79, C90)."""
     global _OTEL_CONFIGURED, _OTEL_CONFIGURATION_KEY, _ACTIVE_TRACER_PROVIDER, _ATEXIT_REGISTERED
 
     if not enabled:
@@ -241,14 +269,6 @@ def configure_strands_otel(
         if _OTEL_CONFIGURED and _OTEL_CONFIGURATION_KEY == configuration_key:
             return True
 
-        if enable_traces:
-            ensure_otel_content_redaction_opt_in()
-
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
-            Compression,
-            OTLPSpanExporter,
-        )
-        from opentelemetry.sdk.trace.export import BatchSpanProcessor
         from strands.telemetry.config import StrandsTelemetry
 
         if service_name:
@@ -262,23 +282,42 @@ def configure_strands_otel(
                     "%s event=otel_local_trace_autoroute_skipped",
                     target.warning_reason,
                 )
-            exporter_kwargs: Dict[str, Any] = {
-                "compression": Compression.Gzip,
-                "timeout": DEFAULT_OTLP_EXPORT_TIMEOUT_SECONDS,
-            }
-            if target.endpoint:
-                exporter_kwargs["endpoint"] = target.endpoint
-            if target.headers:
-                # Headers (including local collector Bearer token) stay strictly in memory.
-                exporter_kwargs["headers"] = dict(target.headers)
+            if target.routed_to_local_collector:
+                # Apply local-collector redaction, gzip compression, bounded batch size, and
+                # short timeout ONLY when routing to the local ua-telemetry collector (C90).
+                ensure_otel_content_redaction_opt_in()
+                from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+                    Compression,
+                    OTLPSpanExporter,
+                )
+                from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-            otlp_exporter = OTLPSpanExporter(**exporter_kwargs)
-            batch_processor = BatchSpanProcessor(
-                otlp_exporter,
-                max_export_batch_size=DEFAULT_OTLP_BATCH_MAX_EXPORT_SIZE,
-                export_timeout_millis=int(DEFAULT_OTLP_EXPORT_TIMEOUT_SECONDS * 1000),
-            )
-            telemetry.tracer_provider.add_span_processor(batch_processor)
+                exporter_kwargs: Dict[str, Any] = {
+                    "compression": Compression.Gzip,
+                    "timeout": DEFAULT_OTLP_EXPORT_TIMEOUT_SECONDS,
+                }
+                if target.endpoint:
+                    exporter_kwargs["endpoint"] = target.endpoint
+                if target.headers:
+                    # Headers (including local collector Bearer token) stay strictly in memory.
+                    exporter_kwargs["headers"] = dict(target.headers)
+
+                otlp_exporter = OTLPSpanExporter(**exporter_kwargs)
+                batch_processor = BatchSpanProcessor(
+                    otlp_exporter,
+                    max_export_batch_size=DEFAULT_OTLP_BATCH_MAX_EXPORT_SIZE,
+                    export_timeout_millis=int(DEFAULT_OTLP_EXPORT_TIMEOUT_SECONDS * 1000),
+                )
+                telemetry.tracer_provider.add_span_processor(batch_processor)
+            else:
+                # Preserve operator endpoint configuration and OTel environment variables untouched.
+                otlp_kwargs: Dict[str, Any] = {}
+                if target.endpoint:
+                    otlp_kwargs["endpoint"] = target.endpoint
+                if target.headers:
+                    otlp_kwargs["headers"] = dict(target.headers)
+                telemetry.setup_otlp_exporter(**otlp_kwargs)
+
             _ACTIVE_TRACER_PROVIDER = telemetry.tracer_provider
             if not _ATEXIT_REGISTERED:
                 atexit.register(shutdown_strands_otel)

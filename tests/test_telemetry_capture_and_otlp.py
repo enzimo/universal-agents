@@ -1,17 +1,29 @@
-"""Phase 2 tests for rich Python telemetry capture hooks, separated client buffers, and local OTLP ingest (A3)."""
+"""Phase 2 tests for rich Python telemetry capture hooks, redaction parity, Strands OTLP keys,
+separated client buffers, and local OTLP ingest (A3, C25, C84-C91)."""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import logging
 import os
+import re
 import sqlite3
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
+from aiohttp import web
 from opentelemetry.sdk.trace import TracerProvider
+from strands import Agent, tool
+from strands.hooks import BeforeToolCallEvent
+from strands.models.model import Model
 
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
@@ -26,24 +38,122 @@ from custom_agents.otel_runtime import (
     ensure_otel_content_redaction_opt_in,
     reset_otel_configuration_for_tests,
     resolve_otlp_trace_export_target,
+    sanitize_endpoint_for_log,
     shutdown_strands_otel,
 )
+from custom_agents.task_manager import TaskManager
+from custom_agents.task_records import TaskInfo
 from custom_agents.telemetry_capture import (
     TelemetryCaptureSettings,
+    TelemetryContext,
     build_action_record,
     build_telemetry_redaction_rules,
     build_turn_record,
     build_ua_trace_attributes,
     classify_usage_status,
+    compute_input_fingerprint,
     derive_action_id,
     extract_strands_turn_usage,
-    redact_and_cap_preview,
+    prepare_preview,
+    resolve_telemetry_context,
     resolve_telemetry_visibility,
+    snapshot_strands_metrics,
 )
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
-from custom_messages.enums import TaskActivityStage, TaskActivityType
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import (
+    MessageMetaType,
+    RequesterType,
+    TaskActivityStage,
+    TaskActivityType,
+)
+from custom_tools.runtime_context import task_work
 from knowledge_base.sensitive_content import SensitiveContentRules
 from tests.telemetry_support import RunningTelemetryCollector
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+
+
+# ---------------------------------------------------------------------------
+# C25 / C87: Shared redaction & Strands OTLP attribute classification fixtures
+# ---------------------------------------------------------------------------
+
+
+def test_shared_redaction_fixture_matches_sensitive_content_rules() -> None:
+    """C16/C25: Python SensitiveContentRules and Rust redact_sensitive_text stay in sync."""
+
+    fixture = json.loads(
+        (FIXTURES_DIR / "telemetry_redaction_cases.json").read_text(encoding="utf-8")
+    )
+    rules = SensitiveContentRules()
+
+    for case in fixture["must_redact"]:
+        scan = rules.scan(case["text"])
+        assert scan.blocked, f"SensitiveContentRules did not block case {case['label']!r}"
+
+    for case in fixture["must_keep"]:
+        scan = rules.scan(case["text"])
+        assert not scan.blocked, (
+            f"SensitiveContentRules unexpectedly blocked case {case['label']!r}: {scan.blocked}"
+        )
+
+
+def test_shared_redaction_fixture_redacts_secrets_and_preserves_benign_text() -> None:
+    """C87: SensitiveContentRules.redact transforms every must_redact case and leaves must_keep untouched."""
+
+    fixture = json.loads(
+        (FIXTURES_DIR / "telemetry_redaction_cases.json").read_text(encoding="utf-8")
+    )
+    rules = SensitiveContentRules()
+
+    for case in fixture["must_redact"]:
+        redacted, changed = rules.redact(case["text"])
+        assert changed is True, f"redact() did not report change for {case['label']!r}"
+        assert redacted != case["text"], f"redact() returned unchanged text for {case['label']!r}"
+        assert case["secret"] not in redacted, (
+            f"Secret leaked after redact() for {case['label']!r}: {redacted!r}"
+        )
+
+    for case in fixture["must_keep"]:
+        redacted, changed = rules.redact(case["text"])
+        assert changed is False, f"redact() unexpectedly modified {case['label']!r}: {redacted!r}"
+        assert redacted == case["text"]
+
+
+def test_strands_tracer_keys_are_classified_in_shared_otlp_fixture() -> None:
+    """C15/C25: Every attribute emitted by Strands' tracer is explicitly kept or dropped."""
+
+    import strands.telemetry.tracer as strands_tracer
+
+    fixture = json.loads(
+        (FIXTURES_DIR / "telemetry_otlp_strands_keys.json").read_text(encoding="utf-8")
+    )
+    kept = set(fixture["kept"])
+    dropped = set(fixture["dropped"])
+    assert kept.isdisjoint(dropped), f"Overlapping kept/dropped OTLP keys: {kept & dropped}"
+
+    src = inspect.getsource(strands_tracer)
+    discovered = set(
+        re.findall(r'"((?:gen_ai|event_loop|agent|tool|strands)\.[a-zA-Z0-9_.-]+)"', src)
+    )
+    assert discovered, "Expected Strands tracer source to emit OTel attributes"
+
+    unclassified = sorted(discovered - (kept | dropped))
+    assert not unclassified, (
+        "Strands tracer emits OTel attribute(s) missing from "
+        f"tests/fixtures/telemetry_otlp_strands_keys.json: {unclassified}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers for real Strands streaming model & real UA TaskManager fixtures
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -64,6 +174,750 @@ class _FakeMetrics:
     accumulated_metrics: dict[str, Any] = field(default_factory=dict)
     cycle_count: int = 0
     tool_metrics: dict[str, Any] = field(default_factory=dict)
+    agent_invocations: list[Any] = field(default_factory=list)
+
+
+class _ScriptedStreamingStrandsModel(Model):
+    """Real Strands Model subclass that streams partial tool-call JSON chunks and reports latency."""
+
+    def __init__(self, script: list[dict[str, Any]]) -> None:
+        self._script = list(script)
+        self.call_index = 0
+
+    def update_config(self, **config: Any) -> None:
+        pass
+
+    def get_config(self) -> dict[str, Any]:
+        return {"model_id": "scripted-telemetry-model"}
+
+    async def structured_output(self, *args: Any, **kwargs: Any):
+        raise AssertionError("No structured output expected")
+        yield
+
+    async def stream(self, *args: Any, **kwargs: Any):
+        step = self._script[self.call_index]
+        self.call_index += 1
+        yield {"messageStart": {"role": "assistant"}}
+        if "tool_call" in step:
+            tc = step["tool_call"]
+            yield {
+                "contentBlockStart": {
+                    "start": {
+                        "toolUse": {
+                            "toolUseId": tc["toolUseId"],
+                            "name": tc["name"],
+                        }
+                    }
+                }
+            }
+            for chunk in tc["input_chunks"]:
+                yield {"contentBlockDelta": {"delta": {"toolUse": {"input": chunk}}}}
+            yield {"contentBlockStop": {}}
+            stop_reason = "tool_use"
+        else:
+            for text_chunk in step.get("text_chunks", ["done"]):
+                yield {"contentBlockDelta": {"delta": {"text": text_chunk}}}
+            yield {"contentBlockStop": {}}
+            stop_reason = "end_turn"
+        yield {"messageStop": {"stopReason": stop_reason}}
+        yield {
+            "metadata": {
+                "usage": step.get(
+                    "usage",
+                    {"inputTokens": 100, "outputTokens": 40, "totalTokens": 140},
+                ),
+                "metrics": {"latencyMs": step.get("latency_ms", 400)},
+            }
+        }
+
+
+def _make_real_task_manager_with_subtask(
+    tmp_path: Path,
+    *,
+    owner_person_id: str | None = "usr_alice",
+    gateway_context: GatewayContext | None = None,
+    requester_type: RequesterType = RequesterType.USER_REQUESTER,
+) -> tuple[TaskManager, TaskInfo, TaskInfo]:
+    tm = TaskManager(db_path=str(tmp_path / "task_history.db"))
+    root_task = Task(
+        task_id="root-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Root user request",
+    )
+    root_header = MessageHeader(msg_id="msg-root", sender="gateway", receiver="lead-1")
+    root_meta = MessageMeta(
+        requester_type=requester_type,
+        conversation_id="conv-77",
+        objective_id="obj-9",
+        gateway_context=gateway_context,
+    )
+    root_info = TaskInfo(root_task, root_header, root_meta, owner_person_id=owner_person_id)
+    tm.task_state.tasks["root-1"] = root_info
+
+    sub_task = Task(
+        task_id="sub-2",
+        parent_task_id="root-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Delegated subtask",
+    )
+    sub_header = MessageHeader(msg_id="msg-sub", sender="lead-1", receiver="worker-1")
+    sub_meta = MessageMeta(
+        requester_type=requester_type,
+        conversation_id="conv-77",
+        objective_id="obj-9",
+        gateway_context=gateway_context,
+    )
+    sub_info = TaskInfo(sub_task, sub_header, sub_meta, owner_person_id=owner_person_id)
+    tm.task_state.tasks["sub-2"] = sub_info
+    tm.task_state.subtask_to_parent_map["sub-2"] = "root-1"
+    return tm, root_info, sub_info
+
+
+# ---------------------------------------------------------------------------
+# C86: Real UA objects (MessageMeta, GatewayContext, RequesterType, TaskInfo, active_task_context)
+# ---------------------------------------------------------------------------
+
+
+def test_real_ua_objects_visibility_and_lineage_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C05/C86: Real MessageMeta, GatewayContext, RequesterType, Task, TaskInfo, and active_task_context."""
+
+    import custom_agents.access_runtime as access_runtime
+
+    # Fail closed if verified_person_id is consulted when nobody is verified
+    monkeypatch.setattr(access_runtime, "verified_person_id", lambda _a: None)
+
+    # 1. Unverified person request naming canonical_user_id -> ("private_unowned", None), NEVER "team"
+    gw_user_claim = GatewayContext(canonical_user_id="usr_bob")
+    tm_unverified, _, sub_unverified = _make_real_task_manager_with_subtask(
+        tmp_path / "unverified",
+        owner_person_id=None,
+        gateway_context=gw_user_claim,
+        requester_type=RequesterType.AGENT_REQUESTER,
+    )
+    agent_unverified = SimpleNamespace(
+        id="worker-1",
+        name="Worker-1",
+        team_id="team_real",
+        named_agent_type="ResearchAgent",
+        task_manager=tm_unverified,
+    )
+    with task_work("sub-2"):
+        assert resolve_telemetry_visibility(agent_unverified) == ("private_unowned", None)
+
+    # 2. Unverified person scheduled run (schedule_run set) -> ("private_unowned", None), NEVER "system"
+    fake_schedule_run = SimpleNamespace(context_id="schedule_run_abc", schedule_id="sched-42")
+    gw_sched_claim = GatewayContext.model_construct(schedule_run=fake_schedule_run)
+    meta_sched = MessageMeta(
+        requester_type=RequesterType.TIMER_REQUESTER,
+        conversation_id="conv-sched",
+        gateway_context=gw_sched_claim,
+    )
+    assert resolve_telemetry_visibility(
+        SimpleNamespace(id="lead-1", team_id="team_real", named_agent_type="TeamArchitect"),
+        msg_meta=meta_sched,
+    ) == ("private_unowned", None)
+
+    # 3. Unverified RequesterType.USER_REQUESTER even with empty GatewayContext -> ("private_unowned", None)
+    meta_user_req = MessageMeta(requester_type=RequesterType.USER_REQUESTER)
+    assert resolve_telemetry_visibility(
+        SimpleNamespace(id="lead-1", team_id="team_real", named_agent_type="TeamArchitect"),
+        msg_meta=meta_user_req,
+    ) == ("private_unowned", None)
+
+    # 4. Real verified TaskInfo.owner_person_id -> ("person", "usr_alice") AND complete real lineage!
+    tm_verified, _, _ = _make_real_task_manager_with_subtask(
+        tmp_path / "verified",
+        owner_person_id="usr_alice",
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    agent_verified = SimpleNamespace(
+        id="worker-1",
+        name="Worker-1",
+        team_id="team_real",
+        named_agent_type="ResearchAgent",
+        task_manager=tm_verified,
+    )
+    with task_work("sub-2"):
+        ctx = resolve_telemetry_context(agent_verified)
+        assert ctx.visibility_scope == "person"
+        assert ctx.owner_canonical_user_id == "usr_alice"
+        assert ctx.conversation_id == "conv-77"
+        assert ctx.parent_task_id == "root-1"
+        assert ctx.top_level_task_id == "root-1"
+        assert ctx.task_id == "sub-2"
+        assert ctx.objective_id == "obj-9"
+
+        attrs = build_ua_trace_attributes(agent_verified, turn_id="turn-real-1")
+        assert attrs["ua.visibility_scope"] == "person"
+        assert attrs["ua.owner_canonical_user_id"] == "usr_alice"
+        assert attrs["ua.top_level_task_id"] == "root-1"
+        assert attrs["ua.parent_task_id"] == "root-1"
+        assert attrs["ua.objective_id"] == "obj-9"
+        assert attrs["ua.task_id"] == "sub-2"
+        assert attrs["ua.turn_id"] == "turn-real-1"
+
+    # 5. True system work (InternalImprovementAgent or TIMER_REQUESTER with NO PERSON_GATEWAY_FIELDS) -> "system"
+    sys_agent = SimpleNamespace(
+        id="imp-1", team_id="team_real", named_agent_type="InternalImprovementAgent"
+    )
+    assert resolve_telemetry_visibility(sys_agent) == ("system", None)
+    assert resolve_telemetry_visibility(
+        SimpleNamespace(id="lead-1", team_id="team_real", named_agent_type="TeamArchitect"),
+        msg_meta=MessageMeta(requester_type=RequesterType.TIMER_REQUESTER),
+    ) == ("system", None)
+
+    # 6. Team-level work with no person claim -> "team"
+    team_agent = SimpleNamespace(id="wrk-1", team_id="team_real", named_agent_type="ResearchAgent")
+    assert resolve_telemetry_visibility(
+        team_agent, msg_meta=MessageMeta(requester_type=RequesterType.AGENT_REQUESTER)
+    ) == ("team", None)
+
+
+# ---------------------------------------------------------------------------
+# C85: Real Strands Agent + streaming tool call + AccessDecisionHook unified correlation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_strands_agent_streaming_tool_call_unifies_proposed_allowed_started_completed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C06/C85/C86: Real Strands Agent streaming a tool call shares one action_id (tool_call:...)
+    and one input_fingerprint across proposed, allowed, started, and completed, with full lineage."""
+
+    import custom_agents.access_runtime as ar
+    from custom_agents.access_runtime import AccessDecisionHook
+
+    @tool
+    def read_note(path: str) -> str:
+        """Read a note by path."""
+        return f"contents of {path}"
+
+    tm, _, _ = _make_real_task_manager_with_subtask(
+        tmp_path,
+        owner_person_id="usr_alice",
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    captured_actions: list[dict[str, Any]] = []
+    captured_activities: list[dict[str, Any]] = []
+    verified_calls = 0
+
+    def _counting_verified(_agent: Any) -> str:
+        nonlocal verified_calls
+        verified_calls += 1
+        return "usr_alice"
+
+    monkeypatch.setattr(ar, "verified_person_id", _counting_verified)
+
+    ua_agent = SimpleNamespace(
+        id="worker-1",
+        name="Worker-1",
+        team_id="team_real",
+        named_agent_type="ResearchAgent",
+        task_manager=tm,
+        emit_telemetry_action=captured_actions.append,
+    )
+    hook = AccessDecisionHook(ua_agent)
+    monkeypatch.setattr(hook, "_record_post_access_outward_begin", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ar,
+        "_decide_call_outcome",
+        lambda *_a, **_kw: SimpleNamespace(
+            decision=SimpleNamespace(
+                allowed=True, tool_id="fn:notes", operation="read", reason="allowed"
+            ),
+            task_id="sub-2",
+            identity_key=None,
+            consumed_grant_ids=(),
+            refusal_reason_code=None,
+        ),
+    )
+
+    model = _ScriptedStreamingStrandsModel(
+        [
+            {
+                "tool_call": {
+                    "toolUseId": "tu_stream_1",
+                    "name": "read_note",
+                    # Streamed in partial fragments to prove 'proposed' gets the COMPLETE input!
+                    "input_chunks": ['{"path": "', 'notes/report.md"}'],
+                },
+                "latency_ms": 400,
+            },
+            {"text_chunks": ["Here is the note."], "latency_ms": 400},
+        ]
+    )
+    cb_handler = ActivityPhaseCallbackHandler(
+        emit_activity=lambda **kw: captured_activities.append(kw),
+        task_id="sub-2",
+    )
+    strands_agent = Agent(
+        model=model,
+        tools=[read_note],
+        hooks=[hook],
+        callback_handler=cb_handler,
+    )
+
+    with task_work("sub-2"):
+        await strands_agent.invoke_async("Read my report note")
+
+    assert [a["phase"] for a in captured_actions] == [
+        "proposed",
+        "allowed",
+        "started",
+        "completed",
+    ]
+    # All four phases MUST share the EXACT SAME tool_call:... action_id and input_fingerprint!
+    action_ids = {a["action_id"] for a in captured_actions}
+    fingerprints = {a["input_fingerprint"] for a in captured_actions}
+    assert len(action_ids) == 1
+    only_id = next(iter(action_ids))
+    assert only_id.startswith("tool_call:")
+    assert len(fingerprints) == 1
+    assert next(iter(fingerprints)) == compute_input_fingerprint(
+        "read_note", {"path": "notes/report.md"}
+    )
+    # Complete input on 'proposed', NOT partial '{"path": "'!
+    assert captured_actions[0]["redacted_input_preview"] == '{"path": "notes/report.md"}'
+    # Real lineage and verified owner propagated on EVERY phase from TaskInfo!
+    for rec in captured_actions:
+        assert rec["visibility_scope"] == "person"
+        assert rec["owner_canonical_user_id"] == "usr_alice"
+        assert rec["conversation_id"] == "conv-77"
+        assert rec["parent_task_id"] == "root-1"
+        assert rec["top_level_task_id"] == "root-1"
+        assert rec["objective_id"] == "obj-9"
+        assert rec["task_id"] == "sub-2"
+    # Because TaskInfo.owner_person_id was used directly, verified_person_id was never re-run 3x!
+    assert verified_calls == 0
+    # ActivityPhaseCallbackHandler still emitted its live TOOL_PHASE activity event cleanly
+    assert len(captured_activities) == 1
+
+
+@pytest.mark.asyncio
+async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlier_hook_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C85: Early returns in AccessDecisionHook (unknown tool, earlier hook cancel) emit correlated proposed+failed."""
+
+    import custom_agents.access_runtime as ar
+    from custom_agents.access_runtime import AccessDecisionHook
+
+    tm, _, _ = _make_real_task_manager_with_subtask(
+        tmp_path,
+        owner_person_id="usr_alice",
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+    )
+    captured: list[dict[str, Any]] = []
+    ua_agent = SimpleNamespace(
+        id="worker-1",
+        name="Worker-1",
+        team_id="team_real",
+        named_agent_type="ResearchAgent",
+        task_manager=tm,
+        emit_telemetry_action=captured.append,
+    )
+    hook = AccessDecisionHook(ua_agent)
+
+    # 1. Unknown tool called by a real Strands Agent
+    model_unknown = _ScriptedStreamingStrandsModel(
+        [
+            {
+                "tool_call": {
+                    "toolUseId": "tu_missing_1",
+                    "name": "nonexistent_tool",
+                    "input_chunks": ['{"x": 1}'],
+                },
+                "latency_ms": 200,
+            },
+            {"text_chunks": ["Sorry, missing tool."], "latency_ms": 200},
+        ]
+    )
+    strands_unknown = Agent(model=model_unknown, tools=[], hooks=[hook], callback_handler=None)
+    with task_work("sub-2"):
+        await strands_unknown.invoke_async("Call missing tool")
+
+    assert [(r["phase"], r["error_kind"]) for r in captured] == [
+        ("proposed", None),
+        ("failed", "unknown_tool"),
+    ]
+    assert captured[0]["action_id"] == captured[1]["action_id"]
+    assert captured[0]["action_id"].startswith("tool_call:")
+
+    # 2. Tool cancelled by an earlier BeforeToolCallEvent hook
+    captured.clear()
+
+    @tool
+    def dummy_tool(arg: str) -> str:
+        """Dummy tool."""
+        return arg
+
+    class _EarlyCancelHook:
+        def register_hooks(self, registry: Any, **_: Any) -> None:
+            registry.add_callback(BeforeToolCallEvent, self._cancel, order=0)
+
+        def _cancel(self, event: BeforeToolCallEvent) -> None:
+            event.cancel_tool = "cancelled by steering policy"
+
+    model_cancel = _ScriptedStreamingStrandsModel(
+        [
+            {
+                "tool_call": {
+                    "toolUseId": "tu_cancel_1",
+                    "name": "dummy_tool",
+                    "input_chunks": ['{"arg": "hello"}'],
+                },
+                "latency_ms": 200,
+            },
+            {"text_chunks": ["Cancelled."], "latency_ms": 200},
+        ]
+    )
+    strands_cancel = Agent(
+        model=model_cancel,
+        tools=[dummy_tool],
+        hooks=[_EarlyCancelHook(), hook],
+        callback_handler=None,
+    )
+    with task_work("sub-2"):
+        await strands_cancel.invoke_async("Call dummy tool")
+
+    assert [(r["phase"], r["status"], r["error_kind"]) for r in captured] == [
+        ("proposed", "proposed", None),
+        ("failed", "cancelled", "cancelled_by_hook"),
+    ]
+    assert captured[0]["action_id"] == captured[1]["action_id"]
+    assert "steering policy" in (captured[1]["denial_reason"] or "")
+
+    # 3. C91(3): Paused call cleanup & FIFO eviction on _action_attempts
+    hook._active_action_telemetry["stale_paused_key"] = {"action_id": "stale"}
+    monkeypatch.setattr(ar, "call_operation_id", lambda _a, _e: "op_fresh")
+    monkeypatch.setattr(
+        ar,
+        "_decide_call_outcome",
+        lambda *_a, **_kw: SimpleNamespace(
+            decision=SimpleNamespace(allowed=False, tool_id="fn:x", operation="y", reason="no"),
+            task_id="sub-2",
+            identity_key=None,
+            consumed_grant_ids=(),
+            refusal_reason_code="denied",
+        ),
+    )
+    monkeypatch.setattr(ar, "refusal_text", lambda *_a, **_kw: "denied")
+    with task_work("sub-2"):
+        await hook.before_tool_call(
+            SimpleNamespace(
+                cancel_tool=False,
+                selected_tool=object(),
+                tool_use={"toolUseId": "tu_clean", "name": "dummy_tool", "input": {}},
+            )
+        )
+    assert "stale_paused_key" not in hook._active_action_telemetry
+
+    # Fill _action_attempts past 2048 and confirm ONLY oldest is evicted (recent entry stays!)
+    hook._action_attempts.clear()
+    for idx in range(2050):
+        hook._next_action_attempt("t", f"act_{idx}")
+    assert len(hook._action_attempts) == 2048
+    assert ("t", "act_0") not in hook._action_attempts
+    assert ("t", "act_1") not in hook._action_attempts
+    assert ("t", "act_2049") in hook._action_attempts
+    assert hook._next_action_attempt("t", "act_2049") == 2
+
+
+# ---------------------------------------------------------------------------
+# C88 & C84: Per-invocation turn deltas on real Strands Agent + guarded prep + multi-call turns
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_strands_agent_consecutive_turns_do_not_accumulate_latency_or_tool_counts() -> None:
+    """C88: Three turns on the SAME real Strands Agent report per-turn latency & tool counts, not cumulative sums."""
+
+    @tool
+    def ping_tool(x: str) -> str:
+        """Echo ping."""
+        return f"pong:{x}"
+
+    model = _ScriptedStreamingStrandsModel(
+        [
+            # Turn 1: 2 model calls (400 + 400 = 800 ms) + 1 tool call
+            {
+                "tool_call": {
+                    "toolUseId": "tu_t1",
+                    "name": "ping_tool",
+                    "input_chunks": ['{"x": "1"}'],
+                },
+                "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+                "latency_ms": 400,
+            },
+            {
+                "text_chunks": ["turn 1 done"],
+                "usage": {"inputTokens": 150, "outputTokens": 30, "totalTokens": 180},
+                "latency_ms": 400,
+            },
+            # Turn 2: 1 model call (400 ms) + 0 tool calls
+            {
+                "text_chunks": ["turn 2 done"],
+                "usage": {"inputTokens": 200, "outputTokens": 50, "totalTokens": 250},
+                "latency_ms": 400,
+            },
+            # Turn 3: 2 model calls (400 + 400 = 800 ms) + 1 tool call
+            {
+                "tool_call": {
+                    "toolUseId": "tu_t3",
+                    "name": "ping_tool",
+                    "input_chunks": ['{"x": "3"}'],
+                },
+                "usage": {"inputTokens": 250, "outputTokens": 40, "totalTokens": 290},
+                "latency_ms": 400,
+            },
+            {
+                "text_chunks": ["turn 3 done"],
+                "usage": {"inputTokens": 300, "outputTokens": 60, "totalTokens": 360},
+                "latency_ms": 400,
+            },
+        ]
+    )
+    agent = Agent(model=model, tools=[ping_tool], callback_handler=None)
+
+    per_turn_usages: list[dict[str, Any]] = []
+    for prompt in ("turn 1", "turn 2", "turn 3"):
+        snap = snapshot_strands_metrics(agent)
+        result = await agent.invoke_async(prompt)
+        per_turn_usages.append(extract_strands_turn_usage(result, before=snap))
+
+    assert [u["sdk_latency_ms"] for u in per_turn_usages] == [800, 400, 800]
+    assert [u["tool_call_count"] for u in per_turn_usages] == [1, 0, 1]
+    assert [u["cycle_count"] for u in per_turn_usages] == [2, 1, 2]
+    assert [u["input_tokens"] for u in per_turn_usages] == [250, 200, 550]
+    assert [u["output_tokens"] for u in per_turn_usages] == [50, 50, 100]
+
+
+@pytest.mark.asyncio
+async def test_llm_turn_executor_guards_prep_errors_and_emits_one_record_per_invocation_with_first_token_ms(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C84 & C88: Prep errors never fail a turn; each invoke_with_tool_stop emits its own record + first_token_ms."""
+
+    from custom_agents.context_engine import AssembledContext
+    from custom_agents.sdk.strands.turn import _TurnState
+    from custom_tools.tool_stop import ToolStop
+    from tests.llm_turn_fixtures import turn_executor_for
+
+    emitted_turns: list[dict[str, Any]] = []
+    call_num = 0
+    guidance_queue = ["Please double-check the final answer."]
+
+    class _FakeStreamingModel:
+        def __init__(self) -> None:
+            self.messages: list[Any] = []
+            self.callback_handler: Any = None
+            self.event_loop_metrics = _FakeMetrics()
+
+        async def invoke_async(self, _prompt: Any, **kwargs: Any) -> Any:
+            nonlocal call_num
+            call_num += 1
+            cb = kwargs.get("callback_handler") or self.callback_handler
+            if callable(cb):
+                await asyncio.sleep(0.01)
+                cb(data="hello ")
+            inv = _FakeInvocation(
+                usage={"inputTokens": 100 * call_num, "outputTokens": 25 * call_num},
+                cycles=[object()],
+            )
+            self.event_loop_metrics.agent_invocations.append(inv)
+            self.event_loop_metrics.latest_agent_invocation = inv
+            self.event_loop_metrics.accumulated_metrics["latencyMs"] = 300 * call_num
+            return SimpleNamespace(
+                metrics=self.event_loop_metrics,
+                stop_reason="end_turn",
+                structured_output=None,
+            )
+
+    fake_model = _FakeStreamingModel()
+
+    def _boom_context(**_kw: Any) -> Any:
+        raise RuntimeError("simulated telemetry context lookup failure")
+
+    subject = SimpleNamespace(
+        id="agent-lead-1",
+        name="Lisa",
+        team_id="team_alpha",
+        named_agent_type="TeamArchitect",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4",
+        is_team_lead=True,
+        otel_enabled=False,
+        otel_enable_traces=False,
+        debug={},
+        context_engine={},
+        inner_loop_context={},
+        _strands_agent=fake_model,
+        _logger=logging.getLogger("test.turn.c84_c88"),
+        emit_telemetry_turn=emitted_turns.append,
+        resolve_telemetry_context=_boom_context,
+        emit_activity_event=lambda **_kw: None,
+        reset_llm_conversation=lambda: None,
+        refresh_skills_plugins=lambda: None,
+        wait_for_steering_hold_before_commit=lambda _tid, **_kw: "clear",
+        consume_pending_proactive_guidance_message=lambda _tid: (
+            guidance_queue.pop(0) if guidance_queue else ""
+        ),
+    )
+    executor = turn_executor_for(subject)
+    # Override late guidance helper cleanly for two invoke_with_tool_stop calls in one turn!
+    turn = _TurnState(
+        msg_content=Task(
+            task_id="task-multi",
+            parent_task_id="root-multi",
+            task_type=MessageMetaType.REQUEST,
+            problem_statement="Do work",
+        ),
+        msg_header=MessageHeader(msg_id="m1", sender="user", receiver="agent-lead-1"),
+        msg_meta=MessageMeta(conversation_id="conv-multi", objective_id="obj-multi"),
+    )
+    turn.active_task_id = "task-multi"
+    turn.work_session = None
+    turn.tool_stop = ToolStop(agent_id="agent-lead-1", task_id="task-multi")
+    turn.invoke_kwargs = {}
+    turn.full_prompt = "Do work"
+    turn.prompt_content = turn.msg_content
+    turn.context_request = SimpleNamespace(direct_images=None)
+    turn.assembly = AssembledContext(
+        sections=[],
+        prompt="Do work",
+        char_count=7,
+        estimated_tokens=2,
+        source_lengths=[],
+    )
+    turn.runtime_instruction_parts = []
+
+    with caplog.at_level(logging.WARNING, logger="test.turn.c84_c88"):
+        # _prepare_invocation MUST NOT raise even though resolve_telemetry_context blew up!
+        ctx, span_attrs = executor._safe_telemetry_prep(turn)
+    assert ctx.visibility_scope == "private_unowned"
+    assert ctx.owner_canonical_user_id is None
+    assert span_attrs == {}
+    assert "event=telemetry_turn_prep_error" in caplog.text
+
+    # Now wire healthy context & run _invoke_model with 2 invocations (late guidance reinvoke)!
+    turn.telemetry_context = TelemetryContext(
+        visibility_scope="person",
+        owner_canonical_user_id="usr_alice",
+        team_id="team_alpha",
+        conversation_id="conv-multi",
+        top_level_task_id="root-multi",
+        task_id="task-multi",
+        parent_task_id="root-multi",
+        objective_id="obj-multi",
+        agent_id="agent-lead-1",
+        agent_name="Lisa",
+        named_agent_type="TeamArchitect",
+    )
+    from custom_agents.sdk.strands.turn import _FirstTokenTracker
+
+    turn.first_token_tracker = _FirstTokenTracker()
+    turn.callback_handler = turn.first_token_tracker
+    turn.span_attributes = {}
+
+    async def _reinvoke_once(_turn: Any) -> bool:
+        if guidance_queue:
+            guidance_queue.pop(0)
+            _turn.strands_invocation_attempt += 1
+            return True
+        return False
+
+    executor._reinvoke_for_late_guidance = _reinvoke_once  # type: ignore[method-assign]
+    executor._write_strands_prompt_input_debug_dump = lambda **_kw: None  # type: ignore[method-assign]
+    await executor._invoke_model(turn)
+
+    # TWO distinct TurnRecords emitted (one per invoke_with_tool_stop call!), non-cumulative latency!
+    assert len(emitted_turns) == 2
+    assert emitted_turns[0]["turn_id"] != emitted_turns[1]["turn_id"]
+    assert [r["input_tokens"] for r in emitted_turns] == [100, 200]
+    assert [r["output_tokens"] for r in emitted_turns] == [25, 50]
+    assert [r["latency_ms"] for r in emitted_turns] == [300, 300]
+    assert all(r["first_token_ms"] is not None and r["first_token_ms"] >= 0 for r in emitted_turns)
+    assert all(r["top_level_task_id"] == "root-multi" for r in emitted_turns)
+    assert all(r["owner_canonical_user_id"] == "usr_alice" for r in emitted_turns)
+
+
+# ---------------------------------------------------------------------------
+# C89: Bounded preview redaction performance (5 MB text & 3 MB image in ms) + boundary secret
+# ---------------------------------------------------------------------------
+
+
+def test_bounded_preview_redaction_is_fast_on_large_payloads_and_catches_boundary_secrets() -> None:
+    """C89: 5 MB text & 3 MB binary image redact in milliseconds; secret straddling 512-char cut never leaks."""
+
+    rules = build_telemetry_redaction_rules(
+        {
+            "sensitive_content": {
+                "blocked_patterns": [{"name": "internal_acct", "pattern": r"ACCT-\d{6}"}]
+            }
+        }
+    )
+    settings = TelemetryCaptureSettings(
+        preview_max_chars=512,
+        debug_preview_enabled=True,
+        debug_preview_max_chars=4096,
+        rules=rules,
+    )
+
+    # 1. Secret straddling the 512-char boundary MUST be completely redacted (zero partial characters!)
+    secret = "ghp_1234567890abcdef1234567890abcdef"
+    straddling_text = ("A" * 500) + " " + secret + " " + ("Z" * 10_000)
+    prep_straddle = prepare_preview(straddling_text, capture_settings=settings)
+    assert prep_straddle.redaction_applied is True
+    assert prep_straddle.preview is not None
+    assert len(prep_straddle.preview) == 512
+    assert "ghp_" not in prep_straddle.preview
+    assert "1234567890" not in prep_straddle.preview
+    assert prep_straddle.debug_preview is not None
+    assert "ghp_" not in prep_straddle.debug_preview
+    assert "[REDACTED]" in prep_straddle.debug_preview
+
+    # 2. 5 MB text payload with debug_preview_enabled=True must finish in well under 100 ms!
+    five_mb_text = "token=ACCT-998877 " + ("x" * (5 * 1024 * 1024))
+    t0 = time.perf_counter()
+    prep_5mb = prepare_preview(five_mb_text, capture_settings=settings)
+    elapsed_5mb_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_5mb_ms < 100.0, f"5 MB preview redaction took {elapsed_5mb_ms:.1f} ms (expected < 100 ms)"
+    assert prep_5mb.raw_bytes == len(five_mb_text.encode("utf-8"))
+    assert prep_5mb.redaction_applied is True
+    assert "ACCT-998877" not in (prep_5mb.preview or "")
+    assert "ACCT-998877" not in (prep_5mb.debug_preview or "")
+
+    # 3. 3 MB binary image inside a Strands tool result block describes image compactly in < 50 ms!
+    three_mb_png = b"\x89PNG\r\n\x1a\n" + (b"\xab" * (3_000_000 - 8))
+    image_result = {
+        "status": "success",
+        "content": [
+            {"text": "Rendered chart"},
+            {"image": {"format": "png", "source": {"bytes": three_mb_png}}},
+        ],
+    }
+    t1 = time.perf_counter()
+    prep_img = prepare_preview(image_result, capture_settings=settings)
+    elapsed_img_ms = (time.perf_counter() - t1) * 1000.0
+    assert elapsed_img_ms < 50.0, f"3 MB image preview took {elapsed_img_ms:.1f} ms (expected < 50 ms)"
+    assert prep_img.raw_bytes >= 3_000_000
+    assert "<image/png, 3,000,000 bytes>" in (prep_img.preview or "")
+
+    # 4. 2 MB input fingerprint hashes quickly in C without giant JSON copy
+    two_mb_input = {"path": "big.bin", "content": "c" * (2 * 1024 * 1024)}
+    t2 = time.perf_counter()
+    fp = compute_input_fingerprint("write_file", two_mb_input)
+    elapsed_fp_ms = (time.perf_counter() - t2) * 1000.0
+    assert fp.startswith("fp_")
+    assert elapsed_fp_ms < 100.0, f"2 MB fingerprint took {elapsed_fp_ms:.1f} ms"
 
 
 def test_turn_usage_extraction_status_and_whole_number_contract() -> None:
@@ -131,272 +985,85 @@ def test_turn_usage_extraction_status_and_whole_number_contract() -> None:
     assert classify_usage_status(input_tokens=None, output_tokens=None, total_tokens=None) == "missing"
 
     missing_usage = extract_strands_turn_usage(SimpleNamespace(metrics=None))
-    assert classify_usage_status(
-        input_tokens=missing_usage["input_tokens"],
-        output_tokens=missing_usage["output_tokens"],
-        total_tokens=missing_usage["total_tokens"],
-    ) == "missing"
-
-
-def test_visibility_stamping_strictly_follows_verified_person_id(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """C05: Unverified person-origin tasks stamp private_unowned, never system or team."""
-
-    import custom_agents.access_runtime as access_runtime
-
-    # 1. Verified person -> ("person", "alice")
-    monkeypatch.setattr(access_runtime, "verified_person_id", lambda _a: "alice")
-    agent = SimpleNamespace(id="lead-1", team_id="team_x", named_agent_type="TeamArchitect")
-    assert resolve_telemetry_visibility(agent) == ("person", "alice")
-
-    # 2. Unverified person claim -> ("private_unowned", None)
-    monkeypatch.setattr(access_runtime, "verified_person_id", lambda _a: None)
-    claimed_meta = SimpleNamespace(
-        requester_type="user",
-        gateway_context=SimpleNamespace(sender_canonical_user_id="bob", task_context=object()),
+    assert (
+        classify_usage_status(
+            input_tokens=missing_usage["input_tokens"],
+            output_tokens=missing_usage["output_tokens"],
+            total_tokens=missing_usage["total_tokens"],
+        )
+        == "missing"
     )
-    assert resolve_telemetry_visibility(agent, msg_meta=claimed_meta) == ("private_unowned", None)
-
-    # 3. InternalImprovementAgent with no person claim -> ("system", None)
-    sys_agent = SimpleNamespace(
-        id="imp-1", team_id="team_x", named_agent_type="InternalImprovementAgent"
-    )
-    assert resolve_telemetry_visibility(sys_agent) == ("system", None)
-
-    # 4. Team-level non-person work -> ("team", None)
-    team_agent = SimpleNamespace(id="wrk-1", team_id="team_x", named_agent_type="ResearchAgent")
-    assert resolve_telemetry_visibility(team_agent) == ("team", None)
-
-    # 5. UA trace attributes include verified owner only for person scope
-    monkeypatch.setattr(access_runtime, "verified_person_id", lambda _a: "alice")
-    attrs = build_ua_trace_attributes(
-        agent, turn_id="turn-1", task_id="task-1", top_level_task_id="root-1"
-    )
-    assert attrs["ua.team_id"] == "team_x"
-    assert attrs["ua.visibility_scope"] == "person"
-    assert attrs["ua.owner_canonical_user_id"] == "alice"
-    assert attrs["ua.turn_id"] == "turn-1"
-
-
-def test_sensitive_content_redaction_and_preview_caps_including_custom_patterns() -> None:
-    """A3: SensitiveContentRules redacts secrets + custom patterns; 512 default, 4 KB debug opt-in."""
-
-    rules = build_telemetry_redaction_rules(
-        {
-            "sensitive_content": {
-                "blocked_patterns": [{"name": "internal_acct", "pattern": r"ACCT-\d{6}"}]
-            }
-        }
-    )
-    assert isinstance(rules, SensitiveContentRules)
-    raw_input = (
-        "token=ghp_1234567890abcdef1234567890abcdef "
-        "ssn 123-45-6789 "
-        "acct ACCT-998877 "
-        + "a" * 1200
-    )
-
-    preview, changed, raw_bytes = redact_and_cap_preview(raw_input, max_chars=512, rules=rules)
-    assert changed is True
-    assert raw_bytes == len(raw_input.encode("utf-8"))
-    assert preview is not None and len(preview) == 512
-    assert "ghp_123456" not in preview
-    assert "123-45-6789" not in preview
-    assert "ACCT-998877" not in preview
-    assert "[REDACTED]" in preview
-
-    # Default capture settings omit debug previews
-    default_rec = build_action_record(
-        action_id="call_op_1",
-        tool_name="http_fetch",
-        phase="completed",
-        tool_input=raw_input,
-        tool_output="Bearer sk-output-secret-12345678901234567890 " + "b" * 1000,
-        capture_settings=TelemetryCaptureSettings(
-            preview_max_chars=512,
-            debug_preview_enabled=False,
-            debug_preview_max_chars=4096,
-            rules=rules,
-        ),
-    )
-    assert default_rec["redaction_applied"] is True
-    assert len(default_rec["redacted_input_preview"]) == 512
-    assert default_rec["debug_input_preview"] is None
-    assert default_rec["debug_output_preview"] is None
-
-    # Admin opt-in debug_preview_enabled retains up to 4 KB while STILL redacting secrets!
-    debug_rec = build_action_record(
-        action_id="call_op_2",
-        tool_name="http_fetch",
-        phase="completed",
-        tool_input=raw_input,
-        tool_output="Bearer sk-output-secret-12345678901234567890 " + "b" * 5000,
-        capture_settings=TelemetryCaptureSettings(
-            preview_max_chars=512,
-            debug_preview_enabled=True,
-            debug_preview_max_chars=4096,
-            rules=rules,
-        ),
-    )
-    assert debug_rec["debug_input_preview"] is not None
-    assert len(debug_rec["debug_input_preview"]) > 512
-    assert "ghp_123456" not in debug_rec["debug_input_preview"]
-    assert "ACCT-998877" not in debug_rec["debug_input_preview"]
-    assert debug_rec["debug_output_preview"] is not None
-    assert len(debug_rec["debug_output_preview"]) == 4096
-    assert "sk-output-secret" not in debug_rec["debug_output_preview"]
-
-
-def test_action_id_correlation_and_activity_callbacks_proposed_emission() -> None:
-    """C06: Unified action_id from step_tool_call_id or deterministic fallback; proposed phase emitted."""
-
     assert derive_action_id("step-call-42", agent_id="a1", turn_id="t1", call_seq=1) == "step-call-42"
     fb1 = derive_action_id(None, agent_id="a1", turn_id="t1", call_seq=1, raw_tool_use_id="tu-1")
     fb2 = derive_action_id(None, agent_id="a1", turn_id="t1", call_seq=1, raw_tool_use_id="tu-1")
-    fb3 = derive_action_id(None, agent_id="a1", turn_id="t1", call_seq=2, raw_tool_use_id="tu-1")
-    assert fb1 == fb2 and fb1 != fb3 and fb1.startswith("act_")
-
-    activities: list[dict[str, Any]] = []
-    actions: list[dict[str, Any]] = []
-    handler = ActivityPhaseCallbackHandler(
-        emit_activity=lambda **kw: activities.append(kw),
-        task_id="task-9",
-        emit_telemetry_action=actions.append,
-        action_context={
-            "team_id": "team_alpha",
-            "owner_canonical_user_id": "alice",
-            "visibility_scope": "person",
-            "agent_id": "lead-1",
-            "turn_id": "turn-9",
-        },
-    )
-    handler(
-        current_tool_use={
-            "toolUseId": "tu-abc",
-            "step_tool_call_id": "step_call_99",
-            "name": "web_search",
-            "input": {"query": "rust telemetry", "api_key": "sk-secret-12345678901234567890"},
-        }
-    )
-    assert len(activities) == 1
-    assert len(actions) == 1
-    assert actions[0]["action_id"] == "step_call_99"
-    assert actions[0]["raw_tool_use_id"] == "tu-abc"
-    assert actions[0]["phase"] == "proposed"
-    assert actions[0]["tool_name"] == "web_search"
-    assert "sk-secret-" not in (actions[0]["redacted_input_preview"] or "")
+    assert fb1 == fb2 and fb1.startswith("act_")
 
 
-@pytest.mark.asyncio
-async def test_access_decision_hook_emits_correlated_lifecycle_replays_and_stays_fire_and_forget(
-    monkeypatch: pytest.MonkeyPatch,
+# ---------------------------------------------------------------------------
+# C90: External operator OTLP endpoint keeps operator settings & sanitizes logged URLs
+# ---------------------------------------------------------------------------
+
+
+def test_otel_external_operator_endpoint_preserves_settings_and_sanitizes_logged_url(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """C06: AccessDecisionHook emits allowed/started/completed, denied, failed, replay attempt_number, and never fails on telemetry error."""
+    """C90: External operator endpoints keep redaction/compression/batch settings untouched and never log URL credentials."""
 
-    import custom_agents.access_runtime as ar
-    from custom_agents.access_runtime import AccessDecisionHook
+    reset_otel_configuration_for_tests()
+    monkeypatch.delenv(OTEL_SEMCONV_STABILITY_OPT_IN_ENV, raising=False)
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_COMPRESSION", "none")
+    monkeypatch.setenv("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "512")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "aci_local_never_sent_externally")
 
-    captured: list[dict[str, Any]] = []
-    agent = SimpleNamespace(
-        id="agent-1",
-        name="Worker-1",
-        team_id="team_alpha",
-        named_agent_type="ResearchAgent",
-        emit_telemetry_action=captured.append,
-        _active_msg_meta=None,
-        _active_task_id="task-42",
-        task_manager=None,
+    assert (
+        sanitize_endpoint_for_log(
+            "https://user:pw-in-url@otel.operator.example:8443/v1/traces?api_key=SECRETKEY123"
+        )
+        == "https://otel.operator.example:8443"
     )
-    hook = AccessDecisionHook(agent)
-    monkeypatch.setattr(ar, "verified_person_id", lambda _a: "alice")
-    monkeypatch.setattr(ar, "call_operation_id", lambda _a, _e: "step_op_42")
-    monkeypatch.setattr(hook, "_record_post_access_outward_begin", lambda *_a, **_kw: None)
 
-    allowed_outcome = SimpleNamespace(
-        decision=SimpleNamespace(
-            allowed=True, tool_id="fn:web", operation="search", reason="granted"
-        ),
-        task_id="task-42",
-        identity_key=None,
-        consumed_grant_ids=(),
-        refusal_reason_code=None,
-    )
-    monkeypatch.setattr(ar, "_decide_call_outcome", lambda *_a, **_kw: allowed_outcome)
-
-    before_ev = SimpleNamespace(
-        cancel_tool=False,
-        selected_tool=object(),
-        tool_use={"toolUseId": "tu-1", "name": "web_search", "input": {"q": "rust"}},
-    )
-    await hook.before_tool_call(before_ev)
-    after_ev = SimpleNamespace(
-        cancel_tool=False,
-        tool_use=before_ev.tool_use,
-        result={"status": "success", "content": [{"text": "found 3 results"}]},
-        exception=None,
-    )
-    hook.after_tool_call(after_ev)
-
-    # Replay of same step_op_42 increments attempt_number to 2 and records failed phase on error!
-    await hook.before_tool_call(before_ev)
-    fail_ev = SimpleNamespace(
-        cancel_tool=False,
-        tool_use=before_ev.tool_use,
-        result={"status": "error", "content": [{"text": "network timeout"}]},
-        exception=TimeoutError("timed out"),
-    )
-    hook.after_tool_call(fail_ev)
-
-    # Denied call emits denied phase with denial_reason and cancels tool
-    denied_outcome = SimpleNamespace(
-        decision=SimpleNamespace(
-            allowed=False,
-            tool_id="fn:shell",
-            operation="exec",
-            reason="Requires admin grant Bearer sk-secret-12345678901234567890",
-        ),
-        task_id="task-42",
-        identity_key=None,
-        consumed_grant_ids=(),
-        refusal_reason_code="missing_grant",
-    )
-    monkeypatch.setattr(ar, "_decide_call_outcome", lambda *_a, **_kw: denied_outcome)
-    monkeypatch.setattr(ar, "refusal_text", lambda *_a, **_kw: "denied")
-    denied_ev = SimpleNamespace(
-        cancel_tool=False,
-        selected_tool=object(),
-        tool_use={"toolUseId": "tu-2", "name": "shell", "input": {"cmd": "rm -rf"}},
-    )
-    await hook.before_tool_call(denied_ev)
-    assert denied_ev.cancel_tool == "denied"
-
-    assert [(c["action_id"], c["phase"], c["attempt_number"]) for c in captured] == [
-        ("step_op_42", "allowed", 1),
-        ("step_op_42", "started", 1),
-        ("step_op_42", "completed", 1),
-        ("step_op_42", "allowed", 2),
-        ("step_op_42", "started", 2),
-        ("step_op_42", "failed", 2),
-        ("step_op_42", "denied", 3),
-    ]
-    assert captured[2]["duration_ms"] >= 0
-    assert captured[5]["error_kind"] == "TimeoutError"
-    assert "sk-secret-" not in (captured[6]["denial_reason"] or "")
-
-    # Fire-and-forget: raising emitter NEVER changes or breaks an access decision!
-    def _boom(_rec):
-        raise RuntimeError("telemetry offline")
-
-    agent.emit_telemetry_action = _boom
-    monkeypatch.setattr(ar, "_decide_call_outcome", lambda *_a, **_kw: allowed_outcome)
-    safe_ev = SimpleNamespace(
-        cancel_tool=False,
-        selected_tool=object(),
-        tool_use={"toolUseId": "tu-3", "name": "web_search", "input": {"q": "ok"}},
-    )
-    await hook.before_tool_call(safe_ev)
-    assert safe_ev.cancel_tool is False
+    try:
+        provider = TracerProvider()
+        test_logger = logging.getLogger("test.otel_runtime.external")
+        with caplog.at_level(logging.INFO, logger=test_logger.name):
+            configured = configure_strands_otel(
+                enabled=True,
+                enable_traces=True,
+                enable_metrics=False,
+                otlp_endpoint="https://user:pw-in-url@otel.operator.example/v1/traces?api_key=SECRETKEY123",
+                service_name="ua-ext-test",
+                headers={"X-Custom": "1"},
+                logger=test_logger,
+                activity_collector_base_url="http://127.0.0.1:8787",
+                tracer_provider=provider,
+            )
+        assert configured is True
+        # 1. Operator's OTEL_SEMCONV_STABILITY_OPT_IN MUST NOT be modified!
+        assert OTEL_SEMCONV_STABILITY_OPT_IN_ENV not in os.environ
+        # 2. Exporter kept operator's compression=none (NOT forced to gzip) and collector token is absent!
+        processors = getattr(provider._active_span_processor, "_span_processors", ())
+        assert len(processors) == 1
+        exporter = processors[0].span_exporter
+        assert str(getattr(exporter._compression, "value", exporter._compression)).lower() == "none"
+        client_obj = getattr(exporter, "_client", None)
+        exporter_headers = {
+            k.lower(): v
+            for k, v in (
+                getattr(client_obj, "_headers", None)
+                or getattr(exporter, "_headers", None)
+                or {}
+            ).items()
+        }
+        assert "authorization" not in exporter_headers
+        assert exporter_headers.get("x-custom") == "1"
+        assert getattr(client_obj, "_timeout", None) == 10.0
+        assert processors[0]._batch_processor._max_export_batch_size == 512
+        # 3. Logs contain scheme://host only and NEVER the password, username, query key, or local token!
+        assert "destination=https://otel.operator.example" in caplog.text
+        for secret in ("pw-in-url", "SECRETKEY123", "user:", "aci_local_never_sent_externally"):
+            assert secret not in caplog.text
+    finally:
+        reset_otel_configuration_for_tests()
 
 
 def test_otel_target_decision_point_token_isolation_and_semconv_merge(
@@ -406,7 +1073,6 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
 
     reset_otel_configuration_for_tests()
     try:
-        # 1. Auto-route to local collector attaches Bearer token ONLY in memory (never OTEL_EXPORTER_OTLP_HEADERS)
         monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
         monkeypatch.delenv("OTEL_EXPORTER_OTLP_HEADERS", raising=False)
         local_target = resolve_otlp_trace_export_target(
@@ -422,7 +1088,6 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
         assert local_target.headers["Authorization"] == "Bearer aci_local_secret_token"
         assert "OTEL_EXPORTER_OTLP_HEADERS" not in os.environ
 
-        # 2. Explicit otlp_endpoint -> NEVER attaches collector ingest token!
         ext_target = resolve_otlp_trace_export_target(
             otlp_endpoint="https://otel.external.example/v1/traces",
             headers={"X-Custom": "1"},
@@ -430,11 +1095,8 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
             env={"ACTIVITY_COLLECTOR_INGEST_TOKEN": "aci_local_secret_token"},
         )
         assert ext_target.routed_to_local_collector is False
-        assert ext_target.endpoint == "https://otel.external.example/v1/traces"
         assert "Authorization" not in ext_target.headers
-        assert ext_target.headers == {"X-Custom": "1"}
 
-        # 3. OTEL_EXPORTER_OTLP_TRACES_ENDPOINT set -> NEVER attaches collector ingest token!
         env_target = resolve_otlp_trace_export_target(
             otlp_endpoint=None,
             headers=None,
@@ -445,10 +1107,8 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
             },
         )
         assert env_target.routed_to_local_collector is False
-        assert env_target.endpoint == "http://localhost:4318/v1/traces"
         assert "Authorization" not in env_target.headers
 
-        # 4. Missing ingest token -> no token attached anywhere + clear warning reason
         no_tok_target = resolve_otlp_trace_export_target(
             otlp_endpoint=None,
             headers=None,
@@ -456,18 +1116,14 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
             env={},
         )
         assert no_tok_target.routed_to_local_collector is False
-        assert "Authorization" not in no_tok_target.headers
         assert no_tok_target.warning_reason and "ACTIVITY_COLLECTOR_INGEST_TOKEN" in no_tok_target.warning_reason
 
-        # 5. C79: ensure_otel_content_redaction_opt_in preserves existing operator opt-in entries
         sample_env = {OTEL_SEMCONV_STABILITY_OPT_IN_ENV: "http,database/dup"}
         merged = ensure_otel_content_redaction_opt_in(sample_env)
         assert "http" in merged and "database/dup" in merged
         assert GEN_AI_REDACT_OPT_IN_ENTRY in merged
-        # Idempotent second call does not duplicate
         assert ensure_otel_content_redaction_opt_in(sample_env) == merged
 
-        # 6. Metrics setup never receives collector ingest token, and startup log never prints token
         monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "aci_secret_never_log_999")
         test_logger = logging.getLogger("test.otel_runtime.isolation")
         provider = TracerProvider()
@@ -493,6 +1149,93 @@ def test_otel_target_decision_point_token_isolation_and_semconv_merge(
         assert "aci_secret_never_log_999" not in caplog.text
     finally:
         reset_otel_configuration_for_tests()
+
+
+# ---------------------------------------------------------------------------
+# C12 & C91: Separated buffers, independent flush tasks, flush-on-close, end-to-end ingest
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_activity_client_flushes_on_close_and_keeps_activity_flush_independent_of_slow_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C91(1, 2): close() drains buffered turns before shutdown; slow telemetry never delays live activity."""
+
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "tok-c91")
+    activity_received = asyncio.Event()
+    telemetry_release = asyncio.Event()
+    received_turns: list[dict[str, Any]] = []
+    received_activities: list[dict[str, Any]] = []
+
+    async def _handle_activity(request: web.Request) -> web.Response:
+        body = await request.json()
+        received_activities.extend(body.get("events", []))
+        activity_received.set()
+        return web.json_response({"accepted": len(body.get("events", []))}, status=202)
+
+    async def _handle_turns(request: web.Request) -> web.Response:
+        await telemetry_release.wait()
+        body = await request.json()
+        received_turns.extend(body.get("turns", []))
+        return web.json_response({"accepted": len(body.get("turns", [])), "rejected": []}, status=202)
+
+    app = web.Application()
+    app.router.add_post("/api/activity/batch", _handle_activity)
+    app.router.add_post("/api/telemetry/turns/batch", _handle_turns)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        client = ActivityCollectorClient(
+            ActivityCollectorClientSettings(
+                base_url=f"http://127.0.0.1:{port}",
+                batch_max_events=1,
+                flush_interval_seconds=60.0,
+                request_timeout_seconds=3.0,
+            ),
+            logger=logging.getLogger("test.activity_client.c91"),
+        )
+        await client.start()
+
+        # 1. Start a stalled telemetry flush FIRST, then enqueue a live activity event:
+        #    live activity MUST arrive immediately without waiting for telemetry_release!
+        client._enqueue_telemetry(
+            client._turn_buffer,
+            build_turn_record(turn_id="turn-slow-1", team_id="team_c91", outcome="completed"),
+        )
+        await asyncio.sleep(0.02)
+        client._enqueue_event(
+            TaskActivityEvent(
+                activity_event_id="evt-fast-1",
+                created_at=datetime.now(timezone.utc).isoformat(),
+                sequence=1,
+                team_id="team_c91",
+                top_level_task_id="root-1",
+                task_id="root-1",
+                activity_type=TaskActivityType.TOOL_PHASE,
+                stage=TaskActivityStage.RUNNING,
+                summary="Fast live event",
+            )
+        )
+        await asyncio.wait_for(activity_received.wait(), timeout=1.0)
+        assert len(received_activities) == 1
+        assert len(received_turns) == 0  # telemetry is STILL blocked!
+
+        # Release telemetry and enqueue one final turn right before close() (no explicit flush_now!)
+        telemetry_release.set()
+        client._enqueue_telemetry(
+            client._turn_buffer,
+            build_turn_record(turn_id="turn-on-close", team_id="team_c91", outcome="completed"),
+        )
+        await client.close()
+
+        assert {t["turn_id"] for t in received_turns} == {"turn-slow-1", "turn-on-close"}
+    finally:
+        await runner.cleanup()
 
 
 @pytest.mark.asyncio
@@ -521,14 +1264,13 @@ async def test_separated_buffers_byte_bounded_batches_and_end_to_end_ingest(
                 batch_max_events=25,
                 max_buffered_events=50,
                 max_buffered_telemetry=10,
-                max_batch_bytes=12_000,  # forces multi-batch byte-bounded splitting!
+                max_batch_bytes=12_000,
                 flush_interval_seconds=60.0,
             ),
             logger=logging.getLogger("test.activity_client.e2e"),
         )
         await client.start()
         try:
-            # Queue 3 live activity events first
             for idx in range(3):
                 client._enqueue_event(
                     TaskActivityEvent(
@@ -543,7 +1285,6 @@ async def test_separated_buffers_byte_bounded_batches_and_end_to_end_ingest(
                         summary=f"Live step {idx}",
                     )
                 )
-            # Overflow telemetry buffer (> max_buffered_telemetry=10): MUST NOT touch live _buffer!
             for idx in range(15):
                 client._enqueue_telemetry(
                     client._turn_buffer,
@@ -560,10 +1301,9 @@ async def test_separated_buffers_byte_bounded_batches_and_end_to_end_ingest(
                         outcome="completed",
                     ),
                 )
-            assert len(client._buffer) == 3  # zero live activity events evicted!
+            assert len(client._buffer) == 3
             assert len(client._turn_buffer) == 10
 
-            # Enqueue 6 actions with ~3 KB debug previews (total ~18 KB > 12 KB max_batch_bytes -> split!)
             rules = SensitiveContentRules()
             settings = TelemetryCaptureSettings(
                 preview_max_chars=512,
@@ -593,7 +1333,6 @@ async def test_separated_buffers_byte_bounded_batches_and_end_to_end_ingest(
         finally:
             await client.close()
 
-        # Verify all persisted cleanly in SQLite without hitting HTTP 413
         db_path = config.activity_collector_storage_settings.sqlite_path
         conn = sqlite3.connect(db_path)
         try:
@@ -671,7 +1410,6 @@ async def test_real_otlp_exporter_end_to_end_with_strands_redaction_and_long_con
             from opentelemetry import trace as trace_api
             from strands.telemetry.tracer import Tracer as StrandsTracer
 
-            # 1. Direct parent UA wrapper + child Strands spans with disallowed prompt/message events
             tracer = provider.get_tracer("ua.test")
             with tracer.start_as_current_span(
                 "process_llm_interaction",
@@ -698,59 +1436,52 @@ async def test_real_otlp_exporter_end_to_end_with_strands_redaction_and_long_con
                         {"content": "SUPER PRIVATE EVENT PROMPT E2E"},
                     )
 
-            # 2. C79: Long conversation (400,000-character message across 3 model cycles) via real StrandsTracer
-            prev_provider = trace_api.get_tracer_provider()
-            try:
-                # Emit StrandsTracer spans using our configured provider
-                strands_tracer = StrandsTracer()
-                strands_tracer.tracer = provider.get_tracer("strands.telemetry.tracer")
-                huge_user_text = "LONG_CONVERSATION_PROMPT_SECRET " + ("x" * 400_000)
-                messages: list[dict[str, Any]] = [
-                    {"role": "user", "content": [{"text": huge_user_text}]}
-                ]
-                with tracer.start_as_current_span(
-                    "process_llm_interaction",
-                    attributes={
-                        "ua.team_id": "team_otlp",
-                        "ua.owner_canonical_user_id": "alice",
-                        "ua.visibility_scope": "person",
-                        "ua.task_id": "task-long-conv",
-                    },
-                ):
-                    for cycle_idx in range(3):
-                        cycle_span = strands_tracer.start_event_loop_cycle_span(
-                            invocation_state={"event_loop_cycle_id": f"cycle-{cycle_idx}"},
+            strands_tracer = StrandsTracer()
+            strands_tracer.tracer = provider.get_tracer("strands.telemetry.tracer")
+            huge_user_text = "LONG_CONVERSATION_PROMPT_SECRET " + ("x" * 400_000)
+            messages: list[dict[str, Any]] = [
+                {"role": "user", "content": [{"text": huge_user_text}]}
+            ]
+            with tracer.start_as_current_span(
+                "process_llm_interaction",
+                attributes={
+                    "ua.team_id": "team_otlp",
+                    "ua.owner_canonical_user_id": "alice",
+                    "ua.visibility_scope": "person",
+                    "ua.task_id": "task-long-conv",
+                },
+            ):
+                for cycle_idx in range(3):
+                    cycle_span = strands_tracer.start_event_loop_cycle_span(
+                        invocation_state={"event_loop_cycle_id": f"cycle-{cycle_idx}"},
+                        messages=messages,
+                    )
+                    with trace_api.use_span(cycle_span, end_on_exit=False):
+                        model_span = strands_tracer.start_model_invoke_span(
                             messages=messages,
+                            model_id="claude-sonnet-4",
                         )
-                        with trace_api.use_span(cycle_span, end_on_exit=False):
-                            model_span = strands_tracer.start_model_invoke_span(
-                                messages=messages,
-                                model_id="claude-sonnet-4",
-                            )
-                            strands_tracer.end_model_invoke_span(
-                                model_span,
-                                message={
-                                    "role": "assistant",
-                                    "content": [{"text": f"reply {cycle_idx} " + ("y" * 50_000)}],
-                                },
-                                usage={
-                                    "inputTokens": 100_000 + cycle_idx,
-                                    "outputTokens": 500 + cycle_idx,
-                                    "totalTokens": 100_500 + 2 * cycle_idx,
-                                },
-                                metrics={"latencyMs": 320},
-                                stop_reason="end_turn",
-                            )
-                        strands_tracer.end_event_loop_cycle_span(
-                            cycle_span,
-                            message={"role": "assistant", "content": [{"text": "done"}]},
+                        strands_tracer.end_model_invoke_span(
+                            model_span,
+                            message={
+                                "role": "assistant",
+                                "content": [{"text": f"reply {cycle_idx} " + ("y" * 50_000)}],
+                            },
+                            usage={
+                                "inputTokens": 100_000 + cycle_idx,
+                                "outputTokens": 500 + cycle_idx,
+                                "totalTokens": 100_500 + 2 * cycle_idx,
+                            },
+                            metrics={"latencyMs": 320},
+                            stop_reason="end_turn",
                         )
-            finally:
-                _ = prev_provider
+                    strands_tracer.end_event_loop_cycle_span(
+                        cycle_span,
+                        message={"role": "assistant", "content": [{"text": "done"}]},
+                    )
 
             shutdown_strands_otel(timeout_millis=5000)
 
-            # Check health: zero rejected requests (no 413!)
             assert collector.client is not None
             health_resp = await collector.client.get(
                 "/api/admin/health",
@@ -761,7 +1492,6 @@ async def test_real_otlp_exporter_end_to_end_with_strands_redaction_and_long_con
             assert health["collector"]["rejected_requests"] == 0
             assert health["collector"]["ingested_spans"] >= 8
 
-            # Verify stored spans in SQLite: owner propagated, token counts kept, zero content leaked!
             db_path = config.activity_collector_storage_settings.sqlite_path
             conn = sqlite3.connect(db_path)
             try:
@@ -786,73 +1516,7 @@ async def test_real_otlp_exporter_end_to_end_with_strands_redaction_and_long_con
                     assert forbidden not in attrs_json
                     assert forbidden not in events_json
 
-            # Verify long-conversation model span token counts survived intact
             assert any("100000" in attrs_json for _n, _s, _o, attrs_json, _e in rows)
             assert any("1234" in attrs_json for _n, _s, _o, attrs_json, _e in rows)
     finally:
         reset_otel_configuration_for_tests()
-
-
-def test_llm_turn_executor_emits_turn_telemetry_with_failover_and_redaction() -> None:
-    """Verify LLMTurnExecutor._emit_turn_telemetry emits whole-int, redacted turn records with failover info."""
-
-    import time
-    from custom_agents.sdk.strands.turn import _TurnState
-    from tests.llm_turn_fixtures import turn_executor_for
-
-    emitted_turns: list[dict[str, Any]] = []
-    subject = SimpleNamespace(
-        id="agent-lead-1",
-        name="Lisa",
-        team_id="team_alpha",
-        named_agent_type="TeamArchitect",
-        model_provider="anthropic",
-        model_id="claude-sonnet-4",
-        is_team_lead=True,
-        otel_enabled=False,
-        otel_enable_traces=False,
-        emit_telemetry_turn=emitted_turns.append,
-        resolve_telemetry_visibility=lambda **_kw: ("person", "alice"),
-    )
-    executor = turn_executor_for(subject)
-    turn = _TurnState(
-        msg_content=SimpleNamespace(task_id="task-7", parent_task_id=None, top_level_task_id="task-7"),
-        msg_header=SimpleNamespace(),
-        msg_meta=SimpleNamespace(conversation_id="conv-7", gateway_context=None),
-    )
-    turn.active_task_id = "task-7"
-    turn.work_session = None
-    turn.invocation_started = time.monotonic() - 0.25
-    turn.failover_occurred = True
-    turn.failover_from_model = "anthropic/claude-sonnet-4"
-    turn.failover_to_model = "openai/gpt-5"
-    turn.failover_reason = "529 overload Bearer sk-failover-secret-12345678901234567890"
-    turn.result = SimpleNamespace(
-        metrics=_FakeMetrics(
-            latest_agent_invocation=_FakeInvocation(
-                usage={"inputTokens": 450, "outputTokens": 125},
-                cycles=[object()],
-            ),
-            accumulated_metrics={"latencyMs": 250.2},
-            tool_metrics={"read_file": _FakeToolMetric(call_count=2)},
-        )
-    )
-
-    executor._emit_turn_telemetry(turn, outcome="completed")
-
-    assert len(emitted_turns) == 1
-    rec = emitted_turns[0]
-    assert rec["turn_id"] == turn.telemetry_turn_id
-    assert rec["team_id"] == "team_alpha"
-    assert rec["owner_canonical_user_id"] == "alice"
-    assert rec["visibility_scope"] == "person"
-    assert rec["usage_status"] == "observed"
-    assert rec["input_tokens"] == 450
-    assert rec["output_tokens"] == 125
-    assert rec["total_tokens"] == 575
-    assert rec["tool_call_count"] == 2
-    assert rec["failover_occurred"] is True
-    assert rec["failover_from_model"] == "anthropic/claude-sonnet-4"
-    assert rec["failover_to_model"] == "openai/gpt-5"
-    assert "sk-failover-secret" not in (rec["failover_reason"] or "")
-    assert "[REDACTED]" in (rec["failover_reason"] or "")

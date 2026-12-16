@@ -1,12 +1,17 @@
 """Rich telemetry capture helpers for per-turn metrics, correlated tool actions, and OTLP spans.
 
 Privacy and correctness invariants:
-- Owner and visibility scope derive strictly from ``custom_agents.access_runtime.verified_person_id``
-  (C05). Unverified person-origin tasks are stamped ``private_unowned`` (never ``team`` or ``system``).
-- Previews are redacted through ``SensitiveContentRules`` (including administrators' custom
-  ``blocked_patterns``) and bounded to ``preview_max_chars`` (default 512 chars), with optional
-  ``debug_preview`` bounded to ``debug_preview_max_chars`` (default 4 KB, still secret-redacted)
-  only when ``debug_preview_enabled`` is True.
+- Owner and visibility scope derive strictly from verified task identity: ``TaskInfo.owner_person_id``
+  (decided once at task admission from verified signed context) or, when no ``TaskInfo`` exists,
+  ``custom_agents.access_runtime.verified_person_id`` (C05, C86). Any unverified person claim
+  (``PERSON_GATEWAY_FIELDS`` or ``RequesterType.USER_REQUESTER``) fails closed to
+  ``private_unowned`` — never ``team`` or ``system``.
+- Previews are bounded *before* running ``SensitiveContentRules.redact`` (with a 2,048-char
+  margin beyond the largest configured preview cap so secrets straddling the cut boundary are
+  still completely redacted) and run in a single pass so multi-MB outputs or binary media blocks
+  redact in milliseconds on the event loop (C89).
+- ``input_fingerprint`` is a deterministic SHA-256 of ``(tool_name, tool_input)`` used for
+  same-action retry correlation and is classified as free-text / owner-private in analytics (C91).
 - All integer metrics are emitted as whole Python ``int`` (never float) and booleans as ``bool``
   to match the strict Rust ``ua-telemetry`` JSON wire contract (C80).
 - Correlated tool-action emission runs fire-and-forget and never alters or delays access decisions
@@ -25,15 +30,22 @@ from typing import Any, Mapping, Optional
 from uuid import uuid4
 
 from custom_agents.otel_runtime import current_trace_context
+from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
+from custom_messages.enums import RequesterType
 from knowledge_base.sensitive_content import SensitiveContentRules
 
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_PREVIEW_MAX_CHARS = 512
 DEFAULT_DEBUG_PREVIEW_MAX_CHARS = 4096
+# Margin past the largest requested preview cap so secrets straddling the cut boundary
+# (JWTs, PEM headers, URLs with embedded credentials, etc.) are fully redacted before slicing.
+_REDACTION_BOUNDARY_MARGIN_CHARS = 2048
 _DEFAULT_RULES = SensitiveContentRules()
 
 _SYSTEM_AGENT_TYPES = frozenset({"InternalImprovementAgent"})
+_MEDIA_BLOCK_KEYS = ("image", "document", "video", "audio")
+_SCHEDULE_PERMIT_PREFIXES = ("schedule_owner_permit:", "schedule_permit:")
 
 
 @dataclass(frozen=True)
@@ -46,27 +58,59 @@ class TelemetryCaptureSettings:
     rules: SensitiveContentRules = field(default_factory=lambda: _DEFAULT_RULES)
 
 
-def build_telemetry_redaction_rules(knowledge_config: Any = None) -> SensitiveContentRules:
-    """Build ``SensitiveContentRules`` including configured custom ``blocked_patterns`` (C16)."""
+@dataclass(frozen=True)
+class PreparedPreview:
+    """Pre-computed, bounded, redacted previews and exact raw byte count for one payload."""
 
-    raw_patterns: list[tuple[str, str]] = []
-    if isinstance(knowledge_config, Mapping):
-        sensitive_cfg = knowledge_config.get("sensitive_content")
-        if isinstance(sensitive_cfg, Mapping):
-            blocked = sensitive_cfg.get("blocked_patterns")
-            if isinstance(blocked, list):
-                for idx, entry in enumerate(blocked):
-                    if isinstance(entry, Mapping):
-                        name = str(entry.get("name") or f"custom_{idx}").strip() or f"custom_{idx}"
-                        pattern = str(entry.get("pattern") or "").strip()
-                        if pattern:
-                            raw_patterns.append((name, pattern))
-                    elif isinstance(entry, str) and entry.strip():
-                        raw_patterns.append((f"custom_{idx}", entry.strip()))
-    if not raw_patterns:
+    preview: Optional[str]
+    debug_preview: Optional[str]
+    redaction_applied: bool
+    raw_bytes: int
+
+
+@dataclass(frozen=True)
+class TelemetryContext:
+    """Resolved verified visibility, ownership, and task lineage for one turn or tool call."""
+
+    visibility_scope: str = "private_unowned"
+    owner_canonical_user_id: Optional[str] = None
+    team_id: Optional[str] = None
+    conversation_id: Optional[str] = None
+    top_level_task_id: Optional[str] = None
+    task_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
+    objective_id: Optional[str] = None
+    schedule_id: Optional[str] = None
+    agent_id: Optional[str] = None
+    agent_name: Optional[str] = None
+    named_agent_type: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class StrandsMetricsSnapshot:
+    """Pre-invocation snapshot of cumulative Strands metrics so per-call deltas are exact (C88)."""
+
+    latency_ms: int = 0
+    tool_call_count: int = 0
+    invocation_count: int = 0
+
+
+def build_telemetry_redaction_rules(knowledge_config: Any = None) -> SensitiveContentRules:
+    """Build ``SensitiveContentRules`` reusing ``runtime_settings.knowledge.knowledge_settings`` (C16, C91)."""
+
+    if knowledge_config is None:
         return _DEFAULT_RULES
     try:
-        return SensitiveContentRules.from_patterns(raw_patterns)
+        from runtime_settings.knowledge import knowledge_settings
+
+        settings = knowledge_settings(knowledge_config)
+        patterns = [
+            (pattern.name, pattern.pattern)
+            for pattern in settings.sensitive_content.blocked_patterns
+        ]
+        if not patterns:
+            return _DEFAULT_RULES
+        return SensitiveContentRules.from_patterns(patterns)
     except Exception as exc:  # noqa: BLE001
         LOGGER.warning(
             "Invalid custom sensitive_content.blocked_patterns for telemetry capture; falling back "
@@ -80,17 +124,139 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _serialize_for_preview(raw: Any) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, str):
-        return raw
-    if isinstance(raw, (bytes, bytearray)):
-        return bytes(raw).decode("utf-8", errors="replace")
-    try:
-        return json.dumps(raw, sort_keys=True, ensure_ascii=False, default=str)
-    except Exception:  # noqa: BLE001
-        return str(raw)
+def _utf8_len(text: str) -> int:
+    # CPython stores an ASCII flag on PyUnicodeObject so isascii() is O(1) and avoids allocation.
+    if text.isascii():
+        return len(text)
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def _describe_media_block(mapping: Mapping[str, Any]) -> Optional[tuple[str, int]]:
+    """Return ``(descriptor, byte_len)`` if ``mapping`` is a Strands binary media block."""
+
+    for media_kind in _MEDIA_BLOCK_KEYS:
+        if media_kind not in mapping or len(mapping) != 1:
+            continue
+        inner = mapping.get(media_kind)
+        if not isinstance(inner, Mapping):
+            continue
+        source = inner.get("source")
+        if not isinstance(source, Mapping):
+            continue
+        raw_bytes = source.get("bytes")
+        if isinstance(raw_bytes, (bytes, bytearray, memoryview)):
+            fmt = str(inner.get("format") or "binary").strip() or "binary"
+            n = len(raw_bytes)
+            return f"<{media_kind}/{fmt}, {n:,} bytes>", n
+    return None
+
+
+class _BoundedPreviewCollector:
+    """Collect a bounded deterministic preview string while counting exact payload bytes (C89)."""
+
+    __slots__ = ("_budget", "_collected", "_parts", "total_bytes")
+
+    def __init__(self, char_budget: int) -> None:
+        self._budget = max(0, int(char_budget))
+        self._collected = 0
+        self._parts: list[str] = []
+        self.total_bytes = 0
+
+    def _append(self, text: str) -> None:
+        remaining = self._budget - self._collected
+        if remaining <= 0 or not text:
+            return
+        if len(text) <= remaining:
+            self._parts.append(text)
+            self._collected += len(text)
+        else:
+            self._parts.append(text[:remaining])
+            self._collected = self._budget
+
+    def visit(self, value: Any, *, depth: int = 0) -> None:
+        if value is None:
+            self.total_bytes += 4
+            self._append("null")
+            return
+        if isinstance(value, bool):
+            token = "true" if value else "false"
+            self.total_bytes += len(token)
+            self._append(token)
+            return
+        if isinstance(value, (int, float)):
+            token = json.dumps(value) if (isinstance(value, int) or math.isfinite(value)) else "null"
+            self.total_bytes += len(token)
+            self._append(token)
+            return
+        if isinstance(value, str):
+            self.total_bytes += _utf8_len(value)
+            remaining = self._budget - self._collected
+            if remaining > 0:
+                if depth == 0:
+                    self._append(value[:remaining])
+                else:
+                    # Quote only the needed prefix so a 5 MB nested string never allocates 5 MB.
+                    piece = value[: remaining + 16]
+                    encoded = json.dumps(piece, ensure_ascii=False)
+                    self._append(encoded)
+            return
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            n = len(value)
+            self.total_bytes += n
+            descriptor = f"<binary {n:,} bytes>"
+            self._append(descriptor if depth == 0 else json.dumps(descriptor))
+            return
+        if isinstance(value, Mapping):
+            media = _describe_media_block(value)
+            if media is not None:
+                descriptor, byte_len = media
+                self.total_bytes += byte_len
+                self._append(descriptor if depth == 0 else json.dumps(descriptor))
+                return
+            if depth >= 16:
+                fallback = "<nested>"
+                self.total_bytes += len(fallback)
+                self._append(json.dumps(fallback))
+                return
+            self.total_bytes += 2  # {}
+            self._append("{")
+            items = sorted(value.items(), key=lambda kv: str(kv[0]))
+            for idx, (k, v) in enumerate(items):
+                if idx > 0:
+                    self.total_bytes += 2  # ", "
+                    self._append(", ")
+                key_str = str(k)
+                self.total_bytes += _utf8_len(key_str) + 4  # quotes + ": "
+                if self._collected < self._budget:
+                    self._append(json.dumps(key_str, ensure_ascii=False))
+                    self._append(": ")
+                self.visit(v, depth=depth + 1)
+            self._append("}")
+            return
+        if isinstance(value, (list, tuple)):
+            if depth >= 16:
+                fallback = "<nested>"
+                self.total_bytes += len(fallback)
+                self._append(json.dumps(fallback))
+                return
+            self.total_bytes += 2  # []
+            self._append("[")
+            for idx, item in enumerate(value):
+                if idx > 0:
+                    self.total_bytes += 2
+                    self._append(", ")
+                self.visit(item, depth=depth + 1)
+            self._append("]")
+            return
+        text = str(value)
+        self.total_bytes += _utf8_len(text)
+        remaining = self._budget - self._collected
+        if remaining > 0:
+            snippet = text[: remaining + 16]
+            self._append(snippet if depth == 0 else json.dumps(snippet, ensure_ascii=False))
+
+    def finish(self) -> tuple[str, int]:
+        return "".join(self._parts), self.total_bytes
 
 
 def _truncate_chars(text: str, max_chars: int) -> str:
@@ -104,26 +270,71 @@ def _truncate_chars(text: str, max_chars: int) -> str:
     return text[: limit - 1] + "…"
 
 
+def prepare_preview(
+    raw: Any,
+    *,
+    capture_settings: Optional[TelemetryCaptureSettings] = None,
+) -> PreparedPreview:
+    """Compute bounded redacted default + optional debug previews in a single fast pass (C89)."""
+
+    if raw is None:
+        return PreparedPreview(
+            preview=None,
+            debug_preview=None,
+            redaction_applied=False,
+            raw_bytes=0,
+        )
+    settings = capture_settings or TelemetryCaptureSettings()
+    effective_max = settings.preview_max_chars
+    if settings.debug_preview_enabled:
+        effective_max = max(effective_max, settings.debug_preview_max_chars)
+    window_budget = effective_max + _REDACTION_BOUNDARY_MARGIN_CHARS
+
+    collector = _BoundedPreviewCollector(window_budget)
+    collector.visit(raw, depth=0)
+    snippet, raw_bytes = collector.finish()
+    if not snippet:
+        return PreparedPreview(
+            preview="",
+            debug_preview="" if settings.debug_preview_enabled else None,
+            redaction_applied=False,
+            raw_bytes=raw_bytes,
+        )
+    redacted, changed = settings.rules.redact(snippet)
+    preview = _truncate_chars(redacted, settings.preview_max_chars)
+    debug_preview = (
+        _truncate_chars(redacted, settings.debug_preview_max_chars)
+        if settings.debug_preview_enabled
+        else None
+    )
+    return PreparedPreview(
+        preview=preview,
+        debug_preview=debug_preview,
+        redaction_applied=changed,
+        raw_bytes=raw_bytes,
+    )
+
+
 def redact_and_cap_preview(
     raw: Any,
     *,
     max_chars: int = DEFAULT_PREVIEW_MAX_CHARS,
     rules: SensitiveContentRules | None = None,
 ) -> tuple[Optional[str], bool, int]:
-    """Serialize, redact via ``SensitiveContentRules``, and cap a tool input/output preview.
+    """Serialize (bounded), redact via ``SensitiveContentRules``, and cap a preview (C89).
 
     Returns ``(preview_or_none, redaction_applied, raw_utf8_bytes)``.
     """
 
-    if raw is None:
-        return None, False, 0
-    text = _serialize_for_preview(raw)
-    raw_bytes = len(text.encode("utf-8", errors="replace"))
-    if not text:
-        return "", False, 0
-    active_rules = rules or _DEFAULT_RULES
-    redacted, changed = active_rules.redact(text)
-    return _truncate_chars(redacted, max_chars), changed, raw_bytes
+    prepared = prepare_preview(
+        raw,
+        capture_settings=TelemetryCaptureSettings(
+            preview_max_chars=max(0, int(max_chars)),
+            debug_preview_enabled=False,
+            rules=rules or _DEFAULT_RULES,
+        ),
+    )
+    return prepared.preview, prepared.redaction_applied, prepared.raw_bytes
 
 
 def derive_action_id(
@@ -144,12 +355,64 @@ def derive_action_id(
     return f"act_{digest}"
 
 
-def compute_input_fingerprint(tool_name: str, tool_input: Any) -> str:
-    """Return an opaque, deterministic SHA-256 fingerprint of ``(tool_name, tool_input)`` (C06)."""
+def _update_fingerprint_hasher(hasher: "hashlib._Hash", value: Any, *, depth: int = 0) -> None:
+    """Stream deterministic representation into ``hasher`` without giant string allocations."""
 
-    serialized = _serialize_for_preview(tool_input)
-    digest = hashlib.sha256(f"{tool_name}|{serialized}".encode("utf-8")).hexdigest()[:24]
-    return f"fp_{digest}"
+    if value is None:
+        hasher.update(b"N;")
+    elif isinstance(value, bool):
+        hasher.update(b"B1;" if value else b"B0;")
+    elif isinstance(value, int):
+        hasher.update(f"I{value};".encode("ascii"))
+    elif isinstance(value, float):
+        hasher.update(f"F{value!r};".encode("ascii"))
+    elif isinstance(value, str):
+        encoded = value.encode("utf-8", errors="replace")
+        hasher.update(f"S{len(encoded)}:".encode("ascii"))
+        hasher.update(encoded)
+        hasher.update(b";")
+    elif isinstance(value, (bytes, bytearray, memoryview)):
+        raw_mv = memoryview(value)
+        hasher.update(f"Y{len(raw_mv)}:".encode("ascii"))
+        hasher.update(raw_mv)
+        hasher.update(b";")
+    elif isinstance(value, Mapping):
+        if depth >= 16:
+            hasher.update(b"M*;")
+            return
+        hasher.update(b"M{")
+        for k, v in sorted(value.items(), key=lambda kv: str(kv[0])):
+            _update_fingerprint_hasher(hasher, str(k), depth=depth + 1)
+            hasher.update(b"=")
+            _update_fingerprint_hasher(hasher, v, depth=depth + 1)
+        hasher.update(b"};")
+    elif isinstance(value, (list, tuple)):
+        if depth >= 16:
+            hasher.update(b"L*;")
+            return
+        hasher.update(b"L[")
+        for item in value:
+            _update_fingerprint_hasher(hasher, item, depth=depth + 1)
+        hasher.update(b"];")
+    else:
+        encoded = str(value).encode("utf-8", errors="replace")
+        hasher.update(f"O{len(encoded)}:".encode("ascii"))
+        hasher.update(encoded)
+        hasher.update(b";")
+
+
+def compute_input_fingerprint(tool_name: str, tool_input: Any) -> str:
+    """Return a deterministic SHA-256 fingerprint of ``(tool_name, tool_input)`` (C06, C91).
+
+    Classified as owner-private / free-text in analytics APIs (returned only to the owning person
+    and administrators) so cross-user input probing is not possible.
+    """
+
+    hasher = hashlib.sha256()
+    hasher.update(str(tool_name).encode("utf-8", errors="replace"))
+    hasher.update(b"|")
+    _update_fingerprint_hasher(hasher, tool_input, depth=0)
+    return f"fp_{hasher.hexdigest()[:24]}"
 
 
 def _opt_nonneg_int(value: Any) -> Optional[int]:
@@ -175,82 +438,239 @@ def _opt_nonneg_int(value: Any) -> Optional[int]:
     return None
 
 
-def _has_unverified_person_claim(agent: Any, msg_meta: Any = None) -> bool:
-    """Return True when the task claims a person origin without a verified person identity."""
+def _clean_optional_str(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
 
-    metas = []
-    if msg_meta is not None:
-        metas.append(msg_meta)
-    active_meta = getattr(agent, "_active_msg_meta", None) if agent is not None else None
-    if active_meta is not None and active_meta is not msg_meta:
-        metas.append(active_meta)
+
+def _extract_schedule_id_from_meta(meta: Any) -> Optional[str]:
+    """Extract ``schedule_id`` from ``GatewayContext.schedule_run`` (real ``ScheduleRunIdentityV1``)."""
+
+    gw = getattr(meta, "gateway_context", None) if meta is not None else None
+    sched_run = getattr(gw, "schedule_run", None) if gw is not None else None
+    if sched_run is None:
+        return None
+    direct = _clean_optional_str(getattr(sched_run, "schedule_id", None))
+    if direct:
+        return direct
+    permit = getattr(sched_run, "permit", None)
+    if permit is not None:
+        permit_sched = _clean_optional_str(getattr(permit, "schedule_id", None))
+        if permit_sched:
+            return permit_sched
+        bound_to = getattr(permit, "bound_to", None)
+        bound_id = _clean_optional_str(getattr(bound_to, "id", None))
+        if bound_id:
+            for prefix in _SCHEDULE_PERMIT_PREFIXES:
+                if bound_id.startswith(prefix):
+                    candidate = bound_id[len(prefix) :].strip()
+                    if candidate:
+                        return candidate
+    return None
+
+
+def _has_unverified_person_claim(metas: list[Any]) -> bool:
+    """Return True when any meta carries a person claim from ``PERSON_GATEWAY_FIELDS`` or ``USER_REQUESTER``."""
 
     for meta in metas:
         gw = getattr(meta, "gateway_context", None)
         if gw is not None:
-            if getattr(gw, "task_context", None) is not None:
-                return True
-            if str(getattr(gw, "sender_canonical_user_id", "") or "").strip():
-                return True
-            if str(getattr(gw, "sender_user_id", "") or "").strip():
-                return True
+            for field_name in PERSON_GATEWAY_FIELDS:
+                val = getattr(gw, field_name, None)
+                if isinstance(val, str):
+                    if val.strip():
+                        return True
+                elif val is not None:
+                    return True
         req_type = getattr(meta, "requester_type", None)
+        if req_type == RequesterType.USER_REQUESTER:
+            return True
         req_val = getattr(req_type, "value", req_type)
-        if str(req_val or "").strip().lower() in {"user", "person"}:
+        if isinstance(req_val, str) and req_val.strip().lower() == RequesterType.USER_REQUESTER.value:
             return True
     return False
 
 
-def _is_system_origin(agent: Any, msg_meta: Any = None) -> bool:
+def _is_system_origin(agent: Any, metas: list[Any]) -> bool:
+    """Return True only for genuine system-origin work (never a person's ``schedule_run``)."""
+
     if agent is not None:
-        named_type = str(getattr(agent, "named_agent_type", "") or "").strip()
-        if named_type in _SYSTEM_AGENT_TYPES:
+        named_type = _clean_optional_str(getattr(agent, "named_agent_type", None))
+        if named_type and named_type in _SYSTEM_AGENT_TYPES:
             return True
-    meta = msg_meta if msg_meta is not None else (
-        getattr(agent, "_active_msg_meta", None) if agent is not None else None
-    )
-    if meta is not None:
+    for meta in metas:
         req_type = getattr(meta, "requester_type", None)
-        req_val = getattr(req_type, "value", req_type)
-        if str(req_val or "").strip().lower() == "system":
+        if req_type in (RequesterType.TIMER_REQUESTER, RequesterType.SELF_REQUESTER):
             return True
-        gw = getattr(meta, "gateway_context", None)
-        if gw is not None and getattr(gw, "schedule_run", None) is not None:
+        req_val = getattr(req_type, "value", req_type)
+        if isinstance(req_val, str) and req_val.strip().lower() in {
+            RequesterType.TIMER_REQUESTER.value,
+            RequesterType.SELF_REQUESTER.value,
+        }:
             return True
     return False
+
+
+def _lookup_active_task_and_info(
+    agent: Any,
+    *,
+    task_id: Optional[str] = None,
+    task_info: Any = None,
+) -> tuple[Optional[str], Any, Any]:
+    """Resolve ``(resolved_task_id, task_info, active_meta)`` via ``active_task_context(agent)``."""
+
+    active_tid: Optional[str] = None
+    active_meta: Any = None
+    if agent is not None:
+        try:
+            from custom_tools.runtime_context import active_task_context
+
+            active_tid, active_meta = active_task_context(agent)
+        except Exception:  # noqa: BLE001
+            active_tid, active_meta = None, None
+
+    resolved_task_id = _clean_optional_str(task_id) or _clean_optional_str(active_tid)
+    resolved_info = task_info
+    if resolved_info is None and resolved_task_id and agent is not None:
+        tm = getattr(agent, "task_manager", None)
+        if tm is not None and hasattr(tm, "get_task_info"):
+            try:
+                resolved_info = tm.get_task_info(resolved_task_id)
+            except Exception:  # noqa: BLE001
+                resolved_info = None
+    return resolved_task_id, resolved_info, active_meta
 
 
 def resolve_telemetry_visibility(
     agent: Any,
     *,
+    task_id: Optional[str] = None,
     msg_meta: Any = None,
-    is_system_work: bool = False,
+    task_info: Any = None,
 ) -> tuple[str, Optional[str]]:
-    """Derive ``(visibility_scope, owner_canonical_user_id)`` strictly from verified identity (C05)."""
+    """Derive ``(visibility_scope, owner_canonical_user_id)`` strictly from verified identity (C05, C86).
 
-    from custom_agents.access_runtime import verified_person_id
+    Prefers ``TaskInfo.owner_person_id`` (decided once at task admission from verified signed
+    identity) and falls back to ``verified_person_id(agent)`` only when no ``TaskInfo`` exists.
+    Any unverified person claim (``PERSON_GATEWAY_FIELDS`` or ``RequesterType.USER_REQUESTER``)
+    fails closed to ``("private_unowned", None)``.
+    """
+
+    _, resolved_info, active_meta = _lookup_active_task_and_info(
+        agent, task_id=task_id, task_info=task_info
+    )
+
+    metas: list[Any] = []
+    for candidate in (
+        msg_meta,
+        getattr(resolved_info, "meta", None) if resolved_info is not None else None,
+        active_meta,
+    ):
+        if candidate is not None and all(candidate is not existing for existing in metas):
+            metas.append(candidate)
 
     verified_owner: Optional[str] = None
-    if agent is not None:
+    if resolved_info is not None:
+        verified_owner = _clean_optional_str(getattr(resolved_info, "owner_person_id", None))
+    elif agent is not None:
+        from custom_agents.access_runtime import verified_person_id
+
         try:
-            verified_owner = verified_person_id(agent)
+            verified_owner = _clean_optional_str(verified_person_id(agent))
         except Exception:  # noqa: BLE001 - fail closed to unverified
             verified_owner = None
 
-    if verified_owner and str(verified_owner).strip():
-        return "person", str(verified_owner).strip()
+    if verified_owner:
+        return "person", verified_owner
 
-    if _has_unverified_person_claim(agent, msg_meta=msg_meta):
+    if _has_unverified_person_claim(metas):
         return "private_unowned", None
 
-    team_id = str(getattr(agent, "team_id", "") or "").strip() if agent is not None else ""
+    team_id = _clean_optional_str(getattr(agent, "team_id", None)) if agent is not None else None
     if not team_id:
         return "private_unowned", None
 
-    if is_system_work or _is_system_origin(agent, msg_meta=msg_meta):
+    if _is_system_origin(agent, metas):
         return "system", None
 
     return "team", None
+
+
+def resolve_telemetry_context(
+    agent: Any,
+    *,
+    task_id: Optional[str] = None,
+    msg_meta: Any = None,
+    msg_content: Any = None,
+    objective_id: Optional[str] = None,
+    task_info: Any = None,
+) -> TelemetryContext:
+    """Resolve verified visibility, owner, and real task lineage once per turn or tool call (C86)."""
+
+    content_tid = _clean_optional_str(getattr(msg_content, "task_id", None))
+    resolved_task_id, resolved_info, active_meta = _lookup_active_task_and_info(
+        agent,
+        task_id=task_id or content_tid,
+        task_info=task_info,
+    )
+    effective_meta = (
+        msg_meta
+        or (getattr(resolved_info, "meta", None) if resolved_info is not None else None)
+        or active_meta
+    )
+    info_task = getattr(resolved_info, "task", None) if resolved_info is not None else None
+    parent_task_id = _clean_optional_str(
+        getattr(msg_content, "parent_task_id", None)
+    ) or _clean_optional_str(getattr(info_task, "parent_task_id", None))
+
+    top_level_task_id: Optional[str] = None
+    tm = getattr(agent, "task_manager", None) if agent is not None else None
+    lookup_tid = resolved_task_id or parent_task_id
+    if lookup_tid and tm is not None and hasattr(tm, "_get_top_level_task_id"):
+        try:
+            top_level_task_id = _clean_optional_str(tm._get_top_level_task_id(lookup_tid))
+        except Exception:  # noqa: BLE001
+            top_level_task_id = None
+    p1_root = (
+        _clean_optional_str(getattr(resolved_info, "protocol1_root_task_id", None))
+        if resolved_info is not None
+        else None
+    )
+    if p1_root and (not top_level_task_id or top_level_task_id == resolved_task_id):
+        top_level_task_id = p1_root
+    if not top_level_task_id:
+        top_level_task_id = resolved_task_id
+
+    conversation_id = _clean_optional_str(getattr(effective_meta, "conversation_id", None))
+    resolved_objective_id = _clean_optional_str(objective_id) or _clean_optional_str(
+        getattr(effective_meta, "objective_id", None)
+    )
+    schedule_id = _extract_schedule_id_from_meta(effective_meta)
+
+    scope, owner = resolve_telemetry_visibility(
+        agent,
+        task_id=resolved_task_id,
+        msg_meta=effective_meta,
+        task_info=resolved_info,
+    )
+    return TelemetryContext(
+        visibility_scope=scope,
+        owner_canonical_user_id=owner,
+        team_id=_clean_optional_str(getattr(agent, "team_id", None)) if agent is not None else None,
+        conversation_id=conversation_id,
+        top_level_task_id=top_level_task_id,
+        task_id=resolved_task_id,
+        parent_task_id=parent_task_id,
+        objective_id=resolved_objective_id,
+        schedule_id=schedule_id,
+        agent_id=_clean_optional_str(getattr(agent, "id", None)) if agent is not None else None,
+        agent_name=_clean_optional_str(getattr(agent, "name", None)) if agent is not None else None,
+        named_agent_type=_clean_optional_str(getattr(agent, "named_agent_type", None))
+        if agent is not None
+        else None,
+    )
 
 
 def classify_usage_status(
@@ -275,19 +695,90 @@ def _mapping_get_any(mapping: Mapping[str, Any], *keys: str) -> Any:
     return None
 
 
-def extract_strands_turn_usage(result: Any) -> dict[str, Optional[int]]:
-    """Extract raw token, cache, reasoning, latency, cycle, and tool counts from a Strands result."""
+def _resolve_event_loop_metrics(source: Any) -> Any:
+    if source is None:
+        return None
+    if hasattr(source, "latest_agent_invocation") or hasattr(source, "accumulated_metrics"):
+        return source
+    metrics = getattr(source, "metrics", None)
+    if metrics is not None:
+        return metrics
+    return getattr(source, "event_loop_metrics", None)
 
-    metrics = getattr(result, "metrics", None)
+
+def latest_invocation_usage_and_cycles(source: Any) -> tuple[dict[str, Any], list[Any]]:
+    """Shared reader for the latest Strands ``AgentInvocation`` usage and cycles (C88, C91)."""
+
+    metrics = _resolve_event_loop_metrics(source)
+    latest_invocation = getattr(metrics, "latest_agent_invocation", None) if metrics is not None else None
+    usage = getattr(latest_invocation, "usage", None)
+    cycles = getattr(latest_invocation, "cycles", None)
+    return (
+        dict(usage) if isinstance(usage, Mapping) else {},
+        list(cycles) if isinstance(cycles, (list, tuple)) else [],
+    )
+
+
+def snapshot_strands_metrics(model: Any) -> StrandsMetricsSnapshot:
+    """Capture cumulative Strands metrics before an invocation so per-turn deltas are exact (C88)."""
+
+    metrics = _resolve_event_loop_metrics(model)
+    if metrics is None:
+        return StrandsMetricsSnapshot()
+    acc_metrics = getattr(metrics, "accumulated_metrics", None)
+    acc_map: Mapping[str, Any] = acc_metrics if isinstance(acc_metrics, Mapping) else {}
+    latency_ms = _opt_nonneg_int(_mapping_get_any(acc_map, "latencyMs", "latency_ms")) or 0
+
+    tool_calls = 0
+    tool_metrics = getattr(metrics, "tool_metrics", None)
+    if isinstance(tool_metrics, Mapping):
+        for item in tool_metrics.values():
+            call_count = _opt_nonneg_int(getattr(item, "call_count", None))
+            if call_count is not None:
+                tool_calls += call_count
+
+    invocations = getattr(metrics, "agent_invocations", None)
+    invocation_count = len(invocations) if isinstance(invocations, (list, tuple)) else 0
+    return StrandsMetricsSnapshot(
+        latency_ms=latency_ms,
+        tool_call_count=tool_calls,
+        invocation_count=invocation_count,
+    )
+
+
+def extract_strands_turn_usage(
+    result_or_model: Any,
+    *,
+    before: Optional[StrandsMetricsSnapshot] = None,
+) -> dict[str, Optional[int]]:
+    """Extract per-invocation token, cache, reasoning, delta latency, cycle, and delta tool counts (C88)."""
+
+    metrics = _resolve_event_loop_metrics(result_or_model)
+    invocations = getattr(metrics, "agent_invocations", None) if metrics is not None else None
+    after_inv_count = len(invocations) if isinstance(invocations, (list, tuple)) else 0
     latest_inv = getattr(metrics, "latest_agent_invocation", None) if metrics is not None else None
 
-    usage_raw = None
-    if latest_inv is not None and getattr(latest_inv, "usage", None):
-        usage_raw = getattr(latest_inv, "usage", None)
-    elif metrics is not None and getattr(metrics, "accumulated_usage", None):
-        usage_raw = getattr(metrics, "accumulated_usage", None)
+    # If a pre-call snapshot was supplied and Strands did not start a new AgentInvocation
+    # (for example, the provider failed before Strands recorded any invocation), do not
+    # attribute the previous invocation's tokens to this failed call.
+    no_new_invocation = (
+        before is not None
+        and before.invocation_count > 0
+        and after_inv_count <= before.invocation_count
+    )
 
-    usage: Mapping[str, Any] = usage_raw if isinstance(usage_raw, Mapping) else {}
+    if no_new_invocation:
+        usage: Mapping[str, Any] = {}
+        cycles: list[Any] = []
+        latest_inv = None
+    else:
+        inv_usage, cycles = latest_invocation_usage_and_cycles(metrics)
+        if inv_usage:
+            usage = inv_usage
+        elif before is None and metrics is not None and isinstance(getattr(metrics, "accumulated_usage", None), Mapping):
+            usage = getattr(metrics, "accumulated_usage")
+        else:
+            usage = {}
 
     input_tokens = _opt_nonneg_int(_mapping_get_any(usage, "inputTokens", "input_tokens", "prompt_tokens"))
     output_tokens = _opt_nonneg_int(_mapping_get_any(usage, "outputTokens", "output_tokens", "completion_tokens"))
@@ -313,10 +804,10 @@ def extract_strands_turn_usage(result: Any) -> dict[str, Optional[int]]:
         _mapping_get_any(usage, "reasoningTokens", "reasoning_tokens")
     )
 
-    # Distinguish truly missing usage from an SDK default empty dict of zeros when no cycles ran.
-    cycles = getattr(latest_inv, "cycles", None) if latest_inv is not None else None
-    if isinstance(cycles, (list, tuple)):
+    if latest_inv is not None:
         cycle_count: Optional[int] = len(cycles)
+    elif no_new_invocation:
+        cycle_count = 0
     else:
         cycle_count = _opt_nonneg_int(getattr(metrics, "cycle_count", None)) if metrics is not None else None
 
@@ -325,7 +816,6 @@ def extract_strands_turn_usage(result: Any) -> dict[str, Optional[int]]:
         and input_tokens == 0
         and output_tokens == 0
         and (total_tokens in (None, 0))
-        and not latest_inv
         and (cycle_count in (None, 0))
     ):
         input_tokens = None
@@ -337,20 +827,32 @@ def extract_strands_turn_usage(result: Any) -> dict[str, Optional[int]]:
 
     acc_metrics = getattr(metrics, "accumulated_metrics", None) if metrics is not None else None
     acc_map: Mapping[str, Any] = acc_metrics if isinstance(acc_metrics, Mapping) else {}
-    sdk_latency_ms = _opt_nonneg_int(_mapping_get_any(acc_map, "latencyMs", "latency_ms"))
+    raw_latency_ms = _opt_nonneg_int(_mapping_get_any(acc_map, "latencyMs", "latency_ms"))
+    if before is not None:
+        if raw_latency_ms is not None and not no_new_invocation and raw_latency_ms >= before.latency_ms:
+            delta_latency = raw_latency_ms - before.latency_ms
+            sdk_latency_ms: Optional[int] = delta_latency if (delta_latency > 0 or (cycle_count or 0) > 0) else None
+        else:
+            sdk_latency_ms = None
+    else:
+        sdk_latency_ms = raw_latency_ms
+
     first_token_ms = _opt_nonneg_int(
         _mapping_get_any(acc_map, "timeToFirstByteMs", "time_to_first_token_ms", "first_token_ms")
     )
 
     tool_call_count: Optional[int] = None
     tool_metrics = getattr(metrics, "tool_metrics", None) if metrics is not None else None
-    if isinstance(tool_metrics, Mapping) and tool_metrics:
+    if isinstance(tool_metrics, Mapping):
         total_calls = 0
         for item in tool_metrics.values():
             call_count = _opt_nonneg_int(getattr(item, "call_count", None))
             if call_count is not None:
                 total_calls += call_count
-        tool_call_count = total_calls
+        if before is not None:
+            tool_call_count = max(0, total_calls - before.tool_call_count)
+        elif tool_metrics:
+            tool_call_count = total_calls
 
     return {
         "input_tokens": input_tokens,
@@ -473,6 +975,8 @@ def build_action_record(
     raw_tool_use_id: Optional[str] = None,
     tool_input: Any = None,
     tool_output: Any = None,
+    precomputed_input: Optional[PreparedPreview] = None,
+    precomputed_output: Optional[PreparedPreview] = None,
     input_fingerprint: Optional[str] = None,
     created_at: Optional[str] = None,
     team_id: Optional[str] = None,
@@ -498,37 +1002,19 @@ def build_action_record(
     metadata: Optional[Mapping[str, Any]] = None,
     capture_settings: Optional[TelemetryCaptureSettings] = None,
 ) -> dict[str, Any]:
-    """Construct a JSON-serializable ``TelemetryActionEvent`` with redaction and preview caps."""
+    """Construct a JSON-serializable ``TelemetryActionEvent`` with single-pass bounded redaction (C89)."""
 
     settings = capture_settings or TelemetryCaptureSettings()
-    redacted_in, in_redacted, in_bytes = redact_and_cap_preview(
-        tool_input,
-        max_chars=settings.preview_max_chars,
-        rules=settings.rules,
+    in_prepared = (
+        precomputed_input
+        if precomputed_input is not None
+        else prepare_preview(tool_input, capture_settings=settings)
     )
-    redacted_out, out_redacted, out_bytes = redact_and_cap_preview(
-        tool_output,
-        max_chars=settings.preview_max_chars,
-        rules=settings.rules,
+    out_prepared = (
+        precomputed_output
+        if precomputed_output is not None
+        else prepare_preview(tool_output, capture_settings=settings)
     )
-    debug_in: Optional[str] = None
-    debug_out: Optional[str] = None
-    dbg_redacted = False
-    if settings.debug_preview_enabled:
-        if tool_input is not None:
-            debug_in, d_in_r, _ = redact_and_cap_preview(
-                tool_input,
-                max_chars=settings.debug_preview_max_chars,
-                rules=settings.rules,
-            )
-            dbg_redacted = dbg_redacted or d_in_r
-        if tool_output is not None:
-            debug_out, d_out_r, _ = redact_and_cap_preview(
-                tool_output,
-                max_chars=settings.debug_preview_max_chars,
-                rules=settings.rules,
-            )
-            dbg_redacted = dbg_redacted or d_out_r
 
     clean_denial: Optional[str] = None
     denial_redacted = False
@@ -543,6 +1029,8 @@ def build_action_record(
     if fp is None and tool_input is not None:
         fp = compute_input_fingerprint(tool_name, tool_input)
 
+    has_input = precomputed_input is not None or tool_input is not None
+    has_output = precomputed_output is not None or tool_output is not None
     active_trace_id, active_span_id = current_trace_context()
 
     return {
@@ -570,17 +1058,48 @@ def build_action_record(
         "error_kind": error_kind,
         "denial_reason": clean_denial,
         "attempt_number": max(1, int(attempt_number)),
-        "redacted_input_preview": redacted_in,
-        "redacted_output_preview": redacted_out,
-        "debug_input_preview": debug_in,
-        "debug_output_preview": debug_out,
-        "input_bytes": in_bytes if tool_input is not None else None,
-        "output_bytes": out_bytes if tool_output is not None else None,
-        "redaction_applied": bool(in_redacted or out_redacted or dbg_redacted or denial_redacted),
+        "redacted_input_preview": in_prepared.preview if has_input else None,
+        "redacted_output_preview": out_prepared.preview if has_output else None,
+        "debug_input_preview": in_prepared.debug_preview if has_input else None,
+        "debug_output_preview": out_prepared.debug_preview if has_output else None,
+        "input_bytes": in_prepared.raw_bytes if has_input else None,
+        "output_bytes": out_prepared.raw_bytes if has_output else None,
+        "redaction_applied": bool(
+            in_prepared.redaction_applied or out_prepared.redaction_applied or denial_redacted
+        ),
         "trace_id": trace_id or active_trace_id,
         "span_id": span_id or active_span_id,
         "metadata": dict(metadata) if isinstance(metadata, Mapping) else {},
     }
+
+
+def build_ua_trace_attributes_from_context(
+    ctx: TelemetryContext,
+    *,
+    turn_id: Optional[str] = None,
+) -> dict[str, str]:
+    """Build allowlisted ``ua.*`` OTLP span attributes from a resolved ``TelemetryContext``."""
+
+    attrs: dict[str, str] = {"ua.visibility_scope": ctx.visibility_scope}
+    if ctx.owner_canonical_user_id:
+        attrs["ua.owner_canonical_user_id"] = ctx.owner_canonical_user_id
+
+    candidates = {
+        "ua.team_id": ctx.team_id,
+        "ua.agent_id": ctx.agent_id,
+        "ua.agent_name": ctx.agent_name,
+        "ua.named_agent_type": ctx.named_agent_type,
+        "ua.top_level_task_id": ctx.top_level_task_id,
+        "ua.task_id": ctx.task_id,
+        "ua.parent_task_id": ctx.parent_task_id,
+        "ua.objective_id": ctx.objective_id,
+        "ua.turn_id": turn_id,
+    }
+    for key, value in candidates.items():
+        cleaned = _clean_optional_str(value)
+        if cleaned:
+            attrs[key] = cleaned
+    return attrs
 
 
 def build_ua_trace_attributes(
@@ -592,33 +1111,31 @@ def build_ua_trace_attributes(
     parent_task_id: Optional[str] = None,
     objective_id: Optional[str] = None,
     msg_meta: Any = None,
-    is_system_work: bool = False,
 ) -> dict[str, str]:
     """Build allowlisted ``ua.*`` OTLP span attributes with verified owner/visibility stamping."""
 
-    scope, owner = resolve_telemetry_visibility(
-        agent, msg_meta=msg_meta, is_system_work=is_system_work
+    ctx = resolve_telemetry_context(
+        agent,
+        task_id=task_id,
+        msg_meta=msg_meta,
+        objective_id=objective_id,
     )
-    attrs: dict[str, str] = {"ua.visibility_scope": scope}
-    if owner:
-        attrs["ua.owner_canonical_user_id"] = owner
-
-    candidates = {
-        "ua.team_id": getattr(agent, "team_id", None) if agent is not None else None,
-        "ua.agent_id": getattr(agent, "id", None) if agent is not None else None,
-        "ua.agent_name": getattr(agent, "name", None) if agent is not None else None,
-        "ua.named_agent_type": getattr(agent, "named_agent_type", None) if agent is not None else None,
-        "ua.top_level_task_id": top_level_task_id,
-        "ua.task_id": task_id,
-        "ua.parent_task_id": parent_task_id,
-        "ua.objective_id": objective_id,
-        "ua.turn_id": turn_id,
-    }
-    for key, value in candidates.items():
-        cleaned = str(value or "").strip()
-        if cleaned:
-            attrs[key] = cleaned
-    return attrs
+    if top_level_task_id or parent_task_id:
+        ctx = TelemetryContext(
+            visibility_scope=ctx.visibility_scope,
+            owner_canonical_user_id=ctx.owner_canonical_user_id,
+            team_id=ctx.team_id,
+            conversation_id=ctx.conversation_id,
+            top_level_task_id=_clean_optional_str(top_level_task_id) or ctx.top_level_task_id,
+            task_id=ctx.task_id,
+            parent_task_id=_clean_optional_str(parent_task_id) or ctx.parent_task_id,
+            objective_id=ctx.objective_id,
+            schedule_id=ctx.schedule_id,
+            agent_id=ctx.agent_id,
+            agent_name=ctx.agent_name,
+            named_agent_type=ctx.named_agent_type,
+        )
+    return build_ua_trace_attributes_from_context(ctx, turn_id=turn_id)
 
 
 def get_agent_capture_settings(agent: Any) -> TelemetryCaptureSettings:
@@ -630,7 +1147,14 @@ def get_agent_capture_settings(agent: Any) -> TelemetryCaptureSettings:
     return TelemetryCaptureSettings(
         preview_max_chars=max(
             64,
-            int(getattr(agent, "activity_collector_preview_max_chars", DEFAULT_PREVIEW_MAX_CHARS) or DEFAULT_PREVIEW_MAX_CHARS),
+            int(
+                getattr(
+                    agent,
+                    "activity_collector_preview_max_chars",
+                    DEFAULT_PREVIEW_MAX_CHARS,
+                )
+                or DEFAULT_PREVIEW_MAX_CHARS
+            ),
         ),
         debug_preview_enabled=bool(
             getattr(agent, "activity_collector_debug_preview_enabled", False)
@@ -659,8 +1183,11 @@ def emit_tool_action_safe(
     raw_tool_use_id: Optional[str] = None,
     tool_input: Any = None,
     tool_output: Any = None,
+    precomputed_input: Optional[PreparedPreview] = None,
+    precomputed_output: Optional[PreparedPreview] = None,
     input_fingerprint: Optional[str] = None,
     task_id: Optional[str] = None,
+    telemetry_ctx: Optional[TelemetryContext] = None,
     catalog_tool_id: Optional[str] = None,
     operation_name: Optional[str] = None,
     status: Optional[str] = None,
@@ -676,17 +1203,11 @@ def emit_tool_action_safe(
     if not callable(emitter):
         return
     try:
-        meta = getattr(agent, "_active_msg_meta", None)
-        resolved_task_id = task_id or getattr(agent, "_active_task_id", None)
-        task_info = None
-        tm = getattr(agent, "task_manager", None)
-        if resolved_task_id and tm is not None and hasattr(tm, "get_task_info"):
-            try:
-                task_info = tm.get_task_info(resolved_task_id)
-            except Exception:  # noqa: BLE001
-                task_info = None
-
-        scope, owner = resolve_telemetry_visibility(agent, msg_meta=meta)
+        ctx = (
+            telemetry_ctx
+            if telemetry_ctx is not None
+            else resolve_telemetry_context(agent, task_id=task_id)
+        )
         record = build_action_record(
             action_id=action_id,
             tool_name=tool_name,
@@ -694,18 +1215,20 @@ def emit_tool_action_safe(
             raw_tool_use_id=raw_tool_use_id,
             tool_input=tool_input,
             tool_output=tool_output,
+            precomputed_input=precomputed_input,
+            precomputed_output=precomputed_output,
             input_fingerprint=input_fingerprint,
-            team_id=getattr(agent, "team_id", None),
-            owner_canonical_user_id=owner,
-            visibility_scope=scope,
-            conversation_id=getattr(meta, "conversation_id", None),
-            top_level_task_id=getattr(task_info, "top_level_task_id", None) or resolved_task_id,
-            task_id=resolved_task_id,
-            parent_task_id=getattr(task_info, "parent_task_id", None),
-            objective_id=getattr(task_info, "objective_id", None),
-            agent_id=getattr(agent, "id", None),
-            agent_name=getattr(agent, "name", None),
-            named_agent_type=getattr(agent, "named_agent_type", None),
+            team_id=ctx.team_id,
+            owner_canonical_user_id=ctx.owner_canonical_user_id,
+            visibility_scope=ctx.visibility_scope,
+            conversation_id=ctx.conversation_id,
+            top_level_task_id=ctx.top_level_task_id,
+            task_id=ctx.task_id or task_id,
+            parent_task_id=ctx.parent_task_id,
+            objective_id=ctx.objective_id,
+            agent_id=ctx.agent_id,
+            agent_name=ctx.agent_name,
+            named_agent_type=ctx.named_agent_type,
             catalog_tool_id=catalog_tool_id,
             operation_name=operation_name,
             status=status,
@@ -729,18 +1252,26 @@ def emit_tool_action_safe(
 __all__ = [
     "DEFAULT_DEBUG_PREVIEW_MAX_CHARS",
     "DEFAULT_PREVIEW_MAX_CHARS",
+    "PreparedPreview",
+    "StrandsMetricsSnapshot",
     "TelemetryCaptureSettings",
+    "TelemetryContext",
     "build_action_record",
     "build_telemetry_redaction_rules",
     "build_turn_record",
     "build_ua_trace_attributes",
+    "build_ua_trace_attributes_from_context",
     "classify_usage_status",
     "compute_input_fingerprint",
     "derive_action_id",
     "emit_tool_action_safe",
     "extract_strands_turn_usage",
     "get_agent_capture_settings",
+    "latest_invocation_usage_and_cycles",
+    "prepare_preview",
     "redact_and_cap_preview",
+    "resolve_telemetry_context",
     "resolve_telemetry_visibility",
+    "snapshot_strands_metrics",
     "utc_now_iso",
 ]

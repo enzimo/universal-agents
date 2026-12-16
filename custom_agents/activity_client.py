@@ -1,4 +1,4 @@
-"""Non-blocking HTTP client for curated TaskActivityEvent and rich telemetry submission (C12)."""
+"""Non-blocking HTTP client for curated TaskActivityEvent and rich telemetry submission (C12, C91)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from env_secrets import get_env_with_file_fallback
 # Keep serialized JSON batches comfortably under the collector's 1 MiB HTTP body limit
 # even when debug_preview_enabled=true (4 KB previews) and batch_max_events is large.
 DEFAULT_MAX_TELEMETRY_BATCH_BYTES = 768 * 1024
+DEFAULT_CLOSE_FLUSH_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class ActivityCollectorClientSettings:
     drop_when_unavailable: bool = True
     ingest_token_env_var: str = "ACTIVITY_COLLECTOR_INGEST_TOKEN"
     warning_interval_seconds: float = 30.0
+    close_flush_timeout_seconds: float = DEFAULT_CLOSE_FLUSH_TIMEOUT_SECONDS
 
     @property
     def enabled(self) -> bool:
@@ -42,11 +44,11 @@ class ActivityCollectorClientSettings:
 
 
 class ActivityCollectorClient:
-    """Best-effort async batching client with isolated activity vs telemetry buffers (C12).
+    """Best-effort async batching client with isolated activity vs telemetry buffers and flush tasks (C12, C91).
 
-    ``_buffer`` holds live ``TaskActivityEvent`` progress/Inbox events with priority.
-    ``_turn_buffer`` and ``_action_buffer`` hold rich telemetry records separately so
-    telemetry bursts never evict live activity events.
+    ``_buffer`` holds live ``TaskActivityEvent`` progress/Inbox events on its own ``_flush_task``.
+    ``_turn_buffer`` and ``_action_buffer`` hold rich telemetry records on an independent
+    ``_telemetry_flush_task`` so slow telemetry requests never delay live activity batches.
     """
 
     def __init__(
@@ -65,6 +67,7 @@ class ActivityCollectorClient:
         self._session: Optional[aiohttp.ClientSession] = None
         self._ingest_token: Optional[str] = None
         self._flush_task: Optional[asyncio.Task] = None
+        self._telemetry_flush_task: Optional[asyncio.Task] = None
         self._periodic_task: Optional[asyncio.Task] = None
         self._last_warning_at: Optional[float] = None
         self._dropped_events = 0
@@ -109,10 +112,18 @@ class ActivityCollectorClient:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._periodic_task
         self._periodic_task = None
-        if self._flush_task is not None:
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flush_task
+        # Drain any pending buffered records before closing the HTTP session (C91).
+        if self._session is not None and self._ingest_token:
+            flush_timeout = max(0.1, float(self.settings.close_flush_timeout_seconds))
+            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                await asyncio.wait_for(self.flush_now(), timeout=flush_timeout)
+        for task in (self._flush_task, self._telemetry_flush_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         self._flush_task = None
+        self._telemetry_flush_task = None
         if self._session is not None:
             await self._session.close()
             self._session = None
@@ -172,7 +183,7 @@ class ActivityCollectorClient:
             return
         self._buffer.append(event)
         if len(self._buffer) >= self.settings.batch_max_events:
-            self._schedule_flush()
+            self._schedule_activity_flush()
 
     def _enqueue_telemetry(
         self, target: Deque[dict[str, Any]], record: dict[str, Any]
@@ -189,18 +200,28 @@ class ActivityCollectorClient:
             )
         target.append(record)
         if len(target) >= self.settings.batch_max_events:
-            self._schedule_flush()
+            self._schedule_telemetry_flush()
 
-    def _schedule_flush(self) -> None:
+    def _schedule_activity_flush(self) -> None:
         if self._flush_task is not None and not self._flush_task.done():
             return
-        self._flush_task = asyncio.create_task(self._flush_once(), name="activity_collector_flush")
+        self._flush_task = asyncio.create_task(
+            self._flush_activity_batch(), name="activity_collector_activity_flush"
+        )
+
+    def _schedule_telemetry_flush(self) -> None:
+        if self._telemetry_flush_task is not None and not self._telemetry_flush_task.done():
+            return
+        self._telemetry_flush_task = asyncio.create_task(
+            self._flush_telemetry_once(), name="activity_collector_telemetry_flush"
+        )
 
     async def flush_now(self) -> None:
         """Drain currently buffered activity, turn, and action batches to the collector."""
 
-        if self._flush_task is not None and not self._flush_task.done():
-            await self._flush_task
+        for task in (self._flush_task, self._telemetry_flush_task):
+            if task is not None and not task.done():
+                await task
         while self._buffer or self._turn_buffer or self._action_buffer:
             before = (len(self._buffer), len(self._turn_buffer), len(self._action_buffer))
             await self._flush_once()
@@ -211,8 +232,10 @@ class ActivityCollectorClient:
     async def _periodic_flush_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(self.settings.flush_interval_seconds)
-            if self._buffer or self._turn_buffer or self._action_buffer:
-                self._schedule_flush()
+            if self._buffer:
+                self._schedule_activity_flush()
+            if self._turn_buffer or self._action_buffer:
+                self._schedule_telemetry_flush()
 
     def _pop_byte_bounded_batch(
         self,
@@ -248,6 +271,12 @@ class ActivityCollectorClient:
         # Always prioritize live TaskActivityEvent batches ahead of telemetry turns/actions (C12).
         if self._buffer:
             await self._flush_activity_batch()
+        if self._turn_buffer or self._action_buffer:
+            await self._flush_telemetry_once()
+
+    async def _flush_telemetry_once(self) -> None:
+        if self._session is None or not self._ingest_token:
+            return
         if self._turn_buffer:
             await self._flush_telemetry_batch(
                 self._turn_buffer,

@@ -216,13 +216,8 @@ class ActivityPhaseCallbackHandler:
         thinking_debounce_seconds: float = THINKING_DEFAULT_DEBOUNCE_SECONDS,
         thinking_max_chars: int = THINKING_DEFAULT_MAX_CHARS,
         monotonic: Callable[[], float] = time.monotonic,
-        emit_telemetry_action: Optional[Callable[[Dict[str, Any]], None]] = None,
-        action_context: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.emit_activity = emit_activity
-        self.emit_telemetry_action = emit_telemetry_action
-        self._action_context: Dict[str, Any] = dict(action_context or {})
-        self._proposed_call_seq = 0
         self.task_id = task_id
         self.is_team_lead = bool(is_team_lead)
         self.thinking_debounce_seconds = max(0.0, float(thinking_debounce_seconds))
@@ -283,55 +278,6 @@ class ActivityPhaseCallbackHandler:
             detail=detail,
             details={"tool_name": tool_name},
         )
-        if self.emit_telemetry_action is not None:
-            self._emit_proposed_action(current_tool_use, tool_name)
-
-    def _emit_proposed_action(self, tool_use: Dict[str, Any], tool_name: str) -> None:
-        try:
-            from custom_agents.telemetry_capture import (
-                build_action_record,
-                derive_action_id,
-            )
-
-            self._proposed_call_seq += 1
-            raw_tool_use_id = str(tool_use.get("toolUseId") or "").strip() or None
-            step_call_id = str(tool_use.get("step_tool_call_id") or "").strip() or None
-            ctx = self._action_context
-            action_id = derive_action_id(
-                step_call_id,
-                agent_id=ctx.get("agent_id"),
-                turn_id=ctx.get("turn_id"),
-                call_seq=self._proposed_call_seq,
-                raw_tool_use_id=raw_tool_use_id,
-            )
-            record = build_action_record(
-                action_id=action_id,
-                tool_name=tool_name,
-                phase="proposed",
-                raw_tool_use_id=raw_tool_use_id,
-                tool_input=tool_use.get("input"),
-                team_id=ctx.get("team_id"),
-                owner_canonical_user_id=ctx.get("owner_canonical_user_id"),
-                visibility_scope=str(ctx.get("visibility_scope") or "private_unowned"),
-                conversation_id=ctx.get("conversation_id"),
-                top_level_task_id=ctx.get("top_level_task_id") or self.task_id,
-                task_id=self.task_id,
-                parent_task_id=ctx.get("parent_task_id"),
-                objective_id=ctx.get("objective_id"),
-                agent_id=ctx.get("agent_id"),
-                agent_name=ctx.get("agent_name"),
-                named_agent_type=ctx.get("named_agent_type"),
-                status="proposed",
-                capture_settings=ctx.get("capture_settings"),
-            )
-            assert self.emit_telemetry_action is not None
-            self.emit_telemetry_action(record)
-        except Exception:  # noqa: BLE001 - telemetry capture never interrupts callbacks
-            LOGGER.debug(
-                "Ignored telemetry proposed action capture error. event=telemetry_proposed_action_error tool=%s",
-                tool_name,
-                exc_info=True,
-            )
 
     def _suppress_thinking_for_message(self, reasons: tuple[str, ...]) -> None:
         self._thinking_suppressed_for_message = True

@@ -47,6 +47,7 @@ import json
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -3027,17 +3028,18 @@ class AccessDecisionHook:
     def __init__(self, agent: Any) -> None:
         self.agent = agent
         self._active_action_telemetry: dict[str, dict[str, Any]] = {}
-        self._action_attempts: dict[tuple[str, str], int] = {}
+        self._action_attempts: OrderedDict[tuple[str, str], int] = OrderedDict()
         if getattr(agent, "task_manager", None) is not None:
             register_task_access_cleanup(agent)
 
     def _next_action_attempt(self, task_id: str | None, action_id: str) -> int:
         key = (str(task_id or ""), action_id)
         attempt = self._action_attempts.get(key, 0) + 1
-        # Bound in-memory replay map to avoid unbounded growth over long-lived agent processes.
-        if len(self._action_attempts) > 2048:
-            self._action_attempts.clear()
         self._action_attempts[key] = attempt
+        self._action_attempts.move_to_end(key)
+        # Evict only the oldest entries when bounded capacity is exceeded (C91).
+        while len(self._action_attempts) > 2048:
+            self._action_attempts.popitem(last=False)
         return attempt
 
     def _emit_action(self, **kwargs: Any) -> None:
@@ -3050,20 +3052,26 @@ class AccessDecisionHook:
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        from custom_agents.telemetry_capture import (
+            compute_input_fingerprint,
+            get_agent_capture_settings,
+            prepare_preview,
+            resolve_telemetry_context,
+        )
         from custom_tools.runtime_context import (
             ActiveToolCall,
             begin_active_tool_call,
+            bound_task_id as _bound_task_id,
             drop_active_tool_calls,
         )
         from custom_tools.tool_script_context import in_tool_script
 
         nested = in_tool_script()
         if not nested:
-            # Drop any stale frame left by a previous top-level call that unwound
-            # without AfterToolCallEvent before evaluating, skipping, or cancelling.
+            # Drop any stale frame and telemetry entry left by a previous top-level call
+            # that paused or unwound without AfterToolCallEvent (C91).
             drop_active_tool_calls()
-        if event.cancel_tool:
-            return
+            self._active_action_telemetry.clear()
         function = str(event.tool_use.get("name") or "").strip()
         call_key = _hook_call_key(event)
 
@@ -3083,7 +3091,62 @@ class AccessDecisionHook:
             )
 
         if _is_turn_output(event):
-            _push_undecided_frame()
+            if not event.cancel_tool:
+                _push_undecided_frame()
+            return
+
+        arguments = event.tool_use.get("input")
+        # When no model step exists in message history, call_operation_id logs
+        # event=tool_call_without_model_step and returns None; an ephemeral
+        # random id stays non-resumable while still letting this call's hook
+        # and in-tool checks share one id.
+        op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
+        initial_task_id = _bound_task_id()
+        attempt_number = self._next_action_attempt(initial_task_id, op_id)
+        input_fp = compute_input_fingerprint(function, arguments)
+        capture_settings = get_agent_capture_settings(self.agent)
+        # Resolve verified owner/scope/lineage and bounded input preview once per call (C85, C86, C89).
+        telemetry_ctx = resolve_telemetry_context(self.agent, task_id=initial_task_id)
+        prepared_input = (
+            prepare_preview(arguments, capture_settings=capture_settings)
+            if arguments is not None
+            else None
+        )
+        # Emit 'proposed' here where op_id and the complete tool input are known (C85).
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="proposed",
+            raw_tool_use_id=tool_use_id,
+            precomputed_input=prepared_input,
+            input_fingerprint=input_fp,
+            task_id=initial_task_id,
+            telemetry_ctx=telemetry_ctx,
+            status="proposed",
+            attempt_number=attempt_number,
+        )
+
+        if event.cancel_tool:
+            cancel_reason = (
+                event.cancel_tool
+                if isinstance(event.cancel_tool, str)
+                else "tool cancelled by an earlier hook"
+            )
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="failed",
+                raw_tool_use_id=tool_use_id,
+                precomputed_input=prepared_input,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
+                status="cancelled",
+                error_kind="cancelled_by_hook",
+                denial_reason=cancel_reason,
+                attempt_number=attempt_number,
+            )
             return
         if event.selected_tool is None:
             # The agent has no tool by this name, so nothing can run: Strands
@@ -3098,20 +3161,20 @@ class AccessDecisionHook:
                 event.tool_use.get("name"),
             )
             _push_undecided_frame()
+            self._active_action_telemetry[call_key] = {
+                "action_id": op_id,
+                "raw_tool_use_id": tool_use_id,
+                "tool_name": function,
+                "catalog_tool_id": None,
+                "operation_name": None,
+                "input_fingerprint": input_fp,
+                "started_at": time.monotonic(),
+                "attempt_number": attempt_number,
+                "task_id": initial_task_id,
+                "telemetry_ctx": telemetry_ctx,
+                "unknown_tool": True,
+            }
             return
-        arguments = event.tool_use.get("input")
-        # When no model step exists in message history, call_operation_id logs
-        # event=tool_call_without_model_step and returns None; an ephemeral
-        # random id stays non-resumable while still letting this call's hook
-        # and in-tool checks share one id.
-        op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
-        tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
-        from custom_agents.telemetry_capture import compute_input_fingerprint
-        from custom_tools.runtime_context import bound_task_id as _bound_task_id
-
-        initial_task_id = _bound_task_id()
-        attempt_number = self._next_action_attempt(initial_task_id, op_id)
-        input_fp = compute_input_fingerprint(function, arguments)
         try:
             outcome = await asyncio.to_thread(
                 partial(
@@ -3136,9 +3199,10 @@ class AccessDecisionHook:
                 tool_name=function,
                 phase="denied",
                 raw_tool_use_id=tool_use_id,
-                tool_input=arguments,
+                precomputed_input=prepared_input,
                 input_fingerprint=input_fp,
                 task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
                 status="denied",
                 error_kind=type(exc).__name__,
                 denial_reason="The access check could not run, so the call was refused.",
@@ -3162,15 +3226,17 @@ class AccessDecisionHook:
                 "started_at": time.monotonic(),
                 "attempt_number": attempt_number,
                 "task_id": initial_task_id,
+                "telemetry_ctx": telemetry_ctx,
             }
             self._emit_action(
                 action_id=op_id,
                 tool_name=function,
                 phase="started",
                 raw_tool_use_id=tool_use_id,
-                tool_input=arguments,
+                precomputed_input=prepared_input,
                 input_fingerprint=input_fp,
                 task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
                 status="running",
                 attempt_number=attempt_number,
             )
@@ -3178,15 +3244,18 @@ class AccessDecisionHook:
         catalog_tool_id = getattr(outcome.decision, "tool_id", None)
         operation_name = getattr(outcome.decision, "operation", None)
         resolved_task_id = outcome.task_id or initial_task_id
+        if resolved_task_id and resolved_task_id != telemetry_ctx.task_id:
+            telemetry_ctx = resolve_telemetry_context(self.agent, task_id=resolved_task_id)
         if not outcome.decision.allowed:
             self._emit_action(
                 action_id=op_id,
                 tool_name=function,
                 phase="denied",
                 raw_tool_use_id=tool_use_id,
-                tool_input=arguments,
+                precomputed_input=prepared_input,
                 input_fingerprint=input_fp,
                 task_id=resolved_task_id,
+                telemetry_ctx=telemetry_ctx,
                 catalog_tool_id=catalog_tool_id,
                 operation_name=operation_name,
                 status="denied",
@@ -3201,9 +3270,10 @@ class AccessDecisionHook:
             tool_name=function,
             phase="allowed",
             raw_tool_use_id=tool_use_id,
-            tool_input=arguments,
+            precomputed_input=prepared_input,
             input_fingerprint=input_fp,
             task_id=resolved_task_id,
+            telemetry_ctx=telemetry_ctx,
             catalog_tool_id=catalog_tool_id,
             operation_name=operation_name,
             status="allowed",
@@ -3232,6 +3302,7 @@ class AccessDecisionHook:
             "started_at": time.monotonic(),
             "attempt_number": attempt_number,
             "task_id": resolved_task_id,
+            "telemetry_ctx": telemetry_ctx,
         }
         self._emit_action(
             action_id=op_id,
@@ -3240,6 +3311,7 @@ class AccessDecisionHook:
             raw_tool_use_id=tool_use_id,
             input_fingerprint=input_fp,
             task_id=resolved_task_id,
+            telemetry_ctx=telemetry_ctx,
             catalog_tool_id=catalog_tool_id,
             operation_name=operation_name,
             status="running",
@@ -3307,12 +3379,26 @@ class AccessDecisionHook:
         active = self._active_action_telemetry.pop(call_key, None)
         if active is not None:
             elapsed_ms = max(0, int(round((time.monotonic() - active["started_at"]) * 1000.0)))
-            failed = exc is not None or is_error_result or bool(getattr(event, "cancel_tool", False))
+            unknown_tool = bool(active.get("unknown_tool"))
+            failed = (
+                unknown_tool
+                or exc is not None
+                or is_error_result
+                or bool(getattr(event, "cancel_tool", False))
+            )
             phase = "denied" if in_tool_denied else ("failed" if failed else "completed")
             error_kind = (
-                type(exc).__name__
-                if exc is not None
-                else ("access_denied" if in_tool_denied else ("tool_error" if is_error_result else None))
+                "unknown_tool"
+                if unknown_tool
+                else (
+                    type(exc).__name__
+                    if exc is not None
+                    else (
+                        "access_denied"
+                        if in_tool_denied
+                        else ("tool_error" if is_error_result else None)
+                    )
+                )
             )
             self._emit_action(
                 action_id=active["action_id"],
@@ -3322,6 +3408,7 @@ class AccessDecisionHook:
                 tool_output=result,
                 input_fingerprint=active["input_fingerprint"],
                 task_id=resolved_task_id or active["task_id"],
+                telemetry_ctx=active.get("telemetry_ctx"),
                 catalog_tool_id=active["catalog_tool_id"],
                 operation_name=active["operation_name"],
                 status="denied" if in_tool_denied else ("error" if failed else "success"),

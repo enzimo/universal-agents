@@ -1740,40 +1740,22 @@ class UniversalAgent(BaseModel):
             return
         self._activity_client.emit_action(action)
 
-    def _resolve_telemetry_visibility(
+    def _resolve_telemetry_context(
         self,
         *,
-        msg_meta: Optional[MessageMeta] = None,
-        is_system_work: bool = False,
-    ) -> tuple[str, Optional[str]]:
-        from custom_agents.telemetry_capture import resolve_telemetry_visibility
-
-        return resolve_telemetry_visibility(
-            self, msg_meta=msg_meta, is_system_work=is_system_work
-        )
-
-    def _build_telemetry_span_attributes(
-        self,
-        *,
-        turn_id: Optional[str] = None,
         task_id: Optional[str] = None,
-        top_level_task_id: Optional[str] = None,
-        parent_task_id: Optional[str] = None,
-        objective_id: Optional[str] = None,
         msg_meta: Optional[MessageMeta] = None,
-        is_system_work: bool = False,
-    ) -> Dict[str, str]:
-        from custom_agents.telemetry_capture import build_ua_trace_attributes
+        msg_content: Any = None,
+        objective_id: Optional[str] = None,
+    ) -> Any:
+        from custom_agents.telemetry_capture import resolve_telemetry_context
 
-        return build_ua_trace_attributes(
+        return resolve_telemetry_context(
             self,
-            turn_id=turn_id,
             task_id=task_id,
-            top_level_task_id=top_level_task_id,
-            parent_task_id=parent_task_id,
-            objective_id=objective_id,
             msg_meta=msg_meta,
-            is_system_work=is_system_work,
+            msg_content=msg_content,
+            objective_id=objective_id,
         )
 
     def emit_activity_event(
@@ -5459,9 +5441,7 @@ class UniversalAgent(BaseModel):
                     turn_decision_from_structured_output=self._turn_decision_from_structured_output,
                     emit_activity_event=self.emit_activity_event,
                     emit_telemetry_turn=self.emit_telemetry_turn,
-                    emit_telemetry_action=self.emit_telemetry_action,
-                    build_telemetry_span_attributes=self._build_telemetry_span_attributes,
-                    resolve_telemetry_visibility=self._resolve_telemetry_visibility,
+                    resolve_telemetry_context=self._resolve_telemetry_context,
                     telemetry_capture_settings=self._telemetry_capture_settings,
                     refresh_persistent_llm_override=self.refresh_persistent_llm_override,
                     refresh_runtime_llm_selection=self.refresh_runtime_llm_selection,

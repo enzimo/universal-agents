@@ -414,6 +414,9 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
         refresh_shared_work_count=AsyncMock(return_value=None),
+        emit_telemetry_turn=lambda _rec: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        telemetry_capture_settings=None,
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1539,6 +1542,9 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
             build_lead_steering_context=AsyncMock(return_value=None),
             build_worker_intent_context=AsyncMock(return_value=None),
             refresh_shared_work_count=AsyncMock(return_value=None),
+            emit_telemetry_turn=lambda _rec: None,
+            resolve_telemetry_context=lambda **_kw: None,
+            telemetry_capture_settings=None,
         )
         tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
         tasks_ops.update(
@@ -1895,6 +1901,9 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
         refresh_shared_work_count=AsyncMock(return_value=None),
+        emit_telemetry_turn=lambda _rec: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        telemetry_capture_settings=None,
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
