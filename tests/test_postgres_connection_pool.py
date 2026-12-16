@@ -361,6 +361,75 @@ def test_idle_ttl_prunes_via_explicit_prune_and_daemon_timer(
     assert timed_pool._expiry_timer is None
 
 
+def test_expiry_timer_starts_once_across_many_cycles_and_survives_thread_limit(
+    fake_pool: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C64: Repeated single-connection checkout/release starts only one timer thread, and a
+    RuntimeError from Timer.start never fails a committed release or orphans the timer slot."""
+    import logging
+
+    dsn = "postgresql://user:pw@localhost/db_timer_reuse"
+    started_timers: list[threading.Timer] = []
+    orig_timer = threading.Timer
+
+    def tracking_timer(interval: float, function: Any, *args: Any, **kwargs: Any) -> threading.Timer:
+        timer = orig_timer(interval, function, *args, **kwargs)
+        started_timers.append(timer)
+        return timer
+
+    monkeypatch.setattr(pg_mod.threading, "Timer", tracking_timer)
+    timed_pool = pg_mod._PostgresConnectionPool(
+        max_idle_per_dsn=2,
+        max_idle_total=4,
+        idle_ttl_seconds=30.0,
+        ping_after_idle_seconds=5.0,
+        enable_expiry_timer=True,
+    )
+    monkeypatch.setattr(pg_mod, "_POSTGRES_POOL", timed_pool)
+    try:
+        for _ in range(100):
+            with pg_mod.connect_postgres(dsn) as conn:
+                conn.execute("SELECT 42").fetchone()
+        assert len(started_timers) == 1
+        assert timed_pool.idle_count(dsn) == 1
+    finally:
+        timed_pool.close_all()
+
+    # If Timer.start raises RuntimeError (thread limit reached), release() must not raise,
+    # leaves the connection parked/reusable, and clears _expiry_timer so a later release can retry.
+    class _FailingTimer:
+        daemon = False
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+        def cancel(self) -> None:
+            return None
+
+    monkeypatch.setattr(pg_mod.threading, "Timer", _FailingTimer)
+    fail_pool = pg_mod._PostgresConnectionPool(
+        max_idle_per_dsn=2,
+        max_idle_total=4,
+        idle_ttl_seconds=30.0,
+        ping_after_idle_seconds=5.0,
+        enable_expiry_timer=True,
+    )
+    monkeypatch.setattr(pg_mod, "_POSTGRES_POOL", fail_pool)
+    with caplog.at_level(logging.WARNING, logger="storage.postgres_connection"):
+        with pg_mod.connect_postgres(dsn) as c1:
+            raw1 = c1._conn
+            c1.execute("SELECT 7").fetchone()
+    assert fail_pool._expiry_timer is None
+    assert fail_pool.idle_count(dsn) == 1
+    assert any("event=postgres_pool_timer_start_failed" in rec.message for rec in caplog.records)
+    with pg_mod.connect_postgres(dsn) as c2:
+        assert c2._conn is raw1
+    fail_pool.close_all()
+
+
 def test_idle_ping_reuses_healthy_and_replaces_dead_connections(fake_pool: Any) -> None:
     """C09: Connections idle >= ping_after_idle_seconds are pinged and replaced transparently on failure."""
     dsn = "postgresql://user:pw@localhost/db_ping"

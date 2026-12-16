@@ -390,11 +390,21 @@ class _PostgresConnectionPool:
         timer = threading.Timer(delay, self._on_expiry_timer)
         timer.daemon = True
         self._expiry_timer = timer
-        timer.start()
+        try:
+            timer.start()
+        except RuntimeError as exc:
+            self._expiry_timer = None
+            _LOGGER.warning(
+                "Could not start PostgreSQL idle pool expiry timer; expired connections "
+                "will be pruned on next pool call. event=postgres_pool_timer_start_failed error=%s",
+                exc,
+            )
 
     def _on_expiry_timer(self) -> None:
         with self._lock:
             self._reset_if_forked_locked()
+            if self._expiry_timer is not threading.current_thread():
+                return
             self._expiry_timer = None
             now = self._clock()
             expired = self._prune_expired_locked(now)
@@ -422,8 +432,6 @@ class _PostgresConnectionPool:
         self._total_idle -= 1
         if not bucket:
             self._idle_by_dsn.pop(dsn, None)
-        if self._total_idle <= 0:
-            self._cancel_expiry_timer_locked()
         return entry
 
     def _evict_oldest_locked(self) -> Any | None:

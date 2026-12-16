@@ -902,3 +902,81 @@ def test_run_supervised_bundle_terminates_headless_nats_postgres_with_budgeted_t
         ("nats", 4.0),
         ("postgres", 4.0),
     ]
+
+
+def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgres(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C65: check_ids_then_upgrade_config closes pooled connections (even on exception),
+    and run_supervised_bundle closes pooled connections before terminating bundled PostgreSQL."""
+    import storage.postgres_connection as pg_conn
+
+    config = _make_config(
+        tmp_path,
+        manager_storage_backend="postgres",
+        manager_storage_postgres_dsn="postgresql://team:secret@127.0.0.1:5432/team_agents",
+    )
+    config.save()
+
+    events: list[str] = []
+    monkeypatch.setattr(pg_conn, "close_postgres_pools", lambda *_a, **_kw: events.append("close_pools"))
+    monkeypatch.setattr(run_bundle_module, "check_due", lambda *_a, **_kw: True)
+    monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", lambda *_a, **_kw: None)
+
+    # 1. check_ids_then_upgrade_config closes pools on normal completion when due.
+    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", lambda *_a, **_kw: None)
+    assert run_bundle_module.check_ids_then_upgrade_config(config, {}) is None
+    assert events == ["close_pools"]
+
+    # 2. check_ids_then_upgrade_config also closes pools when the id check raises.
+    events.clear()
+
+    def _boom(*_a: object, **_kw: object) -> str | None:
+        raise RuntimeError("id check failed")
+
+    monkeypatch.setattr(run_bundle_module, "protocol1_id_check_refusal", _boom)
+    with pytest.raises(RuntimeError, match="id check failed"):
+        run_bundle_module.check_ids_then_upgrade_config(config, {})
+    assert events == ["close_pools"]
+
+    # 3. run_supervised_bundle calls close_postgres_pools BEFORE terminate_process(postgres, ...).
+    events.clear()
+
+    class _FakeProc:
+        def __init__(self, name: str, exit_code: int | None = None) -> None:
+            self.name = name
+            self._code = exit_code
+
+        def poll(self) -> int | None:
+            return self._code
+
+    pg_proc = _FakeProc("postgres")
+    nats_proc = _FakeProc("nats")
+    headless_proc = _FakeProc("headless", exit_code=0)
+
+    monkeypatch.setattr(run_bundle_module, "start_postgres", lambda: pg_proc)
+    monkeypatch.setattr(run_bundle_module, "check_ids_then_upgrade_config", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module, "start_local_nats", lambda **_kw: nats_proc)
+    monkeypatch.setattr(run_bundle_module, "seed_postgres_from_targets", lambda _targets: None)
+    monkeypatch.setattr(run_bundle_module, "build_launch_headless_command", lambda *_a, **_kw: ["headless"])
+    monkeypatch.setattr(run_bundle_module.subprocess, "Popen", lambda *_a, **_kw: headless_proc)
+    monkeypatch.setattr(run_bundle_module.signal, "signal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(run_bundle_module.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(
+        run_bundle_module,
+        "terminate_process",
+        lambda process, name, *, timeout_seconds=None: events.append(f"terminate:{name}"),
+    )
+
+    runtime_env = {
+        "NATS_URL": local_nats_url(),
+        "NATS_SERVERS": local_nats_url(),
+        "POSTGRES_DSN": "postgresql://team:secret@127.0.0.1:5432/team_agents",
+    }
+    assert run_supervised_bundle(config=config, runtime_env=runtime_env, env_path=None, gateway_args=[]) == 0
+    assert events == [
+        "terminate:bundle-headless",
+        "terminate:nats",
+        "close_pools",
+        "terminate:postgres",
+    ]
