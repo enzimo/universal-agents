@@ -33,7 +33,7 @@ import logging
 import re
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
 from access_control.people_directory import PeopleDirectory
@@ -43,6 +43,7 @@ from custom_transport.protocol1.state_records import StateRecords, rising_sequen
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent, TeamAgents
 from storage.objective_repository import ObjectiveRepository
 from storage.team_custody_repository import (
+    EDGE_TERMINAL_VIEW_TTL_SECONDS,
     STATE_HANDED_BACK,
     TeamCustodyRepository,
     TeamTaskCustodyRecord,
@@ -191,6 +192,47 @@ def team_view_roster_body(
     if cleaned_name:
         body["display_name"] = cleaned_name
     return body
+
+
+_MIRRORED_OCCURRENCE_STATES = frozenset({"admitted", "finished"})
+
+
+def _scheduled_occurrence_progress_state(raw_state: Optional[str], *, finished: bool) -> str:
+    """Map ``ScheduleOccurrenceV1.state`` onto a valid ``team_view.schema.json`` ``progress_state``."""
+
+    normalized = str(raw_state or "").strip().lower()
+    if normalized == "finished":
+        return "completed"
+    if normalized in {"expired", "superseded"}:
+        return "cancelled"
+    if normalized == "admitted":
+        return "in_progress"
+    return "completed" if finished else "in_progress"
+
+
+def team_view_scheduled_occurrence_body(
+    *,
+    task_id: str,
+    holder_agent_id: str,
+    state: str,
+    since: datetime,
+) -> dict[str, Any]:
+    """Build a ``team_view.schema.json`` ``entry='task'`` body for a locally-claimed scheduled run."""
+
+    if not _RECORD_ID_RE.fullmatch(task_id):
+        raise ValueError(f"Invalid scheduled occurrence task_id for team_view: {task_id!r}")
+    if not _AGENT_ID_RE.fullmatch(holder_agent_id):
+        raise ValueError(f"Invalid scheduled occurrence holder for team_view: {holder_agent_id!r}")
+    return {
+        "entry": "task",
+        "task_id": task_id,
+        "request_id": task_id,
+        "number": 1,
+        "requester": "scheduler",
+        "holder": holder_agent_id,
+        "state": state,
+        "since": format_timestamp(_utc(since)),
+    }
 
 
 def team_view_task_body(record: TeamTaskCustodyRecord) -> dict[str, Any]:
@@ -394,6 +436,7 @@ class TeamViewTaskWriter:
         team_id: str,
         records_fn: Callable[[], Optional[StateRecords]],
         repository: TeamCustodyRepository,
+        schedule_store: Optional[Any] = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
         logger: logging.Logger = _LOGGER,
         max_deleted_roster_sequences: int = DEFAULT_MAX_DELETED_ROSTER_SEQUENCES,
@@ -401,9 +444,14 @@ class TeamViewTaskWriter:
         self._team_id = team_id
         self._records_fn = records_fn
         self._repository = repository
+        self._schedule_store = schedule_store
         self._clock = clock
         self._logger = logger
         self._last_sequences: dict[str, int] = {}
+        self._scheduled_occurrence_snapshots: dict[str, tuple[str, str]] = {}
+        # Grace deadlines for entries mirrored directly by run_context.sign before
+        # schedule_occurrences admission commits (or for schedules without occurrence rows).
+        self._signed_scheduled_run_deadlines: dict[str, datetime] = {}
         # F5: Bounded LRU cache of sequences for recently deleted roster keys so
         # restarting stable-ID agents keep monotonic sequences within 1 ms without
         # unbounded growth from ephemeral workers.
@@ -554,6 +602,162 @@ class TeamViewTaskWriter:
             )
             return True
 
+    async def sync_scheduled_occurrence(
+        self,
+        *,
+        task_id: str,
+        holder_agent_id: str,
+        state: str = "in_progress",
+        since: Optional[datetime] = None,
+        now: Optional[datetime] = None,
+        force: bool = False,
+        from_run_sign: bool = False,
+    ) -> bool:
+        """Mirror a locally-claimed scheduled run into ``UA1_TEAM_VIEW_<team>`` when not in custody.
+
+        Gateway Layer 3 checks ``UA1_TEAM_VIEW_<team>`` to distinguish direct worker scheduled
+        runs from delegated subtasks (F1, C02, C04). Locally-claimed scheduled occurrences do
+        not enter ``team_services_task_custody`` unless handed back, so mirroring them here keeps
+        gateway verification authoritative without creating synthetic custody rows.
+        """
+
+        records = self._records_fn()
+        if records is None or not task_id or not holder_agent_id:
+            return False
+        if not _RECORD_ID_RE.fullmatch(task_id) or not _AGENT_ID_RE.fullmatch(holder_agent_id):
+            return False
+        key = team_view_task_key(self._team_id, task_id)
+        async with self._lock_key(key):
+            # Custody rows remain the single source of truth whenever a task enters custody
+            # (e.g. after a scheduled run hands back and is re-dispatched through work.team).
+            if await asyncio.to_thread(self._repository.get, self._team_id, task_id) is not None:
+                self._scheduled_occurrence_snapshots.pop(task_id, None)
+                self._signed_scheduled_run_deadlines.pop(task_id, None)
+                return False
+            moment = _utc(now or self._clock())
+            if from_run_sign:
+                self._signed_scheduled_run_deadlines[task_id] = moment + timedelta(
+                    seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS
+                )
+            snapshot = (holder_agent_id, state)
+            if not force and self._scheduled_occurrence_snapshots.get(task_id) == snapshot:
+                return True
+            started = _utc(since or moment)
+            body = team_view_scheduled_occurrence_body(
+                task_id=task_id,
+                holder_agent_id=holder_agent_id,
+                state=state,
+                since=started,
+            )
+            await self._put_signed_entry(records, key, body, moment=moment)
+            self._scheduled_occurrence_snapshots[task_id] = snapshot
+            return True
+
+    def _list_recent_scheduled_occurrences(self, *, now: datetime) -> tuple[Any, ...]:
+        worker_records = getattr(self._schedule_store, "worker_records", None)
+        if worker_records is None or not callable(getattr(worker_records, "recent_occurrences", None)):
+            return ()
+        cutoff = _utc(now) - timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+        recent = tuple(worker_records.recent_occurrences(self._team_id, finished_after=cutoff))
+        return tuple(
+            occ
+            for occ in recent
+            if str(getattr(occ, "state", "") or "").strip().lower() in _MIRRORED_OCCURRENCE_STATES
+            and not self._is_scheduled_occurrence_owner_departed(occ)
+        )
+
+    def _is_scheduled_occurrence_owner_departed(self, occurrence: Any) -> bool:
+        return False
+
+    async def _sync_scheduled_occurrences(
+        self,
+        *,
+        now: datetime,
+        force: bool = False,
+        occurrences: Optional[tuple[Any, ...]] = None,
+    ) -> tuple[int, int, bool]:
+        records = self._records_fn()
+        if records is None or (self._schedule_store is None and not self._signed_scheduled_run_deadlines):
+            return 0, 0, True
+        recent = (
+            occurrences
+            if occurrences is not None
+            else (
+                await asyncio.to_thread(self._list_recent_scheduled_occurrences, now=now)
+                if self._schedule_store is not None
+                else ()
+            )
+        )
+        active_ids: set[str] = set()
+        synced = 0
+        deleted = 0
+        all_ok = True
+        for occ in recent:
+            task_id = str(getattr(occ, "task_id", "") or "").strip()
+            holder_id = str(getattr(occ, "agent_id", "") or "").strip()
+            if not task_id or not holder_id:
+                continue
+            active_ids.add(task_id)
+            # Once the durable occurrence row exists, it governs retention instead of the
+            # pre-admission run_context.sign grace deadline.
+            self._signed_scheduled_run_deadlines.pop(task_id, None)
+            occ_state = _scheduled_occurrence_progress_state(
+                getattr(occ, "state", None),
+                finished=getattr(occ, "finished_at_utc", None) is not None,
+            )
+            since = getattr(occ, "admitted_at_utc", None) or getattr(occ, "created_at_utc", None) or now
+            try:
+                was_same = not force and self._scheduled_occurrence_snapshots.get(task_id) == (
+                    holder_id,
+                    occ_state,
+                )
+                if await self.sync_scheduled_occurrence(
+                    task_id=task_id,
+                    holder_agent_id=holder_id,
+                    state=occ_state,
+                    since=since,
+                    now=now,
+                    force=force,
+                ):
+                    if not was_same:
+                        synced += 1
+            except Exception:
+                all_ok = False
+                self._logger.exception(
+                    "Could not sync scheduled occurrence team_view task entry; next upkeep retries. "
+                    "event=team_view_scheduled_occurrence_sync_failed team=%s task_id=%s",
+                    self._team_id,
+                    task_id,
+                )
+
+        moment = _utc(now)
+        for stale_task_id in list(self._scheduled_occurrence_snapshots.keys()):
+            if stale_task_id in active_ids:
+                continue
+            grace_deadline = self._signed_scheduled_run_deadlines.get(stale_task_id)
+            if grace_deadline is not None and grace_deadline > moment:
+                continue
+            try:
+                if await asyncio.to_thread(self._repository.get, self._team_id, stale_task_id) is not None:
+                    self._scheduled_occurrence_snapshots.pop(stale_task_id, None)
+                    self._signed_scheduled_run_deadlines.pop(stale_task_id, None)
+                    continue
+                if await self.delete_task(stale_task_id):
+                    self._scheduled_occurrence_snapshots.pop(stale_task_id, None)
+                    self._signed_scheduled_run_deadlines.pop(stale_task_id, None)
+                    deleted += 1
+                else:
+                    all_ok = False
+            except Exception:
+                all_ok = False
+                self._logger.exception(
+                    "Could not delete expired scheduled occurrence team_view task entry; next upkeep retries. "
+                    "event=team_view_scheduled_occurrence_delete_failed team=%s task_id=%s",
+                    self._team_id,
+                    stale_task_id,
+                )
+        return synced, deleted, all_ok
+
     async def _reconcile_tasks_startup(self, *, now: datetime) -> tuple[int, int, bool]:
         records = self._records_fn()
         if records is None:
@@ -563,7 +767,24 @@ class TeamViewTaskWriter:
             self._team_id,
             now=now,
         )
-        expected_by_key = {team_view_task_key(self._team_id, row.task_id): row for row in active_rows}
+        recent_occurrences = (
+            await asyncio.to_thread(self._list_recent_scheduled_occurrences, now=now)
+            if self._schedule_store is not None
+            else ()
+        )
+        expected_by_key: dict[str, Any] = {
+            team_view_task_key(self._team_id, row.task_id): row for row in active_rows
+        }
+        for occ in recent_occurrences:
+            occ_task_id = str(getattr(occ, "task_id", "") or "").strip()
+            occ_holder = str(getattr(occ, "agent_id", "") or "").strip()
+            if (
+                occ_task_id
+                and occ_holder
+                and _RECORD_ID_RE.fullmatch(occ_task_id)
+                and _AGENT_ID_RE.fullmatch(occ_holder)
+            ):
+                expected_by_key.setdefault(team_view_task_key(self._team_id, occ_task_id), occ)
         prefix = f"{self._team_id}.task."
         existing_keys = await records.keys(TEAM_VIEW_RECORD, prefix, team=self._team_id)
 
@@ -583,6 +804,15 @@ class TeamViewTaskWriter:
                 published += 1
             else:
                 all_ok = False
+
+        occ_pub, occ_del, occ_ok = await self._sync_scheduled_occurrences(
+            now=now,
+            force=True,
+            occurrences=recent_occurrences,
+        )
+        published += occ_pub
+        deleted += occ_del
+        all_ok = all_ok and occ_ok
 
         # Clear any remaining dirty rows whose target state is deletion.
         dirty_rows = await asyncio.to_thread(self._repository.list_dirty_team_view_rows, self._team_id)
@@ -655,6 +885,9 @@ class TeamViewTaskWriter:
                     self._team_id,
                     row.task_id,
                 )
+        occ_synced, occ_deleted, _occ_ok = await self._sync_scheduled_occurrences(now=moment)
+        synced += occ_synced
+        deleted += occ_deleted
         return synced, deleted
 
 
@@ -670,6 +903,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         host: Any = None,
         team_agents: Optional[TeamAgents] = None,
         objective_repository: Optional[ObjectiveRepository] = None,
+        schedule_store: Optional[Any] = None,
         people: Optional[PeopleDirectory] = None,
         allowed_topologies: Sequence[str] = DEFAULT_ALLOWED_TOPOLOGIES,
         default_topology: str = DEFAULT_TOPOLOGY,
@@ -682,6 +916,7 @@ class TeamViewWriter(TeamViewTaskWriter):
             team_id=team_id,
             records_fn=records_fn,
             repository=repository,
+            schedule_store=schedule_store,
             clock=clock,
             logger=logger,
         )
@@ -707,6 +942,7 @@ class TeamViewWriter(TeamViewTaskWriter):
         self._objective_mutated_at: dict[str, int] = {}
         self._topologies_published: Optional[dict[str, Any]] = None
         self._departed_person_refs: set[str] = set()
+        self._departed_person_ids: set[str] = set()
         # C18: Independent per-entry-type startup readiness flags so a fault in one entry type
         # never degrades the Step 7a task mirror or triggers repeated forced task writes.
         self._requests_reconciled: bool = False
@@ -1592,6 +1828,19 @@ class TeamViewWriter(TeamViewTaskWriter):
 
     # -- Person departure cleanup (C04) -----------------------------------------------
 
+    def _is_scheduled_occurrence_owner_departed(self, occurrence: Any) -> bool:
+        owner_id = str(getattr(occurrence, "owner_canonical_user_id", "") or "").strip()
+        if not owner_id:
+            return False
+        if owner_id in self._departed_person_ids:
+            return True
+        if self._people is not None:
+            person_now = self._people.person(owner_id)
+            if not person_now.active:
+                self._departed_person_ids.add(owner_id)
+                return True
+        return False
+
     async def depart_person_entries(
         self,
         person_ref: str,
@@ -1599,9 +1848,9 @@ class TeamViewWriter(TeamViewTaskWriter):
         request_ids: Iterable[str] = (),
         now: Optional[datetime] = None,
     ) -> int:
-        """Delete ``request`` and ``objective`` entries naming a departed ``person_ref`` (C04)."""
+        """Delete ``request``, ``objective``, and scheduled-occurrence task entries for a departed ``person_ref`` (C04)."""
 
-        del now
+        moment = _utc(now or self._clock())
         if not person_ref:
             return 0
         person = (
@@ -1611,6 +1860,8 @@ class TeamViewWriter(TeamViewTaskWriter):
         )
         if person is None or not person.active:
             self._departed_person_refs.add(person_ref)
+            if person is not None and person.person_id:
+                self._departed_person_ids.add(person.person_id)
 
         records = self._records_fn()
         if records is None:
@@ -1654,6 +1905,25 @@ class TeamViewWriter(TeamViewTaskWriter):
                     self._objective_snapshots.pop(key, None)
                     self._record_objective_mutation(key)
                     deleted += 1
+        if person is not None and person.person_id and self._schedule_store is not None:
+            worker_records = getattr(self._schedule_store, "worker_records", None)
+            if worker_records is not None and callable(getattr(worker_records, "recent_occurrences", None)):
+                cutoff = moment - timedelta(seconds=EDGE_TERMINAL_VIEW_TTL_SECONDS)
+                all_recent = await asyncio.to_thread(
+                    worker_records.recent_occurrences,
+                    self._team_id,
+                    finished_after=cutoff,
+                )
+                for occ in all_recent:
+                    if str(getattr(occ, "owner_canonical_user_id", "") or "").strip() != person.person_id:
+                        continue
+                    occ_task_id = str(getattr(occ, "task_id", "") or "").strip()
+                    if not occ_task_id:
+                        continue
+                    if await self.delete_task(occ_task_id):
+                        self._scheduled_occurrence_snapshots.pop(occ_task_id, None)
+                        self._signed_scheduled_run_deadlines.pop(occ_task_id, None)
+                        deleted += 1
         return deleted
 
     # -- Startup reconciliation, upkeep, and background runner ------------------------
