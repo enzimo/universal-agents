@@ -40,7 +40,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Callable, Iterable, Mapping, Optional, cast
+from typing import Any, Callable, Iterable, Optional, cast
 
 from access_control.decisions import AccessService
 from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPrincipal
@@ -816,20 +816,15 @@ class KnowledgeOperations:
 
 def access_payload(
     action: str,
-    body: WireModel | Mapping[str, Any],
+    body: WireModel,
     *,
     space: Optional[str] = None,
 ) -> KnowledgeCommandPayload:
     """The request as the ownership rule reads it (``access_control.knowledge_access``), for one space."""
 
-    if isinstance(body, Mapping):
-        resolved_space = space if space is not None else body.get("space", "team")
-        page = body.get("page", "") or ""
-        contribution_id = body.get("contribution_id", "") or ""
-    else:
-        resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or "team")
-        page = wire_optional(getattr(body, "page", None)) or ""
-        contribution_id = wire_optional(getattr(body, "contribution_id", None)) or ""
+    resolved_space = space if space is not None else (wire_optional(getattr(body, "space", None)) or "team")
+    page = wire_optional(getattr(body, "page", None)) or ""
+    contribution_id = wire_optional(getattr(body, "contribution_id", None)) or ""
     return KnowledgeCommandPayload(
         action=KnowledgeCommandAction(action),
         space=resolved_space,

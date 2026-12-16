@@ -186,7 +186,6 @@ def _make_delivery(
         certificate=SimpleNamespace(installation=INSTALLATION, runtime=issuer_runtime, roles=cert_roles),
         session=session,
         authority=authority,
-        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=receiver_scope,

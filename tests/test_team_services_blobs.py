@@ -129,7 +129,6 @@ def _verified_frame(
         raw={"body": dict(body)},
         certificate=cert,
         authority=authority,
-        strict=False,
     )
 
 

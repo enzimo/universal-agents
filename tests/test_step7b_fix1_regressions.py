@@ -3112,6 +3112,7 @@ def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_age
             "request_id": "req_sched_restarted",
             "schedule_id": "sched_restarted",
             "scheduled_job_id": "sched_restarted",
+            "conversation_id": "conv_sched_restarted",
             "claim_purpose": "lead_handback_redispatch",
             "root_task_id": "t_restarted_1",
         },
@@ -3121,7 +3122,6 @@ def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_age
         ),
         certificate=SimpleNamespace(roles=("lead_host",)),
         session=SimpleNamespace(agent="lead_2", agent_role="lead"),
-        strict=False,
     )
     reply = ops.answer(verified)
     assert reply["outcome"] == "ok"

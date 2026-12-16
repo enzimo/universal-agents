@@ -955,7 +955,6 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
                 frame=SimpleNamespace(kind=kind, issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                strict=False,
             )
             return scheduler_ops.answer(verified_req)
 
@@ -1215,7 +1214,6 @@ def test_c21_lead_handback_redispatch_refusals_and_unsigned_fail_closed(
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=roles),
                 session=SimpleNamespace(agent_role=role),
-                strict=False,
             )
 
         base_body = {
@@ -1590,7 +1588,6 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
                 frame=SimpleNamespace(kind=kind, issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                strict=False,
             )
             return scheduler_ops.answer(verified_req)
 

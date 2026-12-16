@@ -103,7 +103,6 @@ def _make_request_delivery(
         certificate=SimpleNamespace(roles=tuple(cert_roles)),
         session=session,
         authority=None,
-        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"team~{TEAM_ID}",
@@ -866,12 +865,12 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         body={
             "task_id": "root_outage_1",
             "sequence": 1,
-            "delivery_ref": "dr_root_outage_1",
+            "delivery_ref": "dr_root_outage_0123456789",
             "conversation_id": "conv_root_outage_1",
             "outcome": {
                 "state": "completed",
                 "custody_token": 1,
-                "answer": {"form": "inline", "text": "Lead fallback answer"},
+                "answer": {"form": "text", "text": "Lead fallback answer"},
             },
         },
         cert_roles=("lead_host",),

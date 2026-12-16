@@ -1744,11 +1744,29 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     worker_thread_store = ThreadRecordStore(worker_store, team_id=TEAM, owner_agent_id="worker_1")
 
     # 1. Lead -> worker_1 escalation replies classify as 'down' and pass Layer 2 + Layer 3.
-    esc_body_result = {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}
+    esc_body_result = {
+        "task_id": "esc_c28",
+        "sequence": 1,
+        "outcome": {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {"form": "text", "text": "Approved"},
+        },
+    }
     for kind, body in (
-        ("task.claimed", {"task_id": "esc_c28", "worker_agent_id": "lead_1"}),
+        ("task.claimed", {"task_id": "esc_c28", "claim_id": "claim_c28", "recovered": False}),
         ("task.result", esc_body_result),
-        ("task.question", {"task_id": "esc_c28", "question_id": "q_esc_1", "text": "Which account?"}),
+        (
+            "task.question",
+            {
+                "task_id": "esc_c28",
+                "question_id": "q_esc_1",
+                "sequence": 1,
+                "can_answer": "lead",
+                "purpose": {"type": "input", "allow_free_text": True},
+                "text": "Which account?",
+            },
+        ),
     ):
         audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"}
         decision = classify_outbound_publish(
@@ -1780,7 +1798,6 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
             ),
             session=SimpleNamespace(agent="lead_1", agent_role="lead", agent_type="TeamArchitect"),
             raw={"kind": kind, "body": body, "team": TEAM},
-            strict=False,
         )
         inbound_decision = await enforce_inbound_topology_on_agent(
             verified=fake_verified,  # type: ignore[arg-type]
@@ -2298,7 +2315,7 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
             "recipient": {"type": "person", "delivery_ref": "dr_alice_0123456789abcdef"},
             "text": "Bypass attempt omitting task_id",
             "urgency": "normal",
-            "reason": {"source": "model", "text": "status_update"},
+            "reason": {"source": "agent", "note": "status_update"},
         },
     }
     from tests.team_services_support import make_test_verified_frame
@@ -2315,7 +2332,6 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
         session=SimpleNamespace(agent="worker_1", agent_role="worker", agent_type="Researcher"),
         authority=SimpleNamespace(token=lead_sched_token),
         raw=raw_frame,
-        strict=False,
     )
 
     class _LeadHeldView:

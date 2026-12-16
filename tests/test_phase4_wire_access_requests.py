@@ -462,7 +462,6 @@ def _fake_delivery(
         certificate=SimpleNamespace(installation="install_example", roles=cert_roles),
         session=session,
         authority=authority,
-        strict=False,
     )
     from datetime import timedelta
 
@@ -707,6 +706,30 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     dup_status = await svc.handle_access_request(d_wait)
     assert dup_status is ReplayStatus.DUPLICATE
     assert len(js.published) == count_before
+
+    # 1b. Omitted optional reason uses the default text (never "MISSING")
+    no_reason_body = {
+        "request_id": "ar_wait_no_reason",
+        "task_id": "sub-1",
+        "what": {
+            "type": "access",
+            "target": {"kind": "tool", "id": site_tool.tool_id},
+            "level": "read",
+            "lifetime": "task",
+            "hand_on": False,
+        },
+    }
+    body_model("access.request")[0].validate_python(no_reason_body)
+    d_no_reason = _fake_delivery(
+        kind="access.request",
+        body=no_reason_body,
+        cert_roles=("worker_host",),
+        person_ref="pref_alice",
+    )
+    assert (await svc.handle_access_request(d_no_reason)) is ReplayStatus.NEW
+    stored_no_reason = repo.get_request("ar_wait_no_reason")
+    assert stored_no_reason is not None
+    assert stored_no_reason.reason == "Access requested by task."
 
     # 2. Lead holds an automatic delegable grant -> immediate handed_down + access_requested + access_decided facts (no access.review)
     lead_grant = GrantV1(

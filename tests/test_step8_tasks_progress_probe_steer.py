@@ -475,8 +475,10 @@ def test_tasks_steer_refusals_retries_and_feature_off(backend: str, tmp_path: Pa
                 not_stored={},
                 logger=ops._logger,
             )
+            from custom_messages.wire.models import TasksSteerBody
+
             with pytest.raises(PersonSteerRefused) as refused:
-                steer["steering"].accept_guidance(row=stale, body=_steer_body("s_race", "root_files"),
+                steer["steering"].accept_guidance(row=stale, body=TasksSteerBody.model_validate(_steer_body("s_race", "root_files")),
                                                   command_outcome=once.outcome)
             assert refused.value.code == "not_started"
             assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
@@ -1141,10 +1143,12 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
             not_stored={},
             logger=ops._logger,
         )
+        from custom_messages.wire.models import TasksSteerBody
+
         with pytest.raises(PersonSteerRefused) as refused:
             steer["steering"].accept_guidance(
                 row=stopping_row,
-                body=_steer_body("steer_stopping", "root_f14"),
+                body=TasksSteerBody.model_validate(_steer_body("steer_stopping", "root_f14")),
                 command_outcome=once.outcome,
             )
         assert refused.value.code == "request_finished"

@@ -166,11 +166,12 @@ def _fake_verified_request_frame(
     origin: str = "person_request",
     reply_target: str = "edge",
     reply_id: str = "edge-gw-1",
-    delivery_ref: str | None = "dref-1",
+    delivery_ref: str | None = "dr_thread_0123456789abcdef",
     person_ref: str | None = "pref-alice",
     conversation_id: str | None = "conv-1",
-    topology: Any = None,
+    topology: Any = "hub_and_spoke",
     intent_version: int = 0,
+    intent_text: str = "Complete the requested work.",
     session_role: str | None = None,
     cert_roles: tuple[str, ...] = ("gateway",),
     issuer_agent: str | None = None,
@@ -180,12 +181,13 @@ def _fake_verified_request_frame(
     authority_bound_id: str = "task-1",
     authority_schedule_id: str | None = None,
     target_agent_id: str = "lead-1",
+    strict: bool = True,
 ) -> tuple[Any, Any]:
     work: dict[str, Any] = {
         "origin": origin,
         "root_task_id": root_task_id,
         "reply_to": {"target": reply_target, "id": reply_id},
-        "intent": {"version": intent_version},
+        "intent": {"version": intent_version, "text": intent_text},
     }
     if topology is not None:
         work["topology"] = topology
@@ -258,7 +260,7 @@ def _fake_verified_request_frame(
         session=session_obj,
         certificate=cert_obj,
         authority=authority_obj,
-        strict=False,
+        strict=strict,
     )
     decoded = SimpleNamespace(
         task_id=task_id,
@@ -298,7 +300,7 @@ def test_sqlite_thread_record_deferred_flush_barrier_and_restart_durability(
         origin="person_request",
         reply_target="edge",
         reply_id="edge-gw-1",
-        delivery_ref="dref-abc",
+        delivery_ref="dr_abc_0123456789abcdef",
         person_ref="pref-alice",
         conversation_id="conv-42",
         intent_version=0,
@@ -345,14 +347,14 @@ def test_sqlite_thread_record_deferred_flush_barrier_and_restart_durability(
     assert loaded.topology == "hub_and_spoke"
     assert loaded.requester_role == "gateway"
     assert loaded.person_ref == "pref-alice"
-    assert loaded.delivery_ref == "dref-abc"
+    assert loaded.delivery_ref == "dr_abc_0123456789abcdef"
     assert loaded.delivery_edge == "edge-gw-1"
     assert loaded.row.authority_token_id == "tok-1"
     assert loaded.row.authority_bound_type == "root_task"
     assert loaded.row.authority_bound_id == "task-1"
     assert loaded.requester_route().target == "edge"
     assert loaded.requester_route().target_id == "edge-gw-1"
-    assert loaded.requester_route().delivery_ref == "dref-abc"
+    assert loaded.requester_route().delivery_ref == "dr_abc_0123456789abcdef"
     assert loaded.person_route().target == "edge"
     assert loaded.person_route().target_id == "edge-gw-1"
 
@@ -418,11 +420,13 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
     assert disallowed_exc.value.task_id == "task-peer-1"
 
     # C11: unknown topology is refused (no silent repair to hub_and_spoke).
+    # Intentionally non-strict: exercises defensive handling of an unknown topology value.
     unknown_frame, unknown_decoded = _fake_verified_request_frame(
         task_id="task-unknown-topo",
         topology="mesh_9000",
         session_role="lead",
         cert_roles=("lead_host", "worker_host"),
+        strict=False,
     )
     with pytest.raises(DisallowedTopologyError):
         build_thread_record_from_protocol1_request(
@@ -473,10 +477,12 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
     assert "unknown_topology_fallback_to_hub_and_spoke" in caplog.text
 
     # C14: missing reply_target/reply_id raises InvalidThreadRecordError (never falls back to runtime id).
+    # Intentionally non-strict: exercises defensive refusal of missing reply_to fields.
     missing_reply_frame, missing_reply_decoded = _fake_verified_request_frame(
         task_id="task-no-reply",
         reply_target="",
         reply_id="",
+        strict=False,
     )
     with pytest.raises(InvalidThreadRecordError, match="reply_target/reply_id"):
         build_thread_record_from_protocol1_request(
@@ -487,9 +493,11 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
         )
 
     # C14: missing origin raises InvalidThreadRecordError (never silently defaults to person_request).
+    # Intentionally non-strict: exercises defensive refusal of empty work.origin.
     missing_origin_frame, missing_origin_decoded = _fake_verified_request_frame(
         task_id="task-no-origin",
         origin="",
+        strict=False,
     )
     with pytest.raises(InvalidThreadRecordError, match="work.origin"):
         build_thread_record_from_protocol1_request(
@@ -1608,7 +1616,6 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
         certificate=SimpleNamespace(roles=("worker_host",)),
         authority=None,
-        strict=False,
     )
     stale_hb_delivery = DurableDelivery(
         message=SimpleNamespace(),
@@ -1681,7 +1688,6 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         session=SimpleNamespace(agent_role="worker", agent_type="Researcher"),
         certificate=SimpleNamespace(roles=("worker_host",)),
         authority=None,
-        strict=False,
     )
     prior_hb_delivery = DurableDelivery(
         message=SimpleNamespace(),

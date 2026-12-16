@@ -1516,7 +1516,6 @@ def test_cp9_protocol1_wait_ended_decode_and_sender_audience_checks() -> None:
             ),
             certificate=SimpleNamespace(installation="inst_1", roles=roles),
             session=session,
-            strict=False,
         )
 
     valid_body = {
@@ -2229,9 +2228,9 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
             require_delivery_ref=False,
             coordination=exc_events,
         )
-        TaskResultBody.model_validate(wire_body)
+        typed_wire_body = TaskResultBody.model_validate(wire_body)
         decoded = decode_task_result_body_to_envelope(
-            wire_body,
+            typed_wire_body,
             message_id="019a0000-0000-7000-8000-000000009955",
             idempotency_key="ik_exc",
             sender_agent_id="worker_1",
@@ -2856,8 +2855,10 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
             {"event": "write_refused", "resources": ["file:team/q4.md"], "total": 1}
         ],
     )
+    from custom_messages.wire.models import TaskResultBody
+
     decoded = decode_task_result_body_to_envelope(
-        wire_body,
+        TaskResultBody.model_validate(wire_body),
         message_id="019a0000-0000-7000-8000-00000000c540",
         idempotency_key="ik_c54",
         sender_agent_id="worker_c54",

@@ -292,7 +292,6 @@ def _verified_worker_frame(kind: str, body: dict[str, Any]) -> Any:
             issuer=SimpleNamespace(agent="worker-1", runtime="runtime-1"),
         ),
         session=SimpleNamespace(agent_type="Researcher", agent_role="worker"),
-        strict=False,
     )
 
 

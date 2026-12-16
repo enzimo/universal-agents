@@ -134,7 +134,6 @@ def _fake_delivery(
         certificate=SimpleNamespace(roles=cert_roles, agent_types=("Worker",), connection_class="connected"),
         session=session,
         authority=None,
-        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=receiver_scope,
@@ -1668,12 +1667,12 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
             kind="task.result",
             body={
                 "task_id": edge_run_id,
+                "sequence": 2,
+                "summary": "Direct edge result",
                 "outcome": {
                     "state": "completed",
-                    "summary": "Direct edge result",
                     "answer": {"form": "text", "text": "Direct edge result"},
                     "custody_token": 1,
-                    "sequence": 2,
                 },
             },
             cert_roles=("worker_host",),
@@ -1771,12 +1770,12 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
             kind="task.result",
             body={
                 "task_id": lead_run_id,
+                "sequence": 2,
+                "summary": "Nightly metrics ready: 99.98% uptime.",
                 "outcome": {
                     "state": "completed",
-                    "summary": "Nightly metrics ready: 99.98% uptime.",
                     "answer": {"form": "text", "text": "Nightly metrics ready: 99.98% uptime."},
                     "custody_token": 1,
-                    "sequence": 2,
                 },
             },
             cert_roles=("worker_host",),

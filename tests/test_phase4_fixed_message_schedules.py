@@ -1114,6 +1114,7 @@ async def test_c37_broken_fixed_message_row_does_not_starve_good_row_and_bad_att
     with pytest.raises(ScheduleInstallRefused) as att_exc:
         ops._build_schedule_from_install(
             actor,
+            # Intentionally non-strict: exercises defensive refusal of malformed attachment dicts.
             make_test_verified_frame("schedules.install", bad_attach_body, strict=False).body,
             resolved_instruction=None,
         )

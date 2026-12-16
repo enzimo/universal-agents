@@ -230,7 +230,6 @@ def _delivery_from_signed(
             raw=verified.raw,
             replay_key=getattr(verified, "replay_key", None),
             frame_digest=str(getattr(verified, "frame_digest", "0" * 64)),
-            strict=False,
         )
     return DurableDelivery(
         verified=verified,
@@ -1154,6 +1153,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
                 "issued_at": format_timestamp(clock.now),
                 "body": {
                     "receipt_id": "rcpt_1",
+                    "delivered_message_id": "019a0000-0000-7000-8000-000000000099",
                     "task_id": "task_root_web_1",
                     "conversation_id": "conv_web_1",
                     "via": "immediate",
@@ -1585,7 +1585,6 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent=agent)),
                 certificate=SimpleNamespace(roles=roles),
                 session=SimpleNamespace(agent_role=session_role),
-                strict=False,
             )
 
         # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
@@ -3037,7 +3036,6 @@ def test_f3_run_context_sign_admin_role_and_cross_person_f18_guards(tmp_path: Pa
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                strict=False,
             )
 
         # 1. Demoted non-admin owner is refused on lead_owner_escalation.

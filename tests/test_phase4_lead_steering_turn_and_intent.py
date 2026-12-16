@@ -96,7 +96,6 @@ def _make_verified_frame(
         certificate=SimpleNamespace(installation="inst_1", team=TEAM, roles=roles),
         authority=None,
         session=None,
-        strict=False,
     )
 
 

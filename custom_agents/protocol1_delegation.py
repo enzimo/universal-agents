@@ -792,7 +792,7 @@ class DecodedDelegatedTaskResult:
 
 
 def decode_task_result_body_to_envelope(
-    body: TaskResultBody | Mapping[str, Any],
+    body: TaskResultBody,
     *,
     message_id: str,
     idempotency_key: str,
@@ -805,7 +805,7 @@ def decode_task_result_body_to_envelope(
 ) -> DecodedDelegatedTaskResult:
     """Decode a validated ``task.result`` wire body into an internal ``Task(RESPONSE)`` envelope (shared with C34)."""
 
-    typed = body if isinstance(body, TaskResultBody) else TaskResultBody.model_validate(body)
+    typed = body
     outcome = typed.outcome
     outcome_state = str(outcome.state or "")
     progress_state = _VALID_OUTCOME_TO_PROGRESS.get(outcome_state)

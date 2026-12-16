@@ -34,7 +34,7 @@ def _fake_verified_request(
         "topology": "hub_and_spoke",
     }
     if is_person:
-        work["delivery_ref"] = "dref-alice-1"
+        work["delivery_ref"] = "dr_alice_0123456789abcdef"
     if parent_task_id:
         work["parent_task_id"] = parent_task_id
     if root_request_blob is not None:
@@ -72,7 +72,6 @@ def _fake_verified_request(
             ),
             raw={"token_id": "tok-1"},
         ),
-        strict=False,
     )
 
 
@@ -80,10 +79,8 @@ def test_cg4_instructions_override_gated_strictly_on_person_request_and_delegati
     """CG-4: work.root_request overrides instructions ONLY for origin=='person_request'; delegations keep lead instructions."""
 
     root_blob = {
-        "blob_id": "blob_root_1",
-        "bucket": "UA1_BLOBS",
-        "sha256": "a" * 64,
-        "size_bytes": 50000,
+        "sha256": "a" * 43,
+        "size": 50000,
         "media_type": "text/plain",
         "name": "root_request.txt",
     }

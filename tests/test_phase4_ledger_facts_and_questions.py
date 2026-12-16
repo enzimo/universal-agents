@@ -169,7 +169,6 @@ def _fake_verified_frame(
         ),
         session=session,
         authority=None,
-        strict=False,
     )
 
 
@@ -451,7 +450,7 @@ async def test_team_services_custody_claim_commits_ledger_fact_transactionally_c
     )
     claim_verified = _fake_verified_frame(
         kind="task.claimed",
-        body={"task_id": "child-task-1"},
+        body={"task_id": "child-task-1", "claim_id": "claim-tx-1", "recovered": False},
         roles=("worker_host",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -585,7 +584,7 @@ async def test_team_services_access_decision_commits_ledger_fact_transactionally
     )
     gw_verified = _fake_verified_frame(
         kind="access.resolved",
-        body={"request_id": "areq-tx-1"},
+        body={"request_id": "areq-tx-1", "decision_id": "dec-tx-1", "choice": "deny"},
         roles=("gateway",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -1006,7 +1005,12 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
     now = datetime.now(timezone.utc)
     stop_verified = _fake_verified_frame(
         kind="task.stop",
-        body={"task_id": "root-c21", "stop_id": "stop-c21", "reason": "user_cancelled"},
+        body={
+            "task_id": "root-c21",
+            "stop_id": "stop-c21",
+            "reason": "user_cancelled",
+            "cascade_to_subtasks": True,
+        },
         roles=("team_services",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -1544,8 +1548,8 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
             "question_id": "q-c24",
             "task_id": "sub-c24",
             "sequence": 1,
-            "can_answer": "lead_or_person",
-            "purpose": {"type": "input"},
+            "can_answer": "lead",
+            "purpose": {"type": "input", "allow_free_text": True},
             "text": "Need input?",
         },
         roles=("worker_host",),
@@ -1633,8 +1637,12 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         kind="task.result",
         body={
             "task_id": "sub-c24",
-            "custody_token": 1,
-            "outcome": {"state": "completed", "answer": {"form": "inline", "text": "Done"}},
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Done"},
+            },
         },
         roles=("worker_host",),
         issuer_agent="worker-1",
@@ -1736,8 +1744,12 @@ async def test_c27_inbound_ledger_effect_failure_prevents_replay_commit_and_retr
         kind="task.result",
         body={
             "task_id": "sub-c27",
-            "custody_token": 1,
-            "outcome": {"state": "completed", "answer": {"form": "inline", "text": "Done"}},
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Done"},
+            },
         },
         roles=("worker_host",),
         issuer_agent="worker-1",

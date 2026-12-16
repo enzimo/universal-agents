@@ -707,7 +707,7 @@ class TeamAccessRequestService:
             work_id=work_id,
             schedule_id=schedule_id,
         )
-        reason = str(typed_body.reason or "").strip() or "Access requested by task."
+        reason = str(wire_optional(typed_body.reason, "")).strip() or "Access requested by task."
 
         try:
             raw_target = wire_optional(getattr(what_model, "target", MISSING))

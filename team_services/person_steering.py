@@ -465,7 +465,7 @@ class PersonSteeringService:
         self,
         *,
         row: TeamTaskCustodyRecord,
-        body: TasksSteerBody | Mapping[str, Any],
+        body: TasksSteerBody,
         command_outcome: CommandOutcome,
         waits_on_requester: bool = False,
     ) -> tuple[dict[str, Any], list[DurableOutboxEntry], Optional[str]]:
@@ -475,19 +475,12 @@ class PersonSteeringService:
         """
 
         outbox, installation = self._outbox_and_installation()
-        if isinstance(body, TasksSteerBody):
-            steer_id = str(body.steer_id)
-            text = str(body.text)
-            raw_attachments = wire_optional(body.attachments)
-            attachments = [wire_dump(item) for item in raw_attachments] if raw_attachments else []
-            raw_replied = wire_optional(body.replied_message)
-            replied_message = wire_dump(raw_replied) if raw_replied is not None else None
-        else:
-            steer_id = str(body["steer_id"])
-            text = str(body["text"])
-            attachments = [dict(item) for item in (body.get("attachments") or ()) if isinstance(item, Mapping)]
-            raw_replied = body.get("replied_message")
-            replied_message = dict(raw_replied) if isinstance(raw_replied, Mapping) else None
+        steer_id = str(body.steer_id)
+        text = str(body.text)
+        raw_attachments = wire_optional(body.attachments)
+        attachments = [wire_dump(item) for item in raw_attachments] if raw_attachments else []
+        raw_replied = wire_optional(body.replied_message)
+        replied_message = wire_dump(raw_replied) if raw_replied is not None else None
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
         now = self._clock()
 

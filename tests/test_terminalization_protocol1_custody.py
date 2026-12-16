@@ -1200,7 +1200,6 @@ async def test_c03_delivery_refused_task_closed_marks_notified_and_archives_with
             message_id=refused_signed.message_id,
             idempotency_key=refused_signed.idempotency_key,
         ),
-        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"lead:{TEAM}",

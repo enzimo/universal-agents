@@ -146,7 +146,6 @@ def _lead_verified_frame(
         ),
         session=session,
         authority=authority,
-        strict=False,
     )
 
 
@@ -856,7 +855,6 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
             expires_at=now + timedelta(hours=1),
         ),
         authority=None,
-        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=f"team_services:{TEAM_EX}",
