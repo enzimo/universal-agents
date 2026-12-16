@@ -1,5 +1,6 @@
 """Diagnostics support for the trusted Strands tool surface."""
 
+from functools import partial
 import json
 import logging
 import os
@@ -663,6 +664,9 @@ def _build_runtime_pressure_material(
     agent: "UniversalAgent",
     task_info: Any,
     model: Any,
+    *,
+    execution_digest: Optional[str] = None,
+    history_summary: Optional[str] = None,
 ) -> tuple[str, list[RuntimePressureSourceLength]]:
     task = task_info.task
     parts: list[tuple[str, str]] = []
@@ -684,20 +688,28 @@ def _build_runtime_pressure_material(
     )
 
     if task.task_type == MessageMetaType.REQUEST:
-        execution_digest = _safe_call_string(
-            agent.task_manager.render_execution_digest_markdown,
-            task_id=task.task_id,
+        resolved_digest = (
+            execution_digest
+            if execution_digest is not None
+            else _safe_call_string(
+                agent.task_manager.render_execution_digest_markdown,
+                task_id=task.task_id,
+            )
         )
-        if execution_digest:
-            parts.append(("execution_digest", f"Execution Digest:\n{execution_digest}"))
+        if resolved_digest:
+            parts.append(("execution_digest", f"Execution Digest:\n{resolved_digest}"))
 
-        history_summary = _safe_call_string(
-            agent.task_manager.summarize_task_history_markdown,
-            task_id=task.task_id,
-            include_execution_digest=False,
+        resolved_history = (
+            history_summary
+            if history_summary is not None
+            else _safe_call_string(
+                agent.task_manager.summarize_task_history_markdown,
+                task_id=task.task_id,
+                include_execution_digest=False,
+            )
         )
-        if history_summary:
-            parts.append(("task_history_summary", f"Task History:\n{history_summary}"))
+        if resolved_history:
+            parts.append(("task_history_summary", f"Task History:\n{resolved_history}"))
 
     strands_messages = getattr(turn_strands_agent(agent), "messages", None)
     if strands_messages:
@@ -849,21 +861,50 @@ def _recent_failure_count(task_manager: Any, task_id: str) -> int:
     return count
 
 
-def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Context pressure of ``task_id``, by default the task the current call works for."""
+def _collect_runtime_pressure_task_state(
+    task_manager: Any,
+    current_task_id: str,
+) -> Dict[str, Any]:
+    """Read all TaskManager state needed for one pressure snapshot inside the operation lane."""
 
-    current_task_id = task_id or bound_task_id()
-    if not current_task_id:
-        raise ValueError("No task currently in progress")
-    task_info = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_task_info, current_task_id
-    )
+    task_info = task_manager.get_task_info(current_task_id)
     if task_info is None:
         raise ValueError(f"Current task info missing for task_id={current_task_id}")
+    task = task_info.task
+    execution_digest = ""
+    history_summary = ""
+    if task.task_type == MessageMetaType.REQUEST:
+        execution_digest = _safe_call_string(
+            task_manager.render_execution_digest_markdown,
+            task_id=task.task_id,
+        )
+        history_summary = _safe_call_string(
+            task_manager.summarize_task_history_markdown,
+            task_id=task.task_id,
+            include_execution_digest=False,
+        )
+    return {
+        "task_info": task_info,
+        "execution_digest": execution_digest,
+        "history_summary": history_summary,
+        "pending_subtask_count": len(task_manager.get_pending_subtasks(current_task_id)),
+        "recent_failure_count": _recent_failure_count(task_manager, current_task_id),
+    }
 
+
+def _assemble_runtime_pressure_snapshot(
+    agent: "UniversalAgent",
+    current_task_id: str,
+    task_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    task_info = task_state["task_info"]
     model = _token_counter_for_agent(agent)
     prompt_material, source_lengths = _build_runtime_pressure_material(
-        agent, task_info, model
+        agent,
+        task_info,
+        model,
+        execution_digest=task_state["execution_digest"],
+        history_summary=task_state["history_summary"],
     )
     estimate = _estimate_tokens_from_text(prompt_material, model)
     context_window_tokens = _resolve_context_window_tokens(agent)
@@ -907,14 +948,8 @@ def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[s
         "inner_loop_context_fill_ratio": _fill_ratio(
             inner_loop_context_tokens, inner_loop_context_limit_tokens
         ),
-        "pending_subtask_count": len(
-            agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_pending_subtasks, current_task_id
-            )
-        ),
-        "recent_failure_count": _recent_failure_count(
-            agent.task_manager, current_task_id
-        ),
+        "pending_subtask_count": task_state["pending_subtask_count"],
+        "recent_failure_count": task_state["recent_failure_count"],
         "context_estimate": {
             "char_count": estimate["char_count"],
             "word_count": estimate["word_count"],
@@ -922,6 +957,35 @@ def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[s
             "sources": source_lengths,
         },
     }
+
+
+def build_runtime_pressure_snapshot(agent: "UniversalAgent", task_id: Optional[str] = None) -> Dict[str, Any]:
+    """Context pressure of ``task_id``, by default the task the current call works for."""
+
+    current_task_id = task_id or bound_task_id()
+    if not current_task_id:
+        raise ValueError("No task currently in progress")
+    task_state = agent.task_manager.operations_runtime.run_sync(
+        partial(_collect_runtime_pressure_task_state, agent.task_manager),
+        current_task_id,
+    )
+    return _assemble_runtime_pressure_snapshot(agent, current_task_id, task_state)
+
+
+async def build_runtime_pressure_snapshot_async(
+    agent: "UniversalAgent",
+    task_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Async variant of ``build_runtime_pressure_snapshot`` safe to call on the owning event loop."""
+
+    current_task_id = task_id or bound_task_id()
+    if not current_task_id:
+        raise ValueError("No task currently in progress")
+    task_state = await agent.task_manager.operations_runtime.run(
+        partial(_collect_runtime_pressure_task_state, agent.task_manager),
+        current_task_id,
+    )
+    return _assemble_runtime_pressure_snapshot(agent, current_task_id, task_state)
 
 
 @tool
