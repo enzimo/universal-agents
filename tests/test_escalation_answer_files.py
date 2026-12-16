@@ -456,7 +456,7 @@ class _LeadTurns:
         p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         sent_before = len(_sent(self.lead))
         result = await turn_action_outbox_runtime._execute_turn_decision_outbox(
-    self.lead,
+            self.lead,
             decision=StructuredAgentTurnDecision(
                 actions=[
                     TaskResponseAction(

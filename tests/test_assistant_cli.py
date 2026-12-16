@@ -57,8 +57,8 @@ _ALLOWED_HELP_THIRD_PARTY = frozenset(
 )
 
 
-def test_interactive_apps_identifiers_does_not_import_registry_or_base() -> None:
-    """Phase 1.2: importing interactive_apps.identifiers stays decoupled from registry/base/contracts."""
+def test_interactive_app_identifiers_does_not_import_registry_or_base() -> None:
+    """Importing runtime_settings.interactive_app_identifiers stays decoupled from registry/base/contracts."""
 
     script = (
         "import json, sys\n"

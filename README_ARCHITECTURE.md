@@ -4177,10 +4177,12 @@ chat list and the tab cannot disagree; changes stay in chat, where the
 administrator check and the notices already are. The Accounts route runs the
 whole read through `website_handlers.off_loop`, including the person's current
 membership, so slow identity or account storage cannot stop the other chats
-that share the gateway's event loop. The chat
-commands people are told to send (`/link`, `/accounts`, `/setup`, `/auth model
-me`) are named once in `ua_kernel.chat_commands`, which the gateway, the
-broker and the agents' runtime all build their hints from. Everything that
+that share the gateway's event loop. The `/accounts` command and its
+share/private wording are named once in `ua_kernel.chat_commands`, while
+`/link`, `/setup`, `/auth model me`, and `/upgrade` are named in
+`secure_tools.chat_commands` (which uses account-link enums from
+`custom_messages`); the gateway, the broker, and the agents' runtime build
+their hints from these two modules. Everything that
 picks or reports an account asks the same `TeamAccountSharing`: the broker's
 gate drops the team from a private tool's owners, the link form refuses the
 team's account for it (`account_link_team_private`), the setup status reports a
