@@ -1729,6 +1729,15 @@ class TaskManager(
         admission_deadline_rule: Optional[str] = None,
         single_task: bool = False,
     ) -> Any:
+        """Persist active runtime state through ``RuntimeSnapshotCoordinator``.
+
+        Callers may pass ``single_task=True`` (together with ``task_id``) ONLY when
+        every unsaved change since the previous save belongs to ``tasks[task_id]``,
+        ``terminalization_records[task_id]``, or newly inserted/updated entries in
+        ``task_to_plan_id`` / ``task_to_objective_id`` / ``plan_to_objective_id``.
+        Any change to the storage header, another task, or another map section
+        requires a full save (and is caught by the coordinator's digest guard).
+        """
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
             deferred_admission_task_id=deferred_admission_task_id,

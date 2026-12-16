@@ -324,6 +324,7 @@ def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift
     assert any(
         "event=single_task_save_fell_back" in rec.message
         and "section=terminalization_records" in rec.message
+        and "drifted_task_id=small" in rec.message
         for rec in caplog.records
     )
 
@@ -338,12 +339,197 @@ def test_single_task_save_verification_mode_catches_unpersisted_other_task_mutat
     monkeypatch.setattr(snap_mod, "VERIFY_SINGLE_TASK_SAVES", True)
 
     # Deliberately mutate an unrelated task in memory without persisting it;
-    # saving only "small" must fail verification immediately.
+    # saving only "small" must fail verification immediately and record the failure.
     large_info = manager.get_task_info("large")
     assert large_info is not None
     large_info.task.execution_history.append(TaskHistoryEntry(summary="unpersisted mutation"))
     with pytest.raises(AssertionError, match="Single-task save verification record mismatch"):
         manager._persist_runtime_state(task_id="small", single_task=True)
+    recorded = snap_mod.consume_single_task_verify_failures()
+    assert len(recorded) == 1
+    assert "('tasks', 'large')" in recorded[0]
+
+
+def test_single_task_save_verification_records_failure_even_when_terminalization_helper_catches_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """C51: _persist_terminalization_record catches non-custody exceptions, so verification
+    must still record the mismatch for the autouse teardown fixture to fail the test."""
+    from custom_agents import task_manager_runtime_snapshots as snap_mod
+    from custom_messages.contracts.runtime_snapshot_v3 import TaskTerminalizationRecord
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+    from custom_messages.enums import ProgressState
+
+    manager = _make_single_task_test_manager(tmp_path)
+    monkeypatch.setattr(snap_mod, "VERIFY_SINGLE_TASK_SAVES", True)
+
+    small_info = manager.get_task_info("small")
+    large_info = manager.get_task_info("large")
+    assert small_info is not None and large_info is not None
+    small_info.state = ProgressState.COMPLETED
+    term_record = TaskTerminalizationRecord(
+        task_id="small",
+        terminal_state=ProgressState.COMPLETED,
+        timestamp="2026-12-15T00:05:00+00:00",
+    )
+    manager.execution_state.terminalization_records["small"] = term_record
+    manager._persist_runtime_state(task_id="small", single_task=True)
+
+    # Unsaved mutation on another task followed by _persist_terminalization_record:
+    # helper swallows AssertionError, but the module failure list captures it.
+    large_info.task.execution_history.append(TaskHistoryEntry(summary="unsaved drift"))
+    term_record.turn_finalized = True
+    manager._persist_terminalization_record(term_record, context="turn_finalized")
+    recorded = snap_mod.consume_single_task_verify_failures()
+    assert len(recorded) == 1
+    assert "('tasks', 'large')" in recorded[0]
+
+
+def test_failed_save_clears_digests_so_next_single_task_save_writes_other_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """C52: After a failed full save or failed persist_task_history, the next single_task=True
+    request takes the full save path so unsaved changes on other tasks are not left behind."""
+    from custom_messages.contracts.task_v1 import TaskHistoryEntry
+
+    manager = _make_single_task_test_manager(tmp_path)
+    repo = manager.runtime_state_store._repository
+    orig_full = repo.save_task_runtime
+    orig_single = repo.save_task_runtime_task
+    fail_next_full = {"flag": True}
+    full_calls = 0
+
+    def flaky_full(*args, **kwargs):
+        nonlocal full_calls
+        full_calls += 1
+        if fail_next_full["flag"]:
+            fail_next_full["flag"] = False
+            raise RuntimeError("database is locked")
+        return orig_full(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "save_task_runtime", flaky_full)
+
+    # 1. Unsaved mutation on "large" + failed full save -> next single_task=True for "small"
+    # must take the full path and persist "large".
+    large_info = manager.get_task_info("large")
+    small_info = manager.get_task_info("small")
+    assert large_info is not None and small_info is not None
+    large_info.task.execution_history.append(TaskHistoryEntry(summary="survived failed full save"))
+    with pytest.raises(RuntimeError, match="database is locked"):
+        manager._persist_runtime_state()
+    small_info.task.task_plan = "updated after failure"
+    manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == 2
+
+    stored = decode_runtime_snapshot(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    by_id = {item.task_id: item for item in stored.tasks}
+    assert by_id["large"].task.execution_history[-1].summary == "survived failed full save"
+    assert by_id["small"].task.task_plan == "updated after failure"
+
+    # 2. Failed persist_task_history also clears digests so next single_task=True does a full save.
+    fail_next_single = {"flag": True}
+
+    def flaky_single(*args, **kwargs):
+        if fail_next_single["flag"]:
+            fail_next_single["flag"] = False
+            raise RuntimeError("transient history lock")
+        return orig_single(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "save_task_runtime_task", flaky_single)
+    large_info.task.execution_history.append(TaskHistoryEntry(summary="survived failed history save"))
+    with pytest.raises(RuntimeError, match="transient history lock"):
+        manager.runtime_snapshot_coordinator.persist_task_history("large")
+    full_calls_before = full_calls
+    manager._persist_runtime_state(task_id="small", single_task=True)
+    assert full_calls == full_calls_before + 1
+    stored_after_history = decode_runtime_snapshot(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    by_id_after = {item.task_id: item for item in stored_after_history.tasks}
+    assert by_id_after["large"].task.execution_history[-1].summary == "survived failed history save"
+
+
+def test_datetime_in_blocker_serializes_for_digests_without_breaking_saves(tmp_path: Path):
+    """C53: Values pydantic_core.to_jsonable_python supports (such as datetime inside a blocker)
+    must never make a committed full save or subsequent single-task save raise TypeError."""
+    from datetime import datetime, timezone
+
+    manager = _make_single_task_test_manager(tmp_path)
+    dt = datetime(2026, 12, 15, 12, 30, 0, tzinfo=timezone.utc)
+    manager.task_state.human_interaction_blockers["small"] = {
+        "kind": "wait",
+        "created_at": dt,
+    }
+    manager._persist_runtime_state()
+    manager.set_task_plan("small", task_plan="after datetime blocker", log_history=False)
+
+    repo = manager.runtime_state_store._repository
+    stored = decode_runtime_snapshot(
+        repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
+    )
+    assert stored.human_interaction_blockers["small"]["created_at"] == "2026-12-15T12:30:00Z"
+    by_id = {item.task_id: item for item in stored.tasks}
+    assert by_id["small"].task.task_plan == "after datetime blocker"
+
+
+def test_single_task_save_call_sites_match_audited_allow_list():
+    """C55: Pin every function opting into single_task=True so new sites require an explicit audit."""
+    import ast
+
+    repo_root = Path(__file__).resolve().parents[1]
+    found: set[tuple[str, str]] = set()
+    for path in sorted((repo_root / "custom_agents").rglob("*.py")):
+        rel = path.relative_to(repo_root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+
+        class _Visitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.stack: list[str] = []
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self.stack.append(node.name)
+                # Check keyword-only defaults for single_task=True (e.g. _persist_terminalization_record)
+                for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+                    if (
+                        arg.arg == "single_task"
+                        and isinstance(default, ast.Constant)
+                        and default.value is True
+                    ):
+                        found.add((rel, ".".join(self.stack)))
+                self.generic_visit(node)
+                self.stack.pop()
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self.stack.append(node.name)
+                self.generic_visit(node)
+                self.stack.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:
+                for kw in node.keywords:
+                    if (
+                        kw.arg == "single_task"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                    ):
+                        found.add((rel, ".".join(self.stack) or "<module>"))
+                self.generic_visit(node)
+
+        _Visitor().visit(tree)
+
+    expected = {
+        ("custom_agents/task_manager.py", "set_task_plan"),
+        ("custom_agents/task_manager.py", "add_task_query"),
+        ("custom_agents/task_manager.py", "confirm_protocol1_custody"),
+        ("custom_agents/task_manager.py", "advance_protocol1_custody_sequence"),
+        ("custom_agents/task_manager.py", "mark_protocol1_awaiting_custody"),
+        ("custom_agents/task_manager.py", "mark_protocol1_stale_on_confirm"),
+        ("custom_agents/task_manager_terminalization.py", "_save_completed_task"),
+        ("custom_agents/task_manager_terminalization.py", "_persist_terminalization_record"),
+        ("custom_agents/task_message_runtime.py", "finalize_confirmed_pool_root_task._apply_admitted_root"),
+    }
+    assert found == expected
 
 
 def test_single_task_save_partial_takeover_keeps_owned_task_and_rejects_taken_over_task(

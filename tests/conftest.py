@@ -130,6 +130,24 @@ def isolate_rtk_tracking_between_tests(monkeypatch: pytest.MonkeyPatch, rtk_hist
 
 
 @pytest.fixture(autouse=True)
+def assert_no_single_task_save_verification_failures() -> Generator[None, None, None]:
+    """Fail the test if any single-task save verification failed, even if swallowed by a caller (C51)."""
+    mod = sys.modules.get("custom_agents.task_manager_runtime_snapshots")
+    if mod is not None:
+        mod.consume_single_task_verify_failures()
+    try:
+        yield
+    finally:
+        mod = sys.modules.get("custom_agents.task_manager_runtime_snapshots")
+        if mod is not None:
+            failures = mod.consume_single_task_verify_failures()
+            if failures:
+                pytest.fail(
+                    "Single-task save verification recorded mismatch(es):\n" + "\n".join(failures)
+                )
+
+
+@pytest.fixture(autouse=True)
 def isolate_agent_context_between_tests():
     """Prevent one test's runtime agent from changing later tool boundaries."""
 

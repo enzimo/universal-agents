@@ -360,6 +360,29 @@ each. They run in parallel on as many workers as the team allows:
   pending `terminalization_records` before rolling back to an older binary (any
   remaining tasks whose custody row is still open can be finished with
   `--fail-runtime-task` after upgrading again).
+- **Single-task runtime snapshot writes** (`custom_agents/task_manager_runtime_snapshots.py`,
+  `storage/runtime_state_repository.py`). `RuntimeSnapshotV3` rows are stored split
+  into a compact header (`active_task_runtime`) and per-record rows
+  (`active_task_runtime_records`). Audited single-task call sites in `TaskManager`,
+  `TaskManagerTerminalizationMixin`, and `task_message_runtime` (plan-summary updates,
+  post-query activity saves, Protocol 1 custody updates, pre-archive `archive_id`
+  writes, terminalization progress updates, and admitted-root attachment updates)
+  pass `single_task=True` to `_persist_runtime_state`, which routes through
+  `save_task_runtime_task` so unrelated task histories are not re-serialized. A site
+  may opt into `single_task=True` only when every unsaved change since the last save
+  is confined to `tasks[task_id]`, `terminalization_records[task_id]`, or newly
+  inserted/updated entries in `task_to_plan_id`, `task_to_objective_id`, or
+  `plan_to_objective_id` (audited sites are pinned by an AST test in
+  `tests/test_runtime_snapshot_contract.py`). Before each single-task write,
+  `RuntimeSnapshotCoordinator` compares cached digests of the storage header and all
+  18 `MAP_SECTIONS`; unexpected drift logs `WARNING` with
+  `event=single_task_save_fell_back` (naming the section and, for
+  `terminalization_records`, `drifted_task_id`) and falls back to a full
+  `save_task_runtime` write, and any failed save clears the cached digests so the
+  next save takes the full path. `UA_VERIFY_SINGLE_TASK_SAVES` is a test-only switch
+  enabled in `tests/conftest.py` (not an operator configuration setting) that reads
+  back every single-task save and fails the test on any divergence from a full
+  snapshot capture.
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and

@@ -31,6 +31,7 @@ from storage.runtime_snapshot_layout import (
     payload_digest,
     split_snapshot,
 )
+from pydantic_core import to_jsonable_python
 
 from custom_agents.task_manager_ports import RuntimeSnapshotCoordinatorOperations
 from custom_agents.task_runtime_state import (
@@ -95,7 +96,10 @@ def _needs_unnotified_failed_custody(info: Any, terminalization_records: Any) ->
 
 
 
+# Test-only verification switch (set by tests/conftest.py via UA_VERIFY_SINGLE_TASK_SAVES;
+# not an operator configuration knob).
 VERIFY_SINGLE_TASK_SAVES: bool = False
+_SINGLE_TASK_VERIFY_FAILURES: list[str] = []
 
 # Map sections that ``save_task_runtime_task`` upserts (insert/update only; key
 # removals still require a full snapshot save).
@@ -128,29 +132,35 @@ _EMPTY_SECTION_DIGEST = payload_digest("{}")
 
 
 def _verify_single_task_saves_enabled() -> bool:
-    """Return True when test verification should cross-check every single-task save."""
+    """Return True when test verification should cross-check every single-task save.
+
+    Controlled strictly for tests via ``VERIFY_SINGLE_TASK_SAVES`` or the
+    test-only environment variable ``UA_VERIFY_SINGLE_TASK_SAVES`` (enabled in
+    ``tests/conftest.py``); this is not an operator setting.
+    """
     if VERIFY_SINGLE_TASK_SAVES:
         return True
     raw = os.environ.get("UA_VERIFY_SINGLE_TASK_SAVES", "")
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _serialize_digest_value(value: Any) -> Any:
-    dump = getattr(value, "model_dump", None)
-    if callable(dump):
-        return dump(mode="json")
-    if isinstance(value, list):
-        return [_serialize_digest_value(item) for item in value]
-    if isinstance(value, dict):
-        return {str(key): _serialize_digest_value(item) for key, item in value.items()}
-    return value
+def consume_single_task_verify_failures() -> list[str]:
+    """Return and clear any recorded single-task verification failures (test-only)."""
+    failures = list(_SINGLE_TASK_VERIFY_FAILURES)
+    _SINGLE_TASK_VERIFY_FAILURES.clear()
+    return failures
+
+
+def _record_single_task_verify_failure(message: str) -> None:
+    _SINGLE_TASK_VERIFY_FAILURES.append(message)
+    raise AssertionError(message)
 
 
 def _digest_section_mapping(mapping: Mapping[str, Any]) -> str:
     if not mapping:
         return _EMPTY_SECTION_DIGEST
     return payload_digest(
-        canonical_json({str(key): _serialize_digest_value(value) for key, value in mapping.items()})
+        canonical_json({str(key): to_jsonable_python(value) for key, value in mapping.items()})
     )
 
 
@@ -168,6 +178,17 @@ class RuntimeSnapshotCoordinator:
     the last saved row. A task added by the refused save itself was never
     saved here; its caller rolls the admission back and its delivery is
     retried as a new one.
+
+    Single-task saves (``_persist_runtime_state(..., task_id=..., single_task=True)``)
+    route through ``save_task_runtime_task`` to avoid re-serializing unrelated
+    task payloads. A call site may opt into ``single_task=True`` ONLY when every
+    unsaved state change since the last save belongs to ``tasks[task_id]``,
+    ``terminalization_records[task_id]``, or newly inserted/updated entries in
+    ``task_to_plan_id`` / ``task_to_objective_id`` / ``plan_to_objective_id``.
+    A digest guard checks the storage header and all 18 ``MAP_SECTIONS`` before
+    every single-task save, logs ``event=single_task_save_fell_back`` on drift,
+    and falls back to a full ``save_task_runtime`` write. Any failed save clears
+    the cached digests so the next save takes the full path.
     """
 
     def __init__(
@@ -260,13 +281,27 @@ class RuntimeSnapshotCoordinator:
         return digests
 
     def _record_persisted_digests(self) -> None:
-        self._last_header_digest = self._compute_header_digest()
-        self._last_immutable_section_digests = {
-            section: _digest_section_mapping(mapping)
-            for section, mapping in self._current_immutable_section_mappings().items()
-        }
-        self._last_link_key_sets = self._current_link_key_sets()
-        self._last_terminalization_digests = self._current_terminalization_digests()
+        try:
+            header_digest = self._compute_header_digest()
+            immutable_digests = {
+                section: _digest_section_mapping(mapping)
+                for section, mapping in self._current_immutable_section_mappings().items()
+            }
+            link_key_sets = self._current_link_key_sets()
+            term_digests = self._current_terminalization_digests()
+        except Exception as exc:
+            self._clear_persisted_digests()
+            self._logger.warning(
+                "Could not record runtime snapshot digests after save; next save will use full snapshot path. "
+                "event=runtime_snapshot_digest_record_failed owner_agent_id=%s error_type=%s",
+                self.identity.owner_agent_id,
+                type(exc).__name__,
+            )
+            return
+        self._last_header_digest = header_digest
+        self._last_immutable_section_digests = immutable_digests
+        self._last_link_key_sets = link_key_sets
+        self._last_terminalization_digests = term_digests
 
     def _clear_persisted_digests(self) -> None:
         self._last_header_digest = None
@@ -274,25 +309,34 @@ class RuntimeSnapshotCoordinator:
         self._last_link_key_sets = {}
         self._last_terminalization_digests = {}
 
-    def _find_single_task_fallback_section(self, task_id: str) -> Optional[str]:
-        """Return the first changed header/non-task section that disqualifies a single-task save."""
-        if self._last_header_digest is None or self._compute_header_digest() != self._last_header_digest:
-            return "header"
+    def _find_single_task_fallback_section(self, task_id: str) -> Optional[tuple[str, Optional[str]]]:
+        """Return ``(section, drifted_task_id)`` for the first changed section disqualifying single-task save."""
+        try:
+            if self._last_header_digest is None or self._compute_header_digest() != self._last_header_digest:
+                return ("header", None)
+        except Exception:
+            return ("header", None)
         for section, mapping in self._current_immutable_section_mappings().items():
-            if _digest_section_mapping(mapping) != self._last_immutable_section_digests.get(section):
-                return section
+            try:
+                if _digest_section_mapping(mapping) != self._last_immutable_section_digests.get(section):
+                    return (section, None)
+            except Exception:
+                return (section, None)
         for section, current_keys in self._current_link_key_sets().items():
             previous_keys = self._last_link_key_sets.get(section, frozenset())
             if not previous_keys.issubset(current_keys):
-                return section
-        current_term = self._current_terminalization_digests()
-        for tid in set(current_term) | set(self._last_terminalization_digests):
+                return (section, None)
+        try:
+            current_term = self._current_terminalization_digests()
+        except Exception:
+            return ("terminalization_records", None)
+        for tid in sorted(set(current_term) | set(self._last_terminalization_digests)):
             if tid == task_id:
                 if tid in self._last_terminalization_digests and tid not in current_term:
-                    return "terminalization_records"
+                    return ("terminalization_records", tid)
                 continue
             if current_term.get(tid) != self._last_terminalization_digests.get(tid):
-                return "terminalization_records"
+                return ("terminalization_records", tid)
         return None
 
     def _resolved_terminalization_record_for_task(
@@ -361,12 +405,12 @@ class RuntimeSnapshotCoordinator:
                     objectives_enabled=objectives_enabled,
                 )
                 if remaining is None:
-                    raise AssertionError(
+                    _record_single_task_verify_failure(
                         f"Single-task save verification failed: remaining snapshot empty for task={task_id!r}"
                     )
                 expected_parts = split_snapshot(remaining)
         if stored_parts.header_json != expected_parts.header_json:
-            raise AssertionError(
+            _record_single_task_verify_failure(
                 f"Single-task save verification header mismatch for owner={owner_agent_id!r} task={task_id!r}: "
                 f"stored={stored_parts.header_json} expected={expected_parts.header_json}"
             )
@@ -380,7 +424,7 @@ class RuntimeSnapshotCoordinator:
                 for key in (stored_keys & expected_keys)
                 if stored_parts.records[key] != expected_parts.records[key]
             )
-            raise AssertionError(
+            _record_single_task_verify_failure(
                 f"Single-task save verification record mismatch for owner={owner_agent_id!r} task={task_id!r}: "
                 f"missing={missing} extra={extra} changed={changed}"
             )
@@ -414,14 +458,24 @@ class RuntimeSnapshotCoordinator:
             terminalization_record=terminalization_record,
             **extra_kwargs,
         )
-        self._last_link_key_sets = {
-            "task_to_plan_id": frozenset(task_plan_links),
-            "task_to_objective_id": frozenset(task_objective_links),
-            "plan_to_objective_id": frozenset(plan_objective_links),
-        }
-        if terminalization_record is not None:
-            self._last_terminalization_digests[task_id] = payload_digest(
-                canonical_json(terminalization_record.model_dump(mode="json"))
+        try:
+            self._last_link_key_sets = {
+                "task_to_plan_id": frozenset(task_plan_links),
+                "task_to_objective_id": frozenset(task_objective_links),
+                "plan_to_objective_id": frozenset(plan_objective_links),
+            }
+            if terminalization_record is not None:
+                self._last_terminalization_digests[task_id] = payload_digest(
+                    canonical_json(terminalization_record.model_dump(mode="json"))
+                )
+        except Exception as exc:
+            self._clear_persisted_digests()
+            self._logger.warning(
+                "Could not update single-task snapshot digests after save; next save will use full snapshot path. "
+                "event=runtime_snapshot_digest_record_failed owner_agent_id=%s task_id=%s error_type=%s",
+                owner_agent_id,
+                task_id,
+                type(exc).__name__,
             )
         if _verify_single_task_saves_enabled():
             self._verify_single_task_save_matches_full_snapshot(owner_agent_id, task_id)
@@ -565,8 +619,6 @@ class RuntimeSnapshotCoordinator:
                 thread_changes=thread_changes,
                 work_ledger_changes=work_ledger_changes,
                 admission_intent_text=admission_intent_text,
-                admission_deadline_at=admission_deadline_at,
-                admission_deadline_rule=admission_deadline_rule,
                 single_task=single_task,
             )
         except RuntimeCustodyLost as lost:
@@ -587,8 +639,6 @@ class RuntimeSnapshotCoordinator:
                             thread_changes=thread_changes,
                             work_ledger_changes=work_ledger_changes,
                             admission_intent_text=admission_intent_text,
-                            admission_deadline_at=admission_deadline_at,
-                            admission_deadline_rule=admission_deadline_rule,
                             single_task=False,
                         )
                     except Exception as retry_error:
@@ -665,8 +715,8 @@ class RuntimeSnapshotCoordinator:
             and not has_thread_changes
             and self._last_header_digest is not None
         ):
-            drifted_section = self._find_single_task_fallback_section(task_id)
-            if drifted_section is None:
+            drift = self._find_single_task_fallback_section(task_id)
+            if drift is None:
                 self._save_single_task_runtime_state(
                     owner_agent_id,
                     task_id,
@@ -674,17 +724,20 @@ class RuntimeSnapshotCoordinator:
                     effective_ledger_changes,
                 )
                 return None
+            drifted_section, drifted_task_id = drift
             self._logger.warning(
                 "Single-task snapshot save fell back to full save because another snapshot section changed. "
-                "event=single_task_save_fell_back owner_agent_id=%s task_id=%s section=%s",
+                "event=single_task_save_fell_back owner_agent_id=%s task_id=%s section=%s drifted_task_id=%s",
                 owner_agent_id,
                 task_id,
                 drifted_section,
+                drifted_task_id,
                 extra={
                     "event": "single_task_save_fell_back",
                     "owner_agent_id": owner_agent_id,
                     "task_id": task_id,
                     "section": drifted_section,
+                    "drifted_task_id": drifted_task_id,
                 },
             )
         extra_kwargs: dict[str, Any] = {}
@@ -723,9 +776,9 @@ class RuntimeSnapshotCoordinator:
             )
         self._holds_custody = True
         self._saved_task_ids = frozenset(self.task_state.tasks)
-        self._record_persisted_digests()
         if handoff is not None and consume_message:
             handoff.committed = True
+        self._record_persisted_digests()
         return ReplayStatus.NEW if replay_admission is not None else None
 
     def _resolve_parent_root_task_id(self, task_info: Any) -> Optional[str]:
@@ -770,6 +823,9 @@ class RuntimeSnapshotCoordinator:
         if handoff is not None:
             handoff.failure = error
         if not isinstance(error, RuntimeCustodyLost):
+            # Treat any non-custody save failure as leaving arbitrary in-memory task
+            # changes unsaved so the next save takes the full snapshot path (C52).
+            self._clear_persisted_digests()
             self._logger.error(f"Failed to persist active runtime state: {error}")
         elif error.store is CustodyStore.TASK_RUNTIME:
             self._release_lost_custody(error)
@@ -805,17 +861,27 @@ class RuntimeSnapshotCoordinator:
                 terminalization_record=terminalization_record,
             )
             if self._last_header_digest is not None:
-                for section, links in (
-                    ("task_to_plan_id", task_plan_links),
-                    ("task_to_objective_id", task_objective_links),
-                    ("plan_to_objective_id", plan_objective_links),
-                ):
-                    current_keys = frozenset(links)
-                    if self._last_link_key_sets.get(section, frozenset()).issubset(current_keys):
-                        self._last_link_key_sets[section] = current_keys
-                if terminalization_record is not None:
-                    self._last_terminalization_digests[task_id] = payload_digest(
-                        canonical_json(terminalization_record.model_dump(mode="json"))
+                try:
+                    for section, links in (
+                        ("task_to_plan_id", task_plan_links),
+                        ("task_to_objective_id", task_objective_links),
+                        ("plan_to_objective_id", plan_objective_links),
+                    ):
+                        current_keys = frozenset(links)
+                        if self._last_link_key_sets.get(section, frozenset()).issubset(current_keys):
+                            self._last_link_key_sets[section] = current_keys
+                    if terminalization_record is not None:
+                        self._last_terminalization_digests[task_id] = payload_digest(
+                            canonical_json(terminalization_record.model_dump(mode="json"))
+                        )
+                except Exception as exc:
+                    self._clear_persisted_digests()
+                    self._logger.warning(
+                        "Could not update snapshot digests after task history save; next save will use full path. "
+                        "event=runtime_snapshot_digest_record_failed owner_agent_id=%s task_id=%s error_type=%s",
+                        self.identity.owner_agent_id,
+                        task_id,
+                        type(exc).__name__,
                     )
             return True
         except RuntimeCustodyLost as lost:
@@ -823,10 +889,14 @@ class RuntimeSnapshotCoordinator:
                 handoff.failure = lost
             if lost.store is CustodyStore.DEFERRED_MESSAGES:
                 # The task row is still ours; only this message was transferred.
+                self._clear_persisted_digests()
                 raise
             if self._holds_custody:
                 self._release_lost_custody(lost)
                 raise
+        except Exception:
+            self._clear_persisted_digests()
+            raise
         # Never saved: the task was not admitted durably, so nothing was taken
         # over. Raised outside the handler so no custody loss travels with it.
         self._logger.error(
