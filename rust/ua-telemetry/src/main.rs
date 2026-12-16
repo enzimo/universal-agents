@@ -14,7 +14,9 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use ua_telemetry::cli::run_operator_cli;
-use ua_telemetry::config::{UA_RUNTIME_MANIFEST_ENV, load_runtime_config};
+use ua_telemetry::config::{
+    UA_RUNTIME_MANIFEST_ENV, load_manifest_and_storage_only, load_runtime_config,
+};
 use ua_telemetry::http::{AppState, serve_http};
 use ua_telemetry::retention::{
     DEFAULT_RETENTION_INTERVAL_SECS, RetentionConfig, ensure_retention_record, run_retention_loop,
@@ -43,7 +45,7 @@ fn usage() -> &'static str {
   ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]
   ua-telemetry observations [TARGET] [FILTERS] [--json]
   ua-telemetry traces [TARGET] [FILTERS] [--json]
-  ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--limit <N>] [--json]
+  ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--scope <ID>] [--through-sequence <N>] [--limit <N>] [--json]
   ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]
   ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]
   ua-telemetry scope show <SCOPE_ID> [TARGET] [--json]
@@ -123,6 +125,14 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+fn format_bind_display(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 async fn cmd_serve(args: &[String]) -> Result<(), String> {
     let (explicit_manifest, dry_run) = parse_manifest_arg(args)?;
     if dry_run {
@@ -134,14 +144,15 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
 
-    let bind_addr = format!("{}:{}", cfg.manifest.bind_host, cfg.manifest.bind_port);
-    let listener = TcpListener::bind(&bind_addr)
+    // F12: Bind via `(host, port)` tuple so bare IPv6 literals like `::1` or `::` work cleanly.
+    let bind_display = format_bind_display(&cfg.manifest.bind_host, cfg.manifest.bind_port);
+    let listener = TcpListener::bind((cfg.manifest.bind_host.as_str(), cfg.manifest.bind_port))
         .await
-        .map_err(|err| format!("Failed to bind activity collector on {bind_addr}: {err}"))?;
+        .map_err(|err| format!("Failed to bind activity collector on {bind_display}: {err}"))?;
     let local_addr = listener
         .local_addr()
         .map(|a| a.to_string())
-        .unwrap_or_else(|_| bind_addr.clone());
+        .unwrap_or_else(|_| bind_display.clone());
 
     tracing::info!(
         event = "telemetry_collector_listening",
@@ -205,16 +216,21 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
 async fn cmd_retention_run(args: &[String]) -> Result<bool, String> {
     let (explicit_manifest, dry_run) = parse_manifest_arg(args)?;
     let manifest_path = resolve_manifest_path(explicit_manifest)?;
-    let cfg = load_runtime_config(&manifest_path).map_err(|e| e.to_string())?;
-    let mut ret_cfg = RetentionConfig::from_runtime(&cfg).ok_or_else(|| {
+    // F11: Resolve storage + retention config without requiring HTTP bearer tokens.
+    let (manifest, storage) =
+        load_manifest_and_storage_only(&manifest_path).map_err(|e| e.to_string())?;
+    let mut ret_cfg = RetentionConfig::from_manifest(&manifest).ok_or_else(|| {
         "Retention paths are not configured in the activity collector manifest.".to_string()
     })?;
     ret_cfg.force_dry_run = dry_run;
 
-    let store = TelemetryStore::open_rw(&cfg.storage)
+    let store = TelemetryStore::open_rw(&storage)
         .await
         .map_err(|e| e.to_string())?;
-    ensure_retention_record(&ret_cfg, chrono::Utc::now());
+    // F5: Do not create or overwrite the retention record file on manual --dry-run.
+    if !dry_run {
+        ensure_retention_record(&ret_cfg, chrono::Utc::now());
+    }
     let outcome = run_retention_once(&store, &ret_cfg)
         .await
         .map_err(|e| e.to_string())?;
@@ -318,5 +334,32 @@ async fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f12_format_bind_display_brackets_bare_ipv6_literals() {
+        assert_eq!(format_bind_display("127.0.0.1", 8765), "127.0.0.1:8765");
+        assert_eq!(format_bind_display("::1", 8765), "[::1]:8765");
+        assert_eq!(format_bind_display("::", 8765), "[::]:8765");
+        assert_eq!(format_bind_display("[::1]", 8765), "[::1]:8765");
+    }
+
+    #[tokio::test]
+    async fn f12_tcp_listener_binds_bare_ipv6_loopback_tuple() {
+        // Binds via `(host, port)` tuple; skips cleanly only if host disables IPv6.
+        match TcpListener::bind(("::1", 0u16)).await {
+            Ok(listener) => {
+                let addr = listener.local_addr().unwrap();
+                assert!(addr.is_ipv6());
+                assert!(addr.port() > 0);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {}
+            Err(err) => panic!("unexpected error binding bare ::1 via tuple: {err}"),
+        }
     }
 }

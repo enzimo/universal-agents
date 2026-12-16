@@ -2099,8 +2099,11 @@ class LLMTurnExecutor:
             turn_state.failover_occurred = True
             turn_state.failover_from_model = getattr(outcome.from_candidate, "key", None)
             turn_state.failover_to_model = getattr(outcome.to_candidate, "key", None)
-            turn_state.failover_reason = getattr(outcome, "reason", None) or getattr(
-                outcome, "notice", None
+            # F7: ModelFailoverOutcome defines selection_reason (not reason); keep fallback chain.
+            turn_state.failover_reason = (
+                getattr(outcome, "selection_reason", None)
+                or getattr(outcome, "reason", None)
+                or getattr(outcome, "notice", None)
             )
 
         await self._notify_user_of_model_failover(
@@ -2123,6 +2126,27 @@ class LLMTurnExecutor:
         if await self.effects.requeue_task_after_failover(
             task_id=task_id, outcome=outcome, error=error
         ):
+            # F7: Emit requeue failover telemetry before raising ProviderFailoverRequeued so
+            # non-inline failovers are never silently dropped from telemetry_turns.
+            if turn_state is not None:
+                elapsed_ms = (
+                    (time.monotonic() - turn_state.invocation_started) * 1000.0
+                    if hasattr(turn_state, "invocation_started")
+                    else 0.0
+                )
+                self._emit_turn_telemetry(
+                    turn_state,
+                    turn_id=f"{turn_state.telemetry_turn_id}_requeue_{uuid4().hex[:8]}",
+                    metrics_source=None,
+                    metrics_before=None,
+                    elapsed_ms=elapsed_ms,
+                    first_token_ms=None,
+                    tool_seq_delta=None,
+                    outcome="failed",
+                    error_kind=type(error).__name__,
+                    provider=getattr(outcome.from_candidate, "provider", None),
+                    model_id=getattr(outcome.from_candidate, "model_id", None),
+                )
             raise model_failover_runtime.ProviderFailoverRequeued(
                 outcome.notice
             ) from error
@@ -2820,6 +2844,12 @@ class LLMTurnExecutor:
                 capture_settings=self.effects.telemetry_capture_settings,
             )
             self.effects.emit_telemetry_turn(record)
+            # F7: Clear failover state right after emitting so later reinvocations on the same
+            # _TurnState (e.g. context recovery or repair retries) never double-count failover.
+            turn.failover_occurred = False
+            turn.failover_from_model = None
+            turn.failover_to_model = None
+            turn.failover_reason = None
         except Exception:  # noqa: BLE001 - telemetry capture never alters turn outcomes
             self.logger.debug(
                 "[%s] Ignored turn telemetry emission error. event=telemetry_turn_capture_error",

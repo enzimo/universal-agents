@@ -235,11 +235,10 @@ pub const COLLECTOR_RECORD_FILENAME: &str = "retention_run_activity_collector.js
 pub const MANAGER_RECORD_FILENAME: &str = "retention_run_manager.json";
 pub const SQLITE_LOCK_FILENAME: &str = "retention_activity_collector.lock";
 
-impl CollectorRuntimeConfig {
-    /// Resolve `state/retention_run_activity_collector.json` path (honoring explicit manifest path, C59).
+impl ActivityCollectorRuntimeManifestV1 {
+    /// Resolve `state/retention_run_activity_collector.json` path (honoring explicit manifest path, C59, F11).
     pub fn retention_record_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
-            .manifest
             .retention_record_path
             .as_deref()
             .map(str::trim)
@@ -247,18 +246,16 @@ impl CollectorRuntimeConfig {
         {
             return Some(PathBuf::from(explicit));
         }
-        self.manifest
-            .state_dir
+        self.state_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|dir| PathBuf::from(dir).join(COLLECTOR_RECORD_FILENAME))
     }
 
-    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor, C59).
+    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor, C59, F11).
     pub fn retention_grace_state_path(&self) -> Option<PathBuf> {
         if let Some(explicit) = self
-            .manifest
             .retention_grace_state_path
             .as_deref()
             .map(str::trim)
@@ -266,8 +263,7 @@ impl CollectorRuntimeConfig {
         {
             return Some(PathBuf::from(explicit));
         }
-        self.manifest
-            .state_dir
+        self.state_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -277,7 +273,6 @@ impl CollectorRuntimeConfig {
     /// Resolve single-flight SQLite retention lock path in `state_dir` (or beside `record_path`).
     pub fn retention_lock_path(&self) -> Option<PathBuf> {
         if let Some(dir) = self
-            .manifest
             .state_dir
             .as_deref()
             .map(str::trim)
@@ -287,6 +282,23 @@ impl CollectorRuntimeConfig {
         }
         self.retention_record_path()
             .and_then(|p| p.parent().map(|dir| dir.join(SQLITE_LOCK_FILENAME)))
+    }
+}
+
+impl CollectorRuntimeConfig {
+    /// Resolve `state/retention_run_activity_collector.json` path (honoring explicit manifest path, C59).
+    pub fn retention_record_path(&self) -> Option<PathBuf> {
+        self.manifest.retention_record_path()
+    }
+
+    /// Resolve `state/retention_run_manager.json` path (read-only grace anchor, C59).
+    pub fn retention_grace_state_path(&self) -> Option<PathBuf> {
+        self.manifest.retention_grace_state_path()
+    }
+
+    /// Resolve single-flight SQLite retention lock path in `state_dir` (or beside `record_path`).
+    pub fn retention_lock_path(&self) -> Option<PathBuf> {
+        self.manifest.retention_lock_path()
     }
 }
 
@@ -635,6 +647,20 @@ where
         ingest_token,
         agent_query_token,
     })
+}
+
+/// Load a verified manifest from disk and resolve ONLY its storage config (no HTTP bearer tokens),
+/// used by offline maintenance commands such as `ua-telemetry retention run` (F11).
+pub fn load_manifest_and_storage_only(
+    manifest_path: &Path,
+) -> Result<(ActivityCollectorRuntimeManifestV1, ResolvedStorageConfig), ConfigError> {
+    let raw = std::fs::read_to_string(manifest_path).map_err(|err| ConfigError::Io {
+        path: manifest_path.display().to_string(),
+        message: err.to_string(),
+    })?;
+    let manifest = parse_and_verify_manifest(&raw)?;
+    let storage = resolve_storage_only(&manifest, |key| std::env::var(key).ok())?;
+    Ok((manifest, storage))
 }
 
 /// Resolve only the storage backend from a verified manifest (for read-only operator CLI commands

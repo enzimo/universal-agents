@@ -62,6 +62,30 @@ fn normalize_rfc3339_utc(field: &str, raw: &str) -> Result<(String, bool), Valid
     Ok((utc.to_rfc3339_opts(SecondsFormat::Micros, false), false))
 }
 
+/// Normalize `TaskActivityEvent.created_at` to canonical UTC `+00:00` with future-skew clamping (F10),
+/// preserving whole-second `+00:00` formatting when `subsec_micros == 0` to match Python `datetime.isoformat()`.
+fn normalize_activity_rfc3339_utc(
+    field: &str,
+    raw: &str,
+) -> Result<(String, bool), ValidationError> {
+    let parsed = DateTime::parse_from_rfc3339(raw.trim())
+        .map_err(|_| ValidationError(format!("{field} must be a valid RFC 3339 timestamp.")))?;
+    let utc = parsed.with_timezone(&Utc);
+    let now = Utc::now();
+    let max_allowed = now + ChronoDuration::seconds(MAX_FUTURE_CLOCK_SKEW_SECS);
+    let (effective, clamped) = if utc > max_allowed {
+        (now, true)
+    } else {
+        (utc, false)
+    };
+    let fmt = if effective.timestamp_subsec_micros() == 0 {
+        SecondsFormat::Secs
+    } else {
+        SecondsFormat::Micros
+    };
+    Ok((effective.to_rfc3339_opts(fmt, false), clamped))
+}
+
 /// Maximum allowed length for a metadata object key name at any depth (C38).
 const MAX_METADATA_KEY_LEN: usize = 64;
 
@@ -516,11 +540,9 @@ impl TaskActivityEvent {
         }
         strip_nul_in_place(&mut self.message_class);
         strip_nul_in_place(&mut self.created_at);
-        if DateTime::parse_from_rfc3339(self.created_at.trim()).is_err() {
-            return Err(ValidationError(
-                "created_at must be a valid RFC 3339 timestamp.".into(),
-            ));
-        }
+        let (normalized_ts, _clamped) =
+            normalize_activity_rfc3339_utc("created_at", &self.created_at)?;
+        self.created_at = normalized_ts;
         if i32::try_from(self.sequence).is_err() {
             return Err(ValidationError(format!(
                 "sequence value {} exceeds 32-bit integer range.",
@@ -607,11 +629,12 @@ pub fn normalize_scope_and_owner(
     has_team_id: bool,
 ) -> (VisibilityScope, Option<String>) {
     let trimmed_owner = owner.and_then(|s| {
-        let t = s.trim();
+        let cleaned = strip_nul(&s);
+        let t = cleaned.trim();
         if t.is_empty() {
             None
         } else {
-            Some(t.to_string())
+            Some(truncate_chars(t, MAX_ID_CHARS))
         }
     });
     match (scope, trimmed_owner, has_team_id) {
@@ -842,13 +865,14 @@ impl TelemetryTurnRecord {
         check_non_negative("tool_call_count", self.tool_call_count)?;
 
         // C37/C41: Sanitize team_id before normalizing scope so Team scope without team_id fails closed.
+        // F1: Sanitize team_id and owner BEFORE normalizing scope so NUL-only owners fail closed.
         sanitize_opt_id(&mut self.team_id);
-        let (scope, mut owner) = normalize_scope_and_owner(
+        sanitize_opt_id(&mut self.owner_canonical_user_id);
+        let (scope, owner) = normalize_scope_and_owner(
             self.visibility_scope,
             self.owner_canonical_user_id.take(),
             self.team_id.is_some(),
         );
-        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
@@ -1004,13 +1028,14 @@ impl TelemetryActionEvent {
         self.action_event_id =
             deterministic_action_event_id(&self.action_id, self.phase, self.attempt_number);
 
+        // F1: Sanitize team_id and owner BEFORE normalizing scope so NUL-only owners fail closed.
         sanitize_opt_id(&mut self.team_id);
-        let (scope, mut owner) = normalize_scope_and_owner(
+        sanitize_opt_id(&mut self.owner_canonical_user_id);
+        let (scope, owner) = normalize_scope_and_owner(
             self.visibility_scope,
             self.owner_canonical_user_id.take(),
             self.team_id.is_some(),
         );
-        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
@@ -1156,13 +1181,14 @@ impl TelemetrySpan {
             self.status_message = Some(clean_msg);
         }
         self.duration_ms = self.duration_ms.max(0);
+        // F1: Sanitize team_id and owner BEFORE normalizing scope so NUL-only owners fail closed.
         sanitize_opt_id(&mut self.team_id);
-        let (scope, mut owner) = normalize_scope_and_owner(
+        sanitize_opt_id(&mut self.owner_canonical_user_id);
+        let (scope, owner) = normalize_scope_and_owner(
             self.visibility_scope,
             self.owner_canonical_user_id.take(),
             self.team_id.is_some(),
         );
-        sanitize_opt_id(&mut owner);
         self.visibility_scope = scope;
         self.owner_canonical_user_id = owner;
 
@@ -1708,5 +1734,118 @@ mod tests {
         assert_eq!(a1, a1_dup);
         assert_ne!(a1, a2);
         assert_ne!(a1, a1_done);
+    }
+
+    #[test]
+    fn f1_nul_only_owner_fails_closed_across_turns_actions_and_spans() {
+        let ts = "2026-04-22T12:00:00+00:00";
+
+        let turn: TelemetryTurnRecord = serde_json::from_value(json!({
+            "turn_id": "t_nul_owner",
+            "created_at": ts,
+            "team_id": "team_a",
+            "visibility_scope": "person",
+            "owner_canonical_user_id": "\u{0000}"
+        }))
+        .unwrap();
+        let checked_turn = turn.into_checked(512).unwrap();
+        assert_eq!(
+            checked_turn.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        assert_eq!(checked_turn.inner().owner_canonical_user_id, None);
+
+        let action: TelemetryActionEvent = serde_json::from_value(json!({
+            "action_id": "act_nul_owner",
+            "tool_name": "web_search",
+            "phase": "started",
+            "created_at": ts,
+            "team_id": "team_a",
+            "visibility_scope": "person",
+            "owner_canonical_user_id": " \u{0000}\u{0000} "
+        }))
+        .unwrap();
+        let checked_action = action.into_checked(512, false, 4096).unwrap();
+        assert_eq!(
+            checked_action.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        assert_eq!(checked_action.inner().owner_canonical_user_id, None);
+
+        let span = TelemetrySpan {
+            span_row_id: String::new(),
+            ingest_seq: None,
+            trace_id: "11111111111111111111111111111111".into(),
+            span_id: "2222222222222222".into(),
+            parent_span_id: None,
+            service_name: None,
+            scope_name: None,
+            name: "op".into(),
+            kind: 1,
+            start_time_unix_nano: 1_000,
+            end_time_unix_nano: 2_000,
+            duration_ms: 1,
+            status_code: 0,
+            status_message: None,
+            created_at: ts.into(),
+            team_id: Some("team_a".into()),
+            owner_canonical_user_id: Some("\0".into()),
+            visibility_scope: VisibilityScope::Person,
+            top_level_task_id: None,
+            task_id: None,
+            agent_id: None,
+            attributes: json!({}),
+            events: vec![],
+            resource: json!({}),
+        };
+        let checked_span = span.into_checked().unwrap();
+        assert_eq!(
+            checked_span.inner().visibility_scope,
+            VisibilityScope::PrivateUnowned
+        );
+        assert_eq!(checked_span.inner().owner_canonical_user_id, None);
+    }
+
+    #[test]
+    fn f10_activity_event_created_at_normalizes_utc_and_clamps_future_skew() {
+        let mut z_ev: TaskActivityEvent = serde_json::from_value(json!({
+            "activity_event_id": "ev_z",
+            "created_at": "2026-04-22T12:00:00Z",
+            "sequence": 1,
+            "activity_type": "completed",
+            "stage": "completed",
+            "summary": "ok"
+        }))
+        .unwrap();
+        z_ev.sanitize_and_validate().unwrap();
+        assert_eq!(z_ev.created_at, "2026-04-22T12:00:00+00:00");
+
+        let mut offset_ev: TaskActivityEvent = serde_json::from_value(json!({
+            "activity_event_id": "ev_off",
+            "created_at": "2026-04-22T17:30:00.123456+05:30",
+            "sequence": 2,
+            "activity_type": "completed",
+            "stage": "completed",
+            "summary": "ok"
+        }))
+        .unwrap();
+        offset_ev.sanitize_and_validate().unwrap();
+        assert_eq!(offset_ev.created_at, "2026-04-22T12:00:00.123456+00:00");
+
+        let mut future_ev: TaskActivityEvent = serde_json::from_value(json!({
+            "activity_event_id": "ev_future",
+            "created_at": "2099-01-01T00:00:00Z",
+            "sequence": 3,
+            "activity_type": "completed",
+            "stage": "completed",
+            "summary": "ok"
+        }))
+        .unwrap();
+        future_ev.sanitize_and_validate().unwrap();
+        let parsed = DateTime::parse_from_rfc3339(&future_ev.created_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!((parsed - Utc::now()).num_seconds().abs() <= 10);
+        assert!(future_ev.created_at.ends_with("+00:00"));
     }
 }

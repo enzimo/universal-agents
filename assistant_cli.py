@@ -4583,10 +4583,23 @@ def _extract_wrapper_flag(
 
 def _has_any_flag(args: list[str], names: tuple[str, ...]) -> bool:
     for token in args:
+        if token == "--":
+            break
         base = token.split("=", 1)[0]
         if base in names:
             return True
     return False
+
+
+def _insert_before_double_dash(args: list[str], extra: list[str]) -> list[str]:
+    """Insert auto-injected wrapper flags before the first ``--`` separator (F17)."""
+    if not extra:
+        return args
+    try:
+        sep = args.index("--")
+    except ValueError:
+        return [*args, *extra]
+    return [*args[:sep], *extra, *args[sep:]]
 
 
 def _run_telemetry_cli(
@@ -4619,6 +4632,11 @@ def _run_telemetry_cli(
 
     child_env = dict(os.environ)
     subcmd = remaining[0]
+    # F17: Direct `telemetry serve` clearly to `assistant_cli run-activity-collector`.
+    if subcmd == "serve":
+        raise SystemExit(
+            "Use `assistant_cli run-activity-collector --config <path>` to run the telemetry collector server."
+        )
     forwarded = list(remaining)
 
     if effective_config and subcmd not in {"schema", "help", "--help", "-h", "--version", "-V"}:
@@ -4647,11 +4665,12 @@ def _run_telemetry_cli(
                 )
                 child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
         else:
+            injected: list[str] = []
             if not _has_any_flag(
                 forwarded, ("--db", "--sqlite-path", "--manifest", "--backend")
             ):
                 if config.activity_collector.storage.backend == STORAGE_BACKEND_POSTGRES:
-                    forwarded.extend(
+                    injected.extend(
                         [
                             "--backend",
                             "postgres",
@@ -4661,15 +4680,16 @@ def _run_telemetry_cli(
                     )
                 else:
                     sqlite_path = config.activity_collector_storage_settings.sqlite_path
-                    forwarded.extend(["--db", str(sqlite_path)])
+                    injected.extend(["--db", str(sqlite_path)])
             if not _has_any_flag(forwarded, ("--state-dir",)):
-                forwarded.extend(["--state-dir", str(config.layout.state_dir)])
+                injected.extend(["--state-dir", str(config.layout.state_dir)])
             if (
                 subcmd != "backup"
                 and not _has_any_flag(forwarded, ("--team", "--team-id"))
                 and getattr(config.manager, "team_id", None)
             ):
-                forwarded.extend(["--team", str(config.manager.team_id)])
+                injected.extend(["--team", str(config.manager.team_id)])
+            forwarded = _insert_before_double_dash(forwarded, injected)
     elif effective_env:
         _load_cli_env_file(effective_env)
         child_env = dict(os.environ)

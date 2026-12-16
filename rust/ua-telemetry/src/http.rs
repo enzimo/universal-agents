@@ -2218,6 +2218,7 @@ async fn run_trace_detail_query(
         &audience,
         &trace_id,
         req.team_id,
+        req.scope_id,
         req.through_sequence,
         req.limit,
     )

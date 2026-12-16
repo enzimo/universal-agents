@@ -496,17 +496,21 @@ pub fn render_dashboard_html(
       const response = await fetch(apiUrl(summaryEndpoint));
       if (!response.ok) return;
       const payload = await response.json();
-      content.innerHTML = mode === "user" ? renderUser(payload) : renderAdmin(payload);
-      if (mode === "admin") {{
-        const [agents, tasks, health] = await Promise.all([
-          fetch(apiUrl("/api/admin/agents")).then(r => r.json()),
-          fetch(apiUrl("/api/admin/tasks")).then(r => r.json()),
-          fetch(apiUrl("/api/admin/health")).then(r => r.json()),
-        ]);
-        document.getElementById("admin-agents").innerHTML = (agents.agents || []).map(agent => `<li><strong>${{escapeHtml(agent.name || agent.agent_id)}}</strong> (${{escapeHtml(agent.named_agent_type || "unknown")}})<div class="muted">${{escapeHtml(agent.agent_id)}} • executing=${{escapeHtml(agent.is_executing)}} • paused=${{escapeHtml(agent.is_paused)}}</div></li>`).join("") || "<li>No agents.</li>";
-        document.getElementById("admin-tasks").innerHTML = (tasks.tasks || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.top_level_task_id)}} • ${{escapeHtml(task.stage)}}</div></li>`).join("") || "<li>No tasks.</li>";
-        document.getElementById("admin-health").textContent = JSON.stringify(health, null, 2);
+      if (mode === "user") {{
+        content.innerHTML = renderUser(payload);
+        return;
       }}
+      const [objectives, agents, tasks, health] = await Promise.all([
+        fetch(apiUrl("/api/admin/objectives")).then(r => r.json()),
+        fetch(apiUrl("/api/admin/agents")).then(r => r.json()),
+        fetch(apiUrl("/api/admin/tasks")).then(r => r.json()),
+        fetch(apiUrl("/api/admin/health")).then(r => r.json()),
+      ]);
+      payload.objectives = objectives.objectives || [];
+      content.innerHTML = renderAdmin(payload);
+      document.getElementById("admin-agents").innerHTML = (agents.agents || []).map(agent => `<li><strong>${{escapeHtml(agent.name || agent.agent_id)}}</strong> (${{escapeHtml(agent.named_agent_type || "unknown")}})<div class="muted">${{escapeHtml(agent.agent_id)}} • executing=${{escapeHtml(agent.is_executing)}} • paused=${{escapeHtml(agent.is_paused)}}</div></li>`).join("") || "<li>No agents.</li>";
+      document.getElementById("admin-tasks").innerHTML = (tasks.tasks || []).map(task => `<li><strong>${{escapeHtml(task.current_summary)}}</strong><div class="muted">${{escapeHtml(task.top_level_task_id)}} • ${{escapeHtml(task.stage)}}</div></li>`).join("") || "<li>No tasks.</li>";
+      document.getElementById("admin-health").textContent = JSON.stringify(health, null, 2);
     }}
 
     function buildQueryParams(extra) {{
@@ -917,6 +921,7 @@ mod tests {
         assert!(admin_html.contains("btn-doctor"));
         assert!(admin_html.contains("btn-freeze-scope"));
         assert!(admin_html.contains("/api/admin/telemetry"));
+        assert!(admin_html.contains("/api/admin/objectives"));
         assert!(admin_html.contains("Recent Admin Activity"));
     }
 }

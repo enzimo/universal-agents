@@ -600,22 +600,29 @@ def _is_system_origin(agent: Any, metas: list[Any]) -> bool:
     return False
 
 
-def _lookup_active_task_and_info(
+def _lookup_active_task_and_info_with_status(
     agent: Any,
     *,
     task_id: Optional[str] = None,
     task_info: Any = None,
-) -> tuple[Optional[str], Any, Any]:
-    """Resolve ``(resolved_task_id, task_info, active_meta)`` via ``active_task_context(agent)``."""
+) -> tuple[Optional[str], Any, Any, bool]:
+    """Resolve ``(resolved_task_id, task_info, active_meta, lookup_failed)`` via ``active_task_context`` (F2)."""
 
     active_tid: Optional[str] = None
     active_meta: Any = None
+    lookup_failed = False
     if agent is not None:
         try:
             from custom_tools.runtime_context import active_task_context
 
             active_tid, active_meta = active_task_context(agent)
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - F2: track failure so callers fail closed
+            LOGGER.warning(
+                "Active task context lookup failed during telemetry visibility resolution; failing closed. "
+                "event=telemetry_visibility_lookup_failed stage=active_task_context error=%s",
+                exc,
+            )
+            lookup_failed = True
             active_tid, active_meta = None, None
 
     resolved_task_id = _clean_optional_str(task_id) or _clean_optional_str(active_tid)
@@ -625,8 +632,29 @@ def _lookup_active_task_and_info(
         if tm is not None and hasattr(tm, "get_task_info"):
             try:
                 resolved_info = tm.get_task_info(resolved_task_id)
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - F2: track failure so callers fail closed
+                LOGGER.warning(
+                    "Task info lookup failed during telemetry visibility resolution; failing closed. "
+                    "event=telemetry_visibility_lookup_failed stage=get_task_info task_id=%s error=%s",
+                    resolved_task_id,
+                    exc,
+                )
+                lookup_failed = True
                 resolved_info = None
+    return resolved_task_id, resolved_info, active_meta, lookup_failed
+
+
+def _lookup_active_task_and_info(
+    agent: Any,
+    *,
+    task_id: Optional[str] = None,
+    task_info: Any = None,
+) -> tuple[Optional[str], Any, Any]:
+    """Resolve ``(resolved_task_id, task_info, active_meta)`` via ``active_task_context(agent)``."""
+
+    resolved_task_id, resolved_info, active_meta, _ = _lookup_active_task_and_info_with_status(
+        agent, task_id=task_id, task_info=task_info
+    )
     return resolved_task_id, resolved_info, active_meta
 
 
@@ -637,17 +665,19 @@ def resolve_telemetry_visibility(
     msg_meta: Any = None,
     task_info: Any = None,
 ) -> tuple[str, Optional[str]]:
-    """Derive ``(visibility_scope, owner_canonical_user_id)`` strictly from verified identity (C05, C86).
+    """Derive ``(visibility_scope, owner_canonical_user_id)`` strictly from verified identity (C05, C86, F2).
 
     Prefers ``TaskInfo.owner_person_id`` (decided once at task admission from verified signed
     identity) and falls back to ``verified_person_id(agent)`` only when no ``TaskInfo`` exists.
-    Any unverified person claim (``PERSON_GATEWAY_FIELDS`` or ``RequesterType.USER_REQUESTER``)
-    fails closed to ``("private_unowned", None)``.
+    Any lookup/verification exception or unverified person claim fails closed immediately to
+    ``("private_unowned", None)``.
     """
 
-    _, resolved_info, active_meta = _lookup_active_task_and_info(
+    _, resolved_info, active_meta, lookup_failed = _lookup_active_task_and_info_with_status(
         agent, task_id=task_id, task_info=task_info
     )
+    if lookup_failed:
+        return "private_unowned", None
 
     metas: list[Any] = []
     for candidate in (
@@ -666,8 +696,13 @@ def resolve_telemetry_visibility(
 
         try:
             verified_owner = _clean_optional_str(verified_person_id(agent))
-        except Exception:  # noqa: BLE001 - fail closed to unverified
-            verified_owner = None
+        except Exception as exc:  # noqa: BLE001 - F2: fail closed immediately on verification errors
+            LOGGER.warning(
+                "Verified person identity lookup failed during telemetry visibility resolution; failing closed. "
+                "event=telemetry_visibility_lookup_failed stage=verified_person_id error=%s",
+                exc,
+            )
+            return "private_unowned", None
 
     if verified_owner:
         return "person", verified_owner

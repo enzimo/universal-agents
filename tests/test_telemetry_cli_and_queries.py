@@ -794,3 +794,47 @@ def test_cli_security_readonly_refusal_and_postgres_wrapper_no_cli_secrets(
     assert "--backend" in cmd_args and "postgres" in cmd_args
     assert "--postgres-dsn-env" in cmd_args and "ACTIVITY_COLLECTOR_POSTGRES_DSN" in cmd_args
     assert captured["env"]["ACTIVITY_COLLECTOR_POSTGRES_DSN"] == pg_dsn  # type: ignore[index]
+
+
+def test_f17_assistant_cli_telemetry_inserts_flags_before_double_dash_and_redirects_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F17: auto-injected flags go before `--`, and `telemetry serve` points to run-activity-collector."""
+    import assistant_cli
+    import yaml
+
+    config = GatewayInstanceConfig.create(
+        instance_name="cli-f17",
+        instance_root=str(tmp_path / "inst"),
+        team_id="team_f17",
+        timezone="UTC",
+    )
+    cfg_path = tmp_path / "inst" / "instance_config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(
+        yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        assistant_cli._run_telemetry_cli(str(cfg_path), telemetry_args=["serve"])
+    assert "run-activity-collector" in str(exc_info.value)
+
+    captured_cmd: list[str] = []
+
+    def _fake_run(cmd, *, env=None, check=False):
+        captured_cmd.extend(str(x) for x in cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    rc = assistant_cli._run_telemetry_cli(
+        str(cfg_path),
+        telemetry_args=["backup", "--", "-out.db"],
+    )
+    assert rc == 0
+    sep_idx = captured_cmd.index("--")
+    db_idx = captured_cmd.index("--db")
+    state_idx = captured_cmd.index("--state-dir")
+    assert db_idx < sep_idx
+    assert state_idx < sep_idx
+    assert captured_cmd[sep_idx + 1] == "-out.db"

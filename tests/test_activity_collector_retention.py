@@ -403,3 +403,29 @@ def test_python_retention_rules_and_upgrade_fixture_match_rust_collector(
     before_len = len(combined)
     assert capture_telemetry_schema(existing_cap, dialect="sqlite") == 0
     assert len(read_statements(existing_cap)) == before_len
+
+
+def test_f11_retention_run_with_manifest_does_not_require_http_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F11: `ua-telemetry retention run --manifest` works with all HTTP bearer tokens unset."""
+    for env_key in (
+        "ACTIVITY_COLLECTOR_USER_TOKEN",
+        "ACTIVITY_COLLECTOR_USER_TOKEN_FILE",
+        "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
+        "ACTIVITY_COLLECTOR_ADMIN_TOKEN_FILE",
+        "ACTIVITY_COLLECTOR_INGEST_TOKEN",
+        "ACTIVITY_COLLECTOR_INGEST_TOKEN_FILE",
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_FILE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    config = _make_instance(tmp_path, days=45)
+    proc = run_telemetry_retention(config, dry_run=True)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    assert result["succeeded"] is True
+    assert result["dry_run"] is True
+    # F5: --dry-run must also NOT create/overwrite retention_run_activity_collector.json
+    assert not config.layout.row_retention_record_path("activity_collector").exists()

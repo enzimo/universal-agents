@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import threading
 from collections import deque
 from dataclasses import dataclass
 from time import monotonic
@@ -21,6 +22,16 @@ from env_secrets import get_env_with_file_fallback
 # even when debug_preview_enabled=true (4 KB previews) and batch_max_events is large.
 DEFAULT_MAX_TELEMETRY_BATCH_BYTES = 768 * 1024
 DEFAULT_CLOSE_FLUSH_TIMEOUT_SECONDS = 2.0
+_RETRYABLE_HTTP_STATUSES = frozenset({408, 429})
+
+
+class _CollectorHttpError(RuntimeError):
+    """HTTP error returned by the collector, distinguishing retryable vs permanent failures (F14)."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retryable = status in _RETRYABLE_HTTP_STATUSES or status >= 500
 
 
 @dataclass(frozen=True)
@@ -64,6 +75,7 @@ class ActivityCollectorClient:
         self._action_buffer: Deque[dict[str, Any]] = deque()
         self._sequence = 0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread_id: Optional[int] = None
         self._session: Optional[aiohttp.ClientSession] = None
         self._ingest_token: Optional[str] = None
         self._flush_task: Optional[asyncio.Task] = None
@@ -95,6 +107,7 @@ class ActivityCollectorClient:
             )
             return
         self._loop = asyncio.get_running_loop()
+        self._loop_thread_id = threading.get_ident()
         timeout = aiohttp.ClientTimeout(
             total=self.settings.request_timeout_seconds,
             connect=self.settings.connect_timeout_seconds,
@@ -106,6 +119,10 @@ class ActivityCollectorClient:
         )
 
     async def close(self) -> None:
+        # F13: Yield one loop turn before closing so any foreign-thread call_soon_threadsafe
+        # callbacks queued right before close() enqueue into the buffers before drain.
+        if not self._closed:
+            await asyncio.sleep(0)
         self._closed = True
         current_task = asyncio.current_task()
         try:
@@ -157,10 +174,15 @@ class ActivityCollectorClient:
             event.span_id = span_id
         if self._loop is None:
             return
-        self._loop.call_soon_threadsafe(self._enqueue_event, event)
+        # F13: Enqueue synchronously when already on the loop thread so emit() followed
+        # immediately by await close() on the same turn never drops the record.
+        if threading.get_ident() == self._loop_thread_id:
+            self._enqueue_event(event)
+        else:
+            self._loop.call_soon_threadsafe(self._enqueue_event, event)
 
     def emit_turn(self, turn: Mapping[str, Any]) -> None:
-        """Enqueue a per-turn telemetry record into the separate turn buffer (C12)."""
+        """Enqueue a per-turn telemetry record into the separate turn buffer (C12, F13)."""
 
         if not self.enabled or self._closed:
             return
@@ -172,10 +194,13 @@ class ActivityCollectorClient:
             record["span_id"] = span_id
         if self._loop is None:
             return
-        self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._turn_buffer, record)
+        if threading.get_ident() == self._loop_thread_id:
+            self._enqueue_telemetry(self._turn_buffer, record)
+        else:
+            self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._turn_buffer, record)
 
     def emit_action(self, action: Mapping[str, Any]) -> None:
-        """Enqueue a correlated tool-action telemetry record into the separate action buffer (C12)."""
+        """Enqueue a correlated tool-action telemetry record into the separate action buffer (C12, F13)."""
 
         if not self.enabled or self._closed:
             return
@@ -187,7 +212,10 @@ class ActivityCollectorClient:
             record["span_id"] = span_id
         if self._loop is None:
             return
-        self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._action_buffer, record)
+        if threading.get_ident() == self._loop_thread_id:
+            self._enqueue_telemetry(self._action_buffer, record)
+        else:
+            self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._action_buffer, record)
 
     def _enqueue_event(self, event: TaskActivityEvent) -> None:
         if self._closed:
@@ -274,6 +302,15 @@ class ActivityCollectorClient:
                 source.popleft()
                 self._dropped_telemetry += 1
                 continue
+            if not batch and running_bytes + encoded_len > max_bytes:
+                # F14: Drop a single oversized record that can never fit within the collector's
+                # request body limit instead of trapping the queue in an infinite 413 retry loop.
+                source.popleft()
+                self._dropped_telemetry += 1
+                self._log_warning(
+                    f"Dropping oversized telemetry record ({encoded_len} bytes > max_batch_bytes={max_bytes})."
+                )
+                continue
             if batch and running_bytes + encoded_len > max_bytes:
                 break
             source.popleft()
@@ -326,9 +363,12 @@ class ActivityCollectorClient:
                 headers={"Authorization": f"Bearer {self._ingest_token}"},
             ) as response:
                 if response.status >= 300:
-                    raise RuntimeError(f"collector returned HTTP {response.status}")
+                    raise _CollectorHttpError(
+                        response.status, f"collector returned HTTP {response.status}"
+                    )
         except Exception as exc:
-            if not self.settings.drop_when_unavailable:
+            retryable = not isinstance(exc, _CollectorHttpError) or exc.retryable
+            if not self.settings.drop_when_unavailable and retryable:
                 while batch and len(self._buffer) < self.settings.max_buffered_events:
                     self._buffer.appendleft(batch.pop())
                 if batch:
@@ -367,7 +407,9 @@ class ActivityCollectorClient:
                 headers={"Authorization": f"Bearer {self._ingest_token}"},
             ) as response:
                 if response.status >= 300:
-                    raise RuntimeError(f"collector returned HTTP {response.status}")
+                    raise _CollectorHttpError(
+                        response.status, f"collector returned HTTP {response.status}"
+                    )
                 with contextlib.suppress(Exception):
                     body = await response.json()
                     rejected = body.get("rejected") if isinstance(body, Mapping) else None
@@ -377,7 +419,8 @@ class ActivityCollectorClient:
                             f"rejected {len(rejected)} invalid record(s)."
                         )
         except Exception as exc:
-            if not self.settings.drop_when_unavailable:
+            retryable = not isinstance(exc, _CollectorHttpError) or exc.retryable
+            if not self.settings.drop_when_unavailable and retryable:
                 cap = max(1, int(self.settings.max_buffered_telemetry))
                 while batch and len(source) < cap:
                     source.appendleft(batch.pop())

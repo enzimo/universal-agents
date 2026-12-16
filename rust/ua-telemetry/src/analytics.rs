@@ -777,16 +777,41 @@ pub fn correlate_actions(
                 .rev()
                 .find_map(|e| f(e).map(ToString::to_string))
         };
+        // F8: Scope terminal attempt fields (duration, error_kind, denial_reason, output previews,
+        // output_bytes) strictly to events from `max_attempt` so a later replay never inherits
+        // stale failure/denial/output details from an earlier attempt.
+        let last_some_latest_attempt =
+            |f: fn(&TelemetryActionEvent) -> Option<&str>| -> Option<String> {
+                group
+                    .iter()
+                    .rev()
+                    .filter(|e| e.attempt_number == max_attempt)
+                    .find_map(|e| f(e).map(ToString::to_string))
+            };
 
         let duration_ms = group
             .iter()
             .rev()
             .find(|e| e.attempt_number == max_attempt && e.duration_ms.is_some())
-            .and_then(|e| e.duration_ms)
-            .or_else(|| group.iter().rev().find_map(|e| e.duration_ms));
+            .and_then(|e| e.duration_ms);
         let input_bytes = group.iter().find_map(|e| e.input_bytes);
-        let output_bytes = group.iter().rev().find_map(|e| e.output_bytes);
+        let output_bytes = group
+            .iter()
+            .rev()
+            .filter(|e| e.attempt_number == max_attempt)
+            .find_map(|e| e.output_bytes);
         let redaction_applied = group.iter().any(|e| e.redaction_applied);
+
+        let error_kind = if final_status == "failed" {
+            last_some_latest_attempt(|e| e.error_kind.as_deref())
+        } else {
+            None
+        };
+        let denial_reason = if allow_free && final_status == "denied" {
+            last_some_latest_attempt(|e| e.denial_reason.as_deref())
+        } else {
+            None
+        };
 
         let action = CorrelatedAction {
             action_id: action_id.to_string(),
@@ -821,12 +846,8 @@ pub fn correlate_actions(
             started_at: first.created_at.clone(),
             ended_at,
             duration_ms,
-            error_kind: last_some(|e| e.error_kind.as_deref()),
-            denial_reason: if allow_free {
-                last_some(|e| e.denial_reason.as_deref())
-            } else {
-                None
-            },
+            error_kind,
+            denial_reason,
             is_retry: false,
             retry_of_action_id: None,
             redacted_input_preview: if allow_free {
@@ -835,7 +856,7 @@ pub fn correlate_actions(
                 None
             },
             redacted_output_preview: if allow_free {
-                last_some(|e| e.redacted_output_preview.as_deref())
+                last_some_latest_attempt(|e| e.redacted_output_preview.as_deref())
             } else {
                 None
             },
@@ -845,7 +866,7 @@ pub fn correlate_actions(
                 None
             },
             debug_output_preview: if allow_debug {
-                last_some(|e| e.debug_output_preview.as_deref())
+                last_some_latest_attempt(|e| e.debug_output_preview.as_deref())
             } else {
                 None
             },
@@ -2165,6 +2186,7 @@ pub async fn query_trace_detail(
     audience: &AudienceView,
     trace_id: &str,
     team_id: Option<String>,
+    scope_id: Option<String>,
     through_sequence: Option<i64>,
     limit: Option<usize>,
 ) -> Result<Option<TraceDetailReport>, AnalyticsError> {
@@ -2174,10 +2196,33 @@ pub async fn query_trace_detail(
             "trace_id must not be empty.".into(),
         ));
     }
+    let mut effective_team_id = clean_opt(team_id);
+    let mut effective_through_seq = through_sequence;
+    // F6: Honor scope_id on trace detail queries just like resolve_analytics_window.
+    if let Some(sid) = clean_opt(scope_id) {
+        let scope = store
+            .get_scope(sid.clone())
+            .await?
+            .ok_or_else(|| AnalyticsError::NotFound(format!("Unknown telemetry scope: {sid}")))?;
+        if let (Some(req_team), Some(scope_team)) = (&effective_team_id, &scope.team_id)
+            && req_team != scope_team
+        {
+            return Err(AnalyticsError::BadRequest(format!(
+                "Requested team_id '{req_team}' does not match scope team_id '{scope_team}'."
+            )));
+        }
+        if effective_team_id.is_none() {
+            effective_team_id = scope.team_id.clone();
+        }
+        effective_through_seq = Some(match effective_through_seq {
+            Some(explicit) => explicit.min(scope.through_sequence),
+            None => scope.through_sequence,
+        });
+    }
     let filter = TelemetryQueryFilter {
-        team_id: clean_opt(team_id),
+        team_id: effective_team_id,
         visibility: audience.visibility_filter(),
-        through_sequence,
+        through_sequence: effective_through_seq,
         trace_id: Some(tid.to_string()),
         limit: MAX_ANALYTICS_ROWS,
         ..TelemetryQueryFilter::default()
@@ -2968,6 +3013,7 @@ mod tests {
             Some("team_a".into()),
             None,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -2986,6 +3032,7 @@ mod tests {
             },
             trace_id,
             Some("team_a".into()),
+            None,
             None,
             Some(40),
         )
@@ -3043,6 +3090,7 @@ mod tests {
             Some("team_a".into()),
             None,
             None,
+            None,
         )
         .await
         .unwrap()
@@ -3050,5 +3098,191 @@ mod tests {
         assert_eq!(over_cap.span_count, MAX_ANALYTICS_ROWS);
         assert_eq!(over_cap.returned_span_count, MAX_ANALYTICS_ROWS);
         assert!(over_cap.truncated);
+    }
+
+    #[test]
+    fn f8_correlate_actions_does_not_leak_prior_attempt_failure_or_output_onto_later_attempt() {
+        let mut a1_fail: TelemetryActionEvent = serde_json::from_value(serde_json::json!({
+            "action_id": "act_replay",
+            "tool_name": "web_search",
+            "phase": "failed",
+            "attempt_number": 1,
+            "created_at": "2026-04-22T12:00:01+00:00",
+            "team_id": "team_a",
+            "visibility_scope": "person",
+            "owner_canonical_user_id": "alice",
+            "duration_ms": 999,
+            "error_kind": "TimeoutError",
+            "denial_reason": "old denial",
+            "redacted_output_preview": "attempt-1-error-output",
+            "debug_output_preview": "attempt-1-debug-output",
+            "output_bytes": 123
+        }))
+        .unwrap();
+        a1_fail.normalize_and_validate(512, true, 4096).unwrap();
+
+        // Case 1: attempt 2 completes with its own duration and no output preview -> attempt 1 failure fields MUST NOT leak.
+        let mut a2_ok: TelemetryActionEvent = serde_json::from_value(serde_json::json!({
+            "action_id": "act_replay",
+            "tool_name": "web_search",
+            "phase": "completed",
+            "attempt_number": 2,
+            "created_at": "2026-04-22T12:00:02+00:00",
+            "team_id": "team_a",
+            "visibility_scope": "person",
+            "owner_canonical_user_id": "alice",
+            "duration_ms": 42
+        }))
+        .unwrap();
+        a2_ok.normalize_and_validate(512, true, 4096).unwrap();
+
+        let correlated = correlate_actions(
+            &[a1_fail.clone(), a2_ok],
+            &AudienceView::Admin {
+                include_debug: true,
+            },
+            false,
+        );
+        assert_eq!(correlated.len(), 1);
+        let row = &correlated[0];
+        assert_eq!(row.final_status, "completed");
+        assert_eq!(row.attempt_count, 2);
+        assert_eq!(row.duration_ms, Some(42));
+        assert_eq!(row.error_kind, None);
+        assert_eq!(row.denial_reason, None);
+        assert_eq!(row.redacted_output_preview, None);
+        assert_eq!(row.debug_output_preview, None);
+        assert_eq!(row.output_bytes, None);
+
+        // Case 2: attempt 2 started (unresolved) -> attempt 1 duration/error/output MUST NOT leak.
+        let mut a2_start: TelemetryActionEvent = serde_json::from_value(serde_json::json!({
+            "action_id": "act_replay",
+            "tool_name": "web_search",
+            "phase": "started",
+            "attempt_number": 2,
+            "created_at": "2026-04-22T12:00:02+00:00",
+            "team_id": "team_a",
+            "visibility_scope": "person",
+            "owner_canonical_user_id": "alice"
+        }))
+        .unwrap();
+        a2_start.normalize_and_validate(512, true, 4096).unwrap();
+
+        let unresolved = correlate_actions(
+            &[a1_fail, a2_start],
+            &AudienceView::Admin {
+                include_debug: true,
+            },
+            false,
+        );
+        assert_eq!(unresolved[0].final_status, "unresolved");
+        assert_eq!(unresolved[0].duration_ms, None);
+        assert_eq!(unresolved[0].error_kind, None);
+        assert_eq!(unresolved[0].denial_reason, None);
+        assert_eq!(unresolved[0].redacted_output_preview, None);
+        assert_eq!(unresolved[0].output_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn f6_query_trace_detail_enforces_scope_watermark_and_missing_scope() {
+        let dir = TempDir::new().unwrap();
+        let store = TelemetryStore::Sqlite(
+            SqliteStore::open_rw(&dir.path().join("scope_trace.db"))
+                .await
+                .unwrap(),
+        );
+        let trace_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let now_iso = format_utc_iso(Utc::now());
+        let mk_span = |sid: &str, parent: Option<&str>, offset_ms: i64| {
+            TelemetrySpan {
+                span_row_id: format!("{trace_id}:{sid}"),
+                ingest_seq: None,
+                trace_id: trace_id.to_string(),
+                span_id: sid.to_string(),
+                parent_span_id: parent.map(ToString::to_string),
+                service_name: Some("ua".into()),
+                scope_name: None,
+                name: format!("span_{sid}"),
+                kind: 1,
+                start_time_unix_nano: 1_750_000_000_000_000_000 + offset_ms * 1_000_000,
+                end_time_unix_nano: 1_750_000_000_000_000_000 + (offset_ms + 10) * 1_000_000,
+                duration_ms: 10,
+                status_code: 1,
+                status_message: None,
+                created_at: now_iso.clone(),
+                team_id: Some("team_a".into()),
+                owner_canonical_user_id: Some("alice".into()),
+                visibility_scope: VisibilityScope::Person,
+                top_level_task_id: None,
+                task_id: None,
+                agent_id: None,
+                attributes: serde_json::json!({}),
+                events: vec![],
+                resource: serde_json::json!({}),
+            }
+            .into_checked()
+            .unwrap()
+        };
+
+        store
+            .upsert_spans(vec![mk_span("0000000000000001", None, 0)])
+            .await
+            .unwrap();
+        let freeze_seq = store.current_max_seq().await.unwrap();
+        let scope = store
+            .create_scope(TelemetryScope {
+                scope_id: "scope_f6_trace".into(),
+                name: "frozen_trace".into(),
+                description: None,
+                created_at: now_iso.clone(),
+                created_by: Some("admin".into()),
+                team_id: Some("team_a".into()),
+                through_sequence: freeze_seq,
+                filters: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        // Ingest a second span AFTER the frozen scope watermark.
+        store
+            .upsert_spans(vec![mk_span(
+                "0000000000000002",
+                Some("0000000000000001"),
+                20,
+            )])
+            .await
+            .unwrap();
+
+        let frozen = query_trace_detail(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            trace_id,
+            Some("team_a".into()),
+            Some(scope.scope_id.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("trace exists at frozen watermark");
+        assert_eq!(frozen.span_count, 1);
+        assert_eq!(frozen.spans[0].span_id, "0000000000000001");
+
+        // Unknown scope must return NotFound (never silently ignored).
+        let err = query_trace_detail(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            trace_id,
+            Some("team_a".into()),
+            Some("scope_does_not_exist".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, AnalyticsError::NotFound(_)));
     }
 }

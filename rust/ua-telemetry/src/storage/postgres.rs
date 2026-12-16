@@ -925,10 +925,12 @@ impl ServerCertVerifier for PostgresCertVerifier {
 }
 
 /// Certificate verifier for libpq `sslmode=allow|prefer|require` without `sslrootcert`:
-/// encrypts the transport without rejecting self-signed certificates (matching libpq).
+/// encrypts the transport without rejecting self-signed certificates (matching libpq) while
+/// still verifying TLS 1.2/1.3 `CertificateVerify` handshake signatures so SCRAM channel binding
+/// stays cryptographically bound to the peer's certificate key (F3).
 #[derive(Debug)]
 struct EncryptedNoVerifyCertVerifier {
-    schemes: Vec<SignatureScheme>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl ServerCertVerifier for EncryptedNoVerifyCertVerifier {
@@ -945,24 +947,24 @@ impl ServerCertVerifier for EncryptedNoVerifyCertVerifier {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.schemes.clone()
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -1099,13 +1101,11 @@ pub fn build_rustls_client_config(
                 .with_no_client_auth()
         }
         PostgresSslMode::Allow | PostgresSslMode::Prefer | PostgresSslMode::Require => {
-            let schemes = provider
-                .signature_verification_algorithms
-                .supported_schemes();
+            let algorithms = provider.signature_verification_algorithms;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(EncryptedNoVerifyCertVerifier {
-                    schemes,
+                    algorithms,
                 }))
                 .with_no_client_auth()
         }
@@ -1420,7 +1420,12 @@ impl PostgresStore {
             .get()
             .await
             .map_err(|err| map_pool_err(&redacted_target, err))?;
-        init_postgres_schema(&mut client).await?;
+        // F15: Fast read-only schema check before running DDL so CLI `scope create` and
+        // `retention run` (and restarts on already-initialized databases) skip `CREATE INDEX`
+        // SHARE locks and never stall or deadlock live ingest.
+        if !is_postgres_schema_fully_ready(&client).await? {
+            init_postgres_schema(&mut client).await?;
+        }
         tracing::info!(
             event = "postgres_telemetry_store_initialized",
             target = %redacted_target,
@@ -3658,6 +3663,89 @@ async fn init_postgres_schema_with_lock_timeout(
     Ok(())
 }
 
+const REQUIRED_POSTGRES_INDEXES: &[&str] = &[
+    "idx_activity_events_created_at",
+    "idx_activity_events_team_id",
+    "idx_activity_events_top_level_task_id",
+    "idx_activity_events_objective_id",
+    "idx_activity_events_agent_id",
+    "idx_activity_events_ingest_seq",
+    "idx_activity_events_root_order",
+    "idx_activity_events_conv_order",
+    "idx_telemetry_turns_created",
+    "idx_telemetry_turns_team_created",
+    "idx_telemetry_turns_ingest_seq",
+    "idx_telemetry_turns_owner_created",
+    "idx_telemetry_turns_task_created",
+    "idx_telemetry_turns_model_created",
+    "idx_telemetry_actions_created",
+    "idx_telemetry_actions_action_order",
+    "idx_telemetry_actions_team_created",
+    "idx_telemetry_actions_ingest_seq",
+    "idx_telemetry_actions_owner_created",
+    "idx_telemetry_actions_task_tool",
+    "idx_telemetry_spans_created",
+    "idx_telemetry_spans_trace_start",
+    "idx_telemetry_spans_trace_stamp",
+    "idx_telemetry_spans_team_created",
+    "idx_telemetry_spans_ingest_seq",
+    "idx_telemetry_spans_owner_created",
+];
+
+/// Fast read-only check confirming every required table, `activity_events` column, canonical index,
+/// and the `telemetry_seq` seed row already exist (F15). Takes zero DDL or SHARE locks.
+async fn is_postgres_schema_fully_ready(
+    client: &deadpool_postgres::Object,
+) -> Result<bool, StorageError> {
+    for table in REQUIRED_TELEMETRY_TABLES {
+        let exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[table])
+            .await
+            .map_err(map_pg_err)?
+            .try_get(0)
+            .map_err(map_pg_err)?;
+        if !exists {
+            return Ok(false);
+        }
+    }
+    let cols: Vec<String> = client
+        .query(
+            "SELECT attname FROM pg_attribute
+             WHERE attrelid = to_regclass('activity_events')
+               AND attnum > 0
+               AND NOT attisdropped",
+            &[],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect();
+    let existing_cols: HashSet<&str> = cols.iter().map(String::as_str).collect();
+    for (col_name, _) in ACTIVITY_EVENT_COLUMNS {
+        if !existing_cols.contains(*col_name) {
+            return Ok(false);
+        }
+    }
+    for idx in REQUIRED_POSTGRES_INDEXES {
+        let exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[idx])
+            .await
+            .map_err(map_pg_err)?
+            .try_get(0)
+            .map_err(map_pg_err)?;
+        if !exists {
+            return Ok(false);
+        }
+    }
+    let has_seq_row = client
+        .query_opt("SELECT 1 FROM telemetry_seq WHERE id = 1", &[])
+        .await
+        .map_err(map_pg_err)?
+        .is_some();
+    Ok(has_seq_row)
+}
+
 async fn verify_readonly_schema(client: &deadpool_postgres::Object) -> Result<(), StorageError> {
     let mut missing_tables = Vec::new();
     for table in REQUIRED_TELEMETRY_TABLES {
@@ -4195,6 +4283,30 @@ CduMkG80nQ==
             .next()
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn f3_encrypted_no_verify_verifier_uses_provider_signature_algorithms() {
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let verifier = EncryptedNoVerifyCertVerifier {
+            algorithms: provider.signature_verification_algorithms,
+        };
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            provider
+                .signature_verification_algorithms
+                .supported_schemes()
+        );
+        assert!(!verifier.supported_verify_schemes().is_empty());
+        let server_der = parse_single_pem_der(TEST_SERVER_PEM);
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        let localhost = ServerName::try_from("localhost").unwrap();
+        assert!(
+            verifier
+                .verify_server_cert(&server_der, &[], &localhost, &[], now)
+                .is_ok()
+        );
     }
 
     #[test]

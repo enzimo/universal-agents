@@ -73,13 +73,14 @@ impl RetentionConfig {
         }
     }
 
-    /// Build a `RetentionConfig` from the resolved `CollectorRuntimeConfig` manifest paths (C59).
-    /// Returns `None` when neither explicit retention paths nor `state_dir` are configured.
-    pub fn from_runtime(cfg: &CollectorRuntimeConfig) -> Option<Self> {
-        let record_path = cfg.retention_record_path()?;
-        let manager_record_path = cfg.retention_grace_state_path()?;
-        let lock_path = cfg.retention_lock_path()?;
-        let activity_events_days = cfg.manifest.activity_events_days;
+    /// Build a `RetentionConfig` directly from a verified manifest (no HTTP tokens required, F11).
+    pub fn from_manifest(
+        manifest: &crate::config::ActivityCollectorRuntimeManifestV1,
+    ) -> Option<Self> {
+        let record_path = manifest.retention_record_path()?;
+        let manager_record_path = manifest.retention_grace_state_path()?;
+        let lock_path = manifest.retention_lock_path()?;
+        let activity_events_days = manifest.activity_events_days;
         Some(Self {
             record_path,
             manager_record_path,
@@ -90,6 +91,12 @@ impl RetentionConfig {
             vacuum_max_pages: DEFAULT_VACUUM_MAX_PAGES,
             force_dry_run: false,
         })
+    }
+
+    /// Build a `RetentionConfig` from the resolved `CollectorRuntimeConfig` manifest paths (C59).
+    /// Returns `None` when neither explicit retention paths nor `state_dir` are configured.
+    pub fn from_runtime(cfg: &CollectorRuntimeConfig) -> Option<Self> {
+        Self::from_manifest(&cfg.manifest)
     }
 
     pub fn manager_record_path(&self) -> &Path {
@@ -783,89 +790,94 @@ async fn run_retention_once_at_with_shutdown(
         outcomes,
     };
 
-    // Atomically write state/retention_run_activity_collector.json matching Python's schema.
-    let record_path = cfg.collector_record_path();
-    let previous = read_retention_record(record_path);
-    let moment_iso = format_utc_iso(now);
-    let first_recorded_at = previous
-        .get("first_recorded_at")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| moment_iso.clone());
-    let last_success_at = if result.succeeded {
-        Some(moment_iso.clone())
-    } else {
-        previous
-            .get("last_success_at")
+    // F5: Manual `retention run --dry-run` (force_dry_run=true) must NEVER overwrite
+    // `state/retention_run_activity_collector.json` so live retention state and `retention_aged_out`
+    // remain accurate.
+    if !cfg.force_dry_run {
+        // Atomically write state/retention_run_activity_collector.json matching Python's schema.
+        let record_path = cfg.collector_record_path();
+        let previous = read_retention_record(record_path);
+        let moment_iso = format_utc_iso(now);
+        let first_recorded_at = previous
+            .get("first_recorded_at")
             .and_then(Value::as_str)
             .map(str::to_string)
-    };
+            .unwrap_or_else(|| moment_iso.clone());
+        let last_success_at = if result.succeeded {
+            Some(moment_iso.clone())
+        } else {
+            previous
+                .get("last_success_at")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
 
-    let mut group_active_since = Map::new();
-    if let Some(ref ts) = active_since_iso {
-        group_active_since.insert(
+        let mut group_active_since = Map::new();
+        if let Some(ref ts) = active_since_iso {
+            group_active_since.insert(
+                SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
+                Value::String(ts.clone()),
+            );
+        }
+        let mut group_deletes_from = Map::new();
+        if let Some(ref ts) = deletes_from_iso {
+            group_deletes_from.insert(
+                SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
+                Value::String(ts.clone()),
+            );
+        }
+        let mut group_days = Map::new();
+        group_days.insert(
             SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
-            Value::String(ts.clone()),
+            Value::Number(cfg.activity_events_days.into()),
         );
-    }
-    let mut group_deletes_from = Map::new();
-    if let Some(ref ts) = deletes_from_iso {
-        group_deletes_from.insert(
-            SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
-            Value::String(ts.clone()),
-        );
-    }
-    let mut group_days = Map::new();
-    group_days.insert(
-        SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
-        Value::Number(cfg.activity_events_days.into()),
-    );
-    let mut rules_obj = Map::new();
-    for item in &result.outcomes {
-        rules_obj.insert(
-            item.rule_id.clone(),
-            serde_json::json!({
-                "table": item.table,
-                "setting_group": item.setting_group,
-                "retention_days": item.retention_days,
-                "rows": item.rows,
-                "total_rows": item.total_rows,
-                "related_rows": item.related_rows,
-                "files": item.files,
-                "bytes": item.bytes,
-                "dry_run": item.dry_run,
-                "oldest_kept": item.oldest_kept,
-                "more_remaining": item.more_remaining,
-                "failed": item.failed,
-                "skipped": item.skipped,
-            }),
-        );
-    }
-    let record_json = serde_json::json!({
-        "record_version": RUN_RECORD_VERSION,
-        "owner": OWNER_ACTIVITY_COLLECTOR,
-        "first_recorded_at": first_recorded_at,
-        "last_run_at": moment_iso,
-        "last_success_at": last_success_at,
-        "active_since": active_since_iso,
-        "dry_run": result.dry_run,
-        "deletes_from": deletes_from_iso,
-        "group_active_since": Value::Object(group_active_since),
-        "group_deletes_from": Value::Object(group_deletes_from),
-        "group_days": Value::Object(group_days),
-        "duration_seconds": result.duration_seconds,
-        "vacuum_pages_reclaimed": result.vacuum_pages_reclaimed,
-        "rules": Value::Object(rules_obj),
-    });
+        let mut rules_obj = Map::new();
+        for item in &result.outcomes {
+            rules_obj.insert(
+                item.rule_id.clone(),
+                serde_json::json!({
+                    "table": item.table,
+                    "setting_group": item.setting_group,
+                    "retention_days": item.retention_days,
+                    "rows": item.rows,
+                    "total_rows": item.total_rows,
+                    "related_rows": item.related_rows,
+                    "files": item.files,
+                    "bytes": item.bytes,
+                    "dry_run": item.dry_run,
+                    "oldest_kept": item.oldest_kept,
+                    "more_remaining": item.more_remaining,
+                    "failed": item.failed,
+                    "skipped": item.skipped,
+                }),
+            );
+        }
+        let record_json = serde_json::json!({
+            "record_version": RUN_RECORD_VERSION,
+            "owner": OWNER_ACTIVITY_COLLECTOR,
+            "first_recorded_at": first_recorded_at,
+            "last_run_at": moment_iso,
+            "last_success_at": last_success_at,
+            "active_since": active_since_iso,
+            "dry_run": result.dry_run,
+            "deletes_from": deletes_from_iso,
+            "group_active_since": Value::Object(group_active_since),
+            "group_deletes_from": Value::Object(group_deletes_from),
+            "group_days": Value::Object(group_days),
+            "duration_seconds": result.duration_seconds,
+            "vacuum_pages_reclaimed": result.vacuum_pages_reclaimed,
+            "rules": Value::Object(rules_obj),
+        });
 
-    if let Err(err) = write_json_atomically(record_path, &record_json) {
-        tracing::error!(
-            event = "store_retention_record_failed",
-            owner = OWNER_ACTIVITY_COLLECTOR,
-            path = %record_path.display(),
-            error = %err,
-            "Could not save database row retention run record"
-        );
+        if let Err(err) = write_json_atomically(record_path, &record_json) {
+            tracing::error!(
+                event = "store_retention_record_failed",
+                owner = OWNER_ACTIVITY_COLLECTOR,
+                path = %record_path.display(),
+                error = %err,
+                "Could not save database row retention run record"
+            );
+        }
     }
 
     lock.release().await;
@@ -1511,5 +1523,46 @@ mod tests {
             .await
             .expect("retention loop must exit promptly on shutdown")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn f5_force_dry_run_does_not_overwrite_live_retention_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("f5_ret.db");
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let store = TelemetryStore::Sqlite(
+            crate::storage::sqlite::SqliteStore::open_rw(&db_path)
+                .await
+                .unwrap(),
+        );
+
+        let now = Utc::now();
+        let four_days_ago = format_utc_iso(now - ChronoDuration::days(4));
+        write_json_atomically(
+            &state_dir.join(MANAGER_RECORD_FILENAME),
+            &serde_json::json!({
+                "record_version": 1,
+                "owner": "manager",
+                "active_since": four_days_ago,
+                "group_active_since": { "activity_events": four_days_ago }
+            }),
+        )
+        .unwrap();
+
+        let live_cfg = RetentionConfig::from_state_dir(state_dir.clone(), 45);
+        let live_res = run_retention_once(&store, &live_cfg).await.unwrap();
+        assert!(!live_res.dry_run);
+        let before_raw = std::fs::read_to_string(live_cfg.collector_record_path()).unwrap();
+        let before_json: Value = serde_json::from_str(&before_raw).unwrap();
+        assert_eq!(before_json["dry_run"], Value::Bool(false));
+
+        // Manual --dry-run must report dry_run=true without overwriting the persisted live record.
+        let mut dry_cfg = RetentionConfig::from_state_dir(state_dir, 45);
+        dry_cfg.force_dry_run = true;
+        let dry_res = run_retention_once(&store, &dry_cfg).await.unwrap();
+        assert!(dry_res.dry_run);
+        let after_raw = std::fs::read_to_string(dry_cfg.collector_record_path()).unwrap();
+        assert_eq!(after_raw, before_raw);
     }
 }

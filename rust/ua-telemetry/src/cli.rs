@@ -445,7 +445,7 @@ fn subcommand_usage(name: &str) -> String {
         "usage" => "Usage: ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]".into(),
         "observations" => "Usage: ua-telemetry observations [TARGET] [FILTERS] [--json]".into(),
         "traces" => "Usage: ua-telemetry traces [TARGET] [FILTERS] [--json]".into(),
-        "trace" => "Usage: ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--limit <N>] [--json]".into(),
+        "trace" => "Usage: ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--scope <ID>] [--through-sequence <N>] [--limit <N>] [--json]".into(),
         "scope" => "Usage: ua-telemetry scope <create|list|show> [options]".into(),
         "scope create" => "Usage: ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]".into(),
         "scope list" => "Usage: ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]".into(),
@@ -625,6 +625,7 @@ where
         &cli_audience(&parsed),
         &trace_id,
         req.team_id,
+        req.scope_id,
         req.through_sequence,
         req.limit,
     )

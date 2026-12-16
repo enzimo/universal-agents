@@ -2517,8 +2517,19 @@ impl SqliteStore {
         }
         let tbl = table.table_name();
         let pk = table.pk_column();
+        let map_retention_lock = |err: rusqlite::Error| {
+            if is_sqlite_retryable_lock(&err) {
+                // F9: Map SQLITE_BUSY/SQLITE_LOCKED in retention deletes to LockTimeout
+                // (matching Postgres 55P03) so retention defers cleanly instead of failing.
+                StorageError::LockTimeout(err.to_string())
+            } else {
+                map_sql_err(err)
+            }
+        };
         self.with_writer(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_retention_lock)?;
             let mut deleted = 0usize;
             for chunk in pks.chunks(200) {
                 let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -2529,22 +2540,67 @@ impl SqliteStore {
                         &format!("DELETE FROM {tbl} WHERE {pk} IN ({placeholders})"),
                         params_from_iter(params),
                     )
-                    .map_err(map_sql_err)?;
+                    .map_err(map_retention_lock)?;
                 deleted += changed;
             }
-            tx.commit().map_err(map_sql_err)?;
+            tx.commit().map_err(map_retention_lock)?;
             Ok(deleted)
         })
         .await
     }
 
+    /// Reject any backup destination that resolves to `self.db_path` (via canonical path or
+    /// Unix `(dev, ino)` identity) so `rename()` can never unlink the live SQLite database (F4).
+    fn ensure_backup_dest_distinct(&self, dest: &Path) -> Result<(), StorageError> {
+        let src_canon = std::fs::canonicalize(&self.db_path).ok();
+        if let Ok(dest_canon) = std::fs::canonicalize(dest)
+            && src_canon.as_ref().is_some_and(|s| s == &dest_canon)
+        {
+            return Err(StorageError::InvalidArgument(
+                "Backup destination must not overwrite the live SQLite database path.".into(),
+            ));
+        }
+        if let (Some(parent), Some(file_name)) = (dest.parent(), dest.file_name()) {
+            let parent_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(parent_canon) = std::fs::canonicalize(parent_dir) {
+                let resolved_dest = parent_canon.join(file_name);
+                if src_canon.as_ref().is_some_and(|s| s == &resolved_dest) {
+                    return Err(StorageError::InvalidArgument(
+                        "Backup destination must not overwrite the live SQLite database path."
+                            .into(),
+                    ));
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if let (Ok(src_meta), Ok(dest_meta)) =
+                (std::fs::metadata(&self.db_path), std::fs::metadata(dest))
+                && src_meta.dev() == dest_meta.dev()
+                && src_meta.ino() == dest_meta.ino()
+            {
+                return Err(StorageError::InvalidArgument(
+                    "Backup destination must not overwrite the live SQLite database path.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Run an atomic SQLite online hot backup safe under concurrent WAL writers (C21):
+    /// - Refuses destinations resolving to the live source database path (F4).
     /// - Uses single-step `Backup::step(-1)` (one WAL snapshot) with bounded Busy/Locked retry so
     ///   active writers never restart or starve the backup.
     /// - Creates the temporary file with mode `0600` on Unix, verifies `PRAGMA integrity_check`,
     ///   cleans up any temp companions (`-journal`, `-wal`, `-shm`) on error, syncs file and
     ///   parent directory, and renames atomically into `dest`.
     pub async fn online_backup(&self, dest: &Path) -> Result<(), StorageError> {
+        self.ensure_backup_dest_distinct(dest)?;
         let dest_path = dest.to_path_buf();
         self.readers
             .with_conn(move |src_conn| {
@@ -4560,6 +4616,93 @@ mod tests {
         assert!(
             matches!(err, StorageError::Unavailable(_)),
             "expected StorageError::Unavailable on busy timeout, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn f4_online_backup_refuses_live_source_path_and_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("live.db");
+        let store = SqliteStore::open_rw(&db_path).await.unwrap();
+        store
+            .upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-keep",
+                "2026-04-22T12:00:00Z",
+                1,
+            ))])
+            .await
+            .unwrap();
+
+        let same_err = store.online_backup(&db_path).await.unwrap_err();
+        assert!(
+            matches!(same_err, StorageError::InvalidArgument(_)),
+            "expected InvalidArgument for same path, got {same_err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("live-link.db");
+            std::os::unix::fs::symlink(&db_path, &link_path).unwrap();
+            let link_err = store.online_backup(&link_path).await.unwrap_err();
+            assert!(
+                matches!(link_err, StorageError::InvalidArgument(_)),
+                "expected InvalidArgument for symlink to live DB, got {link_err:?}"
+            );
+        }
+
+        // Live database remains completely intact and queryable.
+        let rows = store
+            .list_recent_events(RecentEventsFilter {
+                limit: 10,
+                ..RecentEventsFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn f9_delete_rows_by_pks_maps_write_lock_contention_to_lock_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ret_lock.db");
+        let store = SqliteStore::open_rw(&db_path).await.unwrap();
+        store
+            .upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-del-lock",
+                "2026-04-22T12:00:00Z",
+                1,
+            ))])
+            .await
+            .unwrap();
+        store
+            .set_busy_timeout_for_test(Duration::from_millis(40))
+            .await
+            .unwrap();
+
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel();
+        let holder_path = db_path.clone();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            tx_locked.send(()).unwrap();
+            let _ = rx_release.recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        rx_locked.recv().unwrap();
+
+        let err = store
+            .delete_rows_by_pks(
+                RetentionTable::ActivityEvents,
+                vec!["evt-del-lock".to_string()],
+            )
+            .await
+            .unwrap_err();
+        let _ = tx_release.send(());
+        holder.join().unwrap();
+        assert!(
+            matches!(err, StorageError::LockTimeout(_)),
+            "expected StorageError::LockTimeout on retention busy contention, got {err:?}"
         );
     }
 }

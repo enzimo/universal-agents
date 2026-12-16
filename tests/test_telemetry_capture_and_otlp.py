@@ -1810,3 +1810,259 @@ async def test_access_hook_telemetry_prep_fault_never_blocks_allowed_or_refused_
             assert ev_deny.cancel_tool == expected_refusal
             drop_active_tool_calls()
     assert any("event=access_hook_telemetry_prep_failed" in rec.message for rec in caplog.records)
+
+
+def test_f2_resolve_telemetry_visibility_fails_closed_on_lookup_or_identity_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """F2: Exceptions in active_task_context, get_task_info, or verified_person_id fail closed to private_unowned."""
+    import custom_agents.access_runtime as access_runtime
+    import custom_tools.runtime_context as runtime_context
+    from custom_agents.telemetry_capture import resolve_telemetry_visibility
+
+    # 1. active_task_context raises -> private_unowned (never team)
+    agent = SimpleNamespace(team_id="team_f2", task_manager=None)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.telemetry_capture"):
+        monkeypatch.setattr(
+            runtime_context,
+            "active_task_context",
+            lambda _a: (_ for _ in ()).throw(RuntimeError("ctx boom")),
+        )
+        assert resolve_telemetry_visibility(agent) == ("private_unowned", None)
+    assert any("event=telemetry_visibility_lookup_failed" in r.message for r in caplog.records)
+
+    # 2. task_manager.get_task_info raises -> private_unowned (never team)
+    monkeypatch.setattr(runtime_context, "active_task_context", lambda _a: ("task_1", None))
+    tm_boom = SimpleNamespace(
+        get_task_info=lambda _tid: (_ for _ in ()).throw(RuntimeError("tm boom"))
+    )
+    agent_tm = SimpleNamespace(team_id="team_f2", task_manager=tm_boom)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.telemetry_capture"):
+        assert resolve_telemetry_visibility(agent_tm, task_id="task_1") == (
+            "private_unowned",
+            None,
+        )
+    assert any("stage=get_task_info" in r.message for r in caplog.records)
+
+    # 3. verified_person_id raises -> private_unowned (never team)
+    agent_no_info = SimpleNamespace(team_id="team_f2", task_manager=None)
+    monkeypatch.setattr(
+        access_runtime,
+        "verified_person_id",
+        lambda _a: (_ for _ in ()).throw(RuntimeError("id boom")),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.telemetry_capture"):
+        assert resolve_telemetry_visibility(agent_no_info) == ("private_unowned", None)
+    assert any("stage=verified_person_id" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_f7_failover_requeue_emits_telemetry_uses_selection_reason_and_does_not_double_count() -> None:
+    """F7: Requeue failovers emit telemetry with selection_reason, and post-failover clears state."""
+    from unittest.mock import AsyncMock
+
+    from custom_agents.model_failover_runtime import (
+        ModelCandidate,
+        ModelFailoverOutcome,
+        ProviderFailoverRequeued,
+    )
+    from custom_agents.sdk.strands.turn import LLMTurnExecutor, _TurnState
+    from custom_agents.telemetry_capture import TelemetryCaptureSettings, TelemetryContext
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+
+    emitted: list[dict] = []
+    from_cand = ModelCandidate(provider="anthropic", model_id="claude-sonnet-4")
+    to_cand = ModelCandidate(provider="openai", model_id="gpt-5")
+    requeue_outcome = ModelFailoverOutcome(
+        from_candidate=from_cand,
+        to_candidate=to_cand,
+        notice="Switched to backup model",
+        retry_inline=False,
+        requeue_required=True,
+        selection_reason="provider_failover_rate_limit",
+    )
+
+    effects = SimpleNamespace(
+        handle_provider_failure=AsyncMock(return_value=requeue_outcome),
+        requeue_task_after_failover=AsyncMock(return_value=True),
+        reset_llm_conversation=lambda: None,
+        refresh_skills_plugins=lambda: None,
+        telemetry_capture_settings=TelemetryCaptureSettings(),
+        emit_telemetry_turn=lambda rec: emitted.append(dict(rec)),
+    )
+    settings = SimpleNamespace(
+        id="agent-f7",
+        name="Worker",
+        team_id="team_f7",
+        named_agent_type="ResearchAgent",
+        model_provider="anthropic",
+        model_id="claude-sonnet-4",
+    )
+    executor = LLMTurnExecutor.__new__(LLMTurnExecutor)
+    executor.effects = effects
+    executor.read_settings = lambda: settings
+    executor.logger = logging.getLogger("test.f7")
+    executor._notify_user_of_model_failover = AsyncMock()
+    executor._take_optional_strands_snapshot = lambda: None
+
+    turn = _TurnState(SimpleNamespace(), MessageHeader(from_agent_id="a", to_routing_path="b"), MessageMeta())
+    turn.invocation_started = 0.0
+    turn.telemetry_context = TelemetryContext(
+        visibility_scope="team",
+        owner_canonical_user_id=None,
+        team_id="team_f7",
+        conversation_id=None,
+        top_level_task_id="t1",
+        task_id="t1",
+        parent_task_id=None,
+        objective_id=None,
+        agent_id="agent-f7",
+        agent_name="Worker",
+        named_agent_type="ResearchAgent",
+    )
+
+    with pytest.raises(ProviderFailoverRequeued):
+        await executor._recover_after_provider_failure(
+            error=RuntimeError("429 rate limited"),
+            task_id="t1",
+            tool_calls_started=True,
+            msg_content=turn.msg_content,
+            msg_header=turn.msg_header,
+            msg_meta=turn.msg_meta,
+            tool_call_limit_handler=None,
+            turn_state=turn,
+        )
+
+    assert len(emitted) == 1
+    assert emitted[0]["failover_occurred"] is True
+    assert emitted[0]["failover_reason"] == "provider_failover_rate_limit"
+    assert emitted[0]["failover_from_model"] == from_cand.key
+    assert emitted[0]["failover_to_model"] == to_cand.key
+    assert emitted[0]["outcome"] == "failed"
+
+    # A subsequent turn emission on the same _TurnState must NOT double-count failover!
+    executor._emit_turn_telemetry(
+        turn,
+        turn_id="turn_second_reinvocation",
+        metrics_source=None,
+        metrics_before=None,
+        elapsed_ms=50.0,
+        first_token_ms=None,
+        tool_seq_delta=0,
+        outcome="completed",
+        error_kind=None,
+    )
+    assert len(emitted) == 2
+    assert emitted[1]["failover_occurred"] is False
+    assert emitted[1]["failover_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_f13_f14_activity_client_emit_before_close_and_non_retryable_4xx_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F13 & F14: emit/emit_turn/emit_action before close() flush cleanly; permanent 4xx & oversized records drop cleanly."""
+    from contextlib import asynccontextmanager
+
+    from custom_agents.activity_client import (
+        ActivityCollectorClient,
+        ActivityCollectorClientSettings,
+    )
+    from custom_messages.contracts.activity_v1 import TaskActivityEvent
+    from custom_messages.enums import TaskActivityStage, TaskActivityType
+
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "tok-f13")
+
+    # F13: immediate emit/emit_turn/emit_action + await close() on the same loop turn
+    posted: list[tuple[str, dict]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: dict | None = None) -> None:
+            self.status = status
+            self._body = body or {"accepted": 1}
+
+        async def json(self) -> dict:
+            return self._body
+
+    class _FakeSession:
+        def __init__(self, status_fn) -> None:
+            self._status_fn = status_fn
+
+        @asynccontextmanager
+        async def post(self, url: str, *, json: dict, headers: dict):
+            posted.append((url, json))
+            yield _FakeResp(self._status_fn(url, json))
+
+        async def close(self) -> None:
+            pass
+
+    client = ActivityCollectorClient(
+        ActivityCollectorClientSettings(
+            base_url="http://127.0.0.1:9999",
+            flush_interval_seconds=60.0,
+            drop_when_unavailable=False,
+        ),
+        logger=logging.getLogger("test.f13"),
+    )
+    await client.start()
+    assert client._session is not None
+    await client._session.close()
+    client._session = _FakeSession(lambda _u, _j: 202)  # type: ignore[assignment]
+
+    ev = TaskActivityEvent(
+        activity_event_id="ev_f13",
+        created_at="2026-04-22T12:00:00+00:00",
+        sequence=1,
+        team_id="team_f13",
+        activity_type=TaskActivityType.COMPLETED,
+        stage=TaskActivityStage.COMPLETED,
+        summary="done",
+        user_visible=True,
+    )
+    client.emit(ev)
+    client.emit_turn({"turn_id": "turn_f13", "created_at": "2026-04-22T12:00:00+00:00"})
+    client.emit_action({"action_id": "act_f13", "tool_name": "calc", "phase": "completed"})
+    await client.close()
+
+    urls = [u for u, _ in posted]
+    assert any(u.endswith("/api/activity/batch") for u in urls)
+    assert any(u.endswith("/api/telemetry/turns/batch") for u in urls)
+    assert any(u.endswith("/api/telemetry/actions/batch") for u in urls)
+
+    # F14: permanent 400 drops (does not wedge queue), retryable 503 re-queues, oversized record drops.
+    posted.clear()
+    statuses = iter([400, 202, 503])
+    client2 = ActivityCollectorClient(
+        ActivityCollectorClientSettings(
+            base_url="http://127.0.0.1:9999",
+            flush_interval_seconds=60.0,
+            drop_when_unavailable=False,
+            max_batch_bytes=4096,
+            batch_max_events=1,
+        ),
+        logger=logging.getLogger("test.f14"),
+    )
+    await client2.start()
+    assert client2._session is not None
+    await client2._session.close()
+    client2._session = _FakeSession(lambda _u, _j: next(statuses))  # type: ignore[assignment]
+
+    client2.emit_turn({"turn_id": "bad_400"})
+    client2.emit_turn({"turn_id": "oversized", "blob": "X" * 10_000})
+    client2.emit_turn({"turn_id": "good_202"})
+    client2.emit_turn({"turn_id": "retry_503"})
+
+    await client2._flush_telemetry_once()  # bad_400 -> 400 -> dropped!
+    assert len(client2._turn_buffer) == 3
+    await client2._flush_telemetry_once()  # oversized dropped inside pop; good_202 -> 202!
+    assert len(client2._turn_buffer) == 1
+    assert client2._turn_buffer[0]["turn_id"] == "retry_503"
+    await client2._flush_telemetry_once()  # retry_503 -> 503 -> re-queued!
+    assert len(client2._turn_buffer) == 1
+    assert client2._turn_buffer[0]["turn_id"] == "retry_503"
+    client2._turn_buffer.clear()
+    await client2.close()
