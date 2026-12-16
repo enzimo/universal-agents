@@ -935,7 +935,6 @@ async def test_bridge_handle_task_answer_intercepts_relay_before_waking_lead(
     lead_turn_calls = 0
     recorded_replays: list[Any] = []
 
-    # Real AgentProtocol1WorkBridge with NO injected thread_store attribute reads delegation_holder() from _thread_record_store().
     bridge = object.__new__(AgentProtocol1WorkBridge)
     bridge.team_id = "team-main"
     bridge.agent_id = "lead-1"

@@ -750,7 +750,6 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     # Authority confirms revocation of old_nats_key -> Step 4 proceeds immediately!
     cluster.confirm_nats_revocation(old_nats_key)
     await partitions.reconcile()
-    # Partition is owned by lead-2 while both agents are still stranded on lead-1.
     assert (await cluster.owners())[p_move] == (OWNED, "lead-2")
 
     # Both agents in p_move moved as a group to lead-2 with handed_over=True so orphan cleanup preserves them.
@@ -781,7 +780,7 @@ async def test_external_server_lifetime_wait_fallback_waits_for_lifetime_plus_cl
     )
     await partitions.reconcile()
     p_move = (await cluster.parts_of("worker-1"))[0]
-    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
+    # Release p_move; step 4 waits for credential_lifetime_seconds + CLOCK_SKEW_SECONDS after step-3 renewal.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 renewal with new NATS key at t0 + 10s.
@@ -1007,7 +1006,7 @@ async def test_maintain_resigning_released_record_preserves_handover_and_lifetim
     )
     await partitions.reconcile()
     p_move = (await cluster.parts_of("worker-1"))[0]
-    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
+    # Release p_move; step 4 waits for credential_lifetime_seconds + CLOCK_SKEW_SECONDS after step-3 renewal.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 completes at t0 + 10s.
@@ -1546,7 +1545,8 @@ async def test_f11_other_contract_draining_host_not_escalated_while_draining_occ
     aid = cluster.agent_in_partition(occ_p)
     assert (await sessions.open(cluster.open_frame("worker-1", aid, "researcher")))["outcome"] == "ok"
 
-    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
+    # Under credentials_enforced=True, other-contract worker-1 keeps empty_p while occupied partitions drain
+    # (releasing empty_p early would fail step 3 with protocol_mismatch and escalate to host_lost).
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     await partitions.reconcile()
     assert (await cluster.owners())[occ_p] == (OWNED, "worker-1")
@@ -1554,7 +1554,6 @@ async def test_f11_other_contract_draining_host_not_escalated_while_draining_occ
 
     # Even past handover_seconds while still draining, occupied partition is never escalated to host_lost.
     cluster.advance(35)
-    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
@@ -1701,8 +1700,7 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     await parts.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
 
-    # CR-4 refusal under enforced credentials enters RELEASED (not deleted), rotates K1->K2 to delete partition 1,
-    # refuses ping-pong back to worker-1, and preserves strictly monotonic sequence when worker-2 joins same ms.
+    # CR-4 refusal under enforced credentials leaves partition 1 RELEASED (not deleted) before the restart.
     cluster.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await parts.reconcile()
     assert (await cluster.owners())[1] == (RELEASED, "worker-1")

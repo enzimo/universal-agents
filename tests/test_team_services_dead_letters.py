@@ -581,7 +581,7 @@ async def test_c03_c10_recovery_scan_recovers_stranded_notices_resets_on_recreat
     )
     assert res2.copy_id != res.copy_id
     _set_notice_consumer_info(nc, max(nc.messages[dlq_stream]))
-    # First recovery pass finds the stranded notice and advances cursor; second pass is a no-op at cutoff.
+    # The recreated stream resets the cursor; the next pass reports the new stranded notice.
     assert await service.recover_exhausted_notices() == 1 and len(chat.sent) == 2
 
     # Pruning via maintain() keeps receipts within max_age_seconds (29d) and prunes older ones (31d).
