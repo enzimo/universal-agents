@@ -76,7 +76,7 @@ from custom_messages.enums import MessageMetaType
 from custom_messages.wire.frame import wire_dump, wire_optional
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import CONTRACT_SHA256
-from custom_messages.wire.models import AgentStatusReplyOk, WireModel
+from custom_messages.wire.models import AgentStatusReplyOk
 from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 from custom_transport.protocol1.team_agents import READER_STOPPED, HostComponent, TeamAgent, TeamAgents
 
@@ -632,8 +632,7 @@ class GatewayTeamView:
         findings = []
         for finding in wire_optional(answer.findings, ()):
             try:
-                payload = wire_dump(finding) if isinstance(finding, WireModel) else finding
-                findings.append(StatusFindingV1.model_validate(payload))
+                findings.append(StatusFindingV1.model_validate(wire_dump(finding)))
             except ValueError:
                 self._logger.warning("An agent's Status page finding could not be read. "
                                      "event=gateway_agent_finding_invalid agent=%s", record.agent)

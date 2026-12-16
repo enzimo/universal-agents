@@ -113,7 +113,7 @@ import rfc8785
 from pydantic import TypeAdapter, ValidationError
 
 from custom_messages.wire.encoding import b64url, format_timestamp
-from custom_messages.wire.frame import wire_dump
+from custom_messages.wire.frame import wire_dump, wire_optional
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, INSTALLATION_SCOPE, STATE_RECORDS
 from custom_messages.wire.models import RecordId, WireModel
 from custom_messages.wire.partitions import OWNED, agent_partition, agent_record_key, partition_owner_key
@@ -1448,7 +1448,13 @@ class AgentProcessHost:
         assert self.host is not None and self.host.live is not None
         reply = await self._on_host_loop(self.host.live.request(kind, body, self._audience(),
                                                                 team=self.team, agent=sender_agent, timeout=timeout))
-        return wire_dump(reply.require_body(WireModel))
+        typed = reply.require_body(WireModel)
+        dumped = wire_dump(typed)
+        if wire_optional(getattr(typed, "authority", None)) is not None:
+            # Preserve the exact received signed authority document so signature verification
+            # tolerates unknown optional fields added by a newer minor contract version.
+            return {**dumped, "authority": reply.signed_body_member("authority")}
+        return dumped
 
     async def ask_team(
         self,

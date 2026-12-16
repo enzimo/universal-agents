@@ -2507,7 +2507,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
 
     resolved_d = _fake_delivery(
         kind="access.resolved",
-        body={"request_id": "areq_stale_f4", "choice": "approve"},
+        body={"request_id": "areq_stale_f4", "decision_id": "adec_stale_f4", "choice": "approve"},
         cert_roles=("gateway",),
         issuer_runtime="gw-1",
         issuer_agent=None,

@@ -155,7 +155,7 @@ class TeamRoleHolderRequired(ValueError):
     """A role change or removal would leave the team with nobody holding one of ``roles``.
 
     Raised by the identity store, which checks and changes the membership in
-    one statement (see ``access_control.people.ROLES_THAT_KEEP_A_HOLDER``).
+    one statement (see ``ua_kernel.person_roles.ROLES_THAT_KEEP_A_HOLDER``).
     """
 
     def __init__(self, roles: tuple[str, ...]) -> None:

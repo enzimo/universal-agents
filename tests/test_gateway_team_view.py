@@ -136,9 +136,17 @@ class Host:
         if isinstance(answer, BaseException):
             raise answer
         if isinstance(answer, dict) and answer.get("outcome") == "ok":
-            typed_body = AgentStatusReplyOk.model_construct(
-                **{"outcome": "ok", "has_capacity": None, **answer}
-            )
+            from custom_messages.wire.models import AgentStatusReplyOkFindingsItem
+
+            body_fields = {"outcome": "ok", "has_capacity": None, **answer}
+            if isinstance(body_fields.get("findings"), list):
+                body_fields["findings"] = [
+                    AgentStatusReplyOkFindingsItem.model_construct(**item)
+                    if isinstance(item, dict)
+                    else item
+                    for item in body_fields["findings"]
+                ]
+            typed_body = AgentStatusReplyOk.model_construct(**body_fields)
         else:
             typed_body = ReplyErrorNotAllowed.model_construct(**(answer if isinstance(answer, dict) else {}))
         return VerifiedFrame(

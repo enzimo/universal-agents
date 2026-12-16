@@ -1110,13 +1110,13 @@ async def enforce_inbound_topology_on_agent(
         else:
             peer_body: dict[str, Any] = {}
             if raw_peer_edge is not None:
-                peer_body["peer_edge"] = wire_dump(raw_peer_edge) if isinstance(raw_peer_edge, WireModel) else raw_peer_edge
+                peer_body["peer_edge"] = wire_dump(raw_peer_edge)
             raw_can_answer = wire_optional(getattr(typed_body, "can_answer", MISSING)) if typed_body is not None else None
             if raw_can_answer is not None:
                 peer_body["can_answer"] = raw_can_answer
             raw_purpose = wire_optional(getattr(typed_body, "purpose", MISSING)) if typed_body is not None else None
             if raw_purpose is not None:
-                peer_body["purpose"] = wire_dump(raw_purpose) if isinstance(raw_purpose, WireModel) else raw_purpose
+                peer_body["purpose"] = wire_dump(raw_purpose)
             validation_error = validate_peer_exchange(
                 kind=kind,
                 body=peer_body,

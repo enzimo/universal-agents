@@ -75,6 +75,7 @@ from custom_messages.contracts.control_v1 import PINNED_MEMORY_CLEAR_EXPIRY, PIN
 from custom_messages.enums import ChangeRefusal
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.models import WireModel
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, INLINE_TEXT_TYPE, REPLY_BODY_MAX_BYTES, encoded_size
 from storage.change_ledger import ChangeRefused, ChangeWriter, ChangeWriterKind
 from custom_messages.wire.kinds import RETRY_OUTCOMES
@@ -346,11 +347,10 @@ def _service_command(action: str, body: Any) -> PinnedMemoryCommand:
     )
 
 
-def _inline_text(content: Any) -> str:
-    content_type = content.get("type") if isinstance(content, dict) else getattr(content, "type", None)
-    if content_type != INLINE_TEXT_TYPE:
+def _inline_text(content: WireModel) -> str:
+    if getattr(content, "type", None) != INLINE_TEXT_TYPE:
         raise PinnedMemoryInputError("Memory facts are sent inline.")
-    return str(content["text"] if isinstance(content, dict) else content.text)
+    return str(getattr(content, "text"))
 
 
 def _read_reply(action: str, body: Any, result: dict[str, Any]) -> dict[str, Any]:

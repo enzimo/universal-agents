@@ -119,9 +119,6 @@ class _LeadMiniTaskManager:
     def get_pending_recoverable_pause(self, _task_id: str) -> Any:
         return None
 
-    def get_active_runtime_lease(self, _task_id: str) -> Any:
-        return None
-
     def has_pending_subtasks(self, _task_id: str) -> bool:
         return False
 
@@ -129,12 +126,6 @@ class _LeadMiniTaskManager:
         return False
 
     def is_waiting_on_task_query(self, _task_id: str) -> bool:
-        return False
-
-    def is_plan_execution_root_active(self, _task_id: str) -> bool:
-        return False
-
-    def is_final_review_pending(self, _task_id: str) -> bool:
         return False
 
     def update_main_task_state(self, task_id: str, new_state: ProgressState, _ts: str) -> None:
@@ -159,10 +150,6 @@ class _LeadMiniTaskManager:
         else:
             q.append(task_id)
         return True
-
-    def _persist_runtime_state(self, *, task_id: Optional[str] = None) -> None:
-        _ = task_id
-        return None
 
     def _check_queue_backlog_warning(self) -> None:
         return None

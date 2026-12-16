@@ -24,7 +24,8 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Protocol, TypeGu
 
 from pydantic import ValidationError
 
-from custom_messages.wire.models import PageInline
+from custom_messages.wire.frame import wire_dump, wire_optional
+from custom_messages.wire.models import PageInline, TextContentBlob, WireModel
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, REPLY_BODY_MAX_BYTES, encoded_size
 from custom_transport.protocol1.blobs import (
     BlobConcurrentWrite,
@@ -329,12 +330,6 @@ def request_needs_blobs(
     return encoded_size(body) > max_bytes
 
 
-def request_has_blobs(body: Mapping[str, Any]) -> bool:
-    """Whether ``body`` carries any blob-backed ``text_content`` field."""
-
-    return any(_is_blob_entry(body.get(field)) for field in _REQUEST_TEXT_FIELDS)
-
-
 def _page_has_blobs(page: Any) -> bool:
     if not isinstance(page, Mapping):
         return False
@@ -404,27 +399,24 @@ async def fit_request_body(
 
 async def decode_request_body(
     action: str,
-    body: Mapping[str, Any],
+    body: WireModel,
     blobs: Optional[BlobStore],
     *,
     max_body_chars: int = MAX_BODY_CHARS_CEILING,
     max_note_chars: int = MAX_NOTE_CHARS_CEILING,
-) -> dict[str, Any]:
-    """Resolve any blob-backed ``text_content`` fields in a Knowledge request to inline dicts."""
+) -> dict[str, str]:
+    """Resolve any blob-backed ``text_content`` fields in a typed Knowledge request body to text."""
 
-    if not request_has_blobs(body):
-        return dict(body)
-    decoded = dict(body)
+    decoded: dict[str, str] = {}
     cache: dict[tuple[str, int], bytes] = {}
     for field in _REQUEST_TEXT_FIELDS:
-        value = decoded.get(field)
-        if not _is_blob_entry(value):
+        value = wire_optional(getattr(body, field, None))
+        if not isinstance(value, TextContentBlob):
             continue
         # publish_contribution carries payload.body in both content and note for edited page proposals,
         # and KnowledgeService.publish_contribution enforces max_note_chars vs max_body_chars by kind.
         limit = max_note_chars if (field == "note" and action == "add_note") else max_body_chars
-        text = await decode_text_content(value, blobs, max_chars=limit, cache=cache)
-        decoded[field] = {"type": "inline", "text": text}
+        decoded[field] = await decode_text_content(wire_dump(value), blobs, max_chars=limit, cache=cache)
     return decoded
 
 
@@ -812,7 +804,6 @@ __all__ = [
     "fit_reply_body",
     "fit_request_body",
     "reply_has_blobs",
-    "request_has_blobs",
     "request_needs_blobs",
     "resolve_reply_body",
 ]

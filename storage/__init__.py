@@ -8,35 +8,10 @@ from typing import Any
 
 _LAZY_EXPORTS = {
     "DEFAULT_SQLITE_STORAGE_PATH": ("storage.config", "DEFAULT_SQLITE_STORAGE_PATH"),
-    "SUPPORTED_STORAGE_BACKENDS": ("ua_kernel.storage_backends", "SUPPORTED_STORAGE_BACKENDS"),
     "PostgresStorageSettings": ("storage.config", "PostgresStorageSettings"),
     "SqliteStorageSettings": ("storage.config", "SqliteStorageSettings"),
     "StorageSettings": ("storage.config", "StorageSettings"),
     "resolve_storage_settings": ("storage.config", "resolve_storage_settings"),
-    "DeliveryRecord": ("ua_kernel.gateway_domain.delivery", "DeliveryRecord"),
-    "PendingQueryRecord": (
-        "ua_kernel.gateway_domain.request_state",
-        "PendingQueryRecord",
-    ),
-    "RequestRecord": ("ua_kernel.gateway_domain.request_state", "RequestRecord"),
-    "ScheduledTargetRecord": (
-        "ua_kernel.gateway_domain.delivery",
-        "ScheduledTargetRecord",
-    ),
-    "SessionConversationListRecord": (
-        "ua_kernel.gateway_domain.sessions",
-        "SessionConversationListRecord",
-    ),
-    "SessionConversationRecord": (
-        "ua_kernel.gateway_domain.sessions",
-        "SessionConversationRecord",
-    ),
-    "SessionListRecord": ("ua_kernel.gateway_domain.sessions", "SessionListRecord"),
-    "SessionRecord": ("ua_kernel.gateway_domain.sessions", "SessionRecord"),
-    "SessionSearchRecord": (
-        "ua_kernel.gateway_domain.sessions",
-        "SessionSearchRecord",
-    ),
     "AfterActionReportRepository": (
         "storage.after_action_report_repository",
         "AfterActionReportRepository",

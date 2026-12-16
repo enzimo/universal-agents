@@ -2259,6 +2259,56 @@ def test_storage_remaining_upward_imports_are_pinned_shrink_only() -> None:
     assert stale == [], f"Stale _FROZEN_STORAGE_UPWARD_IMPORTS entries — remove: {stale}"
 
 
+_FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("runtime_settings.agents", "access_catalog.catalog"),
+        ("runtime_settings.approval_cutover", "mcp_control.registry"),
+        ("runtime_settings.approval_cutover", "storage.config"),
+        ("runtime_settings.approval_cutover", "storage.schedule_worker_repository"),
+        ("runtime_settings.configuration", "runtime_hosting.manifest_rendering"),
+        ("runtime_settings.configuration", "runtime_hosting.manifests"),
+        ("runtime_settings.execution", "runtime_hosting.ssh_network"),
+        ("runtime_settings.instance_config", "custom_agents.team_composition"),
+        ("runtime_settings.instance_config", "storage.config"),
+        ("runtime_settings.instance_config", "storage.postgres_connection"),
+        ("runtime_settings.instance_config", "team_transfer.runtime_guard"),
+        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.builtin_registry"),
+        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.catalog"),
+        ("runtime_settings.mcp", "mcp_control.registry"),
+        ("runtime_settings.projection", "storage.config"),
+        ("runtime_settings.runtime_config", "custom_agents.memory_plugins.config"),
+        ("runtime_settings.workspace", "custom_agents.external_skills"),
+    }
+)
+_RUNTIME_SETTINGS_UPWARD_PREFIXES: tuple[str, ...] = (
+    "access_catalog",
+    "assistant_gateway",
+    "custom_agents",
+    "mcp_control",
+    "runtime_hosting",
+    "storage",
+    "team_transfer",
+)
+
+
+def _find_runtime_settings_upward_edges(
+    graph: dict[str, set[str]],
+) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for prefix in _RUNTIME_SETTINGS_UPWARD_PREFIXES:
+        found.update(_find_package_edge_violations(graph, "runtime_settings", forbidden_prefix=prefix))
+    return found
+
+
+def test_runtime_settings_upward_imports_are_pinned_shrink_only() -> None:
+    """Pin runtime_settings' remaining upward imports into higher packages shrink-only."""
+    seen = _find_runtime_settings_upward_edges(_runtime_module_graph())
+    unexpected = sorted(seen - _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS)
+    assert unexpected == [], f"New runtime_settings upward import(s) outside frozen pin: {unexpected}"
+    stale = sorted(_FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS - seen)
+    assert stale == [], f"Stale _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS entries — remove: {stale}"
+
+
 def test_custom_transport_does_not_import_storage() -> None:
     """DT < DS invariant: custom_transport/ must have zero imports from storage."""
     violations = _find_package_edge_violations(
@@ -2619,39 +2669,54 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("h3" in item for item in reparsing)
     assert not any("h_ok" in item for item in reparsing)
 
-    # 15. Removed TaskManager forwarder guard catches attribute reads, getattr/hasattr lookups, and test plain assignments
+    # 15. Removed TaskManager forwarder guard catches attribute reads (including .task_manager),
+    #     getattr/hasattr lookups on matching receivers (without flagging unrelated repos),
+    #     test plain assignments, raising=False/create=True patches, and dead fake-class stub methods.
     planted_tm_prod = ast.parse(
-        "def f(agent, task_manager):\n"
+        "def f(agent, task_manager, other_repo, box):\n"
         "    a = agent.task_manager.get_plan('p1')\n"
         "    b = getattr(task_manager, 'resolve_root_task_id', None)\n"
-        "    c = hasattr(task_manager, 'get_after_action_report_review')\n"
-        "    ok = agent.task_manager.plan_coordinator.get_plan('p1')\n"
-        "    return a, b, c, ok\n"
+        "    c = hasattr(box.task_manager, 'get_after_action_report_review')\n"
+        "    d = box.task_manager.restore_runtime_state()\n"
+        "    ok1 = agent.task_manager.plan_coordinator.get_plan('p1')\n"
+        "    ok2 = getattr(other_repo, 'get_plan', None)\n"
+        "    return a, b, c, d, ok1, ok2\n"
     )
     tm_prod_hits = _find_removed_forwarder_prod_violations(
         planted_tm_prod, "custom_agents/sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
     )
-    assert len(tm_prod_hits) == 3
+    assert len(tm_prod_hits) == 4
 
     planted_tm_test = ast.parse(
-        "def test_sneaky(manager):\n"
+        "class _FakeMiniTaskManager:\n"
+        "    def _persist_runtime_state(self):\n"
+        "        return None\n"
+        "def test_sneaky(manager, monkeypatch):\n"
         "    manager.resolve_root_task_id = lambda tid: tid\n"
+        "    monkeypatch.setattr(manager, 'get_plan', lambda pid: None, raising=False)\n"
+        "    patch.object(manager, 'restore_runtime_state', create=True)\n"
         "    manager.runtime_operations_coordinator.resolve_root_task_id = lambda tid: tid\n"
     )
     tm_test_hits = _find_removed_forwarder_test_plain_assignments(
-        planted_tm_test, "tests/test_sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+        planted_tm_test,
+        "tests/test_sneaky.py",
+        _REMOVED_TASK_MANAGER_FORWARDERS,
+        _TASK_MANAGER_RECEIVER_NAMES,
+        fake_class_tokens=("TaskManager",),
     )
-    assert len(tm_test_hits) == 1
+    assert len(tm_test_hits) == 4
 
     # 16. Removed UniversalAgent forwarder guard catches attribute reads, getattr/hasattr lookups,
-    #     test plain assignments, and object.__setattr__ patches on agent handles.
+    #     test plain assignments, object.__setattr__, raising=False/create=True patches,
+    #     fake-constructor kwargs, and dead fake-class stub methods.
     planted_ua_prod = ast.parse(
-        "def f(agent, lead, delegation_runtime):\n"
+        "def f(agent, lead, delegation_runtime, other_obj):\n"
         "    a = agent._cancel_task_tree_locally()\n"
         "    b = getattr(lead, '_verify_delegation_target', None)\n"
         "    c = hasattr(agent, '_probe_live_named_agent_type')\n"
-        "    ok = delegation_runtime._verify_delegation_target(lead, 'Worker')\n"
-        "    return a, b, c, ok\n"
+        "    ok1 = delegation_runtime._verify_delegation_target(lead, 'Worker')\n"
+        "    ok2 = getattr(other_obj, '_verify_delegation_target', None)\n"
+        "    return a, b, c, ok1, ok2\n"
     )
     ua_prod_hits = _find_removed_forwarder_prod_violations(
         planted_ua_prod,
@@ -2662,11 +2727,16 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert len(ua_prod_hits) == 3
 
     planted_ua_test = ast.parse(
+        "class _FakeAgent:\n"
+        "    async def _probe_live_named_agent_type(self, t):\n"
+        "        return None\n"
         "def test_sneaky(agent, lead, monkeypatch, delegation_runtime):\n"
         "    agent._cancel_task_tree_locally = lambda **kw: None\n"
         "    object.__setattr__(lead, '_probe_subtask_task_status', lambda **kw: None)\n"
         "    fake = SimpleNamespace(_create_subtask_request=lambda **kw: None)\n"
         "    stand_in_agent(_resolve_control_target_task_info=lambda **kw: None)\n"
+        "    monkeypatch.setattr(agent, '_verify_delegation_target', lambda *a: True, raising=False)\n"
+        "    patch.object(lead, '_recover_stalled_subtasks', create=True)\n"
         "    monkeypatch.setattr(delegation_runtime, '_verify_delegation_target', lambda *a: True)\n"
     )
     ua_test_hits = _find_removed_forwarder_test_plain_assignments(
@@ -2675,8 +2745,30 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
         _UNIVERSAL_AGENT_RECEIVER_NAMES,
         check_fake_kwargs=True,
+        fake_class_tokens=("Agent", "Lead", "Worker"),
     )
-    assert len(ua_test_hits) == 4
+    assert len(ua_test_hits) == 7
+
+    # 17. runtime_settings pinned upward-import guard catches new upward edges into higher packages
+    planted_rs_upward = {
+        "runtime_settings.sneaky": {
+            "assistant_gateway.server",
+            "custom_agents.strands_agent",
+            "storage.access_repository",
+        },
+        "access_catalog.catalog": set(),
+        "assistant_gateway.server": set(),
+        "custom_agents.strands_agent": set(),
+        "mcp_control.registry": set(),
+        "runtime_hosting.manifests": set(),
+        "storage.access_repository": set(),
+        "team_transfer.runtime_guard": set(),
+    }
+    assert _find_runtime_settings_upward_edges(planted_rs_upward) == {
+        ("runtime_settings.sneaky", "assistant_gateway.server"),
+        ("runtime_settings.sneaky", "custom_agents.strands_agent"),
+        ("runtime_settings.sneaky", "storage.access_repository"),
+    }
 
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
@@ -2797,10 +2889,14 @@ _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
 
 _TASK_MANAGER_RECEIVER_NAMES: frozenset[str] = frozenset(
     {
+        "self",
+        "TaskManager",
         "task_manager",
         "manager",
         "mgr",
         "tm",
+        "tasks",
+        "host",
         "self.task_manager",
         "agent.task_manager",
         "self._task_manager",
@@ -2819,6 +2915,12 @@ _TASK_MANAGER_COORDINATOR_SUFFIXES: tuple[str, ...] = (
     "after_action_report_coordinator",
     "runtime_snapshot_coordinator",
 )
+
+
+def _matches_forwarder_receiver(recv: str, receiver_names: frozenset[str]) -> bool:
+    return recv in receiver_names or (
+        "task_manager" in receiver_names and recv.endswith(".task_manager")
+    )
 
 
 def _find_removed_forwarder_prod_violations(
@@ -2848,7 +2950,7 @@ def _find_removed_forwarder_prod_violations(
                 continue
             if recv == "self" and node.attr in own_class_methods.get(id(node), ()):
                 continue
-            if recv in receiver_names:
+            if _matches_forwarder_receiver(recv, receiver_names):
                 violations.append(f"{rel_path}:{node.lineno} accesses removed forwarder {recv}.{node.attr}")
         elif (
             isinstance(node, ast.Call)
@@ -2864,9 +2966,10 @@ def _find_removed_forwarder_prod_violations(
                 continue
             if recv == "self" and node.args[1].value in own_class_methods.get(id(node), ()):
                 continue
-            violations.append(
-                f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
-            )
+            if _matches_forwarder_receiver(recv, receiver_names):
+                violations.append(
+                    f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
+                )
     return violations
 
 
@@ -2892,6 +2995,17 @@ def _is_test_fake_constructor_call(node: ast.Call) -> str | None:
     return None
 
 
+def _compile_forwarder_prefilter(removed_names: frozenset[str]) -> re.Pattern[str]:
+    return re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(removed_names)) + r")\b")
+
+
+def _kw_bool_literal(call: ast.Call, kw_name: str) -> bool | None:
+    for kw in call.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+            return kw.value.value
+    return None
+
+
 def _find_removed_forwarder_test_plain_assignments(
     tree: ast.AST,
     rel_path: str,
@@ -2899,17 +3013,25 @@ def _find_removed_forwarder_test_plain_assignments(
     receiver_names: frozenset[str],
     *,
     check_fake_kwargs: bool = False,
+    fake_class_tokens: tuple[str, ...] = (),
 ) -> list[str]:
-    """Flag plain attribute assignments, object.__setattr__ patches, or fake-constructor kwargs for removed forwarders."""
+    """Flag plain assignments, object.__setattr__, raising=False/create=True patches, fake kwargs, and fake stub methods."""
     violations: list[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
+        if isinstance(node, ast.ClassDef) and fake_class_tokens:
+            if any(token in node.name for token in fake_class_tokens):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in removed_names:
+                        violations.append(
+                            f"{rel_path}:{item.lineno} class {node.name} defines dead stub method {item.name}"
+                        )
+        elif isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Attribute) and target.attr in removed_names:
                     recv = ast.unparse(target.value)
                     if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
                         continue
-                    if recv in receiver_names or recv.endswith(".task_manager"):
+                    if _matches_forwarder_receiver(recv, receiver_names):
                         violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
         elif (
             isinstance(node, ast.Call)
@@ -2921,9 +3043,45 @@ def _find_removed_forwarder_test_plain_assignments(
             and node.args[1].value in removed_names
         ):
             recv = ast.unparse(node.args[0])
-            if recv in receiver_names or recv.endswith(".task_manager"):
+            if _matches_forwarder_receiver(recv, receiver_names):
                 violations.append(
                     f"{rel_path}:{node.lineno} object.__setattr__({recv}, {node.args[1].value!r}, ...) patches removed forwarder"
+                )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setattr"
+            and _kw_bool_literal(node, "raising") is False
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
+                recv, receiver_names
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno} monkeypatch.setattr({recv}, {node.args[1].value!r}, ..., raising=False) patches removed forwarder"
+                )
+        elif (
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "object")
+                or (isinstance(node.func, ast.Name) and node.func.id == "patch")
+            )
+            and _kw_bool_literal(node, "create") is True
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
+                recv, receiver_names
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno} patch.object({recv}, {node.args[1].value!r}, create=True) patches removed forwarder"
                 )
         elif check_fake_kwargs and isinstance(node, ast.Call):
             ctor = _is_test_fake_constructor_call(node)
@@ -2956,6 +3114,7 @@ def test_removed_task_manager_forwarders_are_not_referenced() -> None:
     stale_host_decls: list[str] = []
     for rel_host, host_cls_name in (
         ("custom_agents/task_manager_terminalization.py", "TaskManagerTerminalizationMixin"),
+        ("custom_agents/task_manager_runtime_control.py", "TaskManagerRuntimeControlMixin"),
         ("custom_agents/task_human_interaction_blockers.py", "TaskHumanInteractionBlockerHost"),
     ):
         host_tree = _parsed_ast(REPO_ROOT / rel_host)
@@ -2977,8 +3136,11 @@ def test_removed_task_manager_forwarders_are_not_referenced() -> None:
         stale_host_decls
     )
 
+    tm_prefilter = _compile_forwarder_prefilter(_REMOVED_TASK_MANAGER_FORWARDERS)
     prod_violations: list[str] = []
     for path in sorted(_production_module_map().values()):
+        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         prod_violations.extend(
             _find_removed_forwarder_prod_violations(
@@ -2989,10 +3151,16 @@ def test_removed_task_manager_forwarders_are_not_referenced() -> None:
 
     test_violations: list[str] = []
     for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         test_violations.extend(
             _find_removed_forwarder_test_plain_assignments(
-                _parsed_ast(path), rel, _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+                _parsed_ast(path),
+                rel,
+                _REMOVED_TASK_MANAGER_FORWARDERS,
+                _TASK_MANAGER_RECEIVER_NAMES,
+                fake_class_tokens=("TaskManager",),
             )
         )
     assert not test_violations, "Removed TaskManager forwarders assigned on TaskManager handles in tests:\n" + "\n".join(
@@ -3094,8 +3262,11 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
     reintroduced = sorted(current_methods & _REMOVED_UNIVERSAL_AGENT_FORWARDERS)
     assert not reintroduced, f"Removed UniversalAgent forwarders reintroduced: {reintroduced}"
 
+    ua_prefilter = _compile_forwarder_prefilter(_REMOVED_UNIVERSAL_AGENT_FORWARDERS)
     prod_violations: list[str] = []
     for path in sorted(_production_module_map().values()):
+        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         prod_violations.extend(
             _find_removed_forwarder_prod_violations(
@@ -3108,6 +3279,8 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
 
     test_violations: list[str] = []
     for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
         test_violations.extend(
             _find_removed_forwarder_test_plain_assignments(
@@ -3116,6 +3289,7 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
                 _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
                 _UNIVERSAL_AGENT_RECEIVER_NAMES,
                 check_fake_kwargs=True,
+                fake_class_tokens=("Agent", "Lead", "Worker"),
             )
         )
     assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(

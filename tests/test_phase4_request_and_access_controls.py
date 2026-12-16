@@ -815,7 +815,7 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
 
     claim_verified = make_test_verified_frame(
         "task.claimed",
-        {"task_id": "child-2"},
+        {"task_id": "child-2", "claim_id": "claim-c34-1", "recovered": False},
         frame=SimpleNamespace(
             id="claim-c34-1",
             kind="task.claimed",
@@ -828,7 +828,11 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
             ),
             authority=None,
         ),
-        raw={"id": "claim-c34-1", "kind": "task.claimed", "body": {"task_id": "child-2"}},
+        raw={
+            "id": "claim-c34-1",
+            "kind": "task.claimed",
+            "body": {"task_id": "child-2", "claim_id": "claim-c34-1", "recovered": False},
+        },
         certificate=SimpleNamespace(
             installation=INSTALL_EX,
             runtime="rt-worker-2",

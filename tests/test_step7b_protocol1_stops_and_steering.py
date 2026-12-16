@@ -252,9 +252,6 @@ class _MiniTaskManager:
         _ = task_id
         return None
 
-    def _persist_runtime_state(self) -> None:
-        return None
-
     def _check_queue_backlog_warning(self) -> None:
         return None
 
@@ -292,10 +289,6 @@ class _MiniTaskManager:
     def get_task_from_db(self, task_id: str, **kwargs: Any) -> Any:
         _ = kwargs
         return self._archived.get(task_id)
-
-    def get_turn_action_batch(self, batch_id: str) -> Any:
-        _ = batch_id
-        return None
 
 
 def _make_agent(

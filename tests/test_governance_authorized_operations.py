@@ -60,7 +60,7 @@ def test_atomic_write_bytes_removes_temporary_artifact_on_replace_failure(
         raise OSError("disk unavailable")
 
     monkeypatch.setattr(
-        "custom_agents.governance.authorized_operations.os.replace", fail_replace
+        "ua_kernel.atomic_io.os.replace", fail_replace
     )
 
     with pytest.raises(OSError, match="disk unavailable"):

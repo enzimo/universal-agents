@@ -48,7 +48,7 @@ from access_control.knowledge_access import knowledge_command_access
 from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
+from custom_messages.wire.frame import VerifiedFrame, wire_optional
 from custom_messages.wire.ids import AGENT_ID
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import KINDS
@@ -65,7 +65,6 @@ from custom_messages.wire.models import (
     KnowledgeRevertBody,
     KnowledgeWithdrawContributionBody,
     KnowledgeWriteBody,
-    TextContentBlob,
     TextContentInline,
     WireModel,
 )
@@ -76,7 +75,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     BlobStore,
     KnowledgeBlobUnavailable,
     TeamServicesBlobStore,
-    decode_text_content,
+    decode_request_body,
     fit_list_rows,
     fit_reply_body,
 )
@@ -313,23 +312,14 @@ class KnowledgeOperations:
         body: WireModel,
         resolved: _ResolvedActor,
     ) -> tuple[dict[str, str], Optional[dict[str, Any]]]:
-        decoded_texts: dict[str, str] = {}
-        cache: dict[tuple[str, int], bytes] = {}
         try:
-            for field_name in ("content", "note"):
-                value = wire_optional(getattr(body, field_name, None))
-                if not isinstance(value, TextContentBlob):
-                    continue
-                # publish_contribution carries payload.body in both content and note for edited page proposals,
-                # and KnowledgeService.publish_contribution enforces max_note_chars vs max_body_chars by kind.
-                limit = (
-                    self._settings.limits.max_note_chars
-                    if (field_name == "note" and action == "add_note")
-                    else self._settings.limits.max_body_chars
-                )
-                decoded_texts[field_name] = await decode_text_content(
-                    wire_dump(value), self._blobs, max_chars=limit, cache=cache
-                )
+            decoded_texts = await decode_request_body(
+                action,
+                body,
+                self._blobs,
+                max_body_chars=self._settings.limits.max_body_chars,
+                max_note_chars=self._settings.limits.max_note_chars,
+            )
             return decoded_texts, None
         except BlobTooLarge as exc:
             refusal = self._blob_too_large_refusal(action, exc)

@@ -78,7 +78,7 @@ class WorkspaceSkillInstallationSettings(BaseModel):
 
 class WorkspaceSettings(BaseModel):
     """Workspace behavior. Locations are derived from the instance root
-    (``ua_kernel.instance_layout``) and are not configurable."""
+    (``runtime_settings.instance_layout``) and are not configurable."""
 
     objective_execution_enabled: bool = (
         WORKSPACE_DEFAULTS.objective_execution_enabled.value

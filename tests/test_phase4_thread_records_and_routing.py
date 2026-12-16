@@ -904,7 +904,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
         origin="person_request",
         reply_target="edge",
         reply_id="edge-gw-1",
-        delivery_ref="dref-live-1",
+        delivery_ref="dr_live_thread_record_0001",
         person_ref="pref-alice",
         conversation_id="conv-live-1",
         authority_token_id=None,  # simulate Decision 43 pool/unconfirmed token arriving later on custody.confirmed
@@ -927,7 +927,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
     assert rec.topology == "hub_and_spoke"
     assert rec.requester_target == "edge"
     assert rec.requester_id == "edge-gw-1"
-    assert rec.delivery_ref == "dref-live-1"
+    assert rec.delivery_ref == "dr_live_thread_record_0001"
     assert rec.row.authority_token_id is None
 
     # 3. custody.confirmed enriches the thread record's authority binding atomically with the snapshot!
@@ -1013,7 +1013,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
     )
     reloaded = restarted.require("task-live-1")
     assert reloaded.requester_route().target_id == "edge-gw-1"
-    assert reloaded.person_route().delivery_ref == "dref-live-1"
+    assert reloaded.person_route().delivery_ref == "dr_live_thread_record_0001"
     assert len(reloaded.open_delegations) == 1
     assert reloaded.open_delegations[0].child_task_id == "sub-live-1"
 

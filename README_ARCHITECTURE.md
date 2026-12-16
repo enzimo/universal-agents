@@ -892,7 +892,7 @@ batched pruning. `ScheduleWorkerRepository.prune` runs at most once per hour
 from `ScheduleWorkerController.prune_if_due` (with a 60-second catch-up cadence
 while an upgrade backlog remains), never on every 5-second supervision tick:
 it backfills legacy rows in bounded batches, closes unfinished receipts older
-than 7 days (`access_control.identity.DEFAULT_CONTEXT_LIFETIME`) as
+than 7 days (`ua_kernel.identity_defaults.DEFAULT_CONTEXT_LIFETIME`) as
 `state="expired"`, deletes finished receipts older than
 `agent.schedule_workers.retention_days` (14 days by default) for both live and
 deleted schedules in bounded 500-row transactions while strictly keeping
@@ -4726,7 +4726,7 @@ tool checks the schedule belongs to the person in the signed task context
 (`access_control/ownership.py`); the schedule store needs no permit for it. A
 schedule the runtime manages (memory review, heartbeat, Objective work
 sessions) is never changed on an agent's say-so, because the store requires an
-exact permit for its control state (`custom_agents/schedule_management.py`).
+exact permit for its control state (`storage/schedule_permits.py`).
 The tool stages the exact change (`system_schedule` on the platform tool
 `fn:system_schedules`), a person approves it in the Inbox (its agreement with
 authorization off), and `apply_change` rebuilds the change from the stored

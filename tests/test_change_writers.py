@@ -112,7 +112,7 @@ def test_c24_worker_held_grandchild_never_substitutes_missing_parent_for_root() 
     with task_work("task_grandchild_1"):
         assert resolve_coordination_root_task_id(agent) == "task_true_root_1"
 
-    # 2. Without protocol1_root_task_id or signed token, TaskManager.resolve_root_task_id wins.
+    # 2. Without protocol1_root_task_id or signed token, runtime_operations_coordinator.resolve_root_task_id wins.
     grandchild_plain = SimpleNamespace(
         protocol1_root_task_id=None,
         task=SimpleNamespace(task_id="task_grandchild_2", parent_task_id="task_missing_parent_2"),
