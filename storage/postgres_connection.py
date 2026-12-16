@@ -249,8 +249,12 @@ def _is_connection_idle_and_open(raw_conn: Any) -> bool:
 def _close_quietly(raw_conn: Any) -> None:
     try:
         raw_conn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOGGER.debug(
+            "Ignoring error while closing pooled PostgreSQL connection. "
+            "event=postgres_pool_close_failed error_type=%s",
+            type(exc).__name__,
+        )
 
 
 def _ping_connection(raw_conn: Any) -> bool:
