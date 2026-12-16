@@ -270,6 +270,36 @@ def _ping_connection(raw_conn: Any) -> bool:
     return _is_connection_idle_and_open(raw_conn)
 
 
+def _closed_connection_error() -> Exception:
+    psycopg_mod = sys.modules.get("psycopg")
+    op_err = getattr(psycopg_mod, "OperationalError", None) if psycopg_mod is not None else None
+    if isinstance(op_err, type) and issubclass(op_err, Exception):
+        return op_err("the connection is closed")
+    return RuntimeError("the connection is closed")
+
+
+class _ClosedConnection:
+    """Stand-in installed on released wrappers so they can never touch a parked socket (C59)."""
+
+    closed = True
+    broken = False
+
+    def cursor(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise _closed_connection_error()
+
+    def commit(self) -> None:
+        raise _closed_connection_error()
+
+    def rollback(self) -> None:
+        raise _closed_connection_error()
+
+    def close(self) -> None:
+        return None
+
+
+_CLOSED_CONNECTION = _ClosedConnection()
+
+
 class _PostgresConnectionPool:
     """Process-local, non-blocking idle pool for native ``psycopg.Connection`` handles.
 
@@ -279,7 +309,9 @@ class _PostgresConnectionPool:
     opened immediately via ``connect_fn``. On release, healthy IDLE connections
     are kept up to ``max_idle_per_dsn`` and ``max_idle_total`` (evicting the
     globally oldest idle connection when the total cap is reached); excess,
-    dirty, or non-psycopg connections are closed immediately.
+    dirty, or non-psycopg connections are closed immediately. A daemon timer
+    closes expired idle connections even when the process goes quiet and stops
+    once the pool is empty.
     """
 
     def __init__(
@@ -290,16 +322,19 @@ class _PostgresConnectionPool:
         idle_ttl_seconds: float = DEFAULT_IDLE_TTL_SECONDS,
         ping_after_idle_seconds: float = DEFAULT_PING_AFTER_IDLE_SECONDS,
         clock: Callable[[], float] = time.monotonic,
+        enable_expiry_timer: bool = True,
     ) -> None:
         self._max_idle_per_dsn = max(0, int(max_idle_per_dsn))
         self._max_idle_total = max(0, int(max_idle_total))
         self._idle_ttl_seconds = float(idle_ttl_seconds)
         self._ping_after_idle_seconds = float(ping_after_idle_seconds)
         self._clock = clock
+        self._enable_expiry_timer = bool(enable_expiry_timer)
         self._lock = threading.Lock()
         self._pid = os.getpid()
         self._idle_by_dsn: dict[str, deque[_IdleEntry]] = {}
         self._total_idle = 0
+        self._expiry_timer: threading.Timer | None = None
 
     def _reset_if_forked_locked(self) -> None:
         current_pid = os.getpid()
@@ -307,13 +342,73 @@ class _PostgresConnectionPool:
             # Drop inherited parent references without closing parent sockets.
             self._idle_by_dsn.clear()
             self._total_idle = 0
+            self._expiry_timer = None
             self._pid = current_pid
 
     def reset_after_fork(self) -> None:
+        # Never acquire the inherited lock in a forked child: another parent
+        # thread may have held it at fork time, which would deadlock preexec_fn
+        # subprocesses (C61).
+        self._lock = threading.Lock()
+        self._idle_by_dsn = {}
+        self._total_idle = 0
+        self._expiry_timer = None
+        self._pid = os.getpid()
+
+    def _cancel_expiry_timer_locked(self) -> None:
+        timer = self._expiry_timer
+        self._expiry_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _earliest_expiry_locked(self) -> float | None:
+        earliest: float | None = None
+        for bucket in self._idle_by_dsn.values():
+            if not bucket:
+                continue
+            exp = bucket[0].returned_at + self._idle_ttl_seconds
+            if earliest is None or exp < earliest:
+                earliest = exp
+        return earliest
+
+    def _schedule_expiry_timer_locked(self, now: float) -> None:
+        if not self._enable_expiry_timer or self._idle_ttl_seconds <= 0:
+            return
+        if self._total_idle <= 0:
+            self._cancel_expiry_timer_locked()
+            return
+        if self._expiry_timer is not None:
+            return
+        earliest = self._earliest_expiry_locked()
+        if earliest is None:
+            return
+        delay = max(0.05, earliest - now)
+        timer = threading.Timer(delay, self._on_expiry_timer)
+        timer.daemon = True
+        self._expiry_timer = timer
+        timer.start()
+
+    def _on_expiry_timer(self) -> None:
         with self._lock:
-            self._idle_by_dsn.clear()
-            self._total_idle = 0
-            self._pid = os.getpid()
+            self._reset_if_forked_locked()
+            self._expiry_timer = None
+            now = self._clock()
+            expired = self._prune_expired_locked(now)
+            self._schedule_expiry_timer_locked(now)
+        for conn in expired:
+            _close_quietly(conn)
+
+    def prune_expired(self) -> int:
+        """Close any idle connections past ``idle_ttl_seconds`` and return how many closed."""
+        with self._lock:
+            self._reset_if_forked_locked()
+            now = self._clock()
+            expired = self._prune_expired_locked(now)
+            if self._total_idle <= 0:
+                self._cancel_expiry_timer_locked()
+        for conn in expired:
+            _close_quietly(conn)
+        return len(expired)
 
     def _pop_idle_locked(self, dsn: str) -> _IdleEntry | None:
         bucket = self._idle_by_dsn.get(dsn)
@@ -323,6 +418,8 @@ class _PostgresConnectionPool:
         self._total_idle -= 1
         if not bucket:
             self._idle_by_dsn.pop(dsn, None)
+        if self._total_idle <= 0:
+            self._cancel_expiry_timer_locked()
         return entry
 
     def _evict_oldest_locked(self) -> Any | None:
@@ -348,7 +445,7 @@ class _PostgresConnectionPool:
         expired: list[Any] = []
         for dsn in list(self._idle_by_dsn):
             bucket = self._idle_by_dsn[dsn]
-            while bucket and (now - bucket[0].returned_at) > self._idle_ttl_seconds:
+            while bucket and (now - bucket[0].returned_at) >= self._idle_ttl_seconds:
                 expired.append(bucket.popleft().conn)
                 self._total_idle -= 1
             if not bucket:
@@ -409,11 +506,12 @@ class _PostgresConnectionPool:
                     if evicted is None:
                         break
                     to_close.append(evicted)
-                if bucket is None:
-                    bucket = deque()
-                    self._idle_by_dsn[dsn] = bucket
+                # Re-fetch after eviction: _evict_oldest_locked may have emptied
+                # and removed this DSN's bucket if it held the globally oldest entry (C62).
+                bucket = self._idle_by_dsn.setdefault(dsn, deque())
                 bucket.append(_IdleEntry(conn=raw_conn, returned_at=now))
                 self._total_idle += 1
+                self._schedule_expiry_timer_locked(now)
         for conn in to_close:
             _close_quietly(conn)
 
@@ -427,12 +525,15 @@ class _PostgresConnectionPool:
                         to_close.append(bucket.popleft().conn)
                 self._idle_by_dsn.clear()
                 self._total_idle = 0
+                self._cancel_expiry_timer_locked()
             else:
                 bucket = self._idle_by_dsn.pop(dsn, None)
                 if bucket is not None:
                     self._total_idle -= len(bucket)
                     while bucket:
                         to_close.append(bucket.popleft().conn)
+                if self._total_idle <= 0:
+                    self._cancel_expiry_timer_locked()
         for conn in to_close:
             _close_quietly(conn)
 
@@ -472,11 +573,15 @@ class PostgresConnection:
         if self._write_lock_key is not None:
             self.execute("SELECT pg_advisory_xact_lock(%s)", (self._write_lock_key,))
 
-    def __init__(self, dsn: str, *, write_lock_key: int | None = None):
+    def __init__(self, dsn: str, *, write_lock_key: int | None = None, pooled: bool = True):
         self._dsn = dsn
         self._write_lock_key = write_lock_key
+        self._pooled = bool(pooled)
         self._released = False
-        raw_conn, from_pool = _POSTGRES_POOL.acquire(dsn, _connect_psycopg)
+        if self._pooled:
+            raw_conn, from_pool = _POSTGRES_POOL.acquire(dsn, _connect_psycopg)
+        else:
+            raw_conn, from_pool = _connect_psycopg(dsn), False
         from storage.read_only import repositories_are_read_only
 
         if repositories_are_read_only():
@@ -486,6 +591,7 @@ class PostgresConnection:
                 _close_quietly(raw_conn)
                 if not from_pool:
                     self._released = True
+                    self._conn = _CLOSED_CONNECTION
                     raise
                 raw_conn = _connect_psycopg(dsn)
                 try:
@@ -493,6 +599,7 @@ class PostgresConnection:
                 except Exception:
                     _close_quietly(raw_conn)
                     self._released = True
+                    self._conn = _CLOSED_CONNECTION
                     raise
         self._conn = raw_conn
 
@@ -500,7 +607,9 @@ class PostgresConnection:
         if self._released:
             return
         self._released = True
-        _POSTGRES_POOL.release(self._dsn, self._conn, reusable=reusable)
+        raw_conn = self._conn
+        self._conn = _CLOSED_CONNECTION
+        _POSTGRES_POOL.release(self._dsn, raw_conn, reusable=reusable and self._pooled)
 
     def __enter__(self) -> "PostgresConnection":
         return self
@@ -557,10 +666,20 @@ class PostgresConnection:
         self._release(reusable=True)
 
 
-def connect_postgres(dsn: str, *, write_lock_key: int | None = None) -> PostgresConnection:
-    """Open a connection; ``write_lock_key`` makes ``begin_write`` take that store's write lock."""
+def connect_postgres(
+    dsn: str,
+    *,
+    write_lock_key: int | None = None,
+    pooled: bool = True,
+) -> PostgresConnection:
+    """Open a connection; ``write_lock_key`` makes ``begin_write`` take that store's write lock.
 
-    return PostgresConnection(dsn, write_lock_key=write_lock_key)
+    Pass ``pooled=False`` for connections that hold session-level state (such as
+    ``pg_try_advisory_lock`` leases in ``storage.db_locks``) so closing the
+    wrapper always ends the database session immediately.
+    """
+
+    return PostgresConnection(dsn, write_lock_key=write_lock_key, pooled=pooled)
 
 
 def validate_postgres_connection(dsn: str) -> None:

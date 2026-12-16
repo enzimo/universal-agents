@@ -594,11 +594,18 @@ def check_ids_then_upgrade_config(
             except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
                 raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
 
-        refusal = protocol1_id_check_refusal(
-            config,
-            find_store,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
+        try:
+            refusal = protocol1_id_check_refusal(
+                config,
+                find_store,
+                allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+            )
+        finally:
+            # Release any idle pooled connection opened during the startup check
+            # so the bundle process does not hold a session open on bundled Postgres (C60).
+            from storage.postgres_connection import close_postgres_pools
+
+            close_postgres_pools()
         if refusal:
             return refusal
     try:
@@ -843,6 +850,11 @@ def run_supervised_bundle(
                 timeout_seconds=BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS,
             )
         if postgres is not None:
+            # Ensure this bundle supervisor holds no idle pooled PostgreSQL sessions
+            # before sending SIGTERM (smart shutdown) to bundled PostgreSQL (C60).
+            from storage.postgres_connection import close_postgres_pools
+
+            close_postgres_pools()
             terminate_process(
                 postgres,
                 "postgres",

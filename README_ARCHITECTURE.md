@@ -384,20 +384,29 @@ each. They run in parallel on as many workers as the team allows:
   back every single-task save and fails the test on any divergence from a full
   snapshot capture.
 - **PostgreSQL connection pool** (`storage/postgres_connection.py`,
-  `PostgresConnection`, `connect_postgres`, `close_postgres_pools`): `PostgresConnection` reuses native `psycopg.Connection`
-  handles through a process-local, stdlib-backed non-blocking idle pool. Checkout
-  never blocks: when an idle connection is available for the DSN it is reused
-  (LIFO) after verifying idle TTL (45s), local health (`closed`/`broken`/IDLE
+  `PostgresConnection`, `connect_postgres`, `close_postgres_pools`):
+  `PostgresConnection` reuses native `psycopg.Connection` handles through a
+  process-local, stdlib-backed non-blocking idle pool. Pooled connections must
+  carry no session state, and session-level advisory lock connections
+  (`storage/db_locks.py`, `PersonDepartureRepository`, `ObjectiveRepository`)
+  open with `connect_postgres(..., pooled=False)` so they are never pooled and
+  closing them always terminates the PostgreSQL session immediately; releasing a
+  wrapper also replaces its inner handle with a closed stand-in so a closed
+  wrapper can never touch a parked or re-checked-out connection. Checkout never
+  blocks: when an idle connection is available for the DSN it is reused (LIFO)
+  after verifying idle TTL (45s), local health (`closed`/`broken`/IDLE
   transaction status), and a `SELECT 1` + rollback ping when idle at least 5s
   (closing and transparently replacing stale connections on failure); otherwise
   a fresh connection is opened immediately. On clean release, healthy IDLE
   `psycopg.Connection` instances reset `read_only=False` and park up to 2 idle
   connections per DSN and 8 total across all DSNs (evicting the globally oldest
   idle connection when the total cap is reached); excess, dirty, exception-exit,
-  or non-psycopg test double connections are closed immediately. Forked children
-  drop inherited parent pool entries without closing parent sockets, `atexit`
-  closes idle handles on process exit, and `tests/conftest.py` calls
-  `close_postgres_pools()` after every test.
+  or non-psycopg test double connections are closed immediately. A daemon timer
+  closes expired idle connections after 45s even when a process goes quiet (and
+  stops once the pool is empty). Forked children reset the pool lock-free
+  (`os.register_at_fork`) without closing parent sockets, `atexit` and
+  `docker/run_bundle.py` close idle handles before bundled PostgreSQL shutdown,
+  and `tests/conftest.py` calls `close_postgres_pools()` after every test.
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and
