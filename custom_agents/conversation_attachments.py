@@ -410,7 +410,7 @@ def linked_request(task_manager: Any, task_info: Any, *, is_team_lead: bool) -> 
     """
 
     task_id = task_info.task.task_id
-    root_id = task_manager.resolve_root_task_id(task_id)
+    root_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task_id)
     if not root_id or root_id == task_id:
         return RequestLink()
     root_info = task_manager.get_task_info(root_id)

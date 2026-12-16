@@ -288,14 +288,15 @@ def lookup_pending_aar_review_for_lesson(
 
     tasks = getattr(agent, "task_manager", None)
     runtime = getattr(tasks, "operations_runtime", None) if tasks is not None else None
-    if tasks is None or runtime is None or not hasattr(tasks, "get_after_action_report_review"):
+    aar_coord = getattr(tasks, "after_action_report_coordinator", None) if tasks is not None else None
+    if tasks is None or runtime is None or aar_coord is None:
         return None, None
     review = None
     if review_id:
-        review = runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
+        review = runtime.run_sync(tasks.after_action_report_coordinator.get_after_action_report_review, review_id, person_id=person_id)
     if review is None and report_id:
         review = runtime.run_sync(
-            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
+            tasks.after_action_report_coordinator.get_after_action_report_review_by_report_id, report_id, person_id=person_id
         )
     if review is None:
         return None, {

@@ -78,18 +78,11 @@ def _set_person_agent(
     # The person comes only from the gateway-signed task context.
     signed = signed_task_token(person, team_id=ATTACHMENT_TEAM, roles=("member",), root_task_id="task_1")
     meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=person, task_context=signed))
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        current_task_id="task_1",
-        get_task_info=lambda task_id: (
+    task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime(), current_task_id="task_1", get_task_info=lambda task_id: (
             SimpleNamespace(task=task, meta=meta) if task_id == "task_1" else None
-        ),
-        # The task is its own request: no plan-step, recovery or delegation links.
-        resolve_root_task_id=lambda task_id: task_id,
-        storage_settings=resolve_storage_settings(
+        ), storage_settings=resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": str(layout.root / "manager.db")}}
-        ),
-    )
+        ), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: task_id))
     set_agent_ref(
         SimpleNamespace(
             team_id=ATTACHMENT_TEAM,

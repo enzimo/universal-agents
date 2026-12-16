@@ -893,7 +893,7 @@ def list_pending_after_action_reports(
         # Reports about other people's work stay out of view: the person comes
         # from the task's verified identity (custom_agents.after_action_report_identity).
         reviews = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.list_after_action_report_reviews,
+            agent.task_manager.after_action_report_coordinator.list_after_action_report_reviews,
             person_id=_current_private_history_owner(agent),
             status=parsed_status,
             limit=limit,
@@ -984,7 +984,7 @@ def resolve_after_action_report_review(
     decision_summary = saved.get("decision_summary", decision_summary)
     try:
         review = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.resolve_after_action_report_review,
+            agent.task_manager.after_action_report_coordinator.resolve_after_action_report_review,
             review_id or None,
             person_id=_current_private_history_owner(agent),
             report_id=report_id or None,

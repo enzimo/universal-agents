@@ -46,7 +46,7 @@ OTHER_REQUEST_REFUSAL = (
 def _owned_root(agent, task_id, owner, action):
     manager = agent.task_manager
     info = manager.get_task_info(task_id)
-    if info is None or manager.resolve_root_task_id(task_id) != task_id:
+    if info is None or manager.runtime_operations_coordinator.resolve_root_task_id(task_id) != task_id:
         raise ValueError("Choose an existing execution root from list_task_queue.")
     decision = private_access(
         person_id=owner,
@@ -109,9 +109,9 @@ def _prepare_control(agent, task_id, owner, request_id, action, reason):
         or manager.get_pending_recoverable_pause(task_id)
         or manager.is_waiting_on_task_query(task_id)
         or manager.has_pending_subtasks(task_id)
-        or manager.is_plan_execution_root_active(task_id)
-        or manager.get_active_runtime_lease(task_id)
-        or manager.is_final_review_pending(task_id)
+        or manager.plan_coordinator.is_plan_execution_root_active(task_id)
+        or manager.runtime_operations_coordinator.get_active_runtime_lease(task_id)
+        or manager.plan_coordinator.is_final_review_pending(task_id)
     ):
         raise ValueError(
             "This task has unresolved input, approval, delegated work or runtime review. Resolve its blocker before changing its queue state."

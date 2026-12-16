@@ -1718,7 +1718,7 @@ def test_f5_objective_control_retries_all_five_actions_and_guards_deleted_summar
 
         # 3. Second-pass delete overwrites deletion_operation_id and _finish_deletion_locked never overwrites DELETED summary.
         _seed_objective(obj_repo, objective_id="obj_f5_del2", owner_canonical_user_id="usr_alice")
-        ops._manager.update_objective_status(
+        ops._manager.objective_coordinator.update_objective_status(
             "obj_f5_del2", ObjectiveStatus.DELETING, deletion_operation_id="req_del_first"
         )
         mid = obj_repo.get_objective("obj_f5_del2", owner_agent_id=scope)

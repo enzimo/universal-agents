@@ -424,7 +424,7 @@ def get_recovery_context(detail_level: str = "summary", max_entries: int = 8) ->
     if not current_task_id:
         return json.dumps({"error": "No task currently in progress"})
     link = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_recovery_link, current_task_id
+        agent.task_manager.plan_coordinator.get_recovery_link, current_task_id
     )
     if link is None:
         return json.dumps(
@@ -1070,10 +1070,10 @@ def get_execution_digest(task_id: str = "") -> str:
         {
             "task_id": resolved_task_id,
             "plan_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_plan_id, resolved_task_id
+                agent.task_manager.plan_coordinator.get_task_plan_id, resolved_task_id
             ),
             "objective_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_objective_id, resolved_task_id
+                agent.task_manager.objective_coordinator.get_task_objective_id, resolved_task_id
             ),
             "active": agent.task_manager.operations_runtime.run_sync(
                 agent.task_manager.has_active_execution_digest, resolved_task_id
@@ -1082,7 +1082,7 @@ def get_execution_digest(task_id: str = "") -> str:
             "recent_plan_actions": [
                 action.model_dump(mode="json")
                 for action in agent.task_manager.operations_runtime.run_sync(
-                    agent.task_manager.get_plan_actions, resolved_task_id, limit=10
+                    agent.task_manager.plan_coordinator.get_plan_actions, resolved_task_id, limit=10
                 )
             ],
             "markdown": agent.task_manager.operations_runtime.run_sync(

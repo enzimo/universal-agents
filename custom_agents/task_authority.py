@@ -47,10 +47,10 @@ def active_bound_root_task_id(agent: Any) -> Optional[str]:
     if not current:
         return None
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if callable(resolve_root):
+    ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+    if ops_coord is not None:
         try:
-            candidate = resolve_root(current)
+            candidate = ops_coord.resolve_root_task_id(current)
             if isinstance(candidate, str) and candidate.strip():
                 return candidate.strip()
         except Exception as exc:

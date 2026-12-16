@@ -264,7 +264,7 @@ async def _execution_graph_for_task(
     requested_task_id = task_info.task.task_id
     root_task_id = (
         await agent.task_manager.operations_runtime.run(
-            agent.task_manager.resolve_root_task_id, requested_task_id
+            agent.task_manager.runtime_operations_coordinator.resolve_root_task_id, requested_task_id
         )
         or requested_task_id
     )
@@ -665,7 +665,7 @@ async def stop_task_execution(
     requested_task_id = task_info.task.task_id
     task_id = (
         await agent.task_manager.operations_runtime.run(
-            agent.task_manager.resolve_root_task_id, requested_task_id
+            agent.task_manager.runtime_operations_coordinator.resolve_root_task_id, requested_task_id
         )
         or requested_task_id
     )

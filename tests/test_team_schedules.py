@@ -1874,7 +1874,7 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
             meta=bo_meta,
         )
         bo_tm = _FakeTaskManager(db_path, bo_task_info)
-        bo_tm.get_task_objective_id = lambda _tid: None  # type: ignore[attr-defined]
+        bo_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
         bo_agent = SimpleNamespace(
             id="manager_1",
             name="TeamArchitect",
@@ -2029,7 +2029,7 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
                 meta=ada_meta,
             ),
         )
-        ada_tm.get_task_objective_id = lambda _tid: None  # type: ignore[attr-defined]
+        ada_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
         ada_agent = SimpleNamespace(
             id="manager_1",
             name="TeamArchitect",

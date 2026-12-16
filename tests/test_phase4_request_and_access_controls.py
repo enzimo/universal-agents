@@ -576,15 +576,11 @@ async def test_lead_request_control_callers_resolve_short_labels_attach_authorit
     ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
 
     token_dict = {"bound_to": {"type": "root_task", "id": "root-1"}, "person": "pref-a"}
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        resolve_root_task_id=lambda tid: tid,
-        get_task_info=lambda tid: SimpleNamespace(
+    fake_tm = SimpleNamespace(runtime_state_store=store, get_task_info=lambda tid: SimpleNamespace(
             meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=token_dict))
         )
         if tid == "root-1"
-        else None,
-    )
+        else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid))
     lead_agent = SimpleNamespace(
         id="lead-1",
         team_id=TEAM_EX,
@@ -919,11 +915,7 @@ async def test_c35_control_task_queue_surfaces_team_services_refusal_note(
         id="lead-1",
         team_id=TEAM_EX,
         is_team_lead=True,
-        task_manager=SimpleNamespace(
-            runtime_state_store=store,
-            operations_runtime=_SyncOps(),
-            resolve_root_task_id=lambda tid: tid,
-        ),
+        task_manager=SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid)),
         _logger=logging.getLogger("test.c35"),
     )
     monkeypatch.setattr("custom_tools.providers.task_queue._private_user_scope", lambda _a, **_k: ("person-a", None))
@@ -1292,15 +1284,11 @@ async def test_f2_lead_request_controls_refuse_cross_request_raw_ids_and_never_h
     tok_1 = {"bound_to": {"type": "root_task", "id": "root-1"}, "person": "pref-a"}
     tok_2 = {"bound_to": {"type": "root_task", "id": "root-2"}, "person": "pref-a"}
     tokens = {"root-1": tok_1, "root-2": tok_2}
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        resolve_root_task_id=lambda tid: tid,
-        get_task_info=lambda tid: SimpleNamespace(
+    fake_tm = SimpleNamespace(runtime_state_store=store, get_task_info=lambda tid: SimpleNamespace(
             meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=tokens[tid]))
         )
         if tid in tokens
-        else None,
-    )
+        else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid))
     lead_agent = SimpleNamespace(
         id="lead-1",
         team_id=TEAM_EX,

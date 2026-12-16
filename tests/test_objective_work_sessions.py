@@ -151,7 +151,7 @@ def _objective(manager: TaskManager, *, schedule_id: str | None = None):
         ),
         owner_person_id="objective-user",  # what admission records from the signed context
     )
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         title="Long outcome",
         desired_outcome="Ship a verified multi-session result.",
         why="The result needs sustained work.",
@@ -214,7 +214,7 @@ def test_accepted_policy_gates_plan_and_resume_opens_one_window(tmp_path: Path) 
         accepted_by_task_id=task.task_id,
         acceptance_summary="User explicitly chose daily bounded work sessions.",
     )
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[{"title": "Research", "objective": "Collect evidence."}],
         final_review=False,
@@ -228,7 +228,7 @@ def test_accepted_policy_gates_plan_and_resume_opens_one_window(tmp_path: Path) 
     assert session.required_skills == ["long-horizon-plan-execution"]
     assert manager.objective_work_coordinator.resume_existing_plan(session) is True
 
-    resumed = manager.get_plan(plan.plan_id)
+    resumed = manager.plan_coordinator.get_plan(plan.plan_id)
     assert resumed is not None
     step_task_id = resumed.plan_steps[0].current_step_task_id
     assert step_task_id is not None
@@ -257,7 +257,7 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, 
         accepted_by_task_id=task.task_id,
         acceptance_summary="Use a daily bounded work window.",
     )
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[{"title": "Research", "objective": "Collect evidence."}],
         final_review=False,
@@ -324,7 +324,7 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, 
     window_task = manager.get_task_info("task_work_window")
     assert window_task is not None
     assert window_task.meta.objective_work_session_id
-    resumed = manager.get_plan(plan.plan_id)
+    resumed = manager.plan_coordinator.get_plan(plan.plan_id)
     assert resumed is not None
     step_task_id = resumed.plan_steps[0].current_step_task_id
     assert step_task_id
@@ -463,7 +463,7 @@ def test_one_time_profile_applies_only_to_bound_objective_and_is_idempotent(
         raise RuntimeError("simulated policy schedule-link failure")
 
     monkeypatch.setattr(
-        manager,
+        manager.objective_coordinator,
         "link_schedule_to_objective",
         fail_objective_schedule_link,
     )
@@ -498,7 +498,7 @@ def test_team_profile_application_rechecks_current_administrator_authority(
             task_context=signed_scheduler_token(None, team_id="team", root_task_id=system.task_id),
         )), owner_person_id=None,
     )
-    team = manager.create_objective(task_id=system.task_id, title="Team outcome", desired_outcome="x", why="y")
+    team = manager.objective_coordinator.create_objective(task_id=system.task_id, title="Team outcome", desired_outcome="x", why="y")
     _agent, store = _tool_agent(manager, source.task_id, monkeypatch)
     proposal = tool_json(propose_objective_work_profile(
         profile_name="team-window", cadence_cron="0 */4 * * *", active_seconds=3600,
@@ -514,7 +514,7 @@ def test_team_profile_application_rechecks_current_administrator_authority(
     )
     if already_applied:
         assert "policy" in tool_json(objective_work_profiles(**acceptance))
-    before = manager.get_objective(team.objective_id).model_dump(mode="json")
+    before = manager.objective_coordinator.get_objective(team.objective_id).model_dump(mode="json")
     schedule_count = len(store.get_all())
     meta = manager.get_task_info(source.task_id).meta.model_copy(deep=True)
     meta.gateway_context.task_context = signed_task_token(
@@ -526,7 +526,7 @@ def test_team_profile_application_rechecks_current_administrator_authority(
     bind_task(manager.task_state.current_in_progress_task_id)
     refused = tool_json(objective_work_profiles(**acceptance))
     assert refused == {"error": "No objective could be resolved from the supplied context."}
-    assert manager.get_objective(team.objective_id).model_dump(mode="json") == before
+    assert manager.objective_coordinator.get_objective(team.objective_id).model_dump(mode="json") == before
     assert len(store.get_all()) == schedule_count
 
 
@@ -586,7 +586,7 @@ def _policy_objective(tmp_path: Path):
 
 
 def _event_types(manager: TaskManager, objective_id: str) -> list[ObjectiveEventType]:
-    return [event.event_type for event in manager.get_objective(objective_id).event_log]
+    return [event.event_type for event in manager.objective_coordinator.get_objective(objective_id).event_log]
 
 
 def _policy(manager: TaskManager, objective_id: str):

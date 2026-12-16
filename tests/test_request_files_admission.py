@@ -171,7 +171,7 @@ def _restored(tmp_path: Path, storage: StorageSettings, task_id: str) -> Task:
     """The task as a restarted lead reads it back: what admission saved, before any turn ran."""
 
     tasks = _task_manager(tmp_path, storage)
-    assert tasks.restore_runtime_state() is not None
+    assert tasks.runtime_snapshot_coordinator.restore_runtime_state() is not None
     return tasks.get_task_info(task_id).task
 
 

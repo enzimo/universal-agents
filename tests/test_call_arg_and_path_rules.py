@@ -95,11 +95,7 @@ def test_lookup_pending_aar_review_for_lesson_checks_status_and_person() -> None
             person_id="person-b",
         ),
     }
-    tasks = SimpleNamespace(
-        operations_runtime=_Runtime(),
-        get_after_action_report_review=lambda rid, person_id=None: reviews.get(rid),
-        get_after_action_report_review_by_report_id=lambda rep, person_id=None: None,
-    )
+    tasks = SimpleNamespace(operations_runtime=_Runtime(), after_action_report_coordinator=SimpleNamespace(get_after_action_report_review=lambda rid, person_id=None: reviews.get(rid), get_after_action_report_review_by_report_id=lambda rep, person_id=None: None))
     agent = SimpleNamespace(task_manager=tasks)
 
     review, err = lookup_pending_aar_review_for_lesson(
@@ -325,11 +321,7 @@ def test_aar_save_lesson_logs_person_mismatch_warning(
         status=AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW,
         person_id="person-b",
     )
-    tasks = SimpleNamespace(
-        operations_runtime=_Runtime(),
-        get_after_action_report_review=lambda rid, person_id=None: review if rid == "rev-9" else None,
-        get_after_action_report_review_by_report_id=lambda rep, person_id=None: None,
-    )
+    tasks = SimpleNamespace(operations_runtime=_Runtime(), after_action_report_coordinator=SimpleNamespace(get_after_action_report_review=lambda rid, person_id=None: review if rid == "rev-9" else None, get_after_action_report_review_by_report_id=lambda rep, person_id=None: None))
     agent = SimpleNamespace(task_manager=tasks)
     monkeypatch.setattr(context_memory, "_current_private_history_owner", lambda _a: "person-a")
     monkeypatch.setattr(

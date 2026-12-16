@@ -1861,7 +1861,7 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: "root-1"),
+        task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1")),
         _logger=logging.getLogger("test.f1"),
     )
 

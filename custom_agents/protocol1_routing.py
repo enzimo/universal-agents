@@ -267,26 +267,24 @@ def resolve_local_execution_task_id(
     if not task_id:
         return None
     owner = getattr(task_info_lookup, "__self__", None)
-    get_step_link = getattr(owner, "get_plan_step_task_link", None) if owner is not None else None
-    get_recovery_link = getattr(owner, "get_recovery_link", None) if owner is not None else None
-    if not callable(get_step_link) and not callable(get_recovery_link):
+    plan_coord = getattr(owner, "plan_coordinator", None) if owner is not None else None
+    if plan_coord is None:
         return task_id
     current = str(task_id).strip()
     seen: set[str] = set()
     while current and current not in seen:
         seen.add(current)
         next_id: Optional[str] = None
-        if callable(get_step_link):
-            step_link = get_step_link(current)
-            candidate = (
-                str(getattr(step_link, "root_task_id", "") or "").strip()
-                if step_link is not None
-                else ""
-            )
-            if candidate and candidate != current:
-                next_id = candidate
-        if next_id is None and callable(get_recovery_link):
-            rec_link = get_recovery_link(current)
+        step_link = plan_coord.get_plan_step_task_link(current)
+        candidate = (
+            str(getattr(step_link, "root_task_id", "") or "").strip()
+            if step_link is not None
+            else ""
+        )
+        if candidate and candidate != current:
+            next_id = candidate
+        if next_id is None:
+            rec_link = plan_coord.get_recovery_link(current)
             candidate = (
                 str(getattr(rec_link, "original_task_id", "") or "").strip()
                 if rec_link is not None

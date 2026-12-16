@@ -763,17 +763,9 @@ async def test_c11_startup_reconciliation_adoption_retirement_and_handback_reaso
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(
-        operations_runtime=_SyncOps(),
-        runtime_state_store=store,
-        get_stored_runtime_team_id=lambda: None,
-        restore_runtime_state=lambda: None,
-        get_task_info=lambda _tid: None,
-        get_task_from_db=lambda tid: {"status": ProgressState.COMPLETED}
+    fake_tm = SimpleNamespace(operations_runtime=_SyncOps(), runtime_state_store=store, get_task_info=lambda _tid: None, get_task_from_db=lambda tid: {"status": ProgressState.COMPLETED}
         if tid == "task-drifted-startup"
-        else None,
-        is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-    )
+        else None, is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}, runtime_snapshot_coordinator=SimpleNamespace(get_stored_runtime_team_id=lambda: None, restore_runtime_state=lambda: None))
     fake_deferred = SimpleNamespace(
         stored_team_id=lambda: _async_val(None),
         restore=lambda: _async_val(False),

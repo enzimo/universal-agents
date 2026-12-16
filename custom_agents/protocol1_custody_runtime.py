@@ -237,16 +237,16 @@ def _resolve_root_task_id(task_manager: Any, info: Any, meta: Optional[_Awaiting
     if bound_id:
         return bound_id
     parent_task_id = getattr(info.task, "parent_task_id", None)
-    resolver = getattr(task_manager, "resolve_root_task_id", None)
+    ops_coord = getattr(task_manager, "runtime_operations_coordinator", None)
     if parent_task_id is None:
-        if callable(resolver):
-            resolved = resolver(info.task.task_id)
+        if ops_coord is not None:
+            resolved = ops_coord.resolve_root_task_id(info.task.task_id)
             if isinstance(resolved, str) and resolved.strip():
                 return resolved.strip()
         return str(info.task.task_id)
     tasks_map = getattr(getattr(task_manager, "task_state", None), "tasks", None)
-    if isinstance(tasks_map, dict) and parent_task_id in tasks_map and callable(resolver):
-        resolved = resolver(info.task.task_id)
+    if isinstance(tasks_map, dict) and parent_task_id in tasks_map and ops_coord is not None:
+        resolved = ops_coord.resolve_root_task_id(info.task.task_id)
         if isinstance(resolved, str) and resolved.strip():
             resolved_id = resolved.strip()
             resolved_info = tasks_map.get(resolved_id)

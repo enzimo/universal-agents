@@ -702,7 +702,7 @@ def _fail_persisted_runtime_task(
         row_team_id,
         row_owner_named_agent_type,
     )
-    restored = task_manager.restore_runtime_snapshot_rows(rows)
+    restored = task_manager.runtime_snapshot_coordinator.restore_runtime_snapshot_rows(rows)
     if not restored:
         raise RuntimeError(
             f"Failed to restore persisted runtime snapshot for owner_agent_id={owner_agent_id} before operator failure."

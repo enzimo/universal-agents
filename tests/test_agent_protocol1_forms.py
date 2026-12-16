@@ -1369,7 +1369,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             meta,
             owner_person_id="usr_alice",
         )
-        batch = agent.task_manager.create_turn_action_batch(
+        batch = agent.task_manager.runtime_operations_coordinator.create_turn_action_batch(
             task_id,
             [
                 {
@@ -1383,7 +1383,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             ],
         )
         assert batch is not None
-        agent.task_manager.mark_turn_action_batch_status(batch.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
+        agent.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status(batch.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
         agent.task_manager.update_main_task_state(task_id, ProgressState.WAITING, clock.now.isoformat())
 
         authority = root_task_token(

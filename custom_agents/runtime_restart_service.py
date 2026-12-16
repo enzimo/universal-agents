@@ -436,7 +436,7 @@ def _task_state(task_info: Any, *, current_task_id: str, task_manager: Any) -> R
     # Plan steps and recovery tasks are locally runnable top-level tasks, but
     # still belong to their original execution root. Approve that request,
     # not whichever replaceable step happens to be queued when it is staged.
-    root_id = task_manager.resolve_root_task_id(task_id) or task_id
+    root_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task_id) or task_id
     root_info = task_manager.get_task_info(root_id) or task_info
     # Keep the complete execution graph, flattened under its root. A worker
     # can start a descendant of an approved child without interrupting a new

@@ -209,7 +209,7 @@ async def _fail_delegated_subtask_after_pause_resolution(
     if subtask_info is None:
         return
     transitioned = await self.task_manager.operations_runtime.run(
-        self.task_manager.try_transition_task_state,
+        self.task_manager.runtime_operations_coordinator.try_transition_task_state,
         subtask_info.task.task_id,
         allowed_from={
             ProgressState.NOT_STARTED,
@@ -1084,7 +1084,7 @@ async def _handle_task_query_for_parent(
         and not from_runtime_mailbox
     ):
         root_task_id = task_query_response_root_task_id(
-            self.task_manager.resolve_root_task_id, task_query_msg
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, task_query_msg
         )
         if await self.task_manager.operations_runtime.run(
             self._runtime_coordinator().defer_envelope_if_blocked,
@@ -1484,7 +1484,7 @@ async def _handle_task_query_for_parent(
                 isinstance(result, Task)
                 and result.answer
                 and not await self.task_manager.operations_runtime.run(
-                    self.task_manager.is_final_review_pending, parent_task_id
+                    self.task_manager.plan_coordinator.is_final_review_pending, parent_task_id
                 )
             ):
                 if await self.task_manager.operations_runtime.run(
@@ -2160,7 +2160,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
         current.owner_person_id = verified_owner
         if received_attachments is not None:
             current.received_request_attachments = received_attachments
-        self.task_manager._persist_runtime_state(task_id=task_id, single_task=True)
+        self.task_manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
         if getattr(updated_meta, "conversation_id", None):
             record_task_conversation_history(
                 task_manager=self.task_manager,
@@ -2394,7 +2394,7 @@ async def _apply_task_processing_result(
             if await self.task_manager.operations_runtime.run(
                 self.task_manager.get_task_info, task_id
             ) is not None and not await self.task_manager.operations_runtime.run(
-                self.task_manager.is_final_review_pending, task_id
+                self.task_manager.plan_coordinator.is_final_review_pending, task_id
             ):
                 task_info = await self.task_manager.operations_runtime.run(
                     self.task_manager.update_task_result,
@@ -2590,7 +2590,7 @@ async def _handle_task_response(
 
     if not from_runtime_mailbox:
         root_task_id = task_response_root_task_id(
-            self.task_manager.resolve_root_task_id, sub_task_response
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, sub_task_response
         )
         if await self.task_manager.operations_runtime.run(
             self._runtime_coordinator().defer_envelope_if_blocked,
@@ -2737,7 +2737,7 @@ async def _handle_task_response(
         self.task_manager.is_terminal_state, next_state
     ):
         transitioned = await self.task_manager.operations_runtime.run(
-            self.task_manager.try_transition_task_state,
+            self.task_manager.runtime_operations_coordinator.try_transition_task_state,
             subtask_id,
             allowed_from={
                 ProgressState.ACCEPTED,
@@ -2875,7 +2875,7 @@ async def _handle_task_response(
             if subtask_info is None:
                 return
             await self.task_manager.operations_runtime.run(
-                self.task_manager.try_transition_task_state,
+                self.task_manager.runtime_operations_coordinator.try_transition_task_state,
                 subtask_info.task.task_id,
                 allowed_from={ProgressState.PAUSED},
                 to_state=ProgressState.FAILED,

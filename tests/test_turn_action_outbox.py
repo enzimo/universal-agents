@@ -207,7 +207,7 @@ def test_secure_credential_collection_blocks_later_same_turn_response(tmp_path, 
     assert "Secure credential collection request dispatched" in (
         records[1].last_error or ""
     )
-    batch = manager.get_turn_action_batch(records[0].batch_id)
+    batch = manager.runtime_operations_coordinator.get_turn_action_batch(records[0].batch_id)
     assert batch is not None
     assert batch.status == "waiting_external_result"
 
@@ -259,7 +259,7 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
 ) -> None:
     manager = _make_task_manager(tmp_path)
     _add_active_parent_task(manager)
-    batch = manager.create_turn_action_batch(
+    batch = manager.runtime_operations_coordinator.create_turn_action_batch(
         "task_parent",
         [
             {
@@ -274,7 +274,7 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
     )
     assert batch is not None
     action_id = f"{batch.batch_id}_action_0"
-    record = manager.mark_turn_action_record(
+    record = manager.runtime_operations_coordinator.mark_turn_action_record(
         action_id, status="dispatching", phase="publish"
     )
     assert record is not None
@@ -282,10 +282,10 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
         datetime.now(timezone.utc) - timedelta(seconds=120)
     ).isoformat()
 
-    marked = manager.mark_stale_dispatching_turn_actions(stale_after_seconds=30.0)
+    marked = manager.runtime_operations_coordinator.mark_stale_dispatching_turn_actions(stale_after_seconds=30.0)
 
     assert [item.action_id for item in marked] == [action_id]
-    restored_record = manager.get_turn_action_record(action_id)
+    restored_record = manager.runtime_operations_coordinator.get_turn_action_record(action_id)
     assert restored_record is not None
     assert restored_record.status == "retry_scheduled"
     assert restored_record.next_retry_at
@@ -683,20 +683,20 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
         )
 
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert repair_code not in agent._runtime_repair_anomaly_counts
 
     # Simulate a process restart: reload the same SQLite outbox DB on a fresh TaskManager/agent.
     restarted_manager = _make_task_manager(tmp_path)
-    restarted_manager.restore_runtime_state()
-    restarted_record = restarted_manager.get_turn_action_record(stored.action_id)
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_record = restarted_manager.runtime_operations_coordinator.get_turn_action_record(stored.action_id)
     assert restarted_record is not None
     assert (
         restarted_record.payload_json["action"][payload_key]["parent_task_id"]
         == parent.task_id
     )
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         restarted_record.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -715,7 +715,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
     dispatched_envelope, _ = published_messages[0]
     assert dispatched_envelope.msg_content.parent_task_id == parent.task_id
     assert repair_code not in restarted_agent._runtime_repair_anomaly_counts
-    completed_record = restarted_manager.get_turn_action_record(stored.action_id)
+    completed_record = restarted_manager.runtime_operations_coordinator.get_turn_action_record(stored.action_id)
     assert completed_record is not None
     assert completed_record.status == "completed"
 
@@ -788,7 +788,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
             )
         )
     tq_batch = next(iter(manager_tq.execution_state.turn_action_batches.values()))
-    (tq_stored,) = manager_tq.list_turn_action_records(tq_batch.batch_id)
+    (tq_stored,) = manager_tq.runtime_operations_coordinator.list_turn_action_records(tq_batch.batch_id)
     assert tq_stored.payload_json["action"][payload_key]["parent_task_id"] == parent_tq.task_id
     assert agent_tq._runtime_repair_anomaly_counts == {}
 
@@ -843,7 +843,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     assert first_attempt_env.msg_content.parent_task_id == parent_direct.task_id
     assert agent_direct._runtime_repair_anomaly_counts == {}
     direct_batch = next(iter(manager_direct.execution_state.turn_action_batches.values()))
-    direct_records = manager_direct.list_turn_action_records(direct_batch.batch_id)
+    direct_records = manager_direct.runtime_operations_coordinator.list_turn_action_records(direct_batch.batch_id)
     assert direct_records[0].payload_json["action"][payload_key]["parent_task_id"] == parent_direct.task_id
     assert direct_records[0].status == "completed"
     assert direct_records[1].status == "blocked"
@@ -889,13 +889,13 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
             )
         )
     replay_batch = next(iter(manager_replay.execution_state.turn_action_batches.values()))
-    (stored,) = manager_replay.list_turn_action_records(replay_batch.batch_id)
+    (stored,) = manager_replay.runtime_operations_coordinator.list_turn_action_records(replay_batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent_replay.task_id
     assert agent_replay._runtime_repair_anomaly_counts == {}
 
     restarted_manager = _make_task_manager(replay_dir)
-    restarted_manager.restore_runtime_state()
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         stored.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -975,7 +975,7 @@ def test_credential_and_signup_empty_parent_task_id_filled_without_anomaly(
     assert len(published) == 1
     assert published[0][0].msg_content.parent_task_id == parent.task_id
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert agent._runtime_repair_anomaly_counts == {}
 
@@ -1058,7 +1058,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
         )
 
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert agent._runtime_repair_anomaly_counts == {expected_event: 1}
     recorded = agent._runtime_repair_anomalies[-1]
@@ -1069,8 +1069,8 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
     assert recorded["details"]["expected_parent_task_id"] == parent.task_id
 
     restarted_manager = _make_task_manager(tmp_path)
-    restarted_manager.restore_runtime_state()
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         stored.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -1348,7 +1348,7 @@ def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
     ]
     assert records[1].recoverability == "model_recovery"
     assert manager.get_task_info(parent.task_id).state == ProgressState.PARTIAL
-    brief = manager.build_turn_action_recovery_brief(records[1].batch_id)
+    brief = manager.runtime_operations_coordinator.build_turn_action_recovery_brief(records[1].batch_id)
     assert "Runtime Action Recovery Brief" in brief
     assert "Completed actions:" in brief
     assert "Blocked actions not attempted:" in brief
@@ -1400,7 +1400,7 @@ def _turn_on_the_real_outbox(agent, manager, model_call):
 
 def _saved_note(tmp_path, task_id: str) -> str:
     reloaded = _make_task_manager(tmp_path)
-    reloaded.restore_runtime_state()
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
     return reloaded.read_runtime_resume_directive(task_id) or ""
 
 
@@ -1552,13 +1552,13 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     manager.append_runtime_resume_directive(parent.task_id, ACCESS_NOTE)
     read = TurnStartNotes(parent.task_id, resume_directive=ACCESS_NOTE)
 
-    assert manager.create_turn_action_batch("task_unknown", [], release_notes=read) is None
+    assert manager.runtime_operations_coordinator.create_turn_action_batch("task_unknown", [], release_notes=read) is None
     assert ACCESS_NOTE in _saved_note(tmp_path, parent.task_id)  # no decision recorded, note kept
 
-    batch = manager.create_turn_action_batch(parent.task_id, [], release_notes=read)
+    batch = manager.runtime_operations_coordinator.create_turn_action_batch(parent.task_id, [], release_notes=read)
     reloaded = _make_task_manager(tmp_path)
-    reloaded.restore_runtime_state()
-    assert reloaded.get_turn_action_batch(batch.batch_id) is not None
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
+    assert reloaded.runtime_operations_coordinator.get_turn_action_batch(batch.batch_id) is not None
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
 
 

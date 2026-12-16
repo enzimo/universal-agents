@@ -111,9 +111,9 @@ def resolve_coordination_root_task_id(
         return ""
 
     if task_manager is not None:
-        resolver = getattr(task_manager, "resolve_root_task_id", None)
-        if callable(resolver):
-            resolved = resolver(active_tid)
+        ops_coord = getattr(task_manager, "runtime_operations_coordinator", None)
+        if ops_coord is not None:
+            resolved = ops_coord.resolve_root_task_id(active_tid)
             if isinstance(resolved, str) and resolved.strip():
                 return resolved.strip()
     return active_tid

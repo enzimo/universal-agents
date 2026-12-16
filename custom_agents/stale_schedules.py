@@ -236,7 +236,7 @@ def _missing_agent_types(agent: Any, schedules: Iterable[ScheduleFacts]) -> froz
 def _closed_objectives(agent: Any, schedules: Iterable[ScheduleFacts]) -> frozenset[str]:
     closed: set[str] = set()
     for objective_id in {facts.objective_id for facts in schedules if facts.objective_id and not facts.system_managed}:
-        objective = agent.task_manager.get_objective(objective_id)
+        objective = agent.task_manager.objective_coordinator.get_objective(objective_id)
         status = getattr(objective, "status", None)
         if objective is None or str(getattr(status, "value", status)) not in _OPEN_OBJECTIVE_STATES:
             closed.add(objective_id)

@@ -2574,6 +2574,7 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
 @pytest.mark.asyncio
 async def test_f7_custody_coordinator_routes_task_manager_mutations_through_operations_runtime(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F7 (CON-1/GEN-6/FA-11): Protocol1CustodyCoordinator runs all TaskManager reads and mutations
     inside task_manager.operations_runtime (BlockingIOLane), never directly on the event loop."""
@@ -2597,13 +2598,13 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
     )
 
     inside_flags: list[bool] = []
-    orig_persist = manager._persist_runtime_state
+    orig_persist = manager.runtime_snapshot_coordinator._persist_runtime_state
 
     def _spy_persist(*args: Any, **kwargs: Any) -> None:
         inside_flags.append(manager.operations_runtime.inside_operation())
         orig_persist(*args, **kwargs)
 
-    manager._persist_runtime_state = _spy_persist  # type: ignore[method-assign]
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", _spy_persist)
 
     coordinator = Protocol1CustodyCoordinator(
         agent_id="worker_1",

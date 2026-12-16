@@ -293,18 +293,7 @@ class _HookTestEnv:
             review_map[record.review_id] = updated
             return updated
 
-        task_manager = SimpleNamespace(
-            storage_settings=self.storage,
-            current_task_id=task_id,
-            operations_runtime=_SyncRuntime(),
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            get_after_action_report_review=lambda rid, person_id=None: review_map.get(rid),
-            get_after_action_report_review_by_report_id=lambda rep, person_id=None: None,
-            resolve_after_action_report_review=_resolve_review,
-            task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_kw: None),
-            add_task_terminal_callback=lambda _cb: None,
-            add_task_release_callback=lambda _cb: None,
-        )
+        task_manager = SimpleNamespace(storage_settings=self.storage, current_task_id=task_id, operations_runtime=_SyncRuntime(), get_task_info=lambda _tid: SimpleNamespace(meta=meta), task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_kw: None), add_task_terminal_callback=lambda _cb: None, add_task_release_callback=lambda _cb: None, after_action_report_coordinator=SimpleNamespace(get_after_action_report_review=lambda rid, person_id=None: review_map.get(rid), get_after_action_report_review_by_report_id=lambda rep, person_id=None: None, resolve_after_action_report_review=_resolve_review))
         bind_task(task_id)
         agent = SimpleNamespace(
             id=f"agent-{agent_type}-{task_id}",

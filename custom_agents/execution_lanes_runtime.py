@@ -215,7 +215,7 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         ]
         for lane in (await run(partial(lanes_for_messages, agent.task_manager), contents)).values():
             add(lane)
-    for record in await run(agent.task_manager.due_turn_action_retry_records):
+    for record in await run(agent.task_manager.runtime_operations_coordinator.due_turn_action_retry_records):
         add(await lane_of(agent, record.source_task_id))
     for root_task_id in await drainable_mailbox_roots(agent):
         add(await lane_of(agent, root_task_id))

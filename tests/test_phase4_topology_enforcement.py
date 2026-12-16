@@ -1857,14 +1857,7 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         message_id="msg_c28_topo",
         side_effects={},
     )
-    fake_tm = SimpleNamespace(
-        operations_runtime=_Ops(),
-        get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None,
-        block_turn_actions_after=lambda batch_id, idx, reason="": None,
-        mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)),
-        mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status)),
-        append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)),
-    )
+    fake_tm = SimpleNamespace(operations_runtime=_Ops(), append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)), runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None, block_turn_actions_after=lambda batch_id, idx, reason="": None, mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)), mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status))))
     fake_agent = SimpleNamespace(
         id="lead_1",
         name="TeamLead",

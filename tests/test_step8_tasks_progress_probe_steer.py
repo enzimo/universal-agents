@@ -1338,7 +1338,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         # Simulate crash before _resume_interrupted_task_turn runs: fresh TaskManager + recover_task_states.
         manager_restarted = TaskManager(db_path=str(tmp_path / "f6_b.db"))
         manager_restarted.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
-        manager_restarted.restore_runtime_state()
+        manager_restarted.runtime_snapshot_coordinator.restore_runtime_state()
         restarted_agent = SimpleNamespace(
             id="lead_1",
             name="TeamArchitect",

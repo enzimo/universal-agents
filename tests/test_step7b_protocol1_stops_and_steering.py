@@ -200,7 +200,18 @@ class _MiniTaskManager:
             return str(info.task.parent_task_id)
         return self._parents.get(task_id)
 
-    def resolve_root_task_id(self, task_id: str) -> str:
+    @property
+    def runtime_operations_coordinator(self) -> Any:
+        return SimpleNamespace(
+            resolve_root_task_id=self._resolve_root_task_id,
+            get_turn_action_batch=lambda _batch_id: None,
+        )
+
+    @property
+    def runtime_snapshot_coordinator(self) -> Any:
+        return SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
+
+    def _resolve_root_task_id(self, task_id: str) -> str:
         cur = task_id
         while cur in self._parents and self._parents[cur] in self.task_state.tasks:
             cur = self._parents[cur]

@@ -68,7 +68,7 @@ async def _resume_task_with_directive(self: Any, parent_task_info: TaskInfo, dir
         if isinstance(result, Task) and result.answer:
             run = self.task_manager.operations_runtime.run
             if (
-                not await run(self.task_manager.is_final_review_pending, parent_task_id)
+                not await run(self.task_manager.plan_coordinator.is_final_review_pending, parent_task_id)
                 and await run(self.task_manager.get_task_info, parent_task_id) is not None
                 and not await run(self.task_manager.has_pending_subtasks, parent_task_id)
             ):

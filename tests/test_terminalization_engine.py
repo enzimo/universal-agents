@@ -88,14 +88,14 @@ def _add_root(
 
 def _setup_task_with_objective(mgr: TaskManager, task_id: str) -> str:
     _add_root(mgr, task_id)
-    objective = mgr.create_objective(
+    objective = mgr.objective_coordinator.create_objective(
         task_id=task_id,
         title=f"Objective for {task_id}",
         desired_outcome="Finish cleanly",
         why="Test terminalization",
     )
     if objective.current_plan_id:
-        plan = mgr.get_plan(objective.current_plan_id)
+        plan = mgr.plan_coordinator.get_plan(objective.current_plan_id)
         assert plan is not None
         plan.status = PlanStatus.COMPLETED
         mgr.plan_repository.save_plan(plan)
@@ -112,7 +112,7 @@ def _inject_single_fault(
     hits = {"n": 0}
 
     if fault_site == "tracking_persist":
-        orig = mgr._persist_runtime_state
+        orig = mgr.runtime_snapshot_coordinator._persist_runtime_state
 
         def fail_once(*args: Any, **kwargs: Any) -> Any:
             hits["n"] += 1
@@ -120,7 +120,7 @@ def _inject_single_fault(
                 raise RuntimeError("transient tracking persist error")
             return orig(*args, **kwargs)
 
-        monkeypatch.setattr(mgr, "_persist_runtime_state", fail_once)
+        monkeypatch.setattr(mgr.runtime_snapshot_coordinator, "_persist_runtime_state", fail_once)
         return hits
 
     if fault_site == "history":
@@ -156,7 +156,7 @@ def _inject_single_fault(
         return hits
 
     if fault_site == "recovery_merge":
-        orig = mgr.merge_recovery_result_and_resume_original
+        orig = mgr.plan_coordinator.merge_recovery_result_and_resume_original
 
         def fail_once(*args: Any, **kwargs: Any) -> Any:
             hits["n"] += 1
@@ -164,11 +164,11 @@ def _inject_single_fault(
                 raise RuntimeError("transient recovery merge error")
             return orig(*args, **kwargs)
 
-        monkeypatch.setattr(mgr, "merge_recovery_result_and_resume_original", fail_once)
+        monkeypatch.setattr(mgr.plan_coordinator, "merge_recovery_result_and_resume_original", fail_once)
         return hits
 
     if fault_site == "plan_step_merge":
-        orig = mgr.merge_plan_step_result_and_continue
+        orig = mgr.plan_coordinator.merge_plan_step_result_and_continue
 
         def fail_once(*args: Any, **kwargs: Any) -> Any:
             hits["n"] += 1
@@ -176,7 +176,7 @@ def _inject_single_fault(
                 raise RuntimeError("transient plan step merge error")
             return orig(*args, **kwargs)
 
-        monkeypatch.setattr(mgr, "merge_plan_step_result_and_continue", fail_once)
+        monkeypatch.setattr(mgr.plan_coordinator, "merge_plan_step_result_and_continue", fail_once)
         return hits
 
     if fault_site == "objective_finish":
@@ -205,7 +205,7 @@ def _inject_single_fault(
         return hits
 
     if fault_site == "aar_window":
-        orig = mgr.begin_after_action_report_completion_window
+        orig = mgr.after_action_report_coordinator.begin_after_action_report_completion_window
 
         def fail_once(*args: Any, **kwargs: Any) -> Any:
             hits["n"] += 1
@@ -213,7 +213,7 @@ def _inject_single_fault(
                 raise RuntimeError("transient aar window error")
             return orig(*args, **kwargs)
 
-        monkeypatch.setattr(mgr, "begin_after_action_report_completion_window", fail_once)
+        monkeypatch.setattr(mgr.after_action_report_coordinator, "begin_after_action_report_completion_window", fail_once)
         return hits
 
     if fault_site == "archive":
@@ -342,7 +342,7 @@ def test_a1_single_fault_at_every_effect_recovers_and_applies_once(
     assert len(emitted_terminal_activities) == 1
 
     # Exactly one objective review recorded on the stored Objective.
-    stored_obj = mgr.get_objective(objective_id)
+    stored_obj = mgr.objective_coordinator.get_objective(objective_id)
     assert stored_obj is not None
     reviews = [
         e
@@ -367,7 +367,7 @@ def test_c09_complete_task_objective_review_save_failed_then_retry_opens_one_aar
     objective_id = _setup_task_with_objective(mgr, task_id)
     ts = _utc(0)
 
-    recorded = mgr.record_after_action_report(
+    recorded = mgr.after_action_report_coordinator.record_after_action_report(
         AfterActionReport(
             report_id="aar-c09-1",
             source_task_id="t-complete-obj-aar-child",
@@ -411,7 +411,7 @@ def test_c09_complete_task_objective_review_save_failed_then_retry_opens_one_aar
     assert archived is not None
     assert archived["status"] == ProgressState.COMPLETED
 
-    stored_obj = mgr.get_objective(objective_id)
+    stored_obj = mgr.objective_coordinator.get_objective(objective_id)
     assert stored_obj is not None
     reviews = [
         e
@@ -438,7 +438,7 @@ def test_a2_restart_between_effects_never_duplicates_retry_history_or_activity(
     mgr1 = TaskManager(db_path=db_path)
     mgr1.set_owner_identity("agent-1", "Manager", "team", TEAM_ARCHITECT_AGENT_TYPE)
     _add_root(mgr1, "root-restart")
-    plan = mgr1.activate_plan_execution(
+    plan = mgr1.plan_coordinator.activate_plan_execution(
         "root-restart",
         steps=[{"title": "Step A", "objective": "Run once"}],
         final_review=False,
@@ -494,7 +494,7 @@ def test_a2_restart_between_effects_never_duplicates_retry_history_or_activity(
     # Process restarts into mgr2 on the same SQLite DB.
     mgr2 = TaskManager(db_path=db_path)
     mgr2.set_owner_identity("agent-1", "Manager", "team", TEAM_ARCHITECT_AGENT_TYPE)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
 
     orig_emit2 = mgr2._emit_activity
 
@@ -578,7 +578,7 @@ def test_finish_pending_terminalizations_ignores_terminal_delegated_subtasks(
 
     mgr2 = TaskManager(db_path=db_path)
     mgr2.set_owner_identity("agent-1", "Manager", "team", TEAM_ARCHITECT_AGENT_TYPE)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert set(mgr2.execution_state.terminalization_records) == {"main-unarchived"}
 
     res = mgr2.finish_pending_terminalizations(now_ts=_utc(60), spaced_pass=False)
@@ -647,7 +647,7 @@ def test_forced_archive_after_bound_unsticks_waiting_parents_and_respects_user_q
     mgr = _manager(tmp_path, "forced_parents")
 
     _add_root(mgr, "root-plan")
-    plan = mgr.activate_plan_execution(
+    plan = mgr.plan_coordinator.activate_plan_execution(
         "root-plan",
         steps=[{"title": "Broken merge step", "objective": "Fail merge"}],
         final_review=False,
@@ -660,7 +660,7 @@ def test_forced_archive_after_bound_unsticks_waiting_parents_and_respects_user_q
     _add_root(mgr, "orig-recov")
     mgr.set_task_plan("orig-recov", "Original plan")
     mgr.update_main_task_state("orig-recov", ProgressState.WAITING, _utc(0))
-    ri = mgr.start_isolated_recovery_task(
+    ri = mgr.plan_coordinator.start_isolated_recovery_task(
         "orig-recov",
         failure_type="context_pressure",
         failure_summary="full",
@@ -674,7 +674,7 @@ def test_forced_archive_after_bound_unsticks_waiting_parents_and_respects_user_q
     _add_root(mgr, "orig-user-query")
     mgr.set_task_plan("orig-user-query", "User query plan")
     mgr.update_main_task_state("orig-user-query", ProgressState.WAITING, _utc(0))
-    ri_q = mgr.start_isolated_recovery_task(
+    ri_q = mgr.plan_coordinator.start_isolated_recovery_task(
         "orig-user-query",
         failure_type="context_pressure",
         failure_summary="full",
@@ -691,12 +691,12 @@ def test_forced_archive_after_bound_unsticks_waiting_parents_and_respects_user_q
     )
 
     monkeypatch.setattr(
-        mgr,
+        mgr.plan_coordinator,
         "merge_plan_step_result_and_continue",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("plan db permanently broken")),
     )
     monkeypatch.setattr(
-        mgr,
+        mgr.plan_coordinator,
         "merge_recovery_result_and_resume_original",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("recovery db permanently broken")),
     )
@@ -743,7 +743,7 @@ def test_aar_completion_window_returned_on_retry_and_scheduled_once(
     mgr = _manager(tmp_path, "aar_retry")
     _add_root(mgr, "t-aar")
     ts = _utc(0)
-    recorded = mgr.record_after_action_report(
+    recorded = mgr.after_action_report_coordinator.record_after_action_report(
         AfterActionReport(
             report_id="aar-1",
             source_task_id="t-aar-child",
@@ -770,13 +770,13 @@ def test_aar_completion_window_returned_on_retry_and_scheduled_once(
     assert len(res.aar_batches) == 1
     assert res.aar_batches[0].batch_id == batch.batch_id
 
-    mgr.mark_after_action_report_batch_scheduled(
+    mgr.after_action_report_coordinator.mark_after_action_report_batch_scheduled(
         batch.batch_id,
         scheduled_message_id="sched-msg-1",
         scheduled_review_task_id="review-task-1",
         timestamp=_utc(6),
     )
-    assert mgr.begin_after_action_report_completion_window("t-aar", timestamp=_utc(7)) == []
+    assert mgr.after_action_report_coordinator.begin_after_action_report_completion_window("t-aar", timestamp=_utc(7)) == []
 
 
 def test_mark_terminal_requester_notified_and_turn_finalized_persist_until_archived(
@@ -806,7 +806,7 @@ def test_mark_terminal_requester_notified_and_turn_finalized_persist_until_archi
 
     mgr2 = TaskManager(db_path=db_path)
     mgr2.set_owner_identity("agent-1", "Manager", "team", TEAM_ARCHITECT_AGENT_TYPE)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     rec2 = mgr2.execution_state.terminalization_records["t-unarchived"]
     assert rec2.turn_finalized is True
     assert rec2.requester_notified is True
@@ -1115,7 +1115,7 @@ def test_forced_archive_clears_plan_step_so_woken_root_stays_unstuck(
 
     mgr = _manager(tmp_path, "force_plan_clear")
     _add_root(mgr, "root")
-    plan = mgr.activate_plan_execution(
+    plan = mgr.plan_coordinator.activate_plan_execution(
         "root",
         steps=[{"title": "S", "objective": "o"}],
         final_review=False,
@@ -1126,7 +1126,7 @@ def test_forced_archive_clears_plan_step_so_woken_root_stays_unstuck(
     mgr.update_main_task_state("root", ProgressState.WAITING, _utc(0))
 
     monkeypatch.setattr(
-        mgr,
+        mgr.plan_coordinator,
         "merge_plan_step_result_and_continue",
         lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("deterministic bug in merge")),
     )
@@ -1145,16 +1145,16 @@ def test_forced_archive_clears_plan_step_so_woken_root_stays_unstuck(
     assert mgr.get_task_info("root").state == ProgressState.PARTIAL
     assert "root" in mgr.task_state.task_queue
 
-    stored_plan = mgr.get_plan(plan.plan_id)
+    stored_plan = mgr.plan_coordinator.get_plan(plan.plan_id)
     assert stored_plan is not None
     assert stored_plan.plan_steps[0].status == ExecutionPlanItemStatus.BLOCKED
     assert stored_plan.plan_steps[0].failure_type == "forced_archive_after_merge_failures"
     assert stored_plan.plan_steps[0].current_step_task_id is None
     assert stored_plan.active_execution_task_id is None
-    assert mgr.is_plan_execution_root_active("root") is False
+    assert mgr.plan_coordinator.is_plan_execution_root_active("root") is False
 
     mgr.update_main_task_state("root", ProgressState.IN_PROGRESS, _utc(400))
-    projected = mgr.project_task_state_after_batch(
+    projected = mgr.runtime_operations_coordinator.project_task_state_after_batch(
         "root", batch_id=None, reason="turn ended", timestamp=_utc(410)
     )
     assert projected != ProgressState.WAITING
@@ -1174,7 +1174,7 @@ def test_forced_archive_does_not_unstick_parent_with_blocker_subtask_or_prior_re
     mgr = _manager(tmp_path, "parent_guards")
 
     _add_root(mgr, "root-blocker")
-    plan_b = mgr.activate_plan_execution(
+    plan_b = mgr.plan_coordinator.activate_plan_execution(
         "root-blocker", steps=[{"title": "B", "objective": "b"}], final_review=False
     )
     assert plan_b is not None
@@ -1186,7 +1186,7 @@ def test_forced_archive_does_not_unstick_parent_with_blocker_subtask_or_prior_re
     )
 
     _add_root(mgr, "root-subtask")
-    plan_s = mgr.activate_plan_execution(
+    plan_s = mgr.plan_coordinator.activate_plan_execution(
         "root-subtask", steps=[{"title": "S", "objective": "s"}], final_review=False
     )
     assert plan_s is not None
@@ -1206,7 +1206,7 @@ def test_forced_archive_does_not_unstick_parent_with_blocker_subtask_or_prior_re
     mgr.update_main_task_state("root-subtask", ProgressState.WAITING, _utc(0))
 
     _add_root(mgr, "root-resumed")
-    plan_r = mgr.activate_plan_execution(
+    plan_r = mgr.plan_coordinator.activate_plan_execution(
         "root-resumed", steps=[{"title": "R", "objective": "r"}], final_review=False
     )
     assert plan_r is not None
@@ -1221,7 +1221,7 @@ def test_forced_archive_does_not_unstick_parent_with_blocker_subtask_or_prior_re
     )
 
     monkeypatch.setattr(
-        mgr,
+        mgr.plan_coordinator,
         "merge_plan_step_result_and_continue",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("merge broken")),
     )
@@ -1262,13 +1262,13 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
     mgr1 = TaskManager(db_path=db_path)
     mgr1.set_owner_identity("agent-1", "Manager", "team", TEAM_ARCHITECT_AGENT_TYPE)
     _add_root(mgr1, "root")
-    objective = mgr1.create_objective(
+    objective = mgr1.objective_coordinator.create_objective(
         task_id="root",
         title="Obj",
         desired_outcome="Done",
         why="Test hard stop",
     )
-    plan = mgr1.activate_plan_execution(
+    plan = mgr1.plan_coordinator.activate_plan_execution(
         "root",
         steps=[{"title": "Step 1", "objective": "Run"}],
         final_review=False,
@@ -1302,7 +1302,7 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
         )
     elif stop_after == "activity":
         monkeypatch.setattr(
-            mgr1,
+            mgr1.plan_coordinator,
             "merge_recovery_result_and_resume_original",
             lambda *_a, **_kw: (_ for _ in ()).throw(_HardStop("stopped after activity")),
         )
@@ -1314,7 +1314,7 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
         )
     elif stop_after == "objective_finish":
         monkeypatch.setattr(
-            mgr1,
+            mgr1.objective_coordinator,
             "review_objective_after_task_terminal",
             lambda *_a, **_kw: (_ for _ in ()).throw(_HardStop("stopped after objective_finish")),
         )
@@ -1347,7 +1347,7 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
         return orig_emit2(*args, **kwargs)
 
     monkeypatch.setattr(mgr2, "_emit_activity", spy_emit2)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     mgr2.finish_pending_terminalizations(now_ts=_utc(10), spaced_pass=False)
 
     assert mgr2.get_task_info(step1) is None
@@ -1364,10 +1364,10 @@ def test_restart_after_each_effect_never_duplicates_and_pins_activity_persist(
 
     retry_links = [tid for tid in mgr2.plan_state.plan_step_task_links if tid != step1]
     assert len(retry_links) == 1
-    stored_plan = mgr2.get_plan(plan.plan_id)
+    stored_plan = mgr2.plan_coordinator.get_plan(plan.plan_id)
     assert stored_plan is not None
     assert len(stored_plan.plan_steps[0].step_task_ids) == 2
-    stored_obj = mgr2.get_objective(objective.objective_id)
+    stored_obj = mgr2.objective_coordinator.get_objective(objective.objective_id)
     assert stored_obj is not None
     reviews = [
         e

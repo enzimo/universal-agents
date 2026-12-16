@@ -428,10 +428,7 @@ def test_restore_saved_tasks_restores_own_work_first_without_adopting_gone_sibli
         team_id=TEAM,
         named_agent_type="Researcher",
         _logger=logging.getLogger("test.restore"),
-        task_manager=SimpleNamespace(
-            operations_runtime=_OpsRuntime(),
-            restore_runtime_state=_restore_own,
-        ),
+        task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=_restore_own)),
     )
 
     restored = asyncio.run(_restore_saved_tasks(agent, same_role_takeover_enabled=True))
@@ -448,7 +445,7 @@ def test_restore_saved_tasks_restores_own_work_first_without_adopting_gone_sibli
         return {"task_count": 1, "top_level_task_ids": ["task_sibling"]}
 
     monkeypatch.setattr("custom_agents.runtime_recovery._take_over_saved_tasks", _takeover)
-    agent.task_manager.restore_runtime_state = lambda: None
+    monkeypatch.setattr(agent.task_manager.runtime_snapshot_coordinator, "restore_runtime_state", lambda: None)
     restored_sibling = asyncio.run(_restore_saved_tasks(agent, same_role_takeover_enabled=True))
     assert takeover_called is True
     assert restored_sibling is not None and restored_sibling["top_level_task_ids"] == ["task_sibling"]
@@ -763,13 +760,7 @@ def test_c13_idle_sibling_startup_takeover_defers_to_restarting_stable_worker(
         _recovered_previous_agent_ids=(),
         _logger=logging.getLogger("test.c13"),
         deferred_inbox=_FakeDeferredInbox(),
-        task_manager=SimpleNamespace(
-            operations_runtime=_OpsRuntime(),
-            runtime_state_store=store,
-            storage_settings=settings,
-            restore_runtime_state=lambda: None,
-            restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1},
-        ),
+        task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})),
     )
 
     with caplog.at_level(logging.INFO):
@@ -980,13 +971,7 @@ def test_c16_overnight_restart_defers_startup_takeover_and_allows_post_grace_orp
         _agent_liveness_owner_gone_after_seconds=600.0,
         _recovered_previous_agent_ids=(),
         deferred_inbox=_FakeDeferredInbox(),
-        task_manager=SimpleNamespace(
-            operations_runtime=_OpsRuntime(),
-            runtime_state_store=store,
-            storage_settings=settings,
-            restore_runtime_state=lambda: None,
-            restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1},
-        ),
+        task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})),
     )
 
     # Idle sibling reaches startup recovery first: must NOT steal the 8-hour-old active stable owner's task or deferred inbox.
@@ -1233,15 +1218,9 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         _logger=logging.getLogger("test.f1.replacement"),
         _agent_state_store=None,
         _recovered_previous_agent_ids=[],
-        task_manager=SimpleNamespace(
-            _db_path=str(tmp_path / "f1_takeover.db"),
-            storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
-            runtime_state_store=store,
-            operations_runtime=_OpsRuntime(),
-            restore_runtime_state_for_owner_ids=lambda oids: (
+        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids), "top_level_task_ids": ["task_dead_f1"]}
-            ),
-        ),
+            ))),
     )
 
     # Takeover replacement aimed at dead_worker_id MUST NOT apply own-start grace.
@@ -1267,15 +1246,9 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
             _started_at=now,
             _logger=logging.getLogger(f"test.c31.{non_takeover_source}"),
             _agent_state_store=None,
-            task_manager=SimpleNamespace(
-                _db_path=str(tmp_path / "f1_takeover.db"),
-                storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
-                runtime_state_store=store,
-                operations_runtime=_OpsRuntime(),
-                restore_runtime_state_for_owner_ids=lambda oids: (
+            task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                     adopted_owners.extend(oids) or {"task_count": len(oids)}
-                ),
-            ),
+                ))),
         )
         assert (
             is_restarting_active_stable_agent(
@@ -1332,15 +1305,9 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         _logger=logging.getLogger("test.c31.pool_exec"),
         _agent_state_store=None,
         _recovered_previous_agent_ids=[],
-        task_manager=SimpleNamespace(
-            _db_path=str(tmp_path / "f1_takeover.db"),
-            storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
-            runtime_state_store=store,
-            operations_runtime=_OpsRuntime(),
-            restore_runtime_state_for_owner_ids=lambda oids: (
+        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids)}
-            ),
-        ),
+            ))),
     )
     assert asyncio.run(_take_over_saved_tasks(pool_worker)) is None
     assert adopted_owners == []

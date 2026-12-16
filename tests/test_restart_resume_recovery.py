@@ -158,7 +158,7 @@ async def test_a_second_restart_before_the_turn_does_not_repeat_the_directive(tm
 async def test_restart_outcome_survives_another_access_wait(tmp_path: Path, saved_state: ProgressState) -> None:
     _interrupted_task(tmp_path, "TeamArchitect")
     original = _manager(tmp_path, "TeamArchitect")
-    original.restore_runtime_state()
+    original.runtime_snapshot_coordinator.restore_runtime_state()
     # The next tool can persist its blocker and its state on either side of
     # the supervisor stopping the manager. Both snapshots must recover.
     record_human_interaction_blocker(original, TASK_ID, {
@@ -200,7 +200,7 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     # Mark the pre-restart task as waiting on a requester's answer so the first reply takes
     # the recovery-answer path and a later shorter correction arrives as proactive guidance.
     pre_restart = _manager(tmp_path, "TeamArchitect")
-    pre_restart.restore_runtime_state()
+    pre_restart.runtime_snapshot_coordinator.restore_runtime_state()
     pre_restart.append_history_entry(
         TASK_ID,
         "Waiting for requester confirmation.",
@@ -259,7 +259,7 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     ]
     # Read the persisted notes and guidance through a new manager, as another restart would.
     restored = _manager(tmp_path, "TeamArchitect")
-    restored.restore_runtime_state()
+    restored.runtime_snapshot_coordinator.restore_runtime_state()
     directive = restored.read_runtime_resume_directive(TASK_ID)
     assert directive is not None
     assert "A directive saved before the restart." in directive
@@ -301,7 +301,7 @@ def _turn_with_saved_notes(manager: TaskManager, invoke):
     )
 
     async def record_decision(*, incoming_content, start_notes=None, **_kwargs):
-        assert manager.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
+        assert manager.runtime_operations_coordinator.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
         return Task(task_id=incoming_content.task_id, task_type=MessageMetaType.RESPONSE, answer="done")
 
     executor.effects = dataclasses.replace(executor.effects, execute_turn_decision_outbox=record_decision)
@@ -318,7 +318,7 @@ async def test_a_turn_cancelled_at_shutdown_keeps_its_note_through_a_restart(tmp
 
     _interrupted_task(tmp_path, "WebResearchAgent")
     manager = _manager(tmp_path, "WebResearchAgent")
-    manager.restore_runtime_state()
+    manager.runtime_snapshot_coordinator.restore_runtime_state()
     manager.append_runtime_resume_directive(TASK_ID, DECISION_NOTE)
     manager.record_partial_tool_call_limit(TASK_ID, 3)
     started, prompts = asyncio.Event(), []
@@ -362,7 +362,7 @@ async def test_a_recorded_decision_removes_only_the_note_its_turn_read(tmp_path:
 
     _interrupted_task(tmp_path, "WebResearchAgent")
     manager = _manager(tmp_path, "WebResearchAgent")
-    manager.restore_runtime_state()
+    manager.runtime_snapshot_coordinator.restore_runtime_state()
     manager.record_partial_tool_call_limit(TASK_ID, 3)
     later_note = "A failed action's recovery brief, added during the turn."
 
@@ -380,5 +380,5 @@ async def test_a_recorded_decision_removes_only_the_note_its_turn_read(tmp_path:
     assert manager.read_runtime_resume_directive(TASK_ID) == later_note
     assert manager.read_partial_tool_call_limit(TASK_ID) is None
     reloaded = _manager(tmp_path, "WebResearchAgent")
-    reloaded.restore_runtime_state()
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
     assert reloaded.read_runtime_resume_directive(TASK_ID) == later_note  # saved, not only in memory

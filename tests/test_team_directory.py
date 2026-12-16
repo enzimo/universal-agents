@@ -73,11 +73,7 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
     return SimpleNamespace(
         id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
         _logger=logging.getLogger("test.team_directory"),
-        task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run),
-                                     get_pending_subtasks=lambda: subtasks,
-                                     get_parent_task_id=lambda task_id: f"parent_of_{task_id}",
-                                     resolve_root_task_id=lambda task_id: "request_1",
-                                     get_task_info=lambda task_id: None, is_terminal_state=lambda state: False),
+        task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run), get_pending_subtasks=lambda: subtasks, get_parent_task_id=lambda task_id: f"parent_of_{task_id}", get_task_info=lambda task_id: None, is_terminal_state=lambda state: False, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "request_1")),
         _fail_subtask_and_reconcile_parent=AsyncMock(), _delegated_task_repository=records or _Records(),
         _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
         team_comms=SimpleNamespace(),
@@ -191,12 +187,18 @@ async def test_one_subtask_that_cannot_be_failed_does_not_keep_the_others_waitin
 
 
 @pytest.mark.asyncio
-async def test_requests_waiting_on_a_departed_worker_are_failed_side_by_side() -> None:
+async def test_requests_waiting_on_a_departed_worker_are_failed_side_by_side(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """C08: a parent's turn runs inside the failure step; another request does not wait for it, the same one does."""
 
     owner = directory_owner(pending=[subtask("sub_1", "worker_1"), subtask("sub_2", "worker_1"),
                                      subtask("sub_3", "worker_1")])
-    owner.task_manager.resolve_root_task_id = {"sub_1": "request_a", "sub_2": "request_a", "sub_3": "request_b"}.get
+    monkeypatch.setattr(
+        owner.task_manager.runtime_operations_coordinator,
+        "resolve_root_task_id",
+        {"sub_1": "request_a", "sub_2": "request_a", "sub_3": "request_b"}.get,
+    )
     turn_of_a, started = asyncio.Event(), []
 
     async def fail(**kwargs) -> None:

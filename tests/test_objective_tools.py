@@ -122,7 +122,7 @@ def _add_person_task(
 def _v(manager: TaskManager, objective_id: str) -> str:
     """The version an agent reads with the Objective (``objectives(action="get")`` returns it)."""
 
-    return objective_version(manager.get_objective(objective_id))
+    return objective_version(manager.objective_coordinator.get_objective(objective_id))
 
 
 def _add_current_task(manager: TaskManager) -> Task:
@@ -167,7 +167,7 @@ def test_objective_tools_create_list_get_update_and_complete(tmp_path: Path) -> 
     assert created["creation_mode"] == "promote_task"
     assert created["plan_id"] is not None
     assert created["objective"]["horizon"] == "long_horizon"
-    assert manager.get_task_plan_id(task.task_id) == created["plan_id"]
+    assert manager.plan_coordinator.get_task_plan_id(task.task_id) == created["plan_id"]
 
     listed = tool_json(objectives(action="list"))
     assert [row["objective_id"] for row in listed["objectives"]] == [objective_id]
@@ -266,7 +266,7 @@ def test_objective_links_schedule_and_heartbeat_lifecycle(tmp_path: Path) -> Non
     heartbeat_item_id = heartbeat["heartbeat_item_id"]
     assert heartbeat["objective_id"] == objective_id
 
-    objective = manager.get_objective(objective_id)
+    objective = manager.objective_coordinator.get_objective(objective_id)
     assert objective is not None
     assert [link.schedule_id for link in objective.schedule_links] == [schedule_id]
     assert [link.heartbeat_item_id for link in objective.heartbeat_links] == [
@@ -286,7 +286,7 @@ def test_objective_links_schedule_and_heartbeat_lifecycle(tmp_path: Path) -> Non
     assert resumed["objective"]["status"] == "active"
     assert agent._schedule_store.get_scheduled_message(schedule_id).enabled is True
     assert heartbeat_store.get_item(heartbeat_item_id).enabled is True
-    assert manager.get_task_objective_id(task.task_id) == objective_id
+    assert manager.objective_coordinator.get_task_objective_id(task.task_id) == objective_id
 
 
 def test_objective_lifecycle_cannot_disable_linked_system_schedule(
@@ -326,7 +326,7 @@ def test_objective_lifecycle_cannot_disable_linked_system_schedule(
             interval_ms=60_000,
         )
     )
-    manager.link_schedule_to_objective(
+    manager.objective_coordinator.link_schedule_to_objective(
         objective_id,
         schedule_id,
         managed_by_objective=True,
@@ -343,7 +343,7 @@ def test_objective_lifecycle_cannot_disable_linked_system_schedule(
     ]
     assert restored is not None
     assert restored.enabled is True
-    objective = manager.get_objective(objective_id)
+    objective = manager.objective_coordinator.get_objective(objective_id)
     assert objective is not None
     assert objective.schedule_links[0].disabled_by_objective_pause is False
 
@@ -376,7 +376,7 @@ def _add_no_person_task(manager: TaskManager, task_id: str, *, signed: bool = Tr
 def _objective_from(manager: TaskManager, task: Task, title: str):
     """Trusted code makes the Objective; its owner is the task's person."""
 
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=task.task_id, title=title, desired_outcome=f"{title} is done.", why="Visibility test."
     )
     assert objective is not None
@@ -436,14 +436,14 @@ def test_a_member_sees_their_own_and_the_teams_objectives_only(_people_and_objec
         objectives(action="update_progress", expected_version=_v(manager, b.objective_id), objective_id=b.objective_id, progress_summary="Changed by A.")
     )
     assert refused["error"] == _NO_OBJECTIVE
-    assert manager.get_objective(b.objective_id).progress_summary != "Changed by A."
+    assert manager.objective_coordinator.get_objective(b.objective_id).progress_summary != "Changed by A."
     assert tool_json(objectives(action="update_progress", expected_version=_v(manager, a.objective_id), objective_id=a.objective_id, progress_summary="Mine."))[
         "objective"
     ]["progress_summary"] == "Mine."
     assert tool_json(start_objective_task(work_brief="Continue B.", objective_id=b.objective_id))["error"] == _NO_OBJECTIVE
     heartbeat = tool_json(add_heartbeat_item(instruction="Check B.", objective_id=b.objective_id))
     assert "Unknown Objective" in heartbeat["error"]
-    assert manager.get_objective(b.objective_id).heartbeat_links == []
+    assert manager.objective_coordinator.get_objective(b.objective_id).heartbeat_links == []
 
 
 def test_a_member_reads_but_does_not_change_the_teams_objectives(_people_and_objectives) -> None:
@@ -453,7 +453,7 @@ def test_a_member_reads_but_does_not_change_the_teams_objectives(_people_and_obj
 
     paused = tool_json(objectives(action="update_status", expected_version=_v(manager, team.objective_id), objective_id=team.objective_id, status="paused", summary="A pauses it."))
     assert paused["error"] == _NO_OBJECTIVE
-    assert manager.get_objective(team.objective_id).status.value == "active"
+    assert manager.objective_coordinator.get_objective(team.objective_id).status.value == "active"
     continued = tool_json(start_objective_task(work_brief="Continue the team's.", objective_id=team.objective_id))
     assert continued["error"] == _NO_OBJECTIVE
 

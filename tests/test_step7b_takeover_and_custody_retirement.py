@@ -3201,7 +3201,7 @@ def test_c39_probe_m_partial_move_rejects_former_holder_save_and_drops_only_move
         _add_confirmed_task(worker_1, kept, "kept task")
 
         released_notifications: list[tuple[str, ...]] = []
-        worker_1.task_manager.set_custody_lost_listener(lambda tids: released_notifications.append(tids))
+        worker_1.task_manager.runtime_snapshot_coordinator.set_custody_lost_listener(lambda tids: released_notifications.append(tids))
 
         await runtime_recovery.recover_runtime_after_restart(worker_2)
         coord = bridge.custody_coordinator
@@ -3247,13 +3247,13 @@ def test_c39_probe_m_partial_move_rejects_former_holder_save_and_drops_only_move
 
         # Former holder attempts a full save while still holding both tasks in memory.
         with pytest.raises(RuntimeCustodyLost) as exc_info:
-            worker_1.task_manager._persist_runtime_state()
+            worker_1.task_manager.runtime_snapshot_coordinator._persist_runtime_state()
         assert exc_info.value.lost_task_ids == (moved,)
         assert released_notifications == [(moved,)]
         assert _row_task_ids(worker_2, "worker_1") == [kept]
         assert sorted(worker_1.task_manager.task_state.tasks) == [kept]
         # Subsequent save by former holder for the remaining unmoved task succeeds cleanly!
-        worker_1.task_manager._persist_runtime_state()
+        worker_1.task_manager.runtime_snapshot_coordinator._persist_runtime_state()
         assert _row_task_ids(worker_2, "worker_1") == [kept]
         await coord.close()
 

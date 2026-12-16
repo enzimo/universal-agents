@@ -118,10 +118,7 @@ def test_c24_worker_held_grandchild_never_substitutes_missing_parent_for_root() 
         task=SimpleNamespace(task_id="task_grandchild_2", parent_task_id="task_missing_parent_2"),
         meta=None,
     )
-    mgr_with_resolver = SimpleNamespace(
-        get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid),
-        resolve_root_task_id=lambda tid: "task_true_root_2" if tid == "task_grandchild_2" else None,
-    )
+    mgr_with_resolver = SimpleNamespace(get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "task_true_root_2" if tid == "task_grandchild_2" else None))
     agent2 = _agent(None)
     agent2.task_manager = mgr_with_resolver
     with task_work("task_grandchild_2"):

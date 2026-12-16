@@ -669,12 +669,12 @@ def _step_of_a_plan(agent: Any) -> Any:
     """The first step task of a two-step plan for TASK, as the lead runs it (its own conversation id, no turn)."""
 
     manager = agent.task_manager
-    assert manager.activate_plan_execution(
+    assert manager.plan_coordinator.activate_plan_execution(
         TASK,
         steps=[{"title": "Ask", "objective": "Ask which list."}, {"title": "Cook", "objective": "Cook."}],
         final_review=False,
     )
-    [step] = [info for info in manager.task_state.tasks.values() if manager.is_plan_step_task(info.task.task_id)]
+    [step] = [info for info in manager.task_state.tasks.values() if manager.plan_coordinator.is_plan_step_task(info.task.task_id)]
     return step
 
 
@@ -684,7 +684,7 @@ def _recovery_of(agent: Any) -> Any:
     _step_of_a_plan(agent)
     root = agent.task_manager.get_task_info(TASK)
     meta = root.meta.model_copy(update={"conversation_id": "recov_conv_1", "msg_correlation_id": "recovery_corr_1"})
-    return agent.task_manager.start_isolated_recovery_task(
+    return agent.task_manager.plan_coordinator.start_isolated_recovery_task(
         TASK,
         failure_type="tool_failure",
         failure_summary="The shop's page did not load.",
@@ -723,9 +723,9 @@ async def _answer_the_question_of(agent: Any, asking: Any, files: list[UserTaskA
 
 
 def _point_root_at(manager: Any, step: Any, root_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    resolve = manager.resolve_root_task_id
+    resolve = manager.runtime_operations_coordinator.resolve_root_task_id
     monkeypatch.setattr(
-        manager, "resolve_root_task_id", lambda task_id: root_id if task_id == step.task.task_id else resolve(task_id)
+        manager.runtime_operations_coordinator, "resolve_root_task_id", lambda task_id: root_id if task_id == step.task.task_id else resolve(task_id)
     )
 
 
@@ -759,7 +759,7 @@ def _root_no_longer_held(manager: Any, step: Any, monkeypatch: pytest.MonkeyPatc
     """The request itself, gone from the task manager while the step and its plan link remain."""
 
     del manager.task_state.tasks[TASK]
-    assert manager.resolve_root_task_id(step.task.task_id) == TASK
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(step.task.task_id) == TASK
     return TASK
 
 

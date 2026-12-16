@@ -120,22 +120,7 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
     lifecycle = TaskManager(storage_settings=storage)
     lifecycle.set_owner_identity("lead", "lead", "team_t", "TeamArchitect")
     subtask = SimpleNamespace(task=Task(task_id="sub_1", parent_task_id="parent_1", task_type=MessageMetaType.REQUEST), state=ProgressState.ACCEPTED)
-    manager = SimpleNamespace(
-        storage_settings=storage,
-        operations_runtime=_Runtime(),
-        # Claim validation reads the real lifecycle stores even while this
-        # fixture isolates task transitions and the worker-loss retry count.
-        runtime_state_store=lifecycle.runtime_state_store,
-        get_task_from_db=lifecycle.get_task_from_db,
-        get_task_info=lambda task_id: subtask if task_id == "sub_1" else None,
-        get_pending_subtasks=lambda: [subtask],
-        get_parent_task_id=lambda task_id: "parent_1" if task_id == "sub_1" else None,
-        is_terminal_state=lambda state: state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-        is_execution_cancelled=lambda task_id: False,
-        append_history_entry=lambda *args, **kwargs: None,
-        resolve_root_task_id=lambda task_id: "parent_1",
-        update_task_result=lambda task_id, update: subtask,
-    )
+    manager = SimpleNamespace(storage_settings=storage, operations_runtime=_Runtime(), runtime_state_store=lifecycle.runtime_state_store, get_task_from_db=lifecycle.get_task_from_db, get_task_info=lambda task_id: subtask if task_id == "sub_1" else None, get_pending_subtasks=lambda: [subtask], get_parent_task_id=lambda task_id: "parent_1" if task_id == "sub_1" else None, is_terminal_state=lambda state: state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}, is_execution_cancelled=lambda task_id: False, append_history_entry=lambda *args, **kwargs: None, update_task_result=lambda task_id, update: subtask, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "parent_1"))
     agent = SimpleNamespace(
         id="lead",
         name="lead",

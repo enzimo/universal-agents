@@ -842,11 +842,11 @@ class ObjectiveOperations:
             )
             page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
             for entry in listed:
-                record = self._manager.get_objective(entry.objective_id)
+                record = self._manager.objective_coordinator.get_objective(entry.objective_id)
                 if record is None:
                     continue
                 plan = (
-                    self._manager.get_plan(record.current_plan_id)
+                    self._manager.plan_coordinator.get_plan(record.current_plan_id)
                     if record.current_plan_id
                     else None
                 )
@@ -876,7 +876,7 @@ class ObjectiveOperations:
             )
             if not decision.allowed:
                 continue
-            adopted = self._manager.get_user_owned_objective(
+            adopted = self._manager.objective_coordinator.get_user_owned_objective(
                 candidate.objective_id,
                 owner_canonical_user_id=person.person_id,
                 team_id=self._team_id,
@@ -884,7 +884,7 @@ class ObjectiveOperations:
             )
             if adopted is None:
                 continue
-            plan = self._manager.get_plan(adopted.current_plan_id) if adopted.current_plan_id else None
+            plan = self._manager.plan_coordinator.get_plan(adopted.current_plan_id) if adopted.current_plan_id else None
             policy_status = self._read_work_policy_status(adopted)
             page.append((adopted, plan, policy_status))
         return page, total
@@ -1385,7 +1385,7 @@ class ObjectiveOperations:
         """Check ownership, digest, and allowed action, then apply lifecycle under the cross-process lock."""
 
         with self._objective_repository.objective_lifecycle_lock(self._team_id, objective_id):
-            objective = self._manager.get_user_owned_objective(
+            objective = self._manager.objective_coordinator.get_user_owned_objective(
                 objective_id,
                 owner_canonical_user_id=person.person_id,
                 team_id=self._team_id,
@@ -1537,7 +1537,7 @@ class ObjectiveOperations:
                 updated = self._manager.objective_coordinator.change_objective(objective_id, note_waiting)
                 return updated or fallback
 
-            deleted = self._manager.update_objective_status(
+            deleted = self._manager.objective_coordinator.update_objective_status(
                 objective_id,
                 ObjectiveStatus.DELETED,
                 summary=(
@@ -1578,7 +1578,7 @@ class ObjectiveOperations:
         """Pause/stop all running personal Objectives owned by ``person_id`` under ``objective_lifecycle_lock``."""
 
         objectives = await asyncio.to_thread(
-            self._manager.list_user_owned_objectives,
+            self._manager.objective_coordinator.list_user_owned_objectives,
             owner_canonical_user_id=person_id,
             team_id=self._team_id,
             limit=1000,
@@ -1654,7 +1654,7 @@ class ObjectiveOperations:
         actor_principal_id: str,
     ) -> Optional[ObjectiveLifecycleOutcome]:
         with self._objective_repository.objective_lifecycle_lock(self._team_id, objective_id):
-            objective = self._manager.get_user_owned_objective(
+            objective = self._manager.objective_coordinator.get_user_owned_objective(
                 objective_id,
                 owner_canonical_user_id=owner.person_id,
                 team_id=self._team_id,

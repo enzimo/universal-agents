@@ -1474,7 +1474,7 @@ async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalizati
 
     # Simulate worker restart on the same SQLite DB (empty in-memory coordinators).
     h2 = _build_worker_stop_harness(tmp_path, "a1_4_restart_live.db", monkeypatch=monkeypatch)
-    assert h2["tm"].restore_runtime_state() is not None
+    assert h2["tm"].runtime_snapshot_coordinator.restore_runtime_state() is not None
     restored_info = h2["tm"].get_task_info(task_id)
     assert restored_info is not None and restored_info.state == ProgressState.CANCELLED
     assert restored_info.awaiting_custody is True
@@ -2475,7 +2475,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     # 2. Restart worker, restore_runtime_state(), and inject a transient send error on first attempt.
     tm2 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm2.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
-    assert tm2.restore_runtime_state() is not None
+    assert tm2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent2, ctrl2, coord2 = _make_stub_with_bridge(tm2)
 
     attempts = {"count": 0}
@@ -2532,7 +2532,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     # 5. Simulate a crash/restart between confirmation and reply delivery.
     tm3 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm3.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
-    assert tm3.restore_runtime_state() is not None
+    assert tm3.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent3, ctrl3, coord3 = _make_stub_with_bridge(tm3)
 
     # 5a. C28: While team_services_task_custody lookup fails, sweep must defer sending and keep unarchived.

@@ -1489,7 +1489,7 @@ def _pending_guidance_state(manager: Any, task_id: str) -> tuple[dict[str, TaskS
     info = manager.get_task_info(task_id)
     pending, _seen = _saved_proactive_guidance(
         info,
-        lambda batch_id: manager.get_turn_action_batch(batch_id) is not None,
+        lambda batch_id: manager.runtime_operations_coordinator.get_turn_action_batch(batch_id) is not None,
     )
     openable = frozenset(attachment.attachment_id for attachment in TaskAttachments.load(info, None).own)
     return pending, openable

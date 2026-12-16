@@ -45,7 +45,7 @@ async def test_child_history_does_not_spend_its_parents_waits_or_become_its_own_
     assert "child-only work" in manager.render_earlier_turn_work_markdown("child")
     restored = TaskManager(db_path=str(tmp_path / "worker.db"))
     restored.set_owner_identity("worker_1", "worker", "team", "KnowledgeCurator")
-    restored.restore_runtime_state()
+    restored.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored.count_started_waits("run_1") == 1
     assert restored.count_started_waits("child") == 4
     await _executor(restored, 5)._stop_at_wait_limit(_turn(restored), ESCALATE)

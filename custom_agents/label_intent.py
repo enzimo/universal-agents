@@ -113,10 +113,10 @@ def visibility_scope_for_agent(
             resolved_tid = owner_tid
     root_tid = resolved_tid
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if resolved_tid and callable(resolve_root):
+    ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+    if resolved_tid and ops_coord is not None:
         try:
-            candidate = resolve_root(resolved_tid)
+            candidate = ops_coord.resolve_root_task_id(resolved_tid)
             if isinstance(candidate, str) and candidate.strip():
                 root_tid = candidate.strip()
         except Exception as exc:
@@ -294,10 +294,10 @@ def allocate_action_label_idempotent(
         root_tid = cleaned_tid
         person_ref: Optional[str] = None
         if tm is not None:
-            resolve_root = getattr(tm, "resolve_root_task_id", None)
-            if callable(resolve_root):
+            ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+            if ops_coord is not None:
                 try:
-                    resolved = resolve_root(cleaned_tid)
+                    resolved = ops_coord.resolve_root_task_id(cleaned_tid)
                     if isinstance(resolved, str) and resolved.strip():
                         root_tid = resolved.strip()
                 except Exception as exc:

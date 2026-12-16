@@ -272,7 +272,7 @@ def _install_objective_work_schedule(
             next_run_at=schedule.next_fire_at,
         )
         agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.link_schedule_to_objective,
+            agent.task_manager.objective_coordinator.link_schedule_to_objective,
             policy.objective_id,
             schedule_id,
             managed_by_objective=False,

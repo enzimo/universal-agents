@@ -573,7 +573,7 @@ def _aar_review_extra_ops(
         if (
             tasks is not None
             and getattr(tasks, "operations_runtime", None) is not None
-            and hasattr(tasks, "get_after_action_report_review")
+            and getattr(tasks, "after_action_report_coordinator", None) is not None
         ):
             review, error = lookup_pending_aar_review_for_lesson(
                 agent,

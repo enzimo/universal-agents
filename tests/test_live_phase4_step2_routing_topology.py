@@ -1074,7 +1074,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             )
             assert del_route == w1_id
 
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=root_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_delegations=(
@@ -1166,7 +1166,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             )
             assert q_route == lead_id
 
-            w1_h["task_manager"]._persist_runtime_state(
+            w1_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=sub_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_questions=(
@@ -1207,7 +1207,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             assert "Relation: specialist worker on your team" in lead_q_sender
 
             # 4. Lead answers worker_1's question (task.answer on 'down' edge) over live NATS.
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=root_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_questions=(
@@ -1396,7 +1396,7 @@ async def test_live_operator_mode_disallowed_edges_refused_and_direct_schedule_r
                 person_ref=ADA_REF,
                 issued=utc_now(),
             )
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=del_root_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_delegations=(

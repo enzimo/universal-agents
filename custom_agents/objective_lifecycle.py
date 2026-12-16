@@ -174,7 +174,7 @@ def _apply_objective_lifecycle_locked(
     change: ObjectiveStatusChange,
     links: ObjectiveLinkSwitch,
 ) -> Optional[ObjectiveLifecycleOutcome]:
-    updated = task_manager.update_objective_status(
+    updated = task_manager.objective_coordinator.update_objective_status(
         objective_id,
         change.status,
         summary=change.summary,
@@ -209,7 +209,7 @@ def _apply_objective_lifecycle_locked(
             updated.status.value,
             ",".join(incomplete),
         )
-    final = task_manager.get_objective(objective_id) or updated
+    final = task_manager.objective_coordinator.get_objective(objective_id) or updated
     return ObjectiveLifecycleOutcome(
         objective=final,
         incomplete=tuple(incomplete),

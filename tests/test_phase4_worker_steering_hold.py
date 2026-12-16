@@ -195,8 +195,20 @@ class _MiniTaskManager:
     def get_pending_recoverable_pause(self, _task_id: str) -> Any:
         return None
 
-    def get_active_runtime_lease(self, _task_id: str) -> Any:
-        return None
+    @property
+    def runtime_operations_coordinator(self) -> Any:
+        return SimpleNamespace(get_active_runtime_lease=lambda _task_id: None)
+
+    @property
+    def plan_coordinator(self) -> Any:
+        return SimpleNamespace(
+            is_plan_execution_root_active=lambda _task_id: False,
+            is_final_review_pending=lambda _task_id: False,
+        )
+
+    @property
+    def runtime_snapshot_coordinator(self) -> Any:
+        return SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
 
     def has_pending_subtasks(self, _task_id: str) -> bool:
         return False
@@ -204,18 +216,9 @@ class _MiniTaskManager:
     def is_waiting_on_task_query(self, _task_id: str) -> bool:
         return False
 
-    def is_plan_execution_root_active(self, _task_id: str) -> bool:
-        return False
-
-    def is_final_review_pending(self, _task_id: str) -> bool:
-        return False
-
     def enqueue_task(self, task_id: str) -> None:
         if task_id not in self.task_state.task_queue:
             self.task_state.task_queue.append(task_id)
-
-    def _persist_runtime_state(self) -> None:
-        return None
 
     def _check_queue_backlog_warning(self) -> None:
         return None

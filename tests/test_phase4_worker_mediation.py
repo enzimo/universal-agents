@@ -1557,14 +1557,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         source_task_id=worker_qid,
         side_effects=None,
     )
-    fake_tm = SimpleNamespace(
-        runtime_state_store=ledger._repository,
-        operations_runtime=_DirectOps(),
-        get_turn_action_record=lambda rid: record if rid == "act-c14-1" else None,
-        complete_task=lambda tid, _ts: (completed_tasks.append(tid), [fake_batch])[1],
-        get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in completed_tasks else None,
-        mark_turn_action_record=lambda rid, **kw: marked_records.append((rid, str(kw.get("status")))),
-    )
+    fake_tm = SimpleNamespace(runtime_state_store=ledger._repository, operations_runtime=_DirectOps(), complete_task=lambda tid, _ts: (completed_tasks.append(tid), [fake_batch])[1], get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in completed_tasks else None, runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda rid: record if rid == "act-c14-1" else None, mark_turn_action_record=lambda rid, **kw: marked_records.append((rid, str(kw.get("status"))))))
     async def _identity_defaults(content: Any, _incoming: Any) -> Any:
         return content
 
@@ -1696,14 +1689,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         instance_config_path=None,
         named_agent_type_queue_map={},
         _agent_id_by_name={},
-        task_manager=SimpleNamespace(
-            runtime_state_store=coord_ledger._repository,
-            operations_runtime=_DirectOps(),
-            get_turn_action_record=lambda rid: coord_record if rid == "act-c14-2" else None,
-            complete_task=lambda tid, _ts: (coord_completed.append(tid), [fake_batch])[1],
-            get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in coord_completed else None,
-            mark_turn_action_record=lambda _rid, **_kw: None,
-        ),
+        task_manager=SimpleNamespace(runtime_state_store=coord_ledger._repository, operations_runtime=_DirectOps(), complete_task=lambda tid, _ts: (coord_completed.append(tid), [fake_batch])[1], get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in coord_completed else None, runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda rid: coord_record if rid == "act-c14-2" else None, mark_turn_action_record=lambda _rid, **_kw: None)),
         _logger=logging.getLogger("test_c14"),
         _comms_message_from_turn_action=lambda act: _comms_message_from_turn_action(None, act),
         _apply_runtime_content_defaults=_identity_defaults,

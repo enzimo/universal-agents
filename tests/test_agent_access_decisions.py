@@ -1228,7 +1228,7 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
 
 @pytest.mark.asyncio
 async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_failure(
-    access_env, tmp_path: Path
+    access_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C10: a transient persistence failure rolls back blocker removal so redelivery never strands a WAITING task."""
 
@@ -1257,7 +1257,7 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
         expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
     )
 
-    real_persist = worker.task_manager._persist_runtime_state
+    real_persist = worker.task_manager.runtime_snapshot_coordinator._persist_runtime_state
     persist_calls = 0
     fail_once = True
 
@@ -1269,7 +1269,9 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
             raise RuntimeError("transient sqlite busy")
         return real_persist(*args, **kwargs)
 
-    worker.task_manager._persist_runtime_state = _flaky_persist  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        worker.task_manager.runtime_snapshot_coordinator, "_persist_runtime_state", _flaky_persist
+    )
 
     with pytest.raises(RuntimeError, match="transient sqlite busy"):
         await access_request_runtime.handle_access_decision(worker, decision=decision)

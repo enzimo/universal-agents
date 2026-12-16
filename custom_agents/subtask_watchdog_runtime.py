@@ -464,7 +464,7 @@ async def evaluate_subtask_standins(
     can_wake = (
         manager is not None
         and lanes is not None
-        and callable(getattr(manager, "try_transition_task_state", None))
+        and getattr(manager, "runtime_operations_coordinator", None) is not None
         and callable(getattr(agent, "_execution_scope", None))
     )
     for parent_task_id, items in owed_by_parent.items():
@@ -577,12 +577,12 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
         return
     root_task_id = (
         await self.task_manager.operations_runtime.run(
-            self.task_manager.resolve_root_task_id, parent_task_id
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, parent_task_id
         )
         or parent_task_id
     )
     active_lease = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_active_runtime_lease, root_task_id
+        self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, root_task_id
     )
     if active_lease is not None:
         self._logger.info(
@@ -637,7 +637,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
                 self.task_manager.has_pending_subtasks, parent_task_id
             )
             and not await self.task_manager.operations_runtime.run(
-                self.task_manager.is_final_review_pending, parent_task_id
+                self.task_manager.plan_coordinator.is_final_review_pending, parent_task_id
             )
         ):
             if (
@@ -750,7 +750,7 @@ async def _fail_subtask_and_reconcile_parent(
         return
 
     transitioned = await self.task_manager.operations_runtime.run(
-        self.task_manager.try_transition_task_state,
+        self.task_manager.runtime_operations_coordinator.try_transition_task_state,
         subtask_info.task.task_id,
         allowed_from={
             ProgressState.ACCEPTED,

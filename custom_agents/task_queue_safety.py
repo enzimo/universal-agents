@@ -72,9 +72,9 @@ def enqueue_priority_task(manager: Any, task_id: str) -> bool:
     filtered.appendleft(task_id)
     manager.task_state.task_queue = filtered
     try:
-        persist = getattr(manager, "_persist_runtime_state", None)
-        if callable(persist):
-            persist(task_id=task_id)
+        snap_coord = getattr(manager, "runtime_snapshot_coordinator", None)
+        if snap_coord is not None:
+            snap_coord._persist_runtime_state(task_id=task_id)
     except Exception:
         manager.task_state.task_queue = previous
         raise
@@ -106,7 +106,7 @@ def reconcile_queue(manager: Any) -> None:
                 importance=TaskHistoryImportance.HIGH,
                 details={"event": QUEUE_REPAIR_EVENT, "state": info.state.value},
             )
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
 
 
 def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
@@ -137,7 +137,7 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
     task_id = queue[position]
     del queue[position]
     try:
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
     except Exception:
         manager.task_state.task_queue = previous
         raise
@@ -163,17 +163,17 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
 def _inspect_final_review(manager: Any, info: Any) -> None:
     task_id = info.task.task_id
     if (
-        not manager.is_final_review_pending(task_id)
+        not manager.plan_coordinator.is_final_review_pending(task_id)
         or info.state != ProgressState.WAITING
     ):
         return
-    if manager.get_active_runtime_lease(task_id):
+    if manager.runtime_operations_coordinator.get_active_runtime_lease(task_id):
         return
     waiting = bool(
         task_id in manager.task_state.human_interaction_blockers
         or manager.is_waiting_on_task_query(task_id)
         or manager.has_pending_subtasks(task_id)
-        or manager.is_plan_execution_root_active(task_id)
+        or manager.plan_coordinator.is_plan_execution_root_active(task_id)
         or manager.get_pending_recoverable_pause(task_id)
     )
     event = FINAL_REVIEW_WAIT_EVENT if waiting else FINAL_REVIEW_STALLED_EVENT

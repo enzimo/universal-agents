@@ -137,7 +137,7 @@ async def _run_queued_task_to_completion(
     )
 
     async def record_decision(*, incoming_content: Task, start_notes: Any = None, **_kwargs: Any) -> Task:
-        assert manager.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
+        assert manager.runtime_operations_coordinator.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
         return Task(task_id=incoming_content.task_id, task_type=MessageMetaType.RESPONSE, answer=answer)
 
     executor.effects = dataclasses.replace(executor.effects, execute_turn_decision_outbox=record_decision)
@@ -367,9 +367,9 @@ async def test_matrix_c_crash_during_resume_handover_all_three_windows(
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: now_c2[0])
     blocker_c2 = _seed_waiting_timed_wait(db_c2, minutes=10, reason="window c2", started_at=BASE_TIME)
     agent_c2 = _restarted_agent(db_c2)
-    agent_c2.task_manager.restore_runtime_state()
+    agent_c2.task_manager.runtime_snapshot_coordinator.restore_runtime_state()
     monkeypatch.setattr(
-        agent_c2.task_manager,
+        agent_c2.task_manager.runtime_snapshot_coordinator,
         "_persist_runtime_state",
         lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("power loss mid-write")),
     )
@@ -457,7 +457,7 @@ async def test_matrix_f_answer_held_marks_cleared_on_restart_and_task_resumes_on
         interrupt_id="int-held",
     )
     old_mgr = _new_manager(db_path, agent_id=old_id)
-    old_mgr.restore_runtime_state()
+    old_mgr.runtime_snapshot_coordinator.restore_runtime_state()
     assert mark_answer_held(
         old_mgr,
         TASK_ID,

@@ -1015,10 +1015,10 @@ class DefaultContextEngine:
                     team_id=team_id.strip(),
                     owner_agent_id=agent_id.strip(),
                 )
-            resolve_root = getattr(self.task_manager, "resolve_root_task_id", None)
-            if callable(resolve_root) and request.execution_task_id:
+            ops_coord = getattr(self.task_manager, "runtime_operations_coordinator", None)
+            if ops_coord is not None and request.execution_task_id:
                 try:
-                    candidate = resolve_root(request.execution_task_id)
+                    candidate = ops_coord.resolve_root_task_id(request.execution_task_id)
                     if isinstance(candidate, str) and candidate.strip():
                         root_tid = candidate.strip()
                 except Exception:

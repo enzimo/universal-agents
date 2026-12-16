@@ -284,7 +284,7 @@ async def _current_request(agent: Any) -> tuple[str | None, str | None]:
     current = bound_task_id()
     if not current:
         return None, "There is no current task."
-    root = await manager.operations_runtime.run(manager.resolve_root_task_id, current) or current
+    root = await manager.operations_runtime.run(manager.runtime_operations_coordinator.resolve_root_task_id, current) or current
     return root, None
 
 
@@ -378,7 +378,7 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     run = manager.operations_runtime.run
     parent_id = await run(manager.get_parent_task_id, task_id)
     info = await run(manager.get_task_info, task_id)
-    task_root = await run(manager.resolve_root_task_id, task_id) if info else None
+    task_root = await run(manager.runtime_operations_coordinator.resolve_root_task_id, task_id) if info else None
     if info is None or parent_id is None or task_root != root:
         return _error("That task is not a delegated task of the current request.")
     if manager.is_terminal_state(info.state):
@@ -399,7 +399,7 @@ async def cancel_delegated_task(task_id: str, reason: str) -> str:
     )
     await run(
         partial(
-            manager.try_transition_task_state,
+            manager.runtime_operations_coordinator.try_transition_task_state,
             task_id,
             allowed_from={
                 ProgressState.ACCEPTED,

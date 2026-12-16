@@ -812,7 +812,7 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
     # The real custody transfer: a second agent of the same type adopts the saved row.
     new_owner = TaskManager(db_path=str(tmp_path / "tasks.db"))
     new_owner.set_owner_identity("worker_2", "Worker", "team", "WebResearchAgent")
-    assert new_owner.restore_runtime_state_for_owner_ids(["worker_1"])
+    assert new_owner.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(["worker_1"])
     stop_requests: list[str] = []
 
     async def record_stop(_agent, *, parent_task_id, subtask_info, reason):

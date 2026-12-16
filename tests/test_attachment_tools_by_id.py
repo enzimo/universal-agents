@@ -399,7 +399,7 @@ async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversatio
     restarted = _lead(tmp_path, layout)
     restarted._blob_store = blobs
     restarted._conversation_store = None
-    assert restarted.task_manager.restore_runtime_state() is not None
+    assert restarted.task_manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     use_agent(restarted, TASK)
 
     inspected = _inspect(pan.attachment_id)

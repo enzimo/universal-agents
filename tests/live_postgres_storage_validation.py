@@ -353,10 +353,10 @@ def exercise_task_manager_and_conversation_store(
         )
         is not None
     )
-    plan_id = task_manager.get_task_plan_id(task_id)
+    plan_id = task_manager.plan_coordinator.get_task_plan_id(task_id)
     assert plan_id
     assert "plan_id" not in task.model_dump()
-    plan_action = task_manager.record_plan_action(
+    plan_action = task_manager.plan_coordinator.record_plan_action(
         task_id,
         PlanActionType.CHECKPOINT,
         "Live Postgres validation checkpoint recorded.",
@@ -400,7 +400,7 @@ def exercise_task_manager_and_conversation_store(
         archived["main_task"].problem_statement == "Validate Postgres archive storage"
     )
     assert "plan_id" not in archived["main_task"].model_dump()
-    plan = task_manager.get_plan(plan_id)
+    plan = task_manager.plan_coordinator.get_plan(plan_id)
     assert plan is not None
     assert plan.status == PlanStatus.COMPLETED
     assert plan.root_task_id == task_id

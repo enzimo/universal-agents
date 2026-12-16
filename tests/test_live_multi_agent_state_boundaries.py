@@ -1582,7 +1582,7 @@ def _register_manager_delegation(
     assert manager.task_manager.add_subtask(
         parent_task_id, subtask, subtask_header, subtask_meta
     )
-    action = manager.task_manager.record_plan_action(
+    action = manager.task_manager.plan_coordinator.record_plan_action(
         parent_task_id,
         PlanActionType.CHECKPOINT,
         f"Delegated {subtask_id} to {specialist_type}.",
@@ -1755,7 +1755,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                         _archive_row(manager.task_manager, parent_task_id, manager_id)
                         is not None
                         and len(
-                            manager.task_manager.list_after_action_report_reviews(
+                            manager.task_manager.after_action_report_coordinator.list_after_action_report_reviews(
                                 person_id=LIVE_AAR_PERSON
                             )
                         )
@@ -1772,10 +1772,10 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                 assert manager_parent is not None
                 assert web_archive is not None
                 assert code_archive is not None
-                manager_plan_id = manager.task_manager.get_task_plan_id(parent_task_id)
+                manager_plan_id = manager.task_manager.plan_coordinator.get_task_plan_id(parent_task_id)
                 assert manager_plan_id
                 assert "plan_id" not in manager_parent["task"].model_dump()
-                manager_plan = manager.task_manager.get_plan(manager_plan_id)
+                manager_plan = manager.task_manager.plan_coordinator.get_plan(manager_plan_id)
                 assert manager_plan is not None
                 assert manager_plan.status == PlanStatus.COMPLETED
                 assert {parent_task_id, research_task_id, code_task_id}.issubset(
@@ -1788,10 +1788,10 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                 }.issuperset({research_task_id, code_task_id})
                 assert "plan_id" not in web_archive["task"].model_dump()
                 assert "plan_id" not in code_archive["task"].model_dump()
-                assert web.task_manager.get_task_plan_id(research_task_id) is None
-                assert code.task_manager.get_task_plan_id(code_task_id) is None
-                web_plan = web.task_manager.get_plan(manager_plan_id)
-                code_plan = code.task_manager.get_plan(manager_plan_id)
+                assert web.task_manager.plan_coordinator.get_task_plan_id(research_task_id) is None
+                assert code.task_manager.plan_coordinator.get_task_plan_id(code_task_id) is None
+                web_plan = web.task_manager.plan_coordinator.get_plan(manager_plan_id)
+                code_plan = code.task_manager.plan_coordinator.get_plan(manager_plan_id)
                 assert web_plan is None
                 assert code_plan is None
                 assert (
@@ -1813,7 +1813,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                     and (entry.details or {}).get("report_id") == aar.report_id
                 ]
                 pending_aar_reviews = (
-                    manager.task_manager.list_after_action_report_reviews(
+                    manager.task_manager.after_action_report_coordinator.list_after_action_report_reviews(
                         person_id=LIVE_AAR_PERSON
                     )
                 )

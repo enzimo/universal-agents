@@ -525,7 +525,7 @@ class _WorkerTurns:
 def _restarted_worker(worker: Any, tmp_path: Path) -> TaskManager:
     manager = TaskManager(db_path=worker.task_manager._db_path)
     manager.set_owner_identity(worker.id, "Researcher", TEAM, WORKER_TYPE)
-    assert manager.restore_runtime_state() is not None
+    assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     return manager
 
 
@@ -571,7 +571,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     held = manager.get_task_info(escalation_id)
     assert (held.task.parent_task_id, held.owner_person_id) == ("task_run", ANN)
     assert held.meta.manager_escalation is not None
-    assert manager.resolve_root_task_id(escalation_id) == escalation_id
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(escalation_id) == escalation_id
     # The lead asks Ann in the escalation, and she answers with a file.
     assert manager.get_next_task_to_process() == escalation_id
     manager.update_main_task_state(escalation_id, ProgressState.IN_PROGRESS, NOW)
@@ -650,7 +650,7 @@ async def test_an_escalation_under_a_run_escalation_that_cannot_take_them_keeps_
         MessageMeta(conversation_id="conv_run"),
     )
     escalation = _escalation_held_by_under(lead, "task_work")
-    assert manager.resolve_root_task_id(escalation.task.task_id) == "task_run_escalation"
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(escalation.task.task_id) == "task_run_escalation"
     object.__setattr__(lead, "process_llm_interaction", _ModelTurns(lead))
     notes = _upload(layout, "list.png")
     answer = _answer_to([notes], task_id="task_escalation")

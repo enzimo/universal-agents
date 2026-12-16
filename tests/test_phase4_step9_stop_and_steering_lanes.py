@@ -186,7 +186,7 @@ async def test_c31_confirmed_stop_keeps_unarchived_on_send_error_and_recovers_af
     settings = _sqlite_settings(tmp_path, "c31_crash.db")
     tm2 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm2.set_owner_identity("worker_c31", "WorkerC31", TEAM_ID, "Researcher")
-    assert tm2.restore_runtime_state() is not None
+    assert tm2.runtime_snapshot_coordinator.restore_runtime_state() is not None
 
     rec2 = tm2.execution_state.terminalization_records.get("task_c31_confirmed")
     assert rec2 is not None and rec2.requester_notified is False

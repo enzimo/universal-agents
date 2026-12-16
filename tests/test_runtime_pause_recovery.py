@@ -124,7 +124,7 @@ async def test_overdue_waiting_worker_is_not_probed_on_every_idle_tick(tmp_path,
     assert manager.get_task_info(child.task_id).task.task_state[-1][1] == stale
 
     restored = _manager(tmp_path)
-    restored.restore_runtime_state()
+    restored.runtime_snapshot_coordinator.restore_runtime_state()
     replacement = _make_agent(tmp_path, task_manager=restored, subtask_timeout_seconds=1200)
     object.__setattr__(replacement, "_probe_subtask_task_status", probe)
     await replacement._recover_stalled_subtasks()

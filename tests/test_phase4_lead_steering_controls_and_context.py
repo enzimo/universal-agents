@@ -74,6 +74,17 @@ class _LeadMiniTaskManager:
             human_interaction_blockers={},
         )
         self._logger = logging.getLogger("test.cp8.lead_tm")
+        self.runtime_operations_coordinator = SimpleNamespace(
+            resolve_root_task_id=self._resolve_root_task_id,
+            get_active_runtime_lease=lambda _task_id: None,
+        )
+        self.plan_coordinator = SimpleNamespace(
+            is_plan_execution_root_active=lambda _task_id: False,
+            is_final_review_pending=lambda _task_id: False,
+        )
+        self.runtime_snapshot_coordinator = SimpleNamespace(
+            _persist_runtime_state=lambda *, task_id=None: None,
+        )
 
     def get_task_info(self, task_id: str) -> Any:
         return self._tasks.get(task_id)
@@ -81,7 +92,7 @@ class _LeadMiniTaskManager:
     def get_locally_executable_task_infos(self) -> list[Any]:
         return list(self._tasks.values())
 
-    def resolve_root_task_id(self, task_id: str) -> str:
+    def _resolve_root_task_id(self, task_id: str) -> str:
         info = self._tasks.get(task_id)
         if info is not None and getattr(info.task, "parent_task_id", None):
             return str(info.task.parent_task_id)

@@ -1013,9 +1013,7 @@ def test_capability_attachments_and_tool_groups_are_gone() -> None:
             25,
         ),
         ("custom_agents/strands_agent.py", "UniversalAgent", 230, 1_815),
-        # Statement budget recalibrated from 1355 to 1379 after Phase 4 steering,
-        # cutoff/stand-in, and Web Chat windowing updates (#292, #294, #296, #304, #319).
-        ("custom_agents/task_manager.py", "TaskManager", 207, 1_379),
+        ("custom_agents/task_manager.py", "TaskManager", 96, 1_149),
         (
             "secure_tool_broker/service.py",
             "SecureToolBrokerService",
@@ -1658,7 +1656,7 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.schedule_worker_settings": 1,
     "custom_agents.scheduled_run_contexts": 1,
     "custom_agents.scheduled_run_failures": 4,
-    "custom_agents.scheduled_runtime": 99,
+    "custom_agents.scheduled_runtime": 97,
     "custom_agents.sent_files_runtime": 9,
     "custom_agents.shared_work_runtime": 4,
     "custom_agents.skill_catalog_runtime": 13,
@@ -1683,10 +1681,10 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.task_custody": 2,
     "custom_agents.task_manager_ports": 6,
     "custom_agents.task_manager_terminalization": 1,
-    "custom_agents.task_message_runtime": 2,
+    "custom_agents.task_message_runtime": 1,
     "custom_agents.task_queue_notifications": 3,
-    "custom_agents.task_queue_safety": 7,
-    "custom_agents.task_state_transitions": 10,
+    "custom_agents.task_queue_safety": 4,
+    "custom_agents.task_state_transitions": 4,
     "custom_agents.task_steering_runtime": 61,
     "custom_agents.task_terminalization_runtime": 7,
     "custom_agents.team_directory": 25,
@@ -1720,8 +1718,8 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_tools.providers.worker_pools": 3,
     "custom_tools.task_uploads": 1,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 128
-MAX_R1_PRIVATE_FIELD_SITES = 1028
+MAX_R1_PRIVATE_FIELD_CHANNELS = 127
+MAX_R1_PRIVATE_FIELD_SITES = 1016
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -2621,3 +2619,263 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("h2" in item for item in reparsing)
     assert any("h3" in item for item in reparsing)
     assert not any("h_ok" in item for item in reparsing)
+
+    # 15. Removed TaskManager forwarder guard catches attribute reads, getattr/hasattr lookups, and test plain assignments
+    planted_tm_prod = ast.parse(
+        "def f(agent, task_manager):\n"
+        "    a = agent.task_manager.get_plan('p1')\n"
+        "    b = getattr(task_manager, 'resolve_root_task_id', None)\n"
+        "    c = hasattr(task_manager, 'get_after_action_report_review')\n"
+        "    ok = agent.task_manager.plan_coordinator.get_plan('p1')\n"
+        "    return a, b, c, ok\n"
+    )
+    tm_prod_hits = _find_removed_forwarder_prod_violations(
+        planted_tm_prod, "custom_agents/sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+    )
+    assert len(tm_prod_hits) == 3
+
+    planted_tm_test = ast.parse(
+        "def test_sneaky(manager):\n"
+        "    manager.resolve_root_task_id = lambda tid: tid\n"
+        "    manager.runtime_operations_coordinator.resolve_root_task_id = lambda tid: tid\n"
+    )
+    tm_test_hits = _find_removed_forwarder_test_plain_assignments(
+        planted_tm_test, "tests/test_sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+    )
+    assert len(tm_test_hits) == 1
+
+
+_REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
+    {
+        "_append_objective_event",
+        "_build_after_action_report_review",
+        "_build_isolated_recovery_problem_statement",
+        "_build_objective_success_criteria",
+        "_build_plan_step_failure_recovery_context",
+        "_build_plan_step_result_summary",
+        "_build_recovery_result_summary",
+        "_change_objective",
+        "_classify_plan_step_failure",
+        "_coerce_objective_completion_policy",
+        "_coerce_objective_criterion_status",
+        "_coerce_objective_horizon",
+        "_coerce_objective_priority",
+        "_coerce_objective_status",
+        "_collect_unresolved_final_review_items",
+        "_compact_answer_text",
+        "_enqueue_next_plan_step_task",
+        "_enqueue_plan_step_task",
+        "_ensure_task_plan_link",
+        "_export_runtime_state",
+        "_get_objective_for_plan_id",
+        "_get_objective_record",
+        "_get_or_create_after_action_report_batch_for_active_task",
+        "_get_task_objective_id_from_context",
+        "_get_task_objective_record",
+        "_has_unresolved_final_review_items",
+        "_mark_recovery_start_action_terminal",
+        "_next_runnable_plan_step",
+        "_objective_activity_context",
+        "_parse_utc_timestamp",
+        "_persist_runtime_state",
+        "_plan_action_importance",
+        "_plan_status_for_progress_state",
+        "_record_late_after_action_report_for_archived_task",
+        "_record_plan_progress_notice",
+        "_related_task_ids_for_plan",
+        "_resolve_plan_step_failure_policy",
+        "_save_plan",
+        "_start_isolated_recovery_for_plan_step_failure",
+        "_sync_plan_from_task",
+        "activate_plan_execution",
+        "begin_after_action_report_completion_window",
+        "begin_final_review_if_needed",
+        "begin_runtime_batch_lease",
+        "block_turn_actions_after",
+        "build_after_action_report_batch_review_task",
+        "build_turn_action_recovery_brief",
+        "close_after_action_report_batch_collection_for_review",
+        "complete_runtime_batch_lease",
+        "count_pending_after_action_report_reviews_for_batch",
+        "create_objective",
+        "create_turn_action_batch",
+        "due_turn_action_retry_records",
+        "find_runtime_mailbox_event_by_idempotency",
+        "get_active_runtime_lease",
+        "get_after_action_report_review",
+        "get_after_action_report_review_by_report_id",
+        "get_objective",
+        "get_plan",
+        "get_plan_actions",
+        "get_plan_objective_id",
+        "get_plan_step_task_link",
+        "get_recovery_link",
+        "get_stored_runtime_team_id",
+        "get_task_objective_id",
+        "get_task_plan_id",
+        "get_turn_action_batch",
+        "get_turn_action_record",
+        "get_user_owned_objective",
+        "interrupt_runtime_batch_lease",
+        "is_final_review_pending",
+        "is_isolated_recovery_task",
+        "is_plan_execution_root_active",
+        "is_plan_step_task",
+        "link_heartbeat_to_objective",
+        "link_schedule_to_objective",
+        "list_after_action_report_reviews",
+        "list_deferred_runtime_event_root_ids",
+        "list_deferred_runtime_events",
+        "list_objectives",
+        "list_turn_action_records",
+        "list_user_owned_objectives",
+        "mark_after_action_report_batch_scheduled",
+        "mark_runtime_event_status",
+        "mark_stale_dispatching_turn_actions",
+        "mark_stale_runtime_leases",
+        "mark_turn_action_batch_status",
+        "mark_turn_action_record",
+        "merge_plan_step_result_and_continue",
+        "merge_recovery_result_and_resume_original",
+        "objective_id_for_task_end",
+        "project_task_state_after_batch",
+        "prune_runtime_mailbox_events",
+        "record_after_action_report",
+        "record_plan_action",
+        "record_runtime_mailbox_event",
+        "render_objective_markdown",
+        "resolve_after_action_report_review",
+        "resolve_root_task_id",
+        "restore_runtime_snapshot_rows",
+        "restore_runtime_state",
+        "restore_runtime_state_for_owner_ids",
+        "restore_runtime_state_for_role_takeover",
+        "review_objective_after_task_terminal",
+        "set_custody_lost_listener",
+        "set_recovery_checkpoint_schedule_id",
+        "start_isolated_recovery_task",
+        "try_transition_task_state",
+        "update_objective_progress",
+        "update_objective_status",
+        "update_runtime_batch_lease",
+    }
+)
+
+_TASK_MANAGER_RECEIVER_NAMES: frozenset[str] = frozenset(
+    {
+        "task_manager",
+        "manager",
+        "mgr",
+        "tm",
+        "self.task_manager",
+        "agent.task_manager",
+        "self._task_manager",
+        "self._manager",
+        "self.manager",
+        "worker.task_manager",
+        "lead.task_manager",
+        "owner.task_manager",
+        "fake_tm",
+    }
+)
+
+_TASK_MANAGER_COORDINATOR_SUFFIXES: tuple[str, ...] = (
+    "plan_coordinator",
+    "runtime_operations_coordinator",
+    "objective_coordinator",
+    "after_action_report_coordinator",
+    "runtime_snapshot_coordinator",
+)
+
+
+def _find_removed_forwarder_prod_violations(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    receiver_names: frozenset[str],
+) -> list[str]:
+    """Flag removed forwarder attribute reads or getattr/hasattr/setattr lookups in production code."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in removed_names:
+            recv = ast.unparse(node.value)
+            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                continue
+            if recv in receiver_names:
+                violations.append(f"{rel_path}:{node.lineno} accesses removed forwarder {recv}.{node.attr}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"getattr", "hasattr", "setattr"}
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                continue
+            violations.append(
+                f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
+            )
+    return violations
+
+
+def _find_removed_forwarder_test_plain_assignments(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    receiver_names: frozenset[str],
+) -> list[str]:
+    """Flag plain attribute assignments to removed forwarders on TaskManager handles in tests."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Attribute) and target.attr in removed_names:
+                recv = ast.unparse(target.value)
+                if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                    continue
+                if recv in receiver_names or recv.endswith(".task_manager"):
+                    violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
+    return violations
+
+
+def test_removed_task_manager_forwarders_are_not_referenced() -> None:
+    """Removed TaskManager collaborator forwarders stay deleted and unreferenced across prod and test assignments."""
+    assert _REMOVED_TASK_MANAGER_FORWARDERS, "removed forwarder list must not be empty"
+    tm_path = REPO_ROOT / "custom_agents/task_manager.py"
+    tm_tree = _parsed_ast(tm_path)
+    tm_cls = next(
+        (n for n in tm_tree.body if isinstance(n, ast.ClassDef) and n.name == "TaskManager"),
+        None,
+    )
+    assert tm_cls is not None, "TaskManager class not found"
+    current_methods = {
+        n.name for n in tm_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    reintroduced = sorted(current_methods & _REMOVED_TASK_MANAGER_FORWARDERS)
+    assert not reintroduced, f"Removed TaskManager forwarders reintroduced: {reintroduced}"
+
+    prod_violations: list[str] = []
+    for path in sorted(_production_module_map().values()):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        prod_violations.extend(
+            _find_removed_forwarder_prod_violations(
+                _parsed_ast(path), rel, _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+            )
+        )
+    assert not prod_violations, "Removed TaskManager forwarders referenced in production:\n" + "\n".join(prod_violations)
+
+    test_violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        test_violations.extend(
+            _find_removed_forwarder_test_plain_assignments(
+                _parsed_ast(path), rel, _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+            )
+        )
+    assert not test_violations, "Removed TaskManager forwarders assigned on TaskManager handles in tests:\n" + "\n".join(
+        test_violations
+    )

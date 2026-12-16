@@ -2910,11 +2910,11 @@ class UniversalAgent(BaseModel):
             now_ts,
         )
         plan_id = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_plan_id, task_info.task.task_id
+            self.task_manager.plan_coordinator.get_task_plan_id, task_info.task.task_id
         )
         if plan_id:
             await self.task_manager.operations_runtime.run(
-                self.task_manager.record_plan_action,
+                self.task_manager.plan_coordinator.record_plan_action,
                 task_info.task.task_id,
                 PlanActionType.PAUSE_TASK,
                 f"Paused task for requester guidance: {friendly_reason}",
@@ -3173,7 +3173,7 @@ class UniversalAgent(BaseModel):
         if identity is None:
             return
         recorded = await self.task_manager.operations_runtime.run(
-            self.task_manager.record_after_action_report,
+            self.task_manager.after_action_report_coordinator.record_after_action_report,
             report,
             identity=identity,
             agent_name=report.source_agent_name
@@ -3235,7 +3235,7 @@ class UniversalAgent(BaseModel):
                 default_cron_timezone=self.instance_timezone,
             )
         review_task = await self.task_manager.operations_runtime.run(
-            self.task_manager.build_after_action_report_batch_review_task,
+            self.task_manager.after_action_report_coordinator.build_after_action_report_batch_review_task,
             batch.batch_id,
             task_id=review_task_id,
         )
@@ -3273,7 +3273,7 @@ class UniversalAgent(BaseModel):
             **schedule_claim_scope_for_agent(self),
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_after_action_report_batch_scheduled,
+            self.task_manager.after_action_report_coordinator.mark_after_action_report_batch_scheduled,
             batch.batch_id,
             scheduled_message_id=schedule_id,
             scheduled_review_task_id=review_task.task_id,
@@ -4184,13 +4184,13 @@ class UniversalAgent(BaseModel):
         the drain's context held (PR #57 review).
         """
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_stale_dispatching_turn_actions,
+            self.task_manager.runtime_operations_coordinator.mark_stale_dispatching_turn_actions,
             stale_after_seconds=self._turn_action_outbox_float(
                 "dispatching_stale_after_seconds", 30.0
             ),
         )
         due_records = await self.task_manager.operations_runtime.run(
-            self.task_manager.due_turn_action_retry_records,
+            self.task_manager.runtime_operations_coordinator.due_turn_action_retry_records,
         )
         for due_record in due_records:
             if await lane_of(self, due_record.source_task_id) != lane:
@@ -4203,7 +4203,7 @@ class UniversalAgent(BaseModel):
     async def _retry_due_turn_action_batch(self, due_record: Any) -> bool:
         """Retry one due batch from ``due_record`` on; False when there was nothing to retry."""
         batch = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_turn_action_batch, due_record.batch_id
+            self.task_manager.runtime_operations_coordinator.get_turn_action_batch, due_record.batch_id
         )
         if batch is None:
             return False
@@ -4212,7 +4212,7 @@ class UniversalAgent(BaseModel):
         )
         if source_info is None:
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 due_record.action_id,
                 status="failed_terminal",
                 recoverability="terminal",
@@ -4220,17 +4220,17 @@ class UniversalAgent(BaseModel):
             )
             return False
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
             batch.batch_id,
             "retrying",
             current_action_index=due_record.action_index,
         )
         records = await self.task_manager.operations_runtime.run(
-            self.task_manager.list_turn_action_records, batch.batch_id
+            self.task_manager.runtime_operations_coordinator.list_turn_action_records, batch.batch_id
         )
         root_task_id = (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.resolve_root_task_id, due_record.source_task_id
+                self.task_manager.runtime_operations_coordinator.resolve_root_task_id, due_record.source_task_id
             )
             or due_record.source_task_id
         )
@@ -4250,7 +4250,7 @@ class UniversalAgent(BaseModel):
                     continue
                 if record.status == "blocked":
                     await self.task_manager.operations_runtime.run(
-                        self.task_manager.mark_turn_action_record,
+                        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                         record.action_id,
                         status="pending",
                     )
@@ -4270,7 +4270,7 @@ class UniversalAgent(BaseModel):
                     record.action_index,
                 )
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_batch_status,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
                 batch.batch_id,
                 "completed",
             )
@@ -5177,13 +5177,13 @@ class UniversalAgent(BaseModel):
                     )
                     root_task_id = (
                         await self.task_manager.operations_runtime.run(
-                            self.task_manager.resolve_root_task_id,
+                            self.task_manager.runtime_operations_coordinator.resolve_root_task_id,
                             task_info.task.task_id,
                         )
                         or task_info.task.task_id
                     )
                     active_lease = await self.task_manager.operations_runtime.run(
-                        self.task_manager.get_active_runtime_lease, root_task_id
+                        self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, root_task_id
                     )
                     if active_lease is not None:
                         event = await self.task_manager.operations_runtime.run(
@@ -5260,15 +5260,15 @@ class UniversalAgent(BaseModel):
         if incoming_content.parent_task_id is not None:
             return None
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_plan_step_task, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_plan_step_task, incoming_content.task_id
         ):
             return None
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_isolated_recovery_task, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_isolated_recovery_task, incoming_content.task_id
         ):
             return None
         if not await self.task_manager.operations_runtime.run(
-            self.task_manager.is_plan_execution_root_active, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_plan_execution_root_active, incoming_content.task_id
         ):
             return None
 
@@ -5312,7 +5312,7 @@ class UniversalAgent(BaseModel):
             },
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.record_plan_action,
+            self.task_manager.plan_coordinator.record_plan_action,
             incoming_content.task_id,
             PlanActionType.RECORD_FAILURE,
             f"Suppressed post-activation output that would bypass runtime plan steps: {bypass_kind}.",
@@ -5409,8 +5409,8 @@ class UniversalAgent(BaseModel):
                     count_started_waits=self.task_manager.count_started_waits,
                     count_recoverable_pauses=self.task_manager.count_recoverable_pauses,
                     get_task_info=self.task_manager.get_task_info,
-                    is_isolated_recovery_task=self.task_manager.is_isolated_recovery_task,
-                    is_plan_step_task=self.task_manager.is_plan_step_task,
+                    is_isolated_recovery_task=self.task_manager.plan_coordinator.is_isolated_recovery_task,
+                    is_plan_step_task=self.task_manager.plan_coordinator.is_plan_step_task,
                     summarize_task_history_markdown=self.task_manager.summarize_task_history_markdown,
                     objective_work_coordinator=self.task_manager.objective_work_coordinator,
                 ),

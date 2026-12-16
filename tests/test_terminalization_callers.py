@@ -70,7 +70,7 @@ def _add_requested_task(
     assert info is not None
     if custody_token is not None:
         info.custody_token = custody_token
-        mgr._persist_runtime_state()
+        mgr.runtime_snapshot_coordinator._persist_runtime_state()
     return info
 
 
@@ -114,14 +114,14 @@ def _fake_agent(mgr: TaskManager, *, agent_id: str = "agent-1") -> Any:
 
 
 def _setup_objective_for_task(mgr: TaskManager, task_id: str) -> None:
-    objective = mgr.create_objective(
+    objective = mgr.objective_coordinator.create_objective(
         task_id=task_id,
         title=f"Objective {task_id}",
         desired_outcome="Finish cleanly",
         why="Caller fault-injection test",
     )
     if objective.current_plan_id:
-        plan = mgr.get_plan(objective.current_plan_id)
+        plan = mgr.plan_coordinator.get_plan(objective.current_plan_id)
         assert plan is not None
         plan.status = PlanStatus.COMPLETED
         mgr.plan_repository.save_plan(plan)
@@ -304,7 +304,7 @@ async def test_complete_task_caller_schedules_aar_batch_once_on_history_or_archi
     mgr = _manager(tmp_path, f"complete_aar_{fault_site}")
     _add_requested_task(mgr, "t-aar")
     mgr.get_next_task_to_process()
-    mgr.record_after_action_report(
+    mgr.after_action_report_coordinator.record_after_action_report(
         AfterActionReport(
             report_id="aar-caller-1",
             source_task_id="sub-1",
@@ -495,7 +495,7 @@ async def test_startup_recovery_finishes_terminal_children_before_waking_waiting
     mgr1.set_owner_identity("agent-1", "Manager", "team", "TeamArchitect")
     _add_requested_task(mgr1, "root-1")
     mgr1.get_next_task_to_process()
-    plan = mgr1.activate_plan_execution(
+    plan = mgr1.plan_coordinator.activate_plan_execution(
         "root-1",
         steps=[
             {"title": "Step 1", "objective": "First"},

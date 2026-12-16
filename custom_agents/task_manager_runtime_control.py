@@ -55,7 +55,7 @@ class TaskManagerRuntimeControlMixin:
         """Return execution order without exposing the mutable task queue."""
         positions: dict[str, int] = {}
         for task_id in self.task_state.task_queue:
-            root_id = self.resolve_root_task_id(task_id) or task_id
+            root_id = self.runtime_operations_coordinator.resolve_root_task_id(task_id) or task_id
             if root_id not in positions:
                 positions[root_id] = len(positions) + 1
         return positions

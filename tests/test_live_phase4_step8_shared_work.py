@@ -522,11 +522,7 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
             _should_exit=asyncio.Event(),
             _owned_tasks=set(),
             _logger=LOGGER,
-            task_manager=SimpleNamespace(
-                storage_settings=w2_db,
-                resolve_root_task_id=lambda tid: "req_live_2" if tid == "task_w2_2" else tid,
-                get_task_info=lambda tid: SimpleNamespace(meta=w2_meta) if tid == "task_w2_2" else None,
-            ),
+            task_manager=SimpleNamespace(storage_settings=w2_db, get_task_info=lambda tid: SimpleNamespace(meta=w2_meta) if tid == "task_w2_2" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "req_live_2" if tid == "task_w2_2" else tid)),
         )
 
         def _run_phase_d() -> Optional[dict[str, Any]]:
@@ -881,12 +877,7 @@ async def test_live_phase_s_and_b11_deduplicated_account_setup_across_gateway_re
         team_id=TEAM,
         is_team_lead=True,
         named_agent_type="TeamArchitect",
-        task_manager=SimpleNamespace(
-            storage_settings=sched_storage,
-            operations_runtime=SimpleNamespace(run_sync=lambda fn, *a, **k: fn(*a, **k)),
-            get_task_info=lambda tid: ti_s if tid == "task_s_live" else None,
-            get_task_objective_id=lambda _tid: None,
-        ),
+        task_manager=SimpleNamespace(storage_settings=sched_storage, operations_runtime=SimpleNamespace(run_sync=lambda fn, *a, **k: fn(*a, **k)), get_task_info=lambda tid: ti_s if tid == "task_s_live" else None, objective_coordinator=SimpleNamespace(get_task_objective_id=lambda _tid: None)),
         schedule_store=sched_store,
         _schedule_store=sched_store,
         authorization_config={"enabled": False},

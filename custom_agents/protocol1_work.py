@@ -8398,7 +8398,7 @@ async def _resolve_delegated_task_authority(
         )
         task_manager = getattr(agent, "task_manager", None)
         candidate_root = (
-            task_manager.resolve_root_task_id(task.parent_task_id)
+            task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
             if task_manager is not None and task.parent_task_id
             else task.task_id
         ) or task.task_id
@@ -8430,7 +8430,7 @@ async def _resolve_delegated_task_authority(
     if not root_task_id:
         task_manager = getattr(agent, "task_manager", None)
         if task_manager is not None and task.parent_task_id:
-            root_task_id = task_manager.resolve_root_task_id(task.parent_task_id)
+            root_task_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
         root_task_id = root_task_id or task.task_id
 
     if authority is None:

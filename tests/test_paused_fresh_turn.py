@@ -434,7 +434,7 @@ def _work_session_plan(manager: Any) -> tuple[Any, Any, Any]:
     """An Objective in a running work session with a two-step plan; step 1's task has started."""
 
     root, session = _work_session(manager)
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         root.task_id,
         steps=[
             {"title": "Collect evidence", "objective": "Collect the evidence."},
@@ -457,7 +457,7 @@ def _work_session_tasks(manager: Any) -> dict[str, Any]:
 
     return {
         "objective_work_coordinator": manager.objective_work_coordinator,
-        "is_plan_step_task": manager.is_plan_step_task,
+        "is_plan_step_task": manager.plan_coordinator.is_plan_step_task,
         "read_runtime_resume_directive": manager.read_runtime_resume_directive,
         "release_turn_start_notes": manager.release_turn_start_notes,
     }
@@ -572,7 +572,7 @@ async def test_an_objective_turn_that_pauses_at_its_boundary_keeps_the_pause(tmp
     manager.complete_task(step_id, datetime.now(timezone.utc).isoformat())
 
     # Either way the session stops before step 2, with the runtime's degraded checkpoint.
-    resumed_plan = manager.get_plan(plan.plan_id)
+    resumed_plan = manager.plan_coordinator.get_plan(plan.plan_id)
     assert resumed_plan.plan_steps[0].status == ExecutionPlanItemStatus.COMPLETED
     assert resumed_plan.plan_steps[1].status == ExecutionPlanItemStatus.PLANNED
     assert resumed_plan.plan_steps[1].current_step_task_id is None

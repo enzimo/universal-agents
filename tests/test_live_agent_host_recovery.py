@@ -228,7 +228,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(t
     old.add_task(Task(task_id="saved_task", task_type=MessageMetaType.REQUEST, problem_statement="Saved request"),
                  MessageHeader(), MessageMeta(), owner_person_id=None)
     old.update_main_task_state("saved_task", ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
-    old._persist_runtime_state()
+    old.runtime_snapshot_coordinator._persist_runtime_state()
     layout = InstanceLayout.at(tmp_path / "instance")
     profile = startup_agent_host_profile(TEAM, "agent-starting", "Researcher")
     process = AgentProcessHost(layout, profile, TEAM, drain_poll_seconds=0.02)

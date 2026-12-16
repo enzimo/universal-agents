@@ -548,11 +548,11 @@ def _give_work(world: World, person_id: str) -> dict[str, str]:
             now=START,
         )
     )
-    objective = world.tasks.create_objective(
+    objective = world.tasks.objective_coordinator.create_objective(
         task_id=root.task_id, title="Keep going", desired_outcome="Done", why="Needed", horizon=ObjectiveHorizon.RECURRING
     )
     assert objective is not None and objective.owner_canonical_user_id == person_id
-    world.tasks.update_objective_status(objective.objective_id, ObjectiveStatus.ACTIVE, summary="Started.")
+    world.tasks.objective_coordinator.update_objective_status(objective.objective_id, ObjectiveStatus.ACTIVE, summary="Started.")
     world.schedules.add(_schedule(f"sched_{person_id}", person_id))
     world.schedules.add(_schedule(f"sched_{person_id}_usermem", person_id, kind=SystemScheduleKind.MEMORY_REVIEW_USERMEM))
     create_pinned_memory_repository(world.tasks.storage_settings).create_usermem(
@@ -674,7 +674,7 @@ def test_disable_stops_work_and_deletes_schedules_but_keeps_data(world: World) -
     assert world.tasks.is_execution_cancelled(ids["task"])
     assert world.schedules.get_scheduled_message(f"sched_{MIA}") is None
     assert world.schedules.get_scheduled_message(f"sched_{MIA}_usermem") is None
-    assert world.tasks.get_objective(ids["objective"]).status is ObjectiveStatus.PAUSED
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]).status is ObjectiveStatus.PAUSED
     assert world.access.get_request(f"request_{MIA}").status is AccessRequestStatus.WITHDRAWN
     # Data kept.
     assert _usermem(world, MIA) and world.conversations.get_thread(f"conv_{MIA}") is not None
@@ -709,7 +709,7 @@ def test_remove_deletes_at_once_and_holds_the_folder_memory_and_conversations(wo
     assert world.access.get_request(f"request_{MIA}") is None
     assert world.access.notices_for(TEAM, person_id=MIA, roles=()) == []
     assert world.access.profile_choice(TEAM, MIA) is None
-    assert world.tasks.get_objective(ids["objective"]) is None
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]) is None
     assert _rows(world, "memory_review_jobs", "1=1") == 0
     assert _rows(world, "completed_tasks", "owner_canonical_user_id = ?", MIA) == 0
     # Held: out of the tables agents read, and the folder out of workspaces/.
@@ -885,7 +885,7 @@ def _report_on_finished_work(world: World, person_id: str) -> None:
     assert world.tasks.add_task(parent, MessageHeader(from_agent_id="gateway"), MessageMeta(), owner_person_id=None)
     world.tasks.update_main_task_state(parent.task_id, ProgressState.IN_PROGRESS, START.isoformat())
     world.tasks.complete_task(parent.task_id, START.isoformat())
-    recorded = world.tasks.record_after_action_report(
+    recorded = world.tasks.after_action_report_coordinator.record_after_action_report(
         AfterActionReport(report_id=f"aar_{person_id}", parent_task_id=parent.task_id, summary="A lesson."),
         identity=ReportedWorkIdentity(person_id=person_id),
         timestamp=(START + timedelta(seconds=5)).isoformat(),
@@ -1004,7 +1004,7 @@ def test_removal_deletes_the_persons_records_under_objective_lifecycle_lock(
     world.remove(ADAM, MIA)
 
     assert deleted_objectives == [(ids["objective"], [ids["objective"]])]
-    assert world.tasks.get_objective(ids["objective"]) is None
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]) is None
 
 
 def test_c01_f9_removed_computes_and_persists_delivery_refs_before_forget_and_retries_cleanly(world: World) -> None:

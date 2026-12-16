@@ -111,7 +111,7 @@ def _add_task(
     info.awaiting_custody_since = awaiting_custody_since
     if custody_token is not None:
         info.custody_token = custody_token
-    mgr._persist_runtime_state()
+    mgr.runtime_snapshot_coordinator._persist_runtime_state()
     return info
 
 
@@ -237,7 +237,7 @@ def _exercise_c01_same_owner_consistent_terminal_allowed(settings: StorageSettin
     )
 
     mgr_restart = _manager_with_settings(settings, owner_id=owner_a, team_id=team_id)
-    restored = mgr_restart.restore_runtime_state()
+    restored = mgr_restart.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored is not None
     assert mgr_restart.get_task_info(task_id) is not None
     assert task_id in mgr_restart.execution_state.terminalization_records
@@ -303,7 +303,7 @@ def _exercise_c01_c_completed_and_c_failed_refused(settings: StorageSettings, su
         )
 
     # Full restore_runtime_state filters both out cleanly without restoring stale FAILED copies.
-    restored = mgr_restart.restore_runtime_state()
+    restored = mgr_restart.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored is not None
     assert mgr_restart.get_task_info(task_completed) is None
     assert mgr_restart.get_task_info(task_failed_by_c) is None
@@ -405,7 +405,7 @@ def _exercise_c01_stop_requested_by_person(settings: StorageSettings, suffix: st
         )
 
     # Full restore keeps this lineage's tasks (including task_cancelled_vs_failed) while filtering out task_other_closed.
-    restored = mgr_restart.restore_runtime_state()
+    restored = mgr_restart.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored is not None
     assert mgr_restart.get_task_info(task_other_closed) is None
     assert mgr_restart.get_task_info(task_cancelled_vs_failed) is not None
@@ -546,7 +546,7 @@ async def test_c02_pre_adoption_takeover_queues_unnotified_failed_and_confirmed_
     # Now custody.confirmed arrives -> clears awaiting_custody and runs finish_terminal_task_after_custody_confirmed.
     info.awaiting_custody = False
     info.awaiting_custody_since = None
-    mgr_b._persist_runtime_state(task_id="t-p1-fail")
+    mgr_b.runtime_snapshot_coordinator._persist_runtime_state(task_id="t-p1-fail")
 
     with caplog.at_level(logging.INFO):
         handled = await task_terminalization_runtime.finish_terminal_task_after_custody_confirmed(
@@ -785,7 +785,7 @@ async def test_c12_confirmation_timeout_still_on_former_holder_rearms_timer_and_
     info = mgr.get_task_info("t-timeout-former")
     assert info is not None
     info.takeover_from_agent_id = "agent-a"
-    mgr._persist_runtime_state(task_id="t-timeout-former")
+    mgr.runtime_snapshot_coordinator._persist_runtime_state(task_id="t-timeout-former")
     assert mgr.fail_task("t-timeout-former", "failed before crash", _utc(0), defer_archive_until_notified=True) is True
     _seed_custody_row(
         custody_repo,
@@ -970,7 +970,7 @@ async def test_c03_crash_between_outbox_send_and_custody_update_never_sends_seco
 
     # 2. Agent restarts; custody is STILL claimed and requester_notified is STILL False.
     mgr2 = _manager_with_settings(settings, owner_id="lead")
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert mgr2.execution_state.terminalization_records["t-c03"].requester_notified is False
     bridge2 = _build_bridge()
     agent2 = _fake_agent(mgr2, agent_id="lead", custody_repo=custody_repo, bridge=bridge2)
@@ -1261,7 +1261,7 @@ async def test_c13_sweep_claimed_stop_requested_held_by_self_sends_reply_and_clo
 
     # Restart restores the FAILED task even though stop_requested is set on lead's claimed row.
     mgr_restart = _manager_with_settings(settings, owner_id="lead")
-    assert mgr_restart.restore_runtime_state() is not None
+    assert mgr_restart.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert mgr_restart.get_task_info("t-stop-self") is not None
 
     agent = _fake_agent(mgr_restart, agent_id="lead", custody_repo=custody_repo)
@@ -1418,7 +1418,7 @@ async def test_c13_rearm_awaiting_stop_requested_held_by_self_confirms_and_sends
     info = mgr.get_task_info("t-rearm-stop")
     assert info is not None
     info.takeover_from_agent_id = "agent-a"
-    mgr._persist_runtime_state(task_id="t-rearm-stop")
+    mgr.runtime_snapshot_coordinator._persist_runtime_state(task_id="t-rearm-stop")
     assert mgr.fail_task("t-rearm-stop", "failed before stop", _utc(0), defer_archive_until_notified=True) is True
     _seed_custody_row(
         custody_repo,

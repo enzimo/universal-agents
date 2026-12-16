@@ -146,7 +146,7 @@ async def test_accepted_guidance_and_deduplication_survive_restart(tmp_path):
     )
     restored = TaskManager(db_path=path)
     restored.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    assert restored.restore_runtime_state()
+    assert restored.runtime_snapshot_coordinator.restore_runtime_state()
     restarted = _steering_agent(restored)
     outcome = await apply_person_task_steer(
         restarted,
@@ -163,13 +163,13 @@ async def test_accepted_guidance_and_deduplication_survive_restart(tmp_path):
     # Losing that process must present the guidance to the next turn again.
     interrupted = TaskManager(db_path=path)
     interrupted.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    assert interrupted.restore_runtime_state()
+    assert interrupted.runtime_snapshot_coordinator.restore_runtime_state()
     interrupted_agent = _steering_agent(interrupted)
     assert "Use the revised budget." in await consume_pending_proactive_guidance_message(interrupted_agent, "root")
-    assert interrupted.create_turn_action_batch("root", []) is not None
+    assert interrupted.runtime_operations_coordinator.create_turn_action_batch("root", []) is not None
     finished = TaskManager(db_path=path)
     finished.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    assert finished.restore_runtime_state()
+    assert finished.runtime_snapshot_coordinator.restore_runtime_state()
     assert await consume_pending_proactive_guidance_message(_steering_agent(finished), "root") == ""
 
 

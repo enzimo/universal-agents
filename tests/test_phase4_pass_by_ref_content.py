@@ -771,10 +771,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
         team_id="team-1",
         is_team_lead=True,
         _protocol1_work_bridge=bridge,
-        task_manager=SimpleNamespace(
-            get_task_info=lambda tid: root_info if tid == "root-short-1" else None,
-            resolve_root_task_id=lambda _tid: "root-short-1",
-        ),
+        task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-short-1" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-short-1")),
         named_agent_type_queue_map={"researcher": "team-1_researcher"},
     )
 
@@ -1037,10 +1034,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             team_id="team-1",
             is_team_lead=True,
             _protocol1_work_bridge=bridge,
-            task_manager=SimpleNamespace(
-                get_task_info=lambda tid: root_info if tid == "root-c26" else None,
-                resolve_root_task_id=lambda _tid: "root-c26",
-            ),
+            task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-c26" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-c26")),
             named_agent_type_queue_map={"researcher": "team-1_researcher"},
         )
 
@@ -1107,15 +1101,12 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             _blob_store=_FailingBlobStore(),
             send_delegated_task_request=_send_del,
         ),
-        task_manager=SimpleNamespace(
-            get_task_info=lambda tid: SimpleNamespace(
+        task_manager=SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(
                 task=Task(task_id="root-outage", task_type=MessageMetaType.REQUEST, problem_statement="Short ask"),
                 meta=MessageMeta(),
             )
             if tid == "root-outage"
-            else None,
-            resolve_root_task_id=lambda _tid: "root-outage",
-        ),
+            else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-outage")),
         named_agent_type_queue_map={"researcher": "team-1_researcher"},
     )
     caplog.clear()

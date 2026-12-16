@@ -639,10 +639,10 @@ def _resolve_scope_for_agent_request(
 
     root_tid = cleaned_tid
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if cleaned_tid and callable(resolve_root):
+    ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+    if cleaned_tid and ops_coord is not None:
         try:
-            resolved = resolve_root(cleaned_tid)
+            resolved = ops_coord.resolve_root_task_id(cleaned_tid)
             if isinstance(resolved, str) and resolved.strip():
                 root_tid = resolved.strip()
         except Exception as exc:

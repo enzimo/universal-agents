@@ -1084,19 +1084,8 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
         def _drop_task(tid: str) -> None:
             tasks_map.pop(tid, None)
 
-        tm = SimpleNamespace(
-            runtime_state_store=rt_repo,
-            storage_settings=storage_settings,
-            task_state=SimpleNamespace(tasks=tasks_map, task_queue=task_queue),
-            get_task_info=lambda tid: tasks_map.get(tid),
-            is_terminal_state=lambda st: st
-            in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
-            is_execution_cancelled=lambda _tid: False,
-            _persist_runtime_state=lambda: None,
-            _run_task_release_callbacks=lambda *_a, **_kw: None,
-            remove_task=lambda tid: tasks_map.pop(tid, None) is not None,
-            cancel_task=lambda tid, *_a, **_kw: _drop_task(tid) or True,
-        )
+        tm = SimpleNamespace(runtime_state_store=rt_repo, storage_settings=storage_settings, task_state=SimpleNamespace(tasks=tasks_map, task_queue=task_queue), get_task_info=lambda tid: tasks_map.get(tid), is_terminal_state=lambda st: st
+            in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL}, is_execution_cancelled=lambda _tid: False, _run_task_release_callbacks=lambda *_a, **_kw: None, remove_task=lambda tid: tasks_map.pop(tid, None) is not None, cancel_task=lambda tid, *_a, **_kw: _drop_task(tid) or True, runtime_snapshot_coordinator=SimpleNamespace(_persist_runtime_state=lambda: None))
         w1_identity = env["w1_id"].with_session("worker_1", "s-w1")
         w1_host = SimpleNamespace(
             team=TEAM,

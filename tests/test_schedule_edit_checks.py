@@ -253,8 +253,9 @@ class _ToolTaskManager:
     def append_history_entry(self, *args: Any, **kwargs: Any) -> None:
         return None
 
-    def get_task_objective_id(self, task_id: str) -> None:
-        return None  # the request is not part of an Objective
+    @property
+    def objective_coordinator(self):
+        return SimpleNamespace(get_task_objective_id=lambda _task_id: None)
 
 
 class _ToolAgent:
