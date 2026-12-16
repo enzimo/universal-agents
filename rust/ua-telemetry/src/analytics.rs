@@ -2186,6 +2186,7 @@ pub async fn query_trace_detail(
     if spans.is_empty() {
         return Ok(None);
     }
+    let store_capped = spans.len() >= MAX_ANALYTICS_ROWS;
     let min_start = spans
         .iter()
         .map(|s| s.start_time_unix_nano)
@@ -2202,9 +2203,9 @@ pub async fn query_trace_detail(
     let total_duration_ms = ((max_end.saturating_sub(min_start)) / 1_000_000)
         .max(max_span_dur)
         .max(0);
-    // C116: apply server-side span limit after depth-first ordering so large traces stay bounded
-    // over HTTP without forcing callers to download and discard the entire span tree.
-    let truncated = if let Some(raw_limit) = limit {
+    // C116, C123: apply server-side span limit after depth-first ordering and also report
+    // truncated=true when the store's MAX_ANALYTICS_ROWS cap was hit.
+    let caller_truncated = if let Some(raw_limit) = limit {
         let cap = raw_limit.clamp(1, MAX_ANALYTICS_ROWS);
         if ordered.len() > cap {
             ordered.truncate(cap);
@@ -2215,6 +2216,7 @@ pub async fn query_trace_detail(
     } else {
         false
     };
+    let truncated = store_capped || caller_truncated;
     let returned_span_count = ordered.len();
     Ok(Some(TraceDetailReport {
         trace_id: tid.to_string(),
@@ -2956,6 +2958,7 @@ mod tests {
         }
 
         // Unbounded query must survive a 5,000-deep chain without stack overflow (C115).
+        // Because 5,000 == MAX_ANALYTICS_ROWS, store_capped marks truncated=true (C123).
         let full = query_trace_detail(
             &store,
             &AudienceView::Person {
@@ -2971,7 +2974,7 @@ mod tests {
         .expect("trace exists");
         assert_eq!(full.span_count, 5_000);
         assert_eq!(full.returned_span_count, 5_000);
-        assert!(!full.truncated);
+        assert!(full.truncated);
         assert_eq!(full.spans.len(), 5_000);
         assert_eq!(full.spans.iter().map(|s| s.depth).max(), Some(4_999));
 
@@ -2995,5 +2998,57 @@ mod tests {
         assert_eq!(capped.spans.len(), 40);
         assert_eq!(capped.spans.first().unwrap().depth, 0);
         assert_eq!(capped.spans.last().unwrap().depth, 39);
+
+        // Adding 100 more spans (5,100 total > MAX_ANALYTICS_ROWS) keeps truncated=true (C123).
+        let extra: Vec<crate::models::Checked<TelemetrySpan>> = (5_000usize..5_100)
+            .map(|i| {
+                let span_id = format!("{i:016x}");
+                TelemetrySpan {
+                    span_row_id: format!("{trace_id}:{span_id}"),
+                    ingest_seq: None,
+                    trace_id: trace_id.to_string(),
+                    span_id,
+                    parent_span_id: Some(format!("{:016x}", i - 1)),
+                    service_name: Some("ua".into()),
+                    scope_name: Some("ua.test".into()),
+                    name: format!("span_{i}"),
+                    kind: 1,
+                    start_time_unix_nano: base_ns + (i as i64) * 1_000_000,
+                    end_time_unix_nano: base_ns + (i as i64 + 1) * 1_000_000,
+                    duration_ms: 1,
+                    status_code: 1,
+                    status_message: None,
+                    created_at: now_iso.clone(),
+                    team_id: Some("team_a".into()),
+                    owner_canonical_user_id: Some("alice".into()),
+                    visibility_scope: VisibilityScope::Person,
+                    top_level_task_id: None,
+                    task_id: None,
+                    agent_id: None,
+                    attributes: serde_json::json!({}),
+                    events: Vec::new(),
+                    resource: serde_json::json!({}),
+                }
+                .into_checked()
+                .unwrap()
+            })
+            .collect();
+        store.upsert_spans(extra).await.unwrap();
+        let over_cap = query_trace_detail(
+            &store,
+            &AudienceView::Person {
+                owner: "alice".into(),
+            },
+            trace_id,
+            Some("team_a".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("trace exists");
+        assert_eq!(over_cap.span_count, MAX_ANALYTICS_ROWS);
+        assert_eq!(over_cap.returned_span_count, MAX_ANALYTICS_ROWS);
+        assert!(over_cap.truncated);
     }
 }

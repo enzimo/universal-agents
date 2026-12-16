@@ -3080,6 +3080,44 @@ class AccessDecisionHook:
 
         emit_tool_action_safe(self.agent, **kwargs)
 
+    def _safe_resolve_telemetry_context(
+        self,
+        *,
+        task_id: str | None,
+        tool_name: str,
+    ) -> Any:
+        """Resolve ``TelemetryContext`` with a fail-closed ``private_unowned`` fallback (C122)."""
+        from custom_agents.telemetry_capture import (
+            TelemetryContext,
+            resolve_telemetry_context,
+        )
+
+        fallback = TelemetryContext(
+            visibility_scope="private_unowned",
+            owner_canonical_user_id=None,
+            team_id=getattr(self.agent, "team_id", None),
+            conversation_id=None,
+            top_level_task_id=task_id,
+            task_id=task_id,
+            parent_task_id=None,
+            objective_id=None,
+            agent_id=getattr(self.agent, "agent_id", None) or getattr(self.agent, "id", None),
+            agent_name=getattr(self.agent, "name", None),
+            named_agent_type=getattr(self.agent, "named_agent_type", None),
+        )
+        try:
+            resolved = resolve_telemetry_context(self.agent, task_id=task_id)
+            if isinstance(resolved, TelemetryContext):
+                return resolved
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Telemetry context resolution failed in access hook; continuing with private_unowned fallback. "
+                "event=access_hook_telemetry_prep_failed tool=%s error=%s",
+                tool_name,
+                exc,
+            )
+        return fallback
+
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ACCESS_HOOK_ORDER)
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
@@ -3089,7 +3127,6 @@ class AccessDecisionHook:
             compute_input_fingerprint,
             get_agent_capture_settings,
             prepare_preview,
-            resolve_telemetry_context,
         )
         from custom_tools.runtime_context import (
             ActiveToolCall,
@@ -3138,26 +3175,28 @@ class AccessDecisionHook:
         tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
         initial_task_id = _bound_task_id()
         attempt_number = self._next_action_attempt(initial_task_id, op_id)
-        # C121(5): Guard telemetry prep so a capture fault can never block a tool access decision.
+        # C121(5), C122: Guard telemetry prep so a capture fault can never block a tool access
+        # decision or raise after spending a one-time grant. Always keep a valid TelemetryContext.
+        telemetry_ctx = self._safe_resolve_telemetry_context(
+            task_id=initial_task_id,
+            tool_name=function,
+        )
         try:
             input_fp = compute_input_fingerprint(function, arguments)
             capture_settings = get_agent_capture_settings(self.agent)
-            # Resolve verified owner/scope/lineage and bounded input preview once per call (C85, C86, C89).
-            telemetry_ctx = resolve_telemetry_context(self.agent, task_id=initial_task_id)
             prepared_input = (
                 prepare_preview(arguments, capture_settings=capture_settings)
                 if arguments is not None
                 else None
             )
         except Exception as exc:  # noqa: BLE001
-            self.logger.warning(
+            logger.warning(
                 "Telemetry capture preparation failed in access hook; continuing without preview. "
                 "event=access_hook_telemetry_prep_failed tool=%s error=%s",
                 function,
                 exc,
             )
             input_fp = None
-            telemetry_ctx = None
             prepared_input = None
         # Emit 'proposed' here where op_id and the complete tool input are known (C85).
         self._emit_action(
@@ -3299,7 +3338,10 @@ class AccessDecisionHook:
         operation_name = getattr(outcome.decision, "operation", None)
         resolved_task_id = outcome.task_id or initial_task_id
         if resolved_task_id and resolved_task_id != telemetry_ctx.task_id:
-            telemetry_ctx = resolve_telemetry_context(self.agent, task_id=resolved_task_id)
+            telemetry_ctx = self._safe_resolve_telemetry_context(
+                task_id=resolved_task_id,
+                tool_name=function,
+            )
         if not outcome.decision.allowed:
             self._emit_action(
                 action_id=op_id,

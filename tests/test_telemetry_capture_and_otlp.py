@@ -1690,3 +1690,123 @@ async def test_real_otlp_exporter_end_to_end_with_strands_redaction_and_long_con
             assert any("1234" in attrs_json for _n, _s, _o, attrs_json, _e in rows)
     finally:
         reset_otel_configuration_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_helper",
+    [
+        "compute_input_fingerprint",
+        "get_agent_capture_settings",
+        "resolve_telemetry_context",
+        "prepare_preview",
+    ],
+)
+async def test_access_hook_telemetry_prep_fault_never_blocks_allowed_or_refused_calls(
+    failing_helper: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """C122: A fault in any telemetry capture prep helper logs a warning and never blocks tool decisions."""
+    from unittest.mock import patch
+
+    import custom_agents.access_runtime as access_runtime
+    import custom_agents.telemetry_capture as telemetry_capture
+    from custom_agents.access_runtime import AccessDecisionHook, refusal_text
+    from custom_messages.contracts.access_v2 import AccessLevel
+    from custom_tools.runtime_context import active_tool_call, drop_active_tool_calls
+
+    fake_agent = SimpleNamespace(
+        agent_id="worker-guard-1",
+        id="worker-guard-1",
+        name="Worker",
+        named_agent_type="ResearchAgent",
+        team_id="team_guard",
+        task_manager=None,
+        _activity_client=None,
+    )
+    hook = AccessDecisionHook(fake_agent)
+    registered = object()
+
+    allowed_decision = SimpleNamespace(
+        allowed=True,
+        tool_id="fn:communication",
+        operation="notify_user",
+        level=AccessLevel.WRITE,
+        reason=None,
+        next_step=None,
+        grant_ids=(),
+    )
+    refused_decision = SimpleNamespace(
+        allowed=False,
+        tool_id="fn:publishing",
+        operation="publish_single_page_site",
+        level=AccessLevel.WRITE,
+        reason="No grant for fn:publishing",
+        next_step=None,
+        grant_ids=(),
+    )
+    expected_refusal = refusal_text(refused_decision, reason_code="no_grant")
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError(f"injected fault in {failing_helper}")
+
+    monkeypatch.setattr(telemetry_capture, failing_helper, _boom)
+
+    # 1. Allowed call (with resolved_task_id exercising the post-decision context check at line 3340)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        with patch.object(
+            access_runtime,
+            "_decide_call_outcome",
+            return_value=SimpleNamespace(
+                decision=allowed_decision,
+                task_id="task_resolved_allow",
+                identity_key="id_key_allow",
+                consumed_grant_ids=(),
+                refusal_reason_code=None,
+            ),
+        ):
+            ev_allow = SimpleNamespace(
+                tool_use={"name": "notify_user", "toolUseId": "tu_allow", "input": {"message": "hi"}},
+                cancel_tool=False,
+                selected_tool=registered,
+            )
+            drop_active_tool_calls()
+            await hook.before_tool_call(ev_allow)
+            assert ev_allow.cancel_tool is False
+            frame = active_tool_call()
+            assert frame is not None
+            assert frame.function_name == "notify_user"
+            assert frame.task_id == "task_resolved_allow"
+            drop_active_tool_calls()
+    assert any("event=access_hook_telemetry_prep_failed" in rec.message for rec in caplog.records)
+
+    # 2. Refused call (with resolved_task_id exercising the post-decision context check at line 3340)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="custom_agents.access_runtime"):
+        with patch.object(
+            access_runtime,
+            "_decide_call_outcome",
+            return_value=SimpleNamespace(
+                decision=refused_decision,
+                task_id="task_resolved_deny",
+                identity_key=None,
+                consumed_grant_ids=(),
+                refusal_reason_code="no_grant",
+            ),
+        ):
+            ev_deny = SimpleNamespace(
+                tool_use={
+                    "name": "publish_single_page_site",
+                    "toolUseId": "tu_deny",
+                    "input": {"title": "x"},
+                },
+                cancel_tool=False,
+                selected_tool=registered,
+            )
+            drop_active_tool_calls()
+            await hook.before_tool_call(ev_deny)
+            assert ev_deny.cancel_tool == expected_refusal
+            drop_active_tool_calls()
+    assert any("event=access_hook_telemetry_prep_failed" in rec.message for rec in caplog.records)

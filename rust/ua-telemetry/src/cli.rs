@@ -445,7 +445,7 @@ fn subcommand_usage(name: &str) -> String {
         "usage" => "Usage: ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]".into(),
         "observations" => "Usage: ua-telemetry observations [TARGET] [FILTERS] [--json]".into(),
         "traces" => "Usage: ua-telemetry traces [TARGET] [FILTERS] [--json]".into(),
-        "trace" => "Usage: ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--json]".into(),
+        "trace" => "Usage: ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--limit <N>] [--json]".into(),
         "scope" => "Usage: ua-telemetry scope <create|list|show> [options]".into(),
         "scope create" => "Usage: ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]".into(),
         "scope list" => "Usage: ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]".into(),
@@ -1119,9 +1119,17 @@ fn format_trace_detail_text(r: &TraceDetailReport) -> String {
     // C106: `r.spans` is already cycle-safe depth-first ordered with precomputed `depth` by
     // `analytics::order_spans_depth_first`, so never recurse on parent pointers here.
     let error_spans = r.spans.iter().filter(|s| s.status_code == 2).count();
+    let span_summary = if r.truncated {
+        format!(
+            "showing {} of {} spans, truncated",
+            r.returned_span_count, r.span_count
+        )
+    } else {
+        format!("spans={}", r.span_count)
+    };
     let mut out = format!(
-        "Trace {} (spans={} duration={}ms errors={}):\n",
-        r.trace_id, r.span_count, r.total_duration_ms, error_spans
+        "Trace {} ({} duration={}ms errors={}):\n",
+        r.trace_id, span_summary, r.total_duration_ms, error_spans
     );
     for s in &r.spans {
         let indent = "  ".repeat(s.depth.min(32) + 1);
@@ -1619,6 +1627,15 @@ mod tests {
         assert!(rendered.contains("span_a [a]"));
         assert!(rendered.contains("span_b [b]"));
         assert!(rendered.contains("span_self_ref [self_ref]"));
+
+        // C123: truncated trace text clearly reports "showing N of M spans".
+        let mut trunc_detail = detail.clone();
+        trunc_detail.span_count = 400;
+        trunc_detail.returned_span_count = 3;
+        trunc_detail.truncated = true;
+        let trunc_rendered = format_trace_detail_text(&trunc_detail);
+        assert!(trunc_rendered.contains("showing 3 of 400 spans, truncated"));
+        assert!(subcommand_usage("trace").contains("[--limit <N>]"));
     }
 
     #[tokio::test]

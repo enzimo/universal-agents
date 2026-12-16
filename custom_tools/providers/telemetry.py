@@ -50,7 +50,7 @@ _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _MAX_AGENT_RESULT_LIMIT = 200
 _MAX_AGENT_RESPONSE_BYTES = 262_144  # 256 KiB cap for standard telemetry responses (C114)
 _MAX_TRACE_FETCH_BYTES = 524_288  # 512 KiB raw fetch cap before span trimming (C114)
-_DEFAULT_TRACE_MAX_SPANS = 40  # C116: fits under 20k-token per-call budget even for full Strands spans
+_DEFAULT_TRACE_MAX_SPANS = 30  # C116, C123: 30 full Strands 1.69 model spans (~18.7k tokens) fit directly under the 20k-token per-call limit
 _HARD_TRACE_MAX_SPANS = 200
 
 
@@ -503,7 +503,7 @@ async def get_telemetry_trace(
 ) -> str:
     """Inspect the span tree of one local metadata-only OTLP trace visible to the verified person.
 
-    Cuts on the collector to at most ``max_spans`` spans (default 40, maximum 200) and bounds
+    Cuts on the collector to at most ``max_spans`` spans (default 30, maximum 200) and bounds
     response size so large traces never overflow model context. Returns 404 for another person's
     or unverified trace; refused on system maintenance runs.
     """

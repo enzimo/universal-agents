@@ -43,7 +43,7 @@ fn usage() -> &'static str {
   ua-telemetry usage [TARGET] [FILTERS] [--group-by <model|provider|agent|agent_type|task|objective|schedule|day>] [--json]
   ua-telemetry observations [TARGET] [FILTERS] [--json]
   ua-telemetry traces [TARGET] [FILTERS] [--json]
-  ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--json]
+  ua-telemetry trace <TRACE_ID> [TARGET] [--team <TEAM>] [--through-sequence <N>] [--limit <N>] [--json]
   ua-telemetry scope create --name <NAME> [TARGET] [FILTERS] [--json]
   ua-telemetry scope list [TARGET] [--team <TEAM>] [--json]
   ua-telemetry scope show <SCOPE_ID> [TARGET] [--json]
