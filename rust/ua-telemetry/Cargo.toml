@@ -11,6 +11,7 @@ base64.workspace = true
 chrono.workspace = true
 deadpool-postgres.workspace = true
 der.workspace = true
+flate2.workspace = true
 futures-core.workspace = true
 hex.workspace = true
 percent-encoding.workspace = true

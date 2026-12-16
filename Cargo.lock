@@ -2872,6 +2872,7 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "der",
+ "flate2",
  "futures-core",
  "hex",
  "http-body-util",

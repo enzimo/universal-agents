@@ -3,13 +3,17 @@
 
 use crate::auth::CollectorAuth;
 use crate::config::CollectorRuntimeConfig;
-use crate::models::{TaskActivityEvent, TaskActivityStage, TaskActivityType};
+use crate::models::{
+    TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent,
+    TelemetryTurnRecord,
+};
+use crate::otlp::{OtlpDecodeError, OtlpFormat, decode_otlp_trace_request};
 use crate::retention::format_utc_iso;
 use crate::storage::{LeadProgressQuery, RecentEventsFilter, StorageError, TelemetryStore};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
@@ -73,6 +77,9 @@ pub struct CollectorMetrics {
     pub ingest_requests: u64,
     pub ingested_events: u64,
     pub duplicate_or_ignored_events: u64,
+    pub ingested_turns: u64,
+    pub ingested_actions: u64,
+    pub ingested_spans: u64,
     pub last_ingest_at: Option<String>,
 }
 
@@ -156,6 +163,36 @@ impl AppState {
         metrics.last_ingest_at = Some(format_utc_iso(Utc::now()));
     }
 
+    fn record_turn_ingest(&self, inserted: usize) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.ingest_requests += 1;
+        metrics.ingested_turns += inserted as u64;
+        metrics.last_ingest_at = Some(format_utc_iso(Utc::now()));
+    }
+
+    fn record_action_ingest(&self, inserted: usize) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.ingest_requests += 1;
+        metrics.ingested_actions += inserted as u64;
+        metrics.last_ingest_at = Some(format_utc_iso(Utc::now()));
+    }
+
+    fn record_span_ingest(&self, inserted: usize) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.ingest_requests += 1;
+        metrics.ingested_spans += inserted as u64;
+        metrics.last_ingest_at = Some(format_utc_iso(Utc::now()));
+    }
+
     fn snapshot_metrics(&self) -> CollectorMetrics {
         self.metrics
             .lock()
@@ -189,6 +226,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(handle_healthz))
         .route("/api/activity/events", post(handle_single_event))
         .route("/api/activity/batch", post(handle_batch_events))
+        .route("/api/telemetry/turns/batch", post(handle_batch_turns))
+        .route("/api/telemetry/actions/batch", post(handle_batch_actions))
+        .route("/v1/traces", post(handle_otlp_traces))
         .route("/api/user/team-summary", get(handle_user_summary))
         .route(
             "/api/user/recent-activity",
@@ -430,6 +470,238 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
         Json(json!({ "accepted": received, "inserted": inserted })),
     )
         .into_response()
+}
+
+async fn handle_batch_turns(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {err}")).into_response();
+        }
+    };
+    let Some(obj) = payload.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Turn batch payload must be a JSON object.",
+        )
+            .into_response();
+    };
+    let raw_turns = match obj.get("turns") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return (StatusCode::BAD_REQUEST, "'turns' must be a JSON array.").into_response();
+        }
+    };
+
+    let batch_limit = state.config.manifest.batch_max_events;
+    if raw_turns.len() > batch_limit {
+        tracing::warn!(
+            event = "telemetry_turn_batch_rejected_oversized",
+            received = raw_turns.len(),
+            limit = batch_limit,
+            "Rejecting oversized telemetry turn batch"
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Telemetry turn batch exceeds limit of {batch_limit}."),
+        )
+            .into_response();
+    }
+
+    let preview_max_chars = state.config.manifest.preview_max_chars;
+    let mut turns = Vec::with_capacity(raw_turns.len());
+    for (idx, item) in raw_turns.into_iter().enumerate() {
+        match serde_json::from_value::<TelemetryTurnRecord>(item) {
+            Ok(turn) => match turn.into_checked(preview_max_chars) {
+                Ok(checked) => turns.push(checked),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid TelemetryTurnRecord at index {idx}: {err}"),
+                    )
+                        .into_response();
+                }
+            },
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid TelemetryTurnRecord at index {idx}: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let received = turns.len();
+    let inserted = match state.store.upsert_turns(turns).await {
+        Ok(n) => n,
+        Err(err) => return storage_err_response(err),
+    };
+    state.record_turn_ingest(inserted);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": received, "inserted": inserted })),
+    )
+        .into_response()
+}
+
+async fn handle_batch_actions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(val) => val,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {err}")).into_response();
+        }
+    };
+    let Some(obj) = payload.as_object() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Action batch payload must be a JSON object.",
+        )
+            .into_response();
+    };
+    let raw_actions = match obj.get("actions") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => {
+            return (StatusCode::BAD_REQUEST, "'actions' must be a JSON array.").into_response();
+        }
+    };
+
+    let batch_limit = state.config.manifest.batch_max_events;
+    if raw_actions.len() > batch_limit {
+        tracing::warn!(
+            event = "telemetry_action_batch_rejected_oversized",
+            received = raw_actions.len(),
+            limit = batch_limit,
+            "Rejecting oversized telemetry action batch"
+        );
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("Telemetry action batch exceeds limit of {batch_limit}."),
+        )
+            .into_response();
+    }
+
+    let preview_max_chars = state.config.manifest.preview_max_chars;
+    let debug_preview_enabled = state.config.manifest.debug_preview_enabled;
+    let debug_preview_max_chars = state.config.manifest.debug_preview_max_chars;
+    let mut actions = Vec::with_capacity(raw_actions.len());
+    for (idx, item) in raw_actions.into_iter().enumerate() {
+        match serde_json::from_value::<TelemetryActionEvent>(item) {
+            Ok(action) => match action.into_checked(
+                preview_max_chars,
+                debug_preview_enabled,
+                debug_preview_max_chars,
+            ) {
+                Ok(checked) => actions.push(checked),
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        format!("Invalid TelemetryActionEvent at index {idx}: {err}"),
+                    )
+                        .into_response();
+                }
+            },
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid TelemetryActionEvent at index {idx}: {err}"),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let received = actions.len();
+    let inserted = match state.store.upsert_actions(actions).await {
+        Ok(n) => n,
+        Err(err) => return storage_err_response(err),
+    };
+    state.record_action_ingest(inserted);
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({ "accepted": received, "inserted": inserted })),
+    )
+        .into_response()
+}
+
+fn otlp_err_response(err: OtlpDecodeError) -> Response {
+    match err {
+        OtlpDecodeError::UnsupportedMediaType(msg) => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg).into_response()
+        }
+        OtlpDecodeError::PayloadTooLarge(msg) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response()
+        }
+        OtlpDecodeError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
+    }
+}
+
+async fn handle_otlp_traces(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.config.manifest.otlp_ingest_enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            "Local OTLP trace ingest is disabled in instance configuration.",
+        )
+            .into_response();
+    }
+
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let content_encoding = match headers.get(header::CONTENT_ENCODING) {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(_) => {
+                return (
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported Content-Encoding header for OTLP traces.",
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let decode_res = tokio::task::spawn_blocking(move || {
+        decode_otlp_trace_request(&body, content_type.as_deref(), content_encoding.as_deref())
+    })
+    .await;
+
+    let (format, spans) = match decode_res {
+        Ok(Ok(parsed)) => parsed,
+        Ok(Err(err)) => return otlp_err_response(err),
+        Err(err) => {
+            tracing::error!(event = "otlp_decode_join_error", error = %err);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to process OTLP trace payload.",
+            )
+                .into_response();
+        }
+    };
+
+    let inserted = match state.store.upsert_spans(spans).await {
+        Ok(n) => n,
+        Err(err) => return storage_err_response(err),
+    };
+    state.record_span_ingest(inserted);
+
+    let mut response = match format {
+        OtlpFormat::Protobuf => (StatusCode::OK, Bytes::new()).into_response(),
+        OtlpFormat::Json => (StatusCode::OK, Json(json!({}))).into_response(),
+    };
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(format.response_content_type()),
+    );
+    response
 }
 
 async fn list_team_wide_events(
@@ -1656,6 +1928,14 @@ mod tests {
     use tower::ServiceExt;
 
     async fn test_state(batch_max_events: usize) -> (tempfile::TempDir, Arc<AppState>) {
+        test_state_with_flags(batch_max_events, false, true).await
+    }
+
+    async fn test_state_with_flags(
+        batch_max_events: usize,
+        debug_preview_enabled: bool,
+        otlp_ingest_enabled: bool,
+    ) -> (tempfile::TempDir, Arc<AppState>) {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("collector.db");
         let cfg = CollectorRuntimeConfig {
@@ -1686,9 +1966,9 @@ mod tests {
                 retention_grace_state_path: None,
                 activity_events_days: 45,
                 preview_max_chars: 512,
-                debug_preview_enabled: false,
+                debug_preview_enabled,
                 debug_preview_max_chars: 4096,
-                otlp_ingest_enabled: false,
+                otlp_ingest_enabled,
             },
             storage: ResolvedStorageConfig::Sqlite { path: db_path },
             user_token: "user-token".into(),
@@ -2401,5 +2681,591 @@ mod tests {
         let canonical =
             include_bytes!("../../../assistant_gateway/onboarding_web/assets/favicon.ico");
         assert_eq!(FAVICON_ICO_BYTES, canonical);
+    }
+
+    #[tokio::test]
+    async fn turns_and_actions_batch_ingest_enforce_auth_caps_redaction_and_no_sse_refresh() {
+        let (dir, state) = test_state_with_flags(2, false, true).await;
+        let db_path = dir.path().join("collector.db");
+        let mut sse_rx = state.broadcaster.subscribe_user();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Auth isolation: user/admin tokens rejected on /api/telemetry/*
+        for (path, token) in [
+            ("/api/telemetry/turns/batch", "user-token"),
+            ("/api/telemetry/turns/batch", "admin-token"),
+            ("/api/telemetry/actions/batch", "user-token"),
+            ("/api/telemetry/actions/batch", "admin-token"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // 2. Oversized batch (> batch_max_events=2) returns 413
+        let oversized_turns = json!({
+            "turns": [
+                {"turn_id": "t1", "created_at": "2026-04-22T12:00:00Z"},
+                {"turn_id": "t2", "created_at": "2026-04-22T12:00:01Z"},
+                {"turn_id": "t3", "created_at": "2026-04-22T12:00:02Z"}
+            ]
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/turns/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oversized_turns.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 3. Valid turn batch persists with redaction + idempotency
+        let turn_batch = json!({
+            "turns": [{
+                "turn_id": "turn-http-1",
+                "created_at": "2026-04-22T12:00:00Z",
+                "team_id": "team_test",
+                "owner_canonical_user_id": "alice",
+                "visibility_scope": "person",
+                "provider": "anthropic",
+                "model_id": "claude-sonnet-4",
+                "usage_status": "observed",
+                "input_tokens": 500,
+                "output_tokens": 120,
+                "total_tokens": 620,
+                "latency_ms": 950,
+                "failover_reason": "rate limit with Bearer sk-secret-12345678901234567890"
+            }]
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/turns/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(turn_batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            read_body_json(resp).await,
+            json!({"accepted": 1, "inserted": 1})
+        );
+
+        // Duplicate delivery is idempotent (inserted == 0)
+        let dup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/turns/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(turn_batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            read_body_json(dup).await,
+            json!({"accepted": 1, "inserted": 0})
+        );
+
+        // 4. Action batch enforces debug_preview_enabled=false and secret redaction
+        let action_batch = json!({
+            "actions": [{
+                "action_id": "call_step_1",
+                "created_at": "2026-04-22T12:00:05Z",
+                "team_id": "team_test",
+                "owner_canonical_user_id": "alice",
+                "visibility_scope": "person",
+                "tool_name": "http_fetch",
+                "phase": "completed",
+                "attempt_number": 1,
+                "redacted_input_preview": "GET /secret Bearer sk-live-secret-12345678901234567890",
+                "debug_input_preview": "SHOULD_BE_STRIPPED_WHEN_DISABLED",
+                "debug_output_preview": "SHOULD_ALSO_BE_STRIPPED"
+            }]
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/actions/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(action_batch.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            read_body_json(resp).await,
+            json!({"accepted": 1, "inserted": 1})
+        );
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let (in_prev, dbg_in, dbg_out, redacted): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        ) = conn
+            .query_row(
+                "SELECT redacted_input_preview, debug_input_preview, debug_output_preview, redaction_applied \
+                 FROM telemetry_actions WHERE action_id = 'call_step_1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert!(
+            !in_prev
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sk-live-secret")
+        );
+        assert!(
+            in_prev
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[REDACTED]")
+        );
+        assert!(dbg_in.is_none());
+        assert!(dbg_out.is_none());
+        assert_eq!(redacted, 1);
+
+        let (turn_reason, turn_seq): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT failover_reason, ingest_seq FROM telemetry_turns WHERE turn_id = 'turn-http-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(
+            !turn_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sk-secret-")
+        );
+        assert!(turn_seq >= 1);
+
+        // 4b. With debug_preview_enabled = true, debug previews are retained AND secret-redacted.
+        let (dbg_dir, dbg_state) = test_state_with_flags(10, true, true).await;
+        let dbg_app = build_router(Arc::clone(&dbg_state));
+        let dbg_resp = dbg_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/actions/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "actions": [{
+                                "action_id": "call_dbg_1",
+                                "created_at": "2026-04-22T12:00:06Z",
+                                "team_id": "team_test",
+                                "owner_canonical_user_id": "alice",
+                                "visibility_scope": "person",
+                                "tool_name": "http_fetch",
+                                "phase": "completed",
+                                "attempt_number": 1,
+                                "debug_input_preview": "debug payload Bearer sk-dbg-secret-12345678901234567890"
+                            }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dbg_resp.status(), StatusCode::ACCEPTED);
+        let dbg_conn = rusqlite::Connection::open(dbg_dir.path().join("collector.db")).unwrap();
+        let stored_dbg: Option<String> = dbg_conn
+            .query_row(
+                "SELECT debug_input_preview FROM telemetry_actions WHERE action_id = 'call_dbg_1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            stored_dbg
+                .as_deref()
+                .unwrap_or_default()
+                .contains("debug payload")
+        );
+        assert!(
+            !stored_dbg
+                .as_deref()
+                .unwrap_or_default()
+                .contains("sk-dbg-secret")
+        );
+        assert!(
+            stored_dbg
+                .as_deref()
+                .unwrap_or_default()
+                .contains("[REDACTED]")
+        );
+
+        // 5. Neither turn nor action ingests trigger live SSE refresh broadcasts (C12).
+        assert!(
+            sse_rx.try_recv().is_err(),
+            "turn/action batch ingests must not broadcast live SSE refresh frames"
+        );
+
+        // 6. Health reports additive ingested_turns/ingested_actions counters without skewing ingested_events
+        let health = read_body_json(
+            app.oneshot(
+                Request::builder()
+                    .uri("/api/admin/health")
+                    .header("authorization", "Bearer admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(health["collector"]["ingested_events"], json!(0));
+        assert_eq!(health["collector"]["ingested_turns"], json!(1));
+        assert_eq!(health["collector"]["ingested_actions"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn otlp_v1_traces_ingests_protobuf_gzip_and_json_with_trace_owner_propagation_and_redaction()
+     {
+        use crate::models::VisibilityScope;
+        use crate::otlp::MAX_OTLP_DECOMPRESSED_BYTES;
+        use crate::otlp::test_proto::*;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        let (_dir, state) = test_state_with_flags(50, false, true).await;
+        let mut sse_rx = state.broadcaster.subscribe_admin();
+        let app = build_router(Arc::clone(&state));
+
+        // 1. Auth required (ingest token only)
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Protobuf + gzip realistic Strands trace: parent UA wrapper span + child Strands LLM span
+        let trace_hex = "feedfacecafebeef0123456789abcdef";
+        let parent_hex = "1111111111111111";
+        let child_hex = "2222222222222222";
+        let start_ns: u64 = 1_776_859_200_000_000_000;
+
+        let mut parent_span = Vec::new();
+        push_bytes_field(&mut parent_span, 1, &hex::decode(trace_hex).unwrap());
+        push_bytes_field(&mut parent_span, 2, &hex::decode(parent_hex).unwrap());
+        push_str_field(&mut parent_span, 5, "ua.agent.turn");
+        push_fixed64_field(&mut parent_span, 7, start_ns);
+        push_fixed64_field(&mut parent_span, 8, start_ns + 500_000_000);
+        for kv in [
+            encode_kv_str("ua.team_id", "team_test"),
+            encode_kv_str("ua.owner_canonical_user_id", "alice"),
+            encode_kv_str("ua.visibility_scope", "person"),
+            encode_kv_str("ua.task_id", "task-otlp-1"),
+        ] {
+            push_bytes_field(&mut parent_span, 9, &kv);
+        }
+
+        // Child Strands LLM span has NO ua.owner/visibility attrs, only Strands prompt/completion + tokens
+        let mut child_span = Vec::new();
+        push_bytes_field(&mut child_span, 1, &hex::decode(trace_hex).unwrap());
+        push_bytes_field(&mut child_span, 2, &hex::decode(child_hex).unwrap());
+        push_bytes_field(&mut child_span, 4, &hex::decode(parent_hex).unwrap());
+        push_str_field(&mut child_span, 5, "chat claude-sonnet-4");
+        push_fixed64_field(&mut child_span, 7, start_ns + 10_000_000);
+        push_fixed64_field(&mut child_span, 8, start_ns + 400_000_000);
+        for kv in [
+            encode_kv_str("gen_ai.system", "anthropic"),
+            encode_kv_int("gen_ai.usage.input_tokens", 900),
+            encode_kv_int("gen_ai.usage.output_tokens", 210),
+            encode_kv_str("gen_ai.prompt", "SECRET USER MESSAGE"),
+            encode_kv_str("gen_ai.completion", "SECRET ASSISTANT REPLY"),
+        ] {
+            push_bytes_field(&mut child_span, 9, &kv);
+        }
+        push_bytes_field(
+            &mut child_span,
+            11,
+            &encode_event(
+                "gen_ai.user.message",
+                start_ns + 15_000_000,
+                &[encode_kv_str("content", "SECRET EVENT BODY")],
+            ),
+        );
+
+        let mut scope_spans = Vec::new();
+        push_bytes_field(&mut scope_spans, 2, &child_span);
+        push_bytes_field(&mut scope_spans, 2, &parent_span);
+
+        let mut resource = Vec::new();
+        push_bytes_field(
+            &mut resource,
+            1,
+            &encode_kv_str("service.name", "ua-manager"),
+        );
+
+        let mut resource_spans = Vec::new();
+        push_bytes_field(&mut resource_spans, 1, &resource);
+        push_bytes_field(&mut resource_spans, 2, &scope_spans);
+
+        let mut req_pb = Vec::new();
+        push_bytes_field(&mut req_pb, 1, &resource_spans);
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&req_pb).unwrap();
+        let compressed = gz.finish().unwrap();
+
+        let pb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/x-protobuf")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pb_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pb_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/x-protobuf"
+        );
+        assert!(read_body_string(pb_resp).await.is_empty());
+
+        let spans = state
+            .store
+            .list_spans_for_trace(trace_hex.to_string())
+            .await
+            .unwrap();
+        assert_eq!(spans.len(), 2);
+        // Both parent and child must inherit alice / person via trace_id propagation!
+        for sp in &spans {
+            assert_eq!(sp.visibility_scope, VisibilityScope::Person);
+            assert_eq!(sp.owner_canonical_user_id.as_deref(), Some("alice"));
+            assert_eq!(sp.team_id.as_deref(), Some("team_test"));
+            let dumped = serde_json::to_string(sp).unwrap();
+            assert!(!dumped.contains("SECRET USER MESSAGE"));
+            assert!(!dumped.contains("SECRET ASSISTANT REPLY"));
+            assert!(!dumped.contains("SECRET EVENT BODY"));
+        }
+
+        // 3. JSON OTLP request returns 200 `{}` with application/json
+        let json_payload = json!({
+            "resourceSpans": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "ua-worker"}}]},
+                "scopeSpans": [{
+                    "spans": [{
+                        "traceId": "00112233445566778899aabbccddeeff",
+                        "spanId": "abcdef0123456789",
+                        "name": "worker.step",
+                        "startTimeUnixNano": "1776859200000000000",
+                        "endTimeUnixNano": "1776859200050000000"
+                    }]
+                }]
+            }]
+        });
+        let json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert_eq!(read_body_json(json_resp).await, json!({}));
+
+        // 3b. Cross-request retroactive owner stamping: child arrives first (private_unowned),
+        // then parent arrives in a second OTLP export and promotes both spans to alice/person.
+        let retro_trace = "1234567890abcdef1234567890abcdef";
+        let retro_child = json!({
+            "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": retro_trace,
+                "spanId": "aaaa000000000001",
+                "parentSpanId": "bbbb000000000001",
+                "name": "chat child",
+                "startTimeUnixNano": "1776859200010000000",
+                "endTimeUnixNano": "1776859200020000000"
+            }]}]}]
+        });
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(retro_child.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let before = state
+            .store
+            .list_spans_for_trace(retro_trace.to_string())
+            .await
+            .unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].visibility_scope, VisibilityScope::PrivateUnowned);
+
+        let retro_parent = json!({
+            "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": retro_trace,
+                "spanId": "bbbb000000000001",
+                "name": "ua.agent.turn",
+                "startTimeUnixNano": "1776859200000000000",
+                "endTimeUnixNano": "1776859200030000000",
+                "attributes": [
+                    {"key": "ua.team_id", "value": {"stringValue": "team_test"}},
+                    {"key": "ua.owner_canonical_user_id", "value": {"stringValue": "alice"}},
+                    {"key": "ua.visibility_scope", "value": {"stringValue": "person"}}
+                ]
+            }]}]}]
+        });
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(retro_parent.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let after = state
+            .store
+            .list_spans_for_trace(retro_trace.to_string())
+            .await
+            .unwrap();
+        assert_eq!(after.len(), 2);
+        for sp in &after {
+            assert_eq!(sp.visibility_scope, VisibilityScope::Person);
+            assert_eq!(sp.owner_canonical_user_id.as_deref(), Some("alice"));
+        }
+
+        // 4. Gzip bomb (> 4 MiB decompressed) returns 413
+        let mut bomb_gz = GzEncoder::new(Vec::new(), Compression::best());
+        bomb_gz
+            .write_all(&vec![b'Z'; MAX_OTLP_DECOMPRESSED_BYTES + 2048])
+            .unwrap();
+        let bomb_bytes = bomb_gz.finish().unwrap();
+        let bomb_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "gzip")
+                    .body(Body::from(bomb_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. Unsupported Content-Type returns 415
+        let bad_ct = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("hello"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // 6. No live SSE refresh frame emitted by OTLP ingest
+        assert!(sse_rx.try_recv().is_err());
+
+        // 7. Disabled otlp_ingest_enabled refuses authenticated requests with 403 and unauthenticated with 401
+        let (_dis_dir, disabled_state) = test_state_with_flags(50, false, false).await;
+        let disabled_app = build_router(disabled_state);
+        let disabled_unauth = disabled_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_unauth.status(), StatusCode::UNAUTHORIZED);
+        let disabled_auth = disabled_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_auth.status(), StatusCode::FORBIDDEN);
     }
 }

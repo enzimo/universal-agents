@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod http;
 pub mod models;
+pub mod otlp;
 pub mod redaction;
 pub mod retention;
 pub mod storage;
