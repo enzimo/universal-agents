@@ -49,6 +49,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from typing import Any, cast
@@ -59,6 +60,7 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
+from runtime_hosting.turn_context import turn_scoped
 from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import (
     AGENT_ROLE_SYSTEM,
@@ -3020,6 +3022,38 @@ def _is_turn_output(event: BeforeToolCallEvent) -> bool:
     return isinstance(getattr(event, "selected_tool", None), StructuredOutputTool)
 
 
+_active_action_telemetry_ctx: ContextVar[tuple[tuple[str, dict[str, Any]], ...]] = turn_scoped(
+    ContextVar("active_action_telemetry_ctx", default=()),
+    (),
+)
+
+
+def _clear_active_action_telemetry() -> None:
+    if _active_action_telemetry_ctx.get():
+        _active_action_telemetry_ctx.set(())
+
+
+def _push_active_action_telemetry(
+    call_key: str, entry: dict[str, Any], *, nested: bool
+) -> None:
+    if nested:
+        _active_action_telemetry_ctx.set((*_active_action_telemetry_ctx.get(), (call_key, entry)))
+    else:
+        _active_action_telemetry_ctx.set(((call_key, entry),))
+
+
+def _pop_active_action_telemetry(call_key: str) -> dict[str, Any] | None:
+    stack = _active_action_telemetry_ctx.get()
+    if not stack:
+        return None
+    for idx in range(len(stack) - 1, -1, -1):
+        if stack[idx][0] == call_key:
+            entry = stack[idx][1]
+            _active_action_telemetry_ctx.set(stack[:idx] + stack[idx + 1 :])
+            return entry
+    return None
+
+
 class AccessDecisionHook:
     """Strands hook that decides every function tool call (see module docstring)."""
 
@@ -3027,7 +3061,6 @@ class AccessDecisionHook:
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
-        self._active_action_telemetry: dict[str, dict[str, Any]] = {}
         self._action_attempts: OrderedDict[tuple[str, str], int] = OrderedDict()
         if getattr(agent, "task_manager", None) is not None:
             register_task_access_cleanup(agent)
@@ -3068,10 +3101,11 @@ class AccessDecisionHook:
 
         nested = in_tool_script()
         if not nested:
-            # Drop any stale frame and telemetry entry left by a previous top-level call
-            # that paused or unwound without AfterToolCallEvent (C91).
+            # Drop any stale frame and telemetry entry in THIS task context left by a
+            # previous call that paused or unwound without AfterToolCallEvent (C91, C92).
+            # Because both are ContextVars, sibling ConcurrentToolExecutor tasks are isolated.
             drop_active_tool_calls()
-            self._active_action_telemetry.clear()
+            _clear_active_action_telemetry()
         function = str(event.tool_use.get("name") or "").strip()
         call_key = _hook_call_key(event)
 
@@ -3161,19 +3195,23 @@ class AccessDecisionHook:
                 event.tool_use.get("name"),
             )
             _push_undecided_frame()
-            self._active_action_telemetry[call_key] = {
-                "action_id": op_id,
-                "raw_tool_use_id": tool_use_id,
-                "tool_name": function,
-                "catalog_tool_id": None,
-                "operation_name": None,
-                "input_fingerprint": input_fp,
-                "started_at": time.monotonic(),
-                "attempt_number": attempt_number,
-                "task_id": initial_task_id,
-                "telemetry_ctx": telemetry_ctx,
-                "unknown_tool": True,
-            }
+            _push_active_action_telemetry(
+                call_key,
+                {
+                    "action_id": op_id,
+                    "raw_tool_use_id": tool_use_id,
+                    "tool_name": function,
+                    "catalog_tool_id": None,
+                    "operation_name": None,
+                    "input_fingerprint": input_fp,
+                    "started_at": time.monotonic(),
+                    "attempt_number": attempt_number,
+                    "task_id": initial_task_id,
+                    "telemetry_ctx": telemetry_ctx,
+                    "unknown_tool": True,
+                },
+                nested=nested,
+            )
             return
         try:
             outcome = await asyncio.to_thread(
@@ -3216,18 +3254,22 @@ class AccessDecisionHook:
         if outcome is None:
             _push_undecided_frame()
             self._record_post_access_outward_begin(event, function, arguments)
-            self._active_action_telemetry[call_key] = {
-                "action_id": op_id,
-                "raw_tool_use_id": tool_use_id,
-                "tool_name": function,
-                "catalog_tool_id": None,
-                "operation_name": None,
-                "input_fingerprint": input_fp,
-                "started_at": time.monotonic(),
-                "attempt_number": attempt_number,
-                "task_id": initial_task_id,
-                "telemetry_ctx": telemetry_ctx,
-            }
+            _push_active_action_telemetry(
+                call_key,
+                {
+                    "action_id": op_id,
+                    "raw_tool_use_id": tool_use_id,
+                    "tool_name": function,
+                    "catalog_tool_id": None,
+                    "operation_name": None,
+                    "input_fingerprint": input_fp,
+                    "started_at": time.monotonic(),
+                    "attempt_number": attempt_number,
+                    "task_id": initial_task_id,
+                    "telemetry_ctx": telemetry_ctx,
+                },
+                nested=nested,
+            )
             self._emit_action(
                 action_id=op_id,
                 tool_name=function,
@@ -3292,18 +3334,22 @@ class AccessDecisionHook:
                 nested=nested,
             )
         self._record_post_access_outward_begin(event, function, arguments, task_id=outcome.task_id)
-        self._active_action_telemetry[call_key] = {
-            "action_id": op_id,
-            "raw_tool_use_id": tool_use_id,
-            "tool_name": function,
-            "catalog_tool_id": catalog_tool_id,
-            "operation_name": operation_name,
-            "input_fingerprint": input_fp,
-            "started_at": time.monotonic(),
-            "attempt_number": attempt_number,
-            "task_id": resolved_task_id,
-            "telemetry_ctx": telemetry_ctx,
-        }
+        _push_active_action_telemetry(
+            call_key,
+            {
+                "action_id": op_id,
+                "raw_tool_use_id": tool_use_id,
+                "tool_name": function,
+                "catalog_tool_id": catalog_tool_id,
+                "operation_name": operation_name,
+                "input_fingerprint": input_fp,
+                "started_at": time.monotonic(),
+                "attempt_number": attempt_number,
+                "task_id": resolved_task_id,
+                "telemetry_ctx": telemetry_ctx,
+            },
+            nested=nested,
+        )
         self._emit_action(
             action_id=op_id,
             tool_name=function,
@@ -3376,7 +3422,7 @@ class AccessDecisionHook:
                 succeeded=(exc is None),
                 cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
             )
-        active = self._active_action_telemetry.pop(call_key, None)
+        active = _pop_active_action_telemetry(call_key)
         if active is not None:
             elapsed_ms = max(0, int(round((time.monotonic() - active["started_at"]) * 1000.0)))
             unknown_tool = bool(active.get("unknown_tool"))

@@ -60,7 +60,12 @@ class TelemetryCaptureSettings:
 
 @dataclass(frozen=True)
 class PreparedPreview:
-    """Pre-computed, bounded, redacted previews and exact raw byte count for one payload."""
+    """Pre-computed, bounded, redacted previews and payload byte count for one value.
+
+    ``raw_bytes`` is exact for text, binary, and bounded structured payloads, and uses O(1)
+    sampling when a deeply populated container exceeds the preview budget so large JSON tool
+    results never stall the event loop (C89, C93).
+    """
 
     preview: Optional[str]
     debug_preview: Optional[str]
@@ -151,8 +156,52 @@ def _describe_media_block(mapping: Mapping[str, Any]) -> Optional[tuple[str, int
     return None
 
 
+def _estimate_value_bytes(value: Any, *, depth: int = 0) -> int:
+    """Fast O(1)-bounded byte estimate for large containers once the preview budget is full (C93)."""
+
+    if value is None:
+        return 4
+    if isinstance(value, bool):
+        return 4 if value else 5
+    if isinstance(value, (int, float)):
+        return len(str(value))
+    if isinstance(value, str):
+        return _utf8_len(value) + 2
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return len(value)
+    if depth >= 6:
+        return 16
+    if isinstance(value, Mapping):
+        media = _describe_media_block(value)
+        if media is not None:
+            return media[1]
+        n = len(value)
+        if n == 0:
+            return 2
+        sample_limit = 8
+        sample_bytes = 0
+        sampled = 0
+        for k, v in value.items():
+            sample_bytes += _utf8_len(str(k)) + 4 + _estimate_value_bytes(v, depth=depth + 1)
+            sampled += 1
+            if sampled >= sample_limit:
+                break
+        return 2 + int(round((sample_bytes / sampled) * n)) + max(0, (n - 1) * 2)
+    if isinstance(value, (list, tuple)):
+        n = len(value)
+        if n == 0:
+            return 2
+        sample_limit = 8
+        sample_bytes = 0
+        sampled = min(n, sample_limit)
+        for idx in range(sampled):
+            sample_bytes += _estimate_value_bytes(value[idx], depth=depth + 1)
+        return 2 + int(round((sample_bytes / sampled) * n)) + max(0, (n - 1) * 2)
+    return _utf8_len(str(value))
+
+
 class _BoundedPreviewCollector:
-    """Collect a bounded deterministic preview string while counting exact payload bytes (C89)."""
+    """Collect a bounded deterministic preview string with O(1)-capped byte accounting (C89, C93)."""
 
     __slots__ = ("_budget", "_collected", "_parts", "total_bytes")
 
@@ -174,6 +223,9 @@ class _BoundedPreviewCollector:
             self._collected = self._budget
 
     def visit(self, value: Any, *, depth: int = 0) -> None:
+        if self._collected >= self._budget:
+            self.total_bytes += _estimate_value_bytes(value, depth=0)
+            return
         if value is None:
             self.total_bytes += 4
             self._append("null")
@@ -189,16 +241,23 @@ class _BoundedPreviewCollector:
             self._append(token)
             return
         if isinstance(value, str):
-            self.total_bytes += _utf8_len(value)
             remaining = self._budget - self._collected
-            if remaining > 0:
-                if depth == 0:
+            if depth == 0:
+                self.total_bytes += _utf8_len(value)
+                if remaining > 0:
                     self._append(value[:remaining])
+            else:
+                if len(value) <= remaining + 16:
+                    encoded = json.dumps(value, ensure_ascii=False)
+                    self.total_bytes += _utf8_len(encoded)
+                    if remaining > 0:
+                        self._append(encoded)
                 else:
                     # Quote only the needed prefix so a 5 MB nested string never allocates 5 MB.
-                    piece = value[: remaining + 16]
-                    encoded = json.dumps(piece, ensure_ascii=False)
-                    self._append(encoded)
+                    self.total_bytes += _utf8_len(value) + 2
+                    if remaining > 0:
+                        encoded = json.dumps(value[: remaining + 16], ensure_ascii=False)
+                        self._append(encoded)
             return
         if isinstance(value, (bytes, bytearray, memoryview)):
             n = len(value)
@@ -222,14 +281,26 @@ class _BoundedPreviewCollector:
             self._append("{")
             items = sorted(value.items(), key=lambda kv: str(kv[0]))
             for idx, (k, v) in enumerate(items):
+                if self._collected >= self._budget:
+                    # Estimate remaining key-value pairs in O(1) without walking huge maps.
+                    remaining_items = items[idx:]
+                    sample_count = min(len(remaining_items), 8)
+                    sample_bytes = sum(
+                        _utf8_len(str(rk)) + 6 + _estimate_value_bytes(rv, depth=0)
+                        for rk, rv in remaining_items[:sample_count]
+                    )
+                    self.total_bytes += int(
+                        round((sample_bytes / sample_count) * len(remaining_items))
+                    )
+                    return
                 if idx > 0:
                     self.total_bytes += 2  # ", "
                     self._append(", ")
                 key_str = str(k)
-                self.total_bytes += _utf8_len(key_str) + 4  # quotes + ": "
-                if self._collected < self._budget:
-                    self._append(json.dumps(key_str, ensure_ascii=False))
-                    self._append(": ")
+                key_json = json.dumps(key_str, ensure_ascii=False)
+                self.total_bytes += _utf8_len(key_json) + 2  # ": "
+                self._append(key_json)
+                self._append(": ")
                 self.visit(v, depth=depth + 1)
             self._append("}")
             return
@@ -241,7 +312,18 @@ class _BoundedPreviewCollector:
                 return
             self.total_bytes += 2  # []
             self._append("[")
+            total_len = len(value)
             for idx, item in enumerate(value):
+                if self._collected >= self._budget:
+                    # Estimate remaining list items in O(1) without walking 100k rows!
+                    remaining_count = total_len - idx
+                    sample_count = min(remaining_count, 8)
+                    sample_bytes = sum(
+                        _estimate_value_bytes(value[idx + offset], depth=0) + 2
+                        for offset in range(sample_count)
+                    )
+                    self.total_bytes += int(round((sample_bytes / sample_count) * remaining_count))
+                    return
                 if idx > 0:
                     self.total_bytes += 2
                     self._append(", ")

@@ -107,27 +107,45 @@ class ActivityCollectorClient:
 
     async def close(self) -> None:
         self._closed = True
-        if self._periodic_task is not None:
-            self._periodic_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._periodic_task
-        self._periodic_task = None
-        # Drain any pending buffered records before closing the HTTP session (C91).
-        if self._session is not None and self._ingest_token:
-            flush_timeout = max(0.1, float(self.settings.close_flush_timeout_seconds))
-            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(self.flush_now(), timeout=flush_timeout)
-        for task in (self._flush_task, self._telemetry_flush_task):
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-        self._flush_task = None
-        self._telemetry_flush_task = None
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
-        self._ingest_token = None
+        current_task = asyncio.current_task()
+        try:
+            if self._periodic_task is not None:
+                self._periodic_task.cancel()
+                try:
+                    await self._periodic_task
+                except asyncio.CancelledError:
+                    if current_task is not None and current_task.cancelling():
+                        raise
+            self._periodic_task = None
+            # Drain any pending buffered records before closing the HTTP session (C91, C93).
+            if self._session is not None and self._ingest_token:
+                flush_timeout = max(0.1, float(self.settings.close_flush_timeout_seconds))
+                try:
+                    await asyncio.wait_for(self.flush_now(), timeout=flush_timeout)
+                except asyncio.CancelledError:
+                    if current_task is not None and current_task.cancelling():
+                        raise
+                except (asyncio.TimeoutError, Exception):
+                    pass
+            for task in (self._flush_task, self._telemetry_flush_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        if current_task is not None and current_task.cancelling():
+                            raise
+                    except Exception:
+                        pass
+            self._flush_task = None
+            self._telemetry_flush_task = None
+        finally:
+            self._flush_task = None
+            self._telemetry_flush_task = None
+            if self._session is not None:
+                await self._session.close()
+                self._session = None
+            self._ingest_token = None
 
     def emit(self, event: TaskActivityEvent) -> None:
         if not self.enabled or self._closed:

@@ -198,7 +198,23 @@ class _ScriptedStreamingStrandsModel(Model):
         step = self._script[self.call_index]
         self.call_index += 1
         yield {"messageStart": {"role": "assistant"}}
-        if "tool_call" in step:
+        if "tool_calls" in step:
+            for tc in step["tool_calls"]:
+                yield {
+                    "contentBlockStart": {
+                        "start": {
+                            "toolUse": {
+                                "toolUseId": tc["toolUseId"],
+                                "name": tc["name"],
+                            }
+                        }
+                    }
+                }
+                for chunk in tc["input_chunks"]:
+                    yield {"contentBlockDelta": {"delta": {"toolUse": {"input": chunk}}}}
+                yield {"contentBlockStop": {}}
+            stop_reason = "tool_use"
+        elif "tool_call" in step:
             tc = step["tool_call"]
             yield {
                 "contentBlockStart": {
@@ -595,8 +611,8 @@ async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlie
     assert captured[0]["action_id"] == captured[1]["action_id"]
     assert "steering policy" in (captured[1]["denial_reason"] or "")
 
-    # 3. C91(3): Paused call cleanup & FIFO eviction on _action_attempts
-    hook._active_action_telemetry["stale_paused_key"] = {"action_id": "stale"}
+    # 3. C91(3) & C92: Paused call cleanup via per-task ContextVar & FIFO eviction on _action_attempts
+    ar._push_active_action_telemetry("stale_paused_key", {"action_id": "stale"}, nested=False)
     monkeypatch.setattr(ar, "call_operation_id", lambda _a, _e: "op_fresh")
     monkeypatch.setattr(
         ar,
@@ -618,7 +634,7 @@ async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlie
                 tool_use={"toolUseId": "tu_clean", "name": "dummy_tool", "input": {}},
             )
         )
-    assert "stale_paused_key" not in hook._active_action_telemetry
+    assert ar._pop_active_action_telemetry("stale_paused_key") is None
 
     # Fill _action_attempts past 2048 and confirm ONLY oldest is evicted (recent entry stays!)
     hook._action_attempts.clear()
@@ -629,6 +645,112 @@ async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlie
     assert ("t", "act_1") not in hook._action_attempts
     assert ("t", "act_2049") in hook._action_attempts
     assert hook._next_action_attempt("t", "act_2049") == 2
+
+
+@pytest.mark.asyncio
+async def test_concurrent_sibling_tool_calls_both_keep_completed_records(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C92: ConcurrentToolExecutor sibling calls in one step never wipe each other's telemetry state."""
+
+    import custom_agents.access_runtime as ar
+    from custom_agents.access_runtime import AccessDecisionHook
+
+    @tool
+    async def slow_fetch(url: str) -> str:
+        """Slow async fetch tool."""
+        await asyncio.sleep(0.15)
+        return f"fetched:{url}"
+
+    @tool
+    async def fast_check(target: str) -> str:
+        """Fast check tool."""
+        return f"checked:{target}"
+
+    class _DelayedEarlierHook:
+        """Stands in for steering/CallToolHook awaiting before AccessDecisionHook on one sibling only."""
+
+        def register_hooks(self, registry: Any, **_: Any) -> None:
+            registry.add_callback(BeforeToolCallEvent, self._delay_fast_check, order=0)
+
+        async def _delay_fast_check(self, event: BeforeToolCallEvent) -> None:
+            if event.tool_use.get("name") == "fast_check":
+                await asyncio.sleep(0.05)
+
+    tm, _, _ = _make_real_task_manager_with_subtask(
+        tmp_path,
+        owner_person_id="usr_alice",
+        gateway_context=GatewayContext(canonical_user_id="usr_alice"),
+        requester_type=RequesterType.USER_REQUESTER,
+    )
+    captured: list[dict[str, Any]] = []
+    ua_agent = SimpleNamespace(
+        id="worker-1",
+        name="Worker-1",
+        team_id="team_real",
+        named_agent_type="ResearchAgent",
+        task_manager=tm,
+        emit_telemetry_action=captured.append,
+    )
+    hook = AccessDecisionHook(ua_agent)
+    monkeypatch.setattr(hook, "_record_post_access_outward_begin", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        ar,
+        "_decide_call_outcome",
+        lambda *_a, **_kw: SimpleNamespace(
+            decision=SimpleNamespace(
+                allowed=True, tool_id="fn:web", operation="fetch", reason="allowed"
+            ),
+            task_id="sub-2",
+            identity_key=None,
+            consumed_grant_ids=(),
+            refusal_reason_code=None,
+        ),
+    )
+
+    model = _ScriptedStreamingStrandsModel(
+        [
+            {
+                "tool_calls": [
+                    {
+                        "toolUseId": "tu_slow",
+                        "name": "slow_fetch",
+                        "input_chunks": ['{"url": "https://example.com"}'],
+                    },
+                    {
+                        "toolUseId": "tu_fast",
+                        "name": "fast_check",
+                        "input_chunks": ['{"target": "status"}'],
+                    },
+                ],
+                "latency_ms": 200,
+            },
+            {"text_chunks": ["Both sibling calls finished."], "latency_ms": 150},
+        ]
+    )
+    strands_agent = Agent(
+        model=model,
+        tools=[slow_fetch, fast_check],
+        hooks=[_DelayedEarlierHook(), hook],
+        callback_handler=None,
+    )
+    with task_work("sub-2"):
+        await strands_agent.invoke_async("Run slow_fetch and fast_check together")
+
+    by_tool: dict[str, list[dict[str, Any]]] = {}
+    for rec in captured:
+        by_tool.setdefault(rec["tool_name"], []).append(rec)
+
+    assert set(by_tool.keys()) == {"slow_fetch", "fast_check"}
+    for tool_name in ("slow_fetch", "fast_check"):
+        phases = [r["phase"] for r in by_tool[tool_name]]
+        assert phases == ["proposed", "allowed", "started", "completed"], (
+            f"{tool_name} lost lifecycle phases under concurrency: {phases}"
+        )
+        ids = {r["action_id"] for r in by_tool[tool_name]}
+        assert len(ids) == 1 and next(iter(ids)).startswith("tool_call:")
+    assert by_tool["slow_fetch"][0]["action_id"] != by_tool["fast_check"][0]["action_id"]
 
 
 # ---------------------------------------------------------------------------
@@ -911,7 +1033,21 @@ def test_bounded_preview_redaction_is_fast_on_large_payloads_and_catches_boundar
     assert prep_img.raw_bytes >= 3_000_000
     assert "<image/png, 3,000,000 bytes>" in (prep_img.preview or "")
 
-    # 4. 2 MB input fingerprint hashes quickly in C without giant JSON copy
+    # 4. C93(1): 100,000-row structured JSON list (~10.9 MB) runs in milliseconds without walking every node!
+    huge_rows = [
+        {"id": i, "name": f"row-{i}", "status": "ok", "score": 42, "tag": "alpha"}
+        for i in range(100_000)
+    ]
+    t_json = time.perf_counter()
+    prep_rows = prepare_preview({"rows": huge_rows}, capture_settings=settings)
+    elapsed_rows_ms = (time.perf_counter() - t_json) * 1000.0
+    assert elapsed_rows_ms < 50.0, (
+        f"100k-row JSON preview took {elapsed_rows_ms:.1f} ms (expected < 50 ms)"
+    )
+    assert prep_rows.raw_bytes > 5_000_000
+    assert prep_rows.preview is not None and len(prep_rows.preview) == 512
+
+    # 5. 2 MB input fingerprint hashes quickly in C without giant JSON copy
     two_mb_input = {"path": "big.bin", "content": "c" * (2 * 1024 * 1024)}
     t2 = time.perf_counter()
     fp = compute_input_fingerprint("write_file", two_mb_input)
@@ -1234,6 +1370,30 @@ async def test_activity_client_flushes_on_close_and_keeps_activity_flush_indepen
         await client.close()
 
         assert {t["turn_id"] for t in received_turns} == {"turn-slow-1", "turn-on-close"}
+
+        # C93(3): Cancelling close() itself re-raises CancelledError while still closing _session!
+        telemetry_release.clear()
+        client2 = ActivityCollectorClient(
+            ActivityCollectorClientSettings(
+                base_url=f"http://127.0.0.1:{port}",
+                batch_max_events=25,
+                flush_interval_seconds=60.0,
+                close_flush_timeout_seconds=5.0,
+            ),
+            logger=logging.getLogger("test.activity_client.c93_cancel"),
+        )
+        await client2.start()
+        client2._enqueue_telemetry(
+            client2._turn_buffer,
+            build_turn_record(turn_id="turn-cancel-close", team_id="team_c91", outcome="completed"),
+        )
+        close_task = asyncio.create_task(client2.close())
+        await asyncio.sleep(0.05)
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+        assert client2._session is None
+        telemetry_release.set()
     finally:
         await runner.cleanup()
 

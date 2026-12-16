@@ -2882,59 +2882,65 @@ class LLMTurnExecutor:
                     call_result: Any = None
                     call_outcome = "completed"
                     call_error_kind: Optional[str] = None
-                    try:
-                        call_result = await invoke_with_tool_stop(
-                            model,
-                            strands_prompt_input,
-                            tool_stop=tool_stop,
-                            invoke_kwargs=turn.invoke_kwargs,
-                            callback_handler=turn.callback_handler,
-                            logger=self.logger,
-                        )
-                        turn.result = call_result
-                        if call_paused(call_result):
-                            call_outcome = "paused"
-                    except BaseException as call_exc:
-                        call_outcome = (
-                            "cancelled"
-                            if isinstance(call_exc, asyncio.CancelledError)
-                            else "failed"
-                        )
-                        call_error_kind = type(call_exc).__name__
-                        raise
-                    finally:
-                        elapsed_ms = max(
-                            0, int(round((time.monotonic() - call_started) * 1000.0))
-                        )
-                        tool_seq_delta = (
-                            max(
-                                0,
-                                len(turn.tool_call_limit_handler.tool_sequence)
-                                - tool_seq_before,
+                    invocation_span_attrs = {**turn.span_attributes, "ua.turn_id": call_turn_id}
+                    with start_runtime_span(
+                        "llm_invocation",
+                        enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
+                        attributes=invocation_span_attrs,
+                    ):
+                        try:
+                            call_result = await invoke_with_tool_stop(
+                                model,
+                                strands_prompt_input,
+                                tool_stop=tool_stop,
+                                invoke_kwargs=turn.invoke_kwargs,
+                                callback_handler=turn.callback_handler,
+                                logger=self.logger,
                             )
-                            if (
-                                turn.tool_call_limit_handler is not None
-                                and tool_seq_before is not None
+                            turn.result = call_result
+                            if call_paused(call_result):
+                                call_outcome = "paused"
+                        except BaseException as call_exc:
+                            call_outcome = (
+                                "cancelled"
+                                if isinstance(call_exc, asyncio.CancelledError)
+                                else "failed"
                             )
-                            else None
-                        )
-                        self._emit_turn_telemetry(
-                            turn,
-                            turn_id=call_turn_id,
-                            outcome=call_outcome,
-                            error_kind=call_error_kind,
-                            metrics_source=call_result if call_result is not None else model,
-                            metrics_before=metrics_before,
-                            elapsed_ms=elapsed_ms,
-                            first_token_ms=(
-                                turn.first_token_tracker.first_token_ms
-                                if turn.first_token_tracker is not None
+                            call_error_kind = type(call_exc).__name__
+                            raise
+                        finally:
+                            elapsed_ms = max(
+                                0, int(round((time.monotonic() - call_started) * 1000.0))
+                            )
+                            tool_seq_delta = (
+                                max(
+                                    0,
+                                    len(turn.tool_call_limit_handler.tool_sequence)
+                                    - tool_seq_before,
+                                )
+                                if (
+                                    turn.tool_call_limit_handler is not None
+                                    and tool_seq_before is not None
+                                )
                                 else None
-                            ),
-                            tool_seq_delta=tool_seq_delta,
-                            provider=call_provider,
-                            model_id=call_model_id,
-                        )
+                            )
+                            self._emit_turn_telemetry(
+                                turn,
+                                turn_id=call_turn_id,
+                                outcome=call_outcome,
+                                error_kind=call_error_kind,
+                                metrics_source=call_result if call_result is not None else model,
+                                metrics_before=metrics_before,
+                                elapsed_ms=elapsed_ms,
+                                first_token_ms=(
+                                    turn.first_token_tracker.first_token_ms
+                                    if turn.first_token_tracker is not None
+                                    else None
+                                ),
+                                tool_seq_delta=tool_seq_delta,
+                                provider=call_provider,
+                                model_id=call_model_id,
+                            )
                     if call_paused(turn.result):
                         # A paused Strands agent takes only interrupt answers:
                         # called again with text it raises TypeError and stays
