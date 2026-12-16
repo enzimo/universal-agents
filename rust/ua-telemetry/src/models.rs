@@ -554,6 +554,12 @@ impl TaskActivityEvent {
         strip_nul_in_json_in_place(&mut self.details);
         Ok(())
     }
+
+    /// Validate and sanitize this activity event into a type-checked `Checked<TaskActivityEvent>` (C83(3)).
+    pub fn into_checked(mut self) -> Result<Checked<Self>, ValidationError> {
+        self.sanitize_and_validate()?;
+        Ok(Checked(self))
+    }
 }
 
 /// Privacy visibility classification derived strictly from verified task identity (C05).
@@ -1168,14 +1174,22 @@ impl TelemetrySpan {
         sanitize_opt_label(&mut self.service_name);
         sanitize_opt_label(&mut self.scope_name);
 
-        // C30: Enforce strict allowlists and byte caps on attributes, events, and resource
-        // directly inside Checked<TelemetrySpan> so no ingest caller can bypass C01/C15.
+        // C30 / C83(4): Enforce strict allowlists and byte caps on attributes, events, and resource
+        // directly inside Checked<TelemetrySpan>, and remove raw ownership/scope keys from
+        // attributes_json once copied into dedicated columns so team/system queries never leak them.
         self.attributes = match &self.attributes {
-            Value::Object(map) => filter_otlp_attributes(
-                map,
-                is_allowed_otlp_attribute_key,
-                MAX_SPAN_ATTRIBUTES_JSON_BYTES,
-            ),
+            Value::Object(map) => {
+                let mut filtered = filter_otlp_attributes(
+                    map,
+                    is_allowed_otlp_attribute_key,
+                    MAX_SPAN_ATTRIBUTES_JSON_BYTES,
+                );
+                if let Some(obj) = filtered.as_object_mut() {
+                    obj.remove("ua.owner_canonical_user_id");
+                    obj.remove("ua.visibility_scope");
+                }
+                filtered
+            }
             _ => Value::Object(Map::new()),
         };
         self.events = filter_otlp_events(&self.events);

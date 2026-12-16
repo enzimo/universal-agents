@@ -15,13 +15,13 @@
 
 use crate::models::{Checked, TelemetrySpan, VisibilityScope};
 use crate::redaction::{
-    MAX_SPAN_EVENTS, is_allowed_otlp_attribute_key, is_allowed_otlp_event_name,
-    is_allowed_otlp_resource_key,
+    MAX_OTLP_ARRAY_LEN, MAX_SPAN_EVENTS, is_allowed_otlp_attribute_key,
+    is_allowed_otlp_event_attribute_key, is_allowed_otlp_event_name, is_allowed_otlp_resource_key,
 };
 use crate::retention::format_utc_iso;
 use chrono::{DateTime, Utc};
 use flate2::read::MultiGzDecoder;
-use serde_json::{Map, Number, Value};
+use serde_json::{Map, Number, Value, json};
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Read;
@@ -32,8 +32,6 @@ pub const MAX_OTLP_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_OTLP_SPANS_PER_REQUEST: usize = 2_000;
 /// Maximum protobuf/JSON nesting depth for `AnyValue` and embedded messages.
 const MAX_PROTO_DEPTH: usize = 16;
-/// Maximum elements kept when decoding an OTLP `ArrayValue`.
-const MAX_ARRAY_VALUE_LEN: usize = 16;
 
 /// OTLP/HTTP wire serialization format determined from `Content-Type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,26 +135,106 @@ pub fn decode_content_encoding<'a>(
     }
 }
 
-/// Decode an OTLP/HTTP trace export request into validated, allowlist-filtered `Checked<TelemetrySpan>`s.
+/// Result of decoding an OTLP/HTTP trace export request with OTLP partial-success tracking (C80).
+#[derive(Debug)]
+pub struct OtlpDecodeResult {
+    pub format: OtlpFormat,
+    pub spans: Vec<Checked<TelemetrySpan>>,
+    pub rejected_spans: usize,
+    pub error_message: Option<String>,
+}
+
+impl OtlpDecodeResult {
+    fn record_rejection(&mut self, reason: String) {
+        self.rejected_spans += 1;
+        if self.error_message.is_none() {
+            self.error_message = Some(reason);
+        }
+    }
+}
+
+/// Encode an OTLP/HTTP `ExportTraceServiceResponse` (empty when `rejected_spans == 0`, or with
+/// `partial_success` / `partialSuccess` when individual spans were skipped, C80).
+pub fn encode_otlp_response(
+    format: OtlpFormat,
+    rejected_spans: usize,
+    error_message: Option<&str>,
+) -> Vec<u8> {
+    match format {
+        OtlpFormat::Protobuf => {
+            if rejected_spans == 0 {
+                return Vec::new();
+            }
+            let mut partial = Vec::new();
+            // ExportTracePartialSuccess.rejected_spans = field 1 (int64 / varint, wire type 0)
+            encode_varint(&mut partial, 1u64 << 3);
+            encode_varint(&mut partial, rejected_spans as u64);
+            if let Some(msg) = error_message.map(str::trim).filter(|s| !s.is_empty()) {
+                // ExportTracePartialSuccess.error_message = field 2 (string / length-delimited)
+                let bytes = msg.as_bytes();
+                encode_varint(&mut partial, (2u64 << 3) | 2);
+                encode_varint(&mut partial, bytes.len() as u64);
+                partial.extend_from_slice(bytes);
+            }
+            // ExportTraceServiceResponse.partial_success = field 1 (message / length-delimited)
+            let mut resp = Vec::with_capacity(partial.len() + 8);
+            encode_varint(&mut resp, (1u64 << 3) | 2);
+            encode_varint(&mut resp, partial.len() as u64);
+            resp.extend_from_slice(&partial);
+            resp
+        }
+        OtlpFormat::Json => {
+            if rejected_spans == 0 {
+                return b"{}".to_vec();
+            }
+            let mut partial = Map::new();
+            partial.insert(
+                "rejectedSpans".to_string(),
+                Value::String(rejected_spans.to_string()),
+            );
+            if let Some(msg) = error_message.map(str::trim).filter(|s| !s.is_empty()) {
+                partial.insert("errorMessage".to_string(), Value::String(msg.to_string()));
+            }
+            serde_json::to_vec(&json!({ "partialSuccess": partial }))
+                .unwrap_or_else(|_| b"{}".to_vec())
+        }
+    }
+}
+
+fn encode_varint(buf: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+/// Decode an OTLP/HTTP trace export request into validated, allowlist-filtered `Checked<TelemetrySpan>`s,
+/// preserving valid spans and recording `rejected_spans` for OTLP partial-success responses (C80).
 pub fn decode_otlp_trace_request(
     body: &[u8],
     content_type: Option<&str>,
     content_encoding: Option<&str>,
-) -> Result<(OtlpFormat, Vec<Checked<TelemetrySpan>>), OtlpDecodeError> {
+) -> Result<OtlpDecodeResult, OtlpDecodeError> {
     let format = OtlpFormat::from_content_type(content_type)?;
     let decoded_bytes = decode_content_encoding(body, content_encoding)?;
-    let spans = match format {
-        OtlpFormat::Protobuf => decode_otlp_protobuf(&decoded_bytes)?,
-        OtlpFormat::Json => decode_otlp_json(&decoded_bytes)?,
+    let mut result = OtlpDecodeResult {
+        format,
+        spans: Vec::new(),
+        rejected_spans: 0,
+        error_message: None,
     };
-    Ok((format, spans))
-}
-
-fn is_allowed_event_attr_key(key: &str) -> bool {
-    matches!(
-        key,
-        "exception.type" | "error.type" | "ua.failover.from" | "ua.failover.to"
-    )
+    match format {
+        OtlpFormat::Protobuf => decode_otlp_protobuf(&decoded_bytes, &mut result)?,
+        OtlpFormat::Json => decode_otlp_json(&decoded_bytes, &mut result)?,
+    };
+    Ok(result)
 }
 
 fn parse_visibility_scope(raw: Option<&str>) -> VisibilityScope {
@@ -299,6 +377,13 @@ fn build_checked_span(raw: RawSpanInput) -> Result<Checked<TelemetrySpan>, OtlpD
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // C80: Per OTLP specification, an empty span name defaults to "unknown" instead of failing the span.
+    let name = if raw.name.trim().is_empty() {
+        "unknown".to_string()
+    } else {
+        raw.name
+    };
+
     let span = TelemetrySpan {
         span_row_id: format!("{}:{}", raw.trace_id, raw.span_id),
         ingest_seq: None,
@@ -307,7 +392,7 @@ fn build_checked_span(raw: RawSpanInput) -> Result<Checked<TelemetrySpan>, OtlpD
         parent_span_id: raw.parent_span_id,
         service_name: raw.service_name,
         scope_name: raw.scope_name,
-        name: raw.name,
+        name,
         kind: raw.kind,
         start_time_unix_nano: start_ns,
         end_time_unix_nano: end_ns,
@@ -476,24 +561,23 @@ fn check_depth(depth: usize) -> Result<(), OtlpDecodeError> {
     Ok(())
 }
 
-fn decode_otlp_protobuf(bytes: &[u8]) -> Result<Vec<Checked<TelemetrySpan>>, OtlpDecodeError> {
+fn decode_otlp_protobuf(bytes: &[u8], out: &mut OtlpDecodeResult) -> Result<(), OtlpDecodeError> {
     let mut reader = ProtoReader::new(bytes);
-    let mut spans = Vec::new();
     while !reader.is_eof() {
         let (field, wire) = reader.read_tag()?;
         if field == 1 && wire == 2 {
             let rs_bytes = reader.read_bytes()?;
-            decode_proto_resource_spans(rs_bytes, &mut spans)?;
+            decode_proto_resource_spans(rs_bytes, out)?;
         } else {
             reader.skip_field(wire)?;
         }
     }
-    Ok(spans)
+    Ok(())
 }
 
 fn decode_proto_resource_spans(
     bytes: &[u8],
-    out: &mut Vec<Checked<TelemetrySpan>>,
+    out: &mut OtlpDecodeResult,
 ) -> Result<(), OtlpDecodeError> {
     let mut reader = ProtoReader::new(bytes);
     let mut resource = Map::new();
@@ -542,7 +626,7 @@ fn decode_proto_scope_spans(
     bytes: &[u8],
     resource: &Map<String, Value>,
     service_name: Option<&str>,
-    out: &mut Vec<Checked<TelemetrySpan>>,
+    out: &mut OtlpDecodeResult,
 ) -> Result<(), OtlpDecodeError> {
     let mut reader = ProtoReader::new(bytes);
     let mut scope_name: Option<String> = None;
@@ -556,7 +640,9 @@ fn decode_proto_scope_spans(
                 scope_name = decode_proto_instrumentation_scope_name(scope_bytes)?;
             }
             (2, 2) => {
-                if out.len() + span_slices.len() >= MAX_OTLP_SPANS_PER_REQUEST {
+                if out.spans.len() + out.rejected_spans + span_slices.len()
+                    >= MAX_OTLP_SPANS_PER_REQUEST
+                {
                     return Err(OtlpDecodeError::PayloadTooLarge(format!(
                         "OTLP request exceeds limit of {MAX_OTLP_SPANS_PER_REQUEST} spans."
                     )));
@@ -568,8 +654,11 @@ fn decode_proto_scope_spans(
     }
 
     for span_bytes in span_slices {
-        let checked = decode_proto_span(span_bytes, resource, service_name, scope_name.as_deref())?;
-        out.push(checked);
+        match decode_proto_span(span_bytes, resource, service_name, scope_name.as_deref()) {
+            Ok(checked) => out.spans.push(checked),
+            Err(OtlpDecodeError::BadRequest(reason)) => out.record_rejection(reason),
+            Err(other) => return Err(other),
+        }
     }
     Ok(())
 }
@@ -686,7 +775,7 @@ fn decode_proto_span_event(bytes: &[u8]) -> Result<Option<Value>, OtlpDecodeErro
                 let kv_bytes = reader.read_bytes()?;
                 decode_proto_key_value_filtered(
                     kv_bytes,
-                    is_allowed_event_attr_key,
+                    is_allowed_otlp_event_attribute_key,
                     &mut attrs,
                     1,
                 )?;
@@ -812,7 +901,7 @@ fn decode_proto_array_value(bytes: &[u8], depth: usize) -> Result<Vec<Value>, Ot
         let (field, wire) = reader.read_tag()?;
         if field == 1 && wire == 2 {
             let elem_bytes = reader.read_bytes()?;
-            if items.len() < MAX_ARRAY_VALUE_LEN
+            if items.len() < MAX_OTLP_ARRAY_LEN
                 && let Some(val) = decode_proto_any_value(elem_bytes, depth + 1)?
             {
                 items.push(val);
@@ -923,6 +1012,18 @@ fn decode_json_any_value(val: &Value, depth: usize) -> Result<Option<Value>, Otl
         if let Some(f) = dv.as_f64() {
             return Ok(Number::from_f64(f).map(Value::Number));
         }
+        // C80: Proto3 JSON encodes non-finite IEEE 754 doubles as "NaN", "Infinity", "-Infinity";
+        // omit them cleanly just like protobuf Number::from_f64 instead of failing the span.
+        if let Some(s) = dv.as_str() {
+            match s.trim() {
+                "NaN" | "Infinity" | "-Infinity" => return Ok(None),
+                other => {
+                    if let Ok(f) = other.parse::<f64>() {
+                        return Ok(Number::from_f64(f).map(Value::Number));
+                    }
+                }
+            }
+        }
         return Err(OtlpDecodeError::BadRequest(
             "Invalid OTLP doubleValue in attribute.".into(),
         ));
@@ -930,7 +1031,7 @@ fn decode_json_any_value(val: &Value, depth: usize) -> Result<Option<Value>, Otl
     if let Some(av) = json_get(obj, "arrayValue", "array_value").and_then(Value::as_object) {
         let mut items = Vec::new();
         if let Some(values) = av.get("values").and_then(Value::as_array) {
-            for elem in values.iter().take(MAX_ARRAY_VALUE_LEN) {
+            for elem in values.iter().take(MAX_OTLP_ARRAY_LEN) {
                 if let Some(decoded) = decode_json_any_value(elem, depth + 1)? {
                     items.push(decoded);
                 }
@@ -971,7 +1072,115 @@ fn decode_json_kv_list(
     Ok(out)
 }
 
-fn decode_otlp_json(bytes: &[u8]) -> Result<Vec<Checked<TelemetrySpan>>, OtlpDecodeError> {
+fn decode_otlp_json_span(
+    raw_span: &Value,
+    resource: &Map<String, Value>,
+    service_name: Option<&str>,
+    scope_name: Option<&str>,
+) -> Result<Checked<TelemetrySpan>, OtlpDecodeError> {
+    let Some(sp_obj) = raw_span.as_object() else {
+        return Err(OtlpDecodeError::BadRequest(
+            "Each OTLP span must be a JSON object.".into(),
+        ));
+    };
+    let trace_id_str = json_get(sp_obj, "traceId", "trace_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let span_id_str = json_get(sp_obj, "spanId", "span_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let parent_span_id_str =
+        json_get(sp_obj, "parentSpanId", "parent_span_id").and_then(Value::as_str);
+
+    let trace_id = normalize_hex_id(trace_id_str, 32, "traceId")?;
+    let span_id = normalize_hex_id(span_id_str, 16, "spanId")?;
+    let parent_span_id = normalize_opt_parent_hex_id(parent_span_id_str)?;
+
+    let name = sp_obj
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let kind = json_parse_span_kind(sp_obj.get("kind"))?;
+    let start_time_unix_nano = match json_get(sp_obj, "startTimeUnixNano", "start_time_unix_nano") {
+        Some(v) => json_parse_u64(v, "startTimeUnixNano")?,
+        None => 0,
+    };
+    let end_time_unix_nano = match json_get(sp_obj, "endTimeUnixNano", "end_time_unix_nano") {
+        Some(v) => json_parse_u64(v, "endTimeUnixNano")?,
+        None => 0,
+    };
+
+    let (status_code, status_message) =
+        if let Some(st) = sp_obj.get("status").and_then(Value::as_object) {
+            let code = json_parse_status_code(st.get("code"))?;
+            let msg = st
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            (code, msg)
+        } else {
+            (0, None)
+        };
+
+    let attributes = decode_json_kv_list(sp_obj.get("attributes"), is_allowed_otlp_attribute_key)?;
+
+    let mut events = Vec::new();
+    if let Some(raw_events) = sp_obj.get("events").and_then(Value::as_array) {
+        for raw_ev in raw_events {
+            if events.len() >= MAX_SPAN_EVENTS {
+                break;
+            }
+            let Some(ev_obj) = raw_ev.as_object() else {
+                continue;
+            };
+            let ev_name = ev_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !is_allowed_otlp_event_name(ev_name) {
+                continue;
+            }
+            let mut clean_ev = Map::new();
+            clean_ev.insert("name".to_string(), Value::String(ev_name.to_string()));
+            if let Some(ts_val) = json_get(ev_obj, "timeUnixNano", "time_unix_nano") {
+                let ts = json_parse_u64(ts_val, "timeUnixNano")?;
+                if ts > 0 {
+                    clean_ev.insert("time_unix_nano".to_string(), Value::Number(ts.into()));
+                }
+            }
+            let ev_attrs = decode_json_kv_list(
+                ev_obj.get("attributes"),
+                is_allowed_otlp_event_attribute_key,
+            )?;
+            if !ev_attrs.is_empty() {
+                clean_ev.insert("attributes".to_string(), Value::Object(ev_attrs));
+            }
+            events.push(Value::Object(clean_ev));
+        }
+    }
+
+    build_checked_span(RawSpanInput {
+        trace_id,
+        span_id,
+        parent_span_id,
+        service_name: service_name.map(ToString::to_string),
+        scope_name: scope_name.map(ToString::to_string),
+        name,
+        kind,
+        start_time_unix_nano,
+        end_time_unix_nano,
+        status_code,
+        status_message,
+        attributes,
+        events,
+        resource: resource.clone(),
+    })
+}
+
+fn decode_otlp_json(bytes: &[u8], out: &mut OtlpDecodeResult) -> Result<(), OtlpDecodeError> {
     let root: Value = serde_json::from_slice(bytes)
         .map_err(|_| OtlpDecodeError::BadRequest("Invalid JSON in OTLP trace payload.".into()))?;
     let Some(root_obj) = root.as_object() else {
@@ -980,9 +1189,8 @@ fn decode_otlp_json(bytes: &[u8]) -> Result<Vec<Checked<TelemetrySpan>>, OtlpDec
         ));
     };
 
-    let mut spans = Vec::new();
     let resource_spans = match json_get(root_obj, "resourceSpans", "resource_spans") {
-        None | Some(Value::Null) => return Ok(spans),
+        None | Some(Value::Null) => return Ok(()),
         Some(Value::Array(arr)) => arr,
         Some(_) => {
             return Err(OtlpDecodeError::BadRequest(
@@ -1040,120 +1248,26 @@ fn decode_otlp_json(bytes: &[u8]) -> Result<Vec<Checked<TelemetrySpan>>, OtlpDec
                 }
             };
             for raw_span in raw_spans {
-                if spans.len() >= MAX_OTLP_SPANS_PER_REQUEST {
+                if out.spans.len() + out.rejected_spans >= MAX_OTLP_SPANS_PER_REQUEST {
                     return Err(OtlpDecodeError::PayloadTooLarge(format!(
                         "OTLP request exceeds limit of {MAX_OTLP_SPANS_PER_REQUEST} spans."
                     )));
                 }
-                let Some(sp_obj) = raw_span.as_object() else {
-                    return Err(OtlpDecodeError::BadRequest(
-                        "Each OTLP span must be a JSON object.".into(),
-                    ));
-                };
-                let trace_id_str = json_get(sp_obj, "traceId", "trace_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let span_id_str = json_get(sp_obj, "spanId", "span_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let parent_span_id_str =
-                    json_get(sp_obj, "parentSpanId", "parent_span_id").and_then(Value::as_str);
-
-                let trace_id = normalize_hex_id(trace_id_str, 32, "traceId")?;
-                let span_id = normalize_hex_id(span_id_str, 16, "spanId")?;
-                let parent_span_id = normalize_opt_parent_hex_id(parent_span_id_str)?;
-
-                let name = sp_obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let kind = json_parse_span_kind(sp_obj.get("kind"))?;
-                let start_time_unix_nano =
-                    match json_get(sp_obj, "startTimeUnixNano", "start_time_unix_nano") {
-                        Some(v) => json_parse_u64(v, "startTimeUnixNano")?,
-                        None => 0,
-                    };
-                let end_time_unix_nano =
-                    match json_get(sp_obj, "endTimeUnixNano", "end_time_unix_nano") {
-                        Some(v) => json_parse_u64(v, "endTimeUnixNano")?,
-                        None => 0,
-                    };
-
-                let (status_code, status_message) =
-                    if let Some(st) = sp_obj.get("status").and_then(Value::as_object) {
-                        let code = json_parse_status_code(st.get("code"))?;
-                        let msg = st
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        (code, msg)
-                    } else {
-                        (0, None)
-                    };
-
-                let attributes =
-                    decode_json_kv_list(sp_obj.get("attributes"), is_allowed_otlp_attribute_key)?;
-
-                let mut events = Vec::new();
-                if let Some(raw_events) = sp_obj.get("events").and_then(Value::as_array) {
-                    for raw_ev in raw_events {
-                        if events.len() >= MAX_SPAN_EVENTS {
-                            break;
-                        }
-                        let Some(ev_obj) = raw_ev.as_object() else {
-                            continue;
-                        };
-                        let ev_name = ev_obj
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        if !is_allowed_otlp_event_name(ev_name) {
-                            continue;
-                        }
-                        let mut clean_ev = Map::new();
-                        clean_ev.insert("name".to_string(), Value::String(ev_name.to_string()));
-                        if let Some(ts_val) = json_get(ev_obj, "timeUnixNano", "time_unix_nano") {
-                            let ts = json_parse_u64(ts_val, "timeUnixNano")?;
-                            if ts > 0 {
-                                clean_ev
-                                    .insert("time_unix_nano".to_string(), Value::Number(ts.into()));
-                            }
-                        }
-                        let ev_attrs = decode_json_kv_list(
-                            ev_obj.get("attributes"),
-                            is_allowed_event_attr_key,
-                        )?;
-                        if !ev_attrs.is_empty() {
-                            clean_ev.insert("attributes".to_string(), Value::Object(ev_attrs));
-                        }
-                        events.push(Value::Object(clean_ev));
-                    }
+                match decode_otlp_json_span(
+                    raw_span,
+                    &resource,
+                    service_name.as_deref(),
+                    scope_name.as_deref(),
+                ) {
+                    Ok(checked) => out.spans.push(checked),
+                    Err(OtlpDecodeError::BadRequest(reason)) => out.record_rejection(reason),
+                    Err(other) => return Err(other),
                 }
-
-                spans.push(build_checked_span(RawSpanInput {
-                    trace_id,
-                    span_id,
-                    parent_span_id,
-                    service_name: service_name.clone(),
-                    scope_name: scope_name.clone(),
-                    name,
-                    kind,
-                    start_time_unix_nano,
-                    end_time_unix_nano,
-                    status_code,
-                    status_message,
-                    attributes,
-                    events,
-                    resource: resource.clone(),
-                })?);
             }
         }
     }
 
-    Ok(spans)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1373,15 +1487,16 @@ mod tests {
         gz.write_all(&req).unwrap();
         let compressed = gz.finish().unwrap();
 
-        let (fmt, spans) = decode_otlp_trace_request(
+        let decoded = decode_otlp_trace_request(
             &compressed,
             Some("application/x-protobuf; charset=utf-8"),
             Some("gzip"),
         )
         .unwrap();
-        assert_eq!(fmt, OtlpFormat::Protobuf);
-        assert_eq!(spans.len(), 1);
-        let s = spans[0].inner();
+        assert_eq!(decoded.format, OtlpFormat::Protobuf);
+        assert_eq!(decoded.rejected_spans, 0);
+        assert_eq!(decoded.spans.len(), 1);
+        let s = decoded.spans[0].inner();
         assert_eq!(s.trace_id, "0123456789abcdef0123456789abcdef");
         assert_eq!(s.span_id, "1122334455667788");
         assert_eq!(s.parent_span_id.as_deref(), Some("8877665544332211"));
@@ -1392,6 +1507,9 @@ mod tests {
         assert_eq!(s.team_id.as_deref(), Some("team_alpha"));
         assert_eq!(s.owner_canonical_user_id.as_deref(), Some("alice"));
         assert_eq!(s.visibility_scope, VisibilityScope::Person);
+        // C83(4): Owner and visibility scope live in dedicated columns, never duplicated in attributes_json.
+        assert!(s.attributes.get("ua.owner_canonical_user_id").is_none());
+        assert!(s.attributes.get("ua.visibility_scope").is_none());
         assert!(!s.name.contains("sk-secret-token"));
         assert!(s.name.contains("[REDACTED]"));
         assert!(
@@ -1435,8 +1553,98 @@ mod tests {
     }
 
     #[test]
-    fn decodes_otlp_json_with_camel_and_snake_case_and_enum_strings() {
-        let payload = json!({
+    fn decodes_real_strands_golden_protobuf_fixture() {
+        use base64::Engine;
+
+        let b64 = include_str!("fixtures/golden-strands-otlp-request.b64").trim();
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64 golden OTLP fixture");
+        let decoded =
+            decode_otlp_trace_request(&raw, Some("application/x-protobuf"), None).unwrap();
+        assert_eq!(decoded.format, OtlpFormat::Protobuf);
+        assert_eq!(decoded.rejected_spans, 0);
+        assert_eq!(decoded.spans.len(), 6);
+
+        let names: Vec<&str> = decoded
+            .spans
+            .iter()
+            .map(|s| s.inner().name.as_str())
+            .collect();
+        assert!(names.contains(&"chat"), "missing chat span: {names:?}");
+        assert!(
+            names.contains(&"execute_tool shell"),
+            "missing execute_tool shell: {names:?}"
+        );
+        assert!(
+            names.contains(&"execute_tool http_fetch"),
+            "missing execute_tool http_fetch: {names:?}"
+        );
+        assert!(
+            names.contains(&"execute_event_loop_cycle"),
+            "missing execute_event_loop_cycle: {names:?}"
+        );
+        assert!(
+            names.contains(&"invoke_agent TeamLead"),
+            "missing invoke_agent TeamLead: {names:?}"
+        );
+
+        let chat = decoded
+            .spans
+            .iter()
+            .map(Checked::inner)
+            .find(|s| s.name == "chat")
+            .unwrap();
+        assert!(
+            chat.attributes["gen_ai.usage.input_tokens"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        assert!(
+            chat.attributes["gen_ai.usage.output_tokens"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+
+        let wrapper = decoded
+            .spans
+            .iter()
+            .map(Checked::inner)
+            .find(|s| s.owner_canonical_user_id.is_some())
+            .expect("wrapper span must carry verified owner");
+        assert_eq!(wrapper.visibility_scope, VisibilityScope::Person);
+        assert!(
+            wrapper
+                .attributes
+                .get("ua.owner_canonical_user_id")
+                .is_none()
+        );
+        assert!(wrapper.attributes.get("ua.visibility_scope").is_none());
+
+        for sp in &decoded.spans {
+            let dumped = serde_json::to_string(sp.inner()).unwrap();
+            for forbidden in [
+                "PRIVATE-SYSTEM-7Q2",
+                "PRIVATE-PROMPT-7Q1",
+                "PRIVATE-COMPLETION-7Q3",
+                "PRIVATE-TOOLINPUT-7Q4",
+                "PRIVATE-TOOLOUTPUT-7Q5",
+                "sk-ant-api03",
+            ] {
+                assert!(
+                    !dumped.contains(forbidden),
+                    "golden Strands fixture leaked '{forbidden}' in span '{}': {dumped}",
+                    sp.inner().name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_otlp_json_with_camel_and_snake_case_gzip_and_partial_success() {
+        let camel_payload = json!({
             "resourceSpans": [{
                 "resource": {
                     "attributes": [
@@ -1459,6 +1667,7 @@ mod tests {
                         "attributes": [
                             {"key": "gen_ai.tool.name", "value": {"stringValue": "web_search"}},
                             {"key": "gen_ai.tool.status", "value": {"stringValue": "success"}},
+                            {"key": "gen_ai.server.request.duration", "value": {"doubleValue": "NaN"}},
                             {"key": "gen_ai.prompt", "value": {"stringValue": "secret prompt"}}
                         ],
                         "events": [
@@ -1470,12 +1679,18 @@ mod tests {
             }]
         });
 
-        let body = serde_json::to_vec(&payload).unwrap();
-        let (fmt, spans) =
-            decode_otlp_trace_request(&body, Some("application/json"), None).unwrap();
-        assert_eq!(fmt, OtlpFormat::Json);
-        assert_eq!(spans.len(), 1);
-        let s = spans[0].inner();
+        // C82(c): Compress valid JSON with gzip and decode
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&serde_json::to_vec(&camel_payload).unwrap())
+            .unwrap();
+        let gz_json = gz.finish().unwrap();
+
+        let decoded =
+            decode_otlp_trace_request(&gz_json, Some("application/json"), Some("gzip")).unwrap();
+        assert_eq!(decoded.format, OtlpFormat::Json);
+        assert_eq!(decoded.rejected_spans, 0);
+        assert_eq!(decoded.spans.len(), 1);
+        let s = decoded.spans[0].inner();
         assert_eq!(s.trace_id, "aabbccddeeff00112233445566778899");
         assert_eq!(s.span_id, "0011223344556677");
         assert_eq!(s.parent_span_id, None);
@@ -1487,12 +1702,81 @@ mod tests {
         assert_eq!(s.visibility_scope, VisibilityScope::PrivateUnowned);
         assert_eq!(s.attributes["gen_ai.tool.name"], json!("web_search"));
         assert!(s.attributes.get("gen_ai.prompt").is_none());
+        // C80: Proto3 JSON "NaN" doubleValue omitted cleanly without failing the span.
+        assert!(s.attributes.get("gen_ai.server.request.duration").is_none());
         assert_eq!(s.events.len(), 1);
         assert_eq!(s.events[0]["name"], json!("ua.retry"));
+
+        // C82(b) + C80: snake_case JSON + empty span name ("unknown") + one bad span -> partial success!
+        let snake_payload = json!({
+            "resource_spans": [{
+                "resource": {
+                    "attributes": [
+                        {"key": "service.name", "value": {"string_value": "ua-snake"}}
+                    ]
+                },
+                "scope_spans": [{
+                    "scope": {"name": "snake.scope"},
+                    "spans": [
+                        {
+                            "trace_id": "11223344556677889900aabbccddeeff",
+                            "span_id": "1111222233334444",
+                            "name": "",
+                            "start_time_unix_nano": "1776859200000000000",
+                            "end_time_unix_nano": "1776859200050000000"
+                        },
+                        {
+                            "trace_id": "00000000000000000000000000000000",
+                            "span_id": "2222333344445555",
+                            "name": "bad-zero-trace"
+                        }
+                    ]
+                }]
+            }]
+        });
+        let snake_res = decode_otlp_trace_request(
+            &serde_json::to_vec(&snake_payload).unwrap(),
+            Some("application/json"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(snake_res.spans.len(), 1);
+        assert_eq!(snake_res.spans[0].inner().name, "unknown");
+        assert_eq!(
+            snake_res.spans[0].inner().service_name.as_deref(),
+            Some("ua-snake")
+        );
+        assert_eq!(snake_res.rejected_spans, 1);
+        assert!(snake_res.error_message.is_some());
+
+        // C80: Verify both JSON and Protobuf partial_success encodings
+        let json_partial: Value = serde_json::from_slice(&encode_otlp_response(
+            OtlpFormat::Json,
+            snake_res.rejected_spans,
+            snake_res.error_message.as_deref(),
+        ))
+        .unwrap();
+        assert_eq!(json_partial["partialSuccess"]["rejectedSpans"], json!("1"));
+        assert!(json_partial["partialSuccess"]["errorMessage"].is_string());
+
+        let pb_partial = encode_otlp_response(
+            OtlpFormat::Protobuf,
+            snake_res.rejected_spans,
+            snake_res.error_message.as_deref(),
+        );
+        assert!(!pb_partial.is_empty());
+        let mut r = ProtoReader::new(&pb_partial);
+        assert_eq!(r.read_tag().unwrap(), (1, 2));
+        let inner = r.read_bytes().unwrap();
+        let mut ir = ProtoReader::new(inner);
+        assert_eq!(ir.read_tag().unwrap(), (1, 0));
+        assert_eq!(ir.read_varint().unwrap(), 1);
+        assert_eq!(ir.read_tag().unwrap(), (2, 2));
+        assert!(!ir.read_string().unwrap().is_empty());
     }
 
     #[test]
-    fn rejects_gzip_bomb_unsupported_media_and_malformed_ids() {
+    fn rejects_gzip_bomb_unsupported_media_and_over_limit_spans_in_both_formats() {
         // 1. Gzip bomb expanding past 4 MiB -> PayloadTooLarge
         let big = vec![b'A'; MAX_OTLP_DECOMPRESSED_BYTES + 4096];
         let mut gz = GzEncoder::new(Vec::new(), Compression::best());
@@ -1520,29 +1804,7 @@ mod tests {
             OtlpDecodeError::BadRequest(_)
         ));
 
-        // 4. All-zero trace_id -> BadRequest
-        let zero_trace = json!({
-            "resourceSpans": [{
-                "scopeSpans": [{
-                    "spans": [{
-                        "traceId": "00000000000000000000000000000000",
-                        "spanId": "0011223344556677",
-                        "name": "bad"
-                    }]
-                }]
-            }]
-        });
-        assert!(matches!(
-            decode_otlp_trace_request(
-                &serde_json::to_vec(&zero_trace).unwrap(),
-                Some("application/json"),
-                None,
-            )
-            .unwrap_err(),
-            OtlpDecodeError::BadRequest(_)
-        ));
-
-        // 5. Over MAX_OTLP_SPANS_PER_REQUEST -> PayloadTooLarge
+        // 4. Over MAX_OTLP_SPANS_PER_REQUEST in JSON -> PayloadTooLarge
         let mut many_spans = Vec::with_capacity(MAX_OTLP_SPANS_PER_REQUEST + 1);
         for i in 0..=MAX_OTLP_SPANS_PER_REQUEST {
             many_spans.push(json!({
@@ -1561,6 +1823,25 @@ mod tests {
                 None,
             )
             .unwrap_err(),
+            OtlpDecodeError::PayloadTooLarge(_)
+        ));
+
+        // 5. C82(d): Over MAX_OTLP_SPANS_PER_REQUEST in Protobuf (2,001 spans) -> PayloadTooLarge
+        let trace_id = hex::decode("0123456789abcdef0123456789abcdef").unwrap();
+        let mut ss_pb = Vec::new();
+        for i in 0..=MAX_OTLP_SPANS_PER_REQUEST {
+            let mut sp = Vec::new();
+            push_bytes_field(&mut sp, 1, &trace_id);
+            push_bytes_field(&mut sp, 2, &(i as u64 + 1).to_be_bytes());
+            push_str_field(&mut sp, 5, "s");
+            push_bytes_field(&mut ss_pb, 2, &sp);
+        }
+        let mut rs_pb = Vec::new();
+        push_bytes_field(&mut rs_pb, 2, &ss_pb);
+        let mut req_pb = Vec::new();
+        push_bytes_field(&mut req_pb, 1, &rs_pb);
+        assert!(matches!(
+            decode_otlp_trace_request(&req_pb, Some("application/x-protobuf"), None).unwrap_err(),
             OtlpDecodeError::PayloadTooLarge(_)
         ));
 

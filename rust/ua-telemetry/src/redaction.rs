@@ -21,6 +21,7 @@ pub const MAX_SPAN_ATTRIBUTES_JSON_BYTES: usize = 8 * 1024;
 pub const MAX_SPAN_EVENTS_JSON_BYTES: usize = 8 * 1024;
 pub const MAX_SPAN_RESOURCE_JSON_BYTES: usize = 4 * 1024;
 pub const MAX_SPAN_EVENTS: usize = 128;
+pub const MAX_OTLP_ARRAY_LEN: usize = 16;
 const MAX_OTLP_EVENT_SIZE_SKIPS: usize = 8;
 pub const MAX_SPAN_STATUS_MESSAGE_CHARS: usize = 256;
 
@@ -482,13 +483,21 @@ fn sanitize_otlp_scalar_value(v: &Value) -> Value {
         Value::Array(items) => Value::Array(
             items
                 .iter()
-                .take(16)
+                .take(MAX_OTLP_ARRAY_LEN)
                 .map(sanitize_otlp_scalar_value)
                 .collect(),
         ),
         Value::Object(_) => Value::String("[omitted]".to_string()),
         other => other.clone(),
     }
+}
+
+/// Allowlisted attribute keys on safe OTLP span events (single source of truth shared with `otlp.rs`, C83(1)).
+pub fn is_allowed_otlp_event_attribute_key(key: &str) -> bool {
+    matches!(
+        key,
+        "exception.type" | "error.type" | "ua.failover.from" | "ua.failover.to"
+    )
 }
 
 /// Determine whether an OTLP span event is safe metadata (never a `gen_ai.*` message/prompt/choice
@@ -546,10 +555,8 @@ pub fn filter_otlp_events(raw_events: &[Value]) -> Vec<Value> {
             let mut sorted_keys: Vec<&String> = attrs.keys().collect();
             sorted_keys.sort();
             for k in sorted_keys {
-                if matches!(
-                    k.as_str(),
-                    "exception.type" | "error.type" | "ua.failover.from" | "ua.failover.to"
-                ) && let Some(v) = attrs.get(k)
+                if is_allowed_otlp_event_attribute_key(k)
+                    && let Some(v) = attrs.get(k)
                 {
                     safe_attrs.insert(k.clone(), sanitize_otlp_scalar_value(v));
                 }

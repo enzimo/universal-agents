@@ -156,6 +156,10 @@ pub struct SqliteStore {
 }
 
 fn map_sql_err(err: rusqlite::Error) -> StorageError {
+    if is_sqlite_retryable_lock(&err) {
+        // C78: Map SQLITE_BUSY / SQLITE_LOCKED to Unavailable so HTTP responds 503 (retryable).
+        return StorageError::Unavailable(err.to_string());
+    }
     StorageError::Database(err.to_string())
 }
 
@@ -680,15 +684,20 @@ impl SqliteStore {
 
     pub async fn upsert_activity_events(
         &self,
-        events: Vec<TaskActivityEvent>,
+        events: Vec<Checked<TaskActivityEvent>>,
     ) -> Result<usize, StorageError> {
         if events.is_empty() {
             return Ok(0);
         }
         self.with_writer(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            // C78: Use IMMEDIATE so SQLite acquires the write lock up front and applies busy_timeout
+            // instead of failing immediately on a DEFERRED read->write upgrade.
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
             let mut inserted = 0usize;
-            for event in events {
+            for checked in events {
+                let event = checked.into_inner();
                 let exists: bool = tx
                     .query_row(
                         "SELECT 1 FROM activity_events WHERE activity_event_id = ?1 LIMIT 1",
@@ -1035,7 +1044,9 @@ impl SqliteStore {
             return Ok(0);
         }
         self.with_writer(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
             let mut inserted = 0usize;
             for checked in turns {
                 let turn = checked.into_inner();
@@ -1130,7 +1141,9 @@ impl SqliteStore {
             return Ok(0);
         }
         self.with_writer(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
             let mut inserted = 0usize;
             for checked in actions {
                 let action = checked.into_inner();
@@ -1235,7 +1248,9 @@ impl SqliteStore {
             return Ok((0, 0));
         }
         self.with_writer(move |conn| {
-            let tx = conn.transaction().map_err(map_sql_err)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
             let mut inserted = 0usize;
             let mut db_lookups = 0usize;
             let mut trace_cache: HashMap<String, TraceStampLookup> = HashMap::new();
@@ -1796,6 +1811,15 @@ impl SqliteStore {
     }
 
     /// Collect SQLite integrity, WAL, and page diagnostics for `doctor`.
+    #[cfg(test)]
+    pub(crate) async fn set_busy_timeout_for_test(
+        &self,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        self.with_writer(move |conn| conn.busy_timeout(timeout).map_err(map_sql_err))
+            .await
+    }
+
     pub async fn diagnostics(&self) -> Result<SqliteDiagnostics, StorageError> {
         self.readers
             .with_conn(|conn| {
@@ -1866,6 +1890,14 @@ mod tests {
         }
     }
 
+    fn checked_ev(e: TaskActivityEvent) -> Checked<TaskActivityEvent> {
+        e.into_checked().unwrap()
+    }
+
+    fn checked_evs(events: Vec<TaskActivityEvent>) -> Vec<Checked<TaskActivityEvent>> {
+        events.into_iter().map(checked_ev).collect()
+    }
+
     fn repo_path(rel: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -1916,11 +1948,11 @@ mod tests {
 
         assert_eq!(
             store
-                .upsert_activity_events(vec![sample_event(
+                .upsert_activity_events(vec![checked_ev(sample_event(
                     "evt-after-panic",
                     "2026-04-01T00:00:00Z",
                     1
-                )])
+                ))])
                 .await
                 .unwrap(),
             1
@@ -1944,7 +1976,13 @@ mod tests {
                 e
             })
             .collect();
-        assert_eq!(store.upsert_activity_events(events).await.unwrap(), 400);
+        assert_eq!(
+            store
+                .upsert_activity_events(checked_evs(events))
+                .await
+                .unwrap(),
+            400
+        );
 
         store
             .with_writer(|conn| {
@@ -2025,7 +2063,7 @@ mod tests {
             let new_evt = sample_event("evt-new", "2026-04-02T10:00:00+00:00", 2);
             assert_eq!(
                 store
-                    .upsert_activity_events(vec![new_evt.clone()])
+                    .upsert_activity_events(vec![checked_ev(new_evt.clone())])
                     .await
                     .unwrap(),
                 1
@@ -2033,7 +2071,10 @@ mod tests {
             // Duplicate insert is a no-op and does not advance telemetry_seq (C32).
             let seq_after_insert = store.current_max_seq().await.unwrap();
             assert_eq!(
-                store.upsert_activity_events(vec![new_evt]).await.unwrap(),
+                store
+                    .upsert_activity_events(vec![checked_ev(new_evt)])
+                    .await
+                    .unwrap(),
                 0
             );
             assert_eq!(store.current_max_seq().await.unwrap(), seq_after_insert);
@@ -2460,7 +2501,7 @@ mod tests {
         thinking.user_visible = false;
         let visible = sample_event("evt-vis-1", "2026-04-01T12:11:00Z", 2);
         store
-            .upsert_activity_events(vec![thinking, visible])
+            .upsert_activity_events(checked_evs(vec![thinking, visible]))
             .await
             .unwrap();
 
@@ -2489,8 +2530,12 @@ mod tests {
         // 5. Read-only store refuses writes.
         let ro = SqliteStore::open_readonly(&db_path).await.unwrap();
         assert!(matches!(
-            ro.upsert_activity_events(vec![sample_event("evt-ro", "2026-04-01T12:12:00Z", 3)])
-                .await,
+            ro.upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-ro",
+                "2026-04-01T12:12:00Z",
+                3
+            ))])
+            .await,
             Err(StorageError::InvalidArgument(_))
         ));
     }
@@ -3071,7 +3116,10 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            store.upsert_activity_events(seed_events).await.unwrap(),
+            store
+                .upsert_activity_events(checked_evs(seed_events))
+                .await
+                .unwrap(),
             1200
         );
         let page_count: i64 = Connection::open(&db_path)
@@ -3090,11 +3138,11 @@ mod tests {
             let mut idx = 1i64;
             while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 let _ = writer_store
-                    .upsert_activity_events(vec![sample_event(
+                    .upsert_activity_events(vec![checked_ev(sample_event(
                         &format!("evt-live-{idx}"),
                         "2026-04-01T00:00:01Z",
                         idx,
-                    )])
+                    ))])
                     .await;
                 idx += 1;
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -3151,7 +3199,11 @@ mod tests {
         let reopened = SqliteStore::open_rw(&db_path).await.unwrap();
         assert_eq!(reopened.current_max_seq().await.unwrap(), 500);
         reopened
-            .upsert_activity_events(vec![sample_event("evt-501", "2026-04-01T01:00:00Z", 1)])
+            .upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-501",
+                "2026-04-01T01:00:00Z",
+                1,
+            ))])
             .await
             .unwrap();
         assert_eq!(reopened.current_max_seq().await.unwrap(), 501);
@@ -3206,7 +3258,13 @@ mod tests {
             events.push(worker_evt);
         }
 
-        assert_eq!(store.upsert_activity_events(events).await.unwrap(), 424);
+        assert_eq!(
+            store
+                .upsert_activity_events(checked_evs(events))
+                .await
+                .unwrap(),
+            424
+        );
 
         let lead_events = store
             .list_lead_progress_events(LeadProgressQuery {
@@ -3336,5 +3394,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_immediate_tx_waits_for_held_write_lock_and_maps_timeout_to_unavailable() {
+        // C78: A second connection holding BEGIN IMMEDIATE for ~1 s must NOT make ingest fail
+        // immediately with SQLITE_BUSY; both event and span writes wait and commit cleanly.
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("busy_lock.db");
+        let store = SqliteStore::open_rw(&db_path).await.unwrap();
+
+        let holder_path = db_path.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let conn = Connection::open(&holder_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let ev_store = store.clone();
+        let sp_store = store.clone();
+        let (ev_res, sp_res) = tokio::join!(
+            ev_store.upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-waited-1",
+                "2026-04-22T12:00:00Z",
+                1,
+            ))]),
+            sp_store.upsert_spans(vec![mk_test_span(
+                "trace-wait-1",
+                "span-wait-1",
+                None,
+                VisibilityScope::System,
+                Some("team_test"),
+            )]),
+        );
+        holder.join().unwrap();
+        assert_eq!(ev_res.unwrap(), 1);
+        assert_eq!(sp_res.unwrap(), 1);
+
+        // When the lock exceeds busy_timeout, map_sql_err returns StorageError::Unavailable (HTTP 503).
+        store
+            .with_writer(|conn| {
+                conn.busy_timeout(Duration::from_millis(100))
+                    .map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        let long_holder_path = db_path.clone();
+        let (l2_tx, l2_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let long_holder = std::thread::spawn(move || {
+            let conn = Connection::open(&long_holder_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            l2_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        l2_rx.recv().unwrap();
+
+        let err = store
+            .upsert_activity_events(vec![checked_ev(sample_event(
+                "evt-busy-timeout",
+                "2026-04-22T12:00:01Z",
+                2,
+            ))])
+            .await
+            .unwrap_err();
+        let _ = release_tx.send(());
+        long_holder.join().unwrap();
+        assert!(
+            matches!(err, StorageError::Unavailable(_)),
+            "expected StorageError::Unavailable on busy timeout, got {err:?}"
+        );
     }
 }

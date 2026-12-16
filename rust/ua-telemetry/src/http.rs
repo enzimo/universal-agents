@@ -7,11 +7,12 @@ use crate::models::{
     TaskActivityEvent, TaskActivityStage, TaskActivityType, TelemetryActionEvent,
     TelemetryTurnRecord,
 };
-use crate::otlp::{OtlpDecodeError, OtlpFormat, decode_otlp_trace_request};
+use crate::otlp::{OtlpDecodeError, decode_otlp_trace_request, encode_otlp_response};
 use crate::retention::format_utc_iso;
 use crate::storage::{LeadProgressQuery, RecentEventsFilter, StorageError, TelemetryStore};
 use axum::Router;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -80,6 +81,7 @@ pub struct CollectorMetrics {
     pub ingested_turns: u64,
     pub ingested_actions: u64,
     pub ingested_spans: u64,
+    pub rejected_requests: u64,
     pub last_ingest_at: Option<String>,
 }
 
@@ -191,6 +193,14 @@ impl AppState {
         metrics.ingest_requests += 1;
         metrics.ingested_spans += inserted as u64;
         metrics.last_ingest_at = Some(format_utc_iso(Utc::now()));
+    }
+
+    fn record_rejected_request(&self) {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.rejected_requests += 1;
     }
 
     fn snapshot_metrics(&self) -> CollectorMetrics {
@@ -358,7 +368,7 @@ async fn handle_healthz() -> impl IntoResponse {
 }
 
 async fn handle_single_event(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let mut event: TaskActivityEvent = match serde_json::from_slice(&body) {
+    let event: TaskActivityEvent = match serde_json::from_slice(&body) {
         Ok(ev) => ev,
         Err(err) => {
             return (
@@ -368,13 +378,14 @@ async fn handle_single_event(State(state): State<Arc<AppState>>, body: Bytes) ->
                 .into_response();
         }
     };
-    if let Err(err) = event.sanitize_and_validate() {
-        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
-    }
-    let should_broadcast = !event.activity_type.is_team_wide_excluded();
+    let checked = match event.into_checked() {
+        Ok(c) => c,
+        Err(err) => return (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    };
+    let should_broadcast = !checked.inner().activity_type.is_team_wide_excluded();
     let inserted = match state
         .store
-        .upsert_sanitized_activity_events(vec![event])
+        .upsert_checked_activity_events(vec![checked])
         .await
     {
         Ok(n) => n,
@@ -431,16 +442,16 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
     let mut events = Vec::with_capacity(raw_events.len());
     for (idx, item) in raw_events.into_iter().enumerate() {
         match serde_json::from_value::<TaskActivityEvent>(item) {
-            Ok(mut ev) => {
-                if let Err(err) = ev.sanitize_and_validate() {
+            Ok(ev) => match ev.into_checked() {
+                Ok(checked) => events.push(checked),
+                Err(err) => {
                     return (
                         StatusCode::BAD_REQUEST,
                         format!("Invalid TaskActivityEvent at index {idx}: {err}"),
                     )
                         .into_response();
                 }
-                events.push(ev);
-            }
+            },
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -456,8 +467,8 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
     // (e.g. THINKING-only batches).
     let should_broadcast = events
         .iter()
-        .any(|ev| !ev.activity_type.is_team_wide_excluded());
-    let inserted = match state.store.upsert_sanitized_activity_events(events).await {
+        .any(|ev| !ev.inner().activity_type.is_team_wide_excluded());
+    let inserted = match state.store.upsert_checked_activity_events(events).await {
         Ok(n) => n,
         Err(err) => return storage_err_response(err),
     };
@@ -472,121 +483,207 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
         .into_response()
 }
 
-async fn handle_batch_turns(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+fn reject_ingest_request(
+    state: &AppState,
+    event_name: &'static str,
+    status: StatusCode,
+    reason: String,
+    body_bytes: Option<usize>,
+) -> Response {
+    state.record_rejected_request();
+    tracing::warn!(
+        event = event_name,
+        status = status.as_u16(),
+        body_bytes = body_bytes,
+        reason = %reason,
+        "Rejected telemetry ingest request"
+    );
+    (status, reason).into_response()
+}
+
+fn extract_body_or_reject(
+    state: &AppState,
+    event_name: &'static str,
+    headers: &HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Bytes, Response> {
+    match body {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => {
+            let content_len = headers
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<usize>().ok());
+            Err(reject_ingest_request(
+                state,
+                event_name,
+                err.status(),
+                err.body_text(),
+                content_len,
+            ))
+        }
+    }
+}
+
+async fn handle_batch_turns(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match extract_body_or_reject(&state, "telemetry_turn_batch_rejected", &headers, body)
+    {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let body_bytes = Some(body.len());
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(val) => val,
         Err(err) => {
-            return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {err}")).into_response();
+            return reject_ingest_request(
+                &state,
+                "telemetry_turn_batch_rejected",
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON body: {err}"),
+                body_bytes,
+            );
         }
     };
     let Some(obj) = payload.as_object() else {
-        return (
+        return reject_ingest_request(
+            &state,
+            "telemetry_turn_batch_rejected",
             StatusCode::BAD_REQUEST,
-            "Turn batch payload must be a JSON object.",
-        )
-            .into_response();
+            "Turn batch payload must be a JSON object.".into(),
+            body_bytes,
+        );
     };
     let raw_turns = match obj.get("turns") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),
         Some(_) => {
-            return (StatusCode::BAD_REQUEST, "'turns' must be a JSON array.").into_response();
+            return reject_ingest_request(
+                &state,
+                "telemetry_turn_batch_rejected",
+                StatusCode::BAD_REQUEST,
+                "'turns' must be a JSON array.".into(),
+                body_bytes,
+            );
         }
     };
 
     let batch_limit = state.config.manifest.batch_max_events;
     if raw_turns.len() > batch_limit {
-        tracing::warn!(
-            event = "telemetry_turn_batch_rejected_oversized",
-            received = raw_turns.len(),
-            limit = batch_limit,
-            "Rejecting oversized telemetry turn batch"
-        );
-        return (
+        return reject_ingest_request(
+            &state,
+            "telemetry_turn_batch_rejected",
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("Telemetry turn batch exceeds limit of {batch_limit}."),
-        )
-            .into_response();
+            body_bytes,
+        );
     }
 
+    // C80: Store valid turns and report individual rejected items instead of losing the whole batch.
     let preview_max_chars = state.config.manifest.preview_max_chars;
     let mut turns = Vec::with_capacity(raw_turns.len());
+    let mut rejected: Vec<Value> = Vec::new();
     for (idx, item) in raw_turns.into_iter().enumerate() {
         match serde_json::from_value::<TelemetryTurnRecord>(item) {
             Ok(turn) => match turn.into_checked(preview_max_chars) {
                 Ok(checked) => turns.push(checked),
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid TelemetryTurnRecord at index {idx}: {err}"),
-                    )
-                        .into_response();
-                }
+                Err(err) => rejected.push(json!({ "index": idx, "reason": err.to_string() })),
             },
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("Invalid TelemetryTurnRecord at index {idx}: {err}"),
-                )
-                    .into_response();
-            }
+            Err(err) => rejected.push(json!({ "index": idx, "reason": err.to_string() })),
         }
     }
 
-    let received = turns.len();
+    let accepted = turns.len();
     let inserted = match state.store.upsert_turns(turns).await {
         Ok(n) => n,
-        Err(err) => return storage_err_response(err),
+        Err(err) => {
+            state.record_rejected_request();
+            return storage_err_response(err);
+        }
     };
     state.record_turn_ingest(inserted);
+    if !rejected.is_empty() {
+        tracing::warn!(
+            event = "telemetry_turn_batch_partial_reject",
+            accepted = accepted,
+            inserted = inserted,
+            rejected = rejected.len(),
+            "Some telemetry turn records were rejected while valid records were stored"
+        );
+    }
     (
         StatusCode::ACCEPTED,
-        Json(json!({ "accepted": received, "inserted": inserted })),
+        Json(json!({ "accepted": accepted, "inserted": inserted, "rejected": rejected })),
     )
         .into_response()
 }
 
-async fn handle_batch_actions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+async fn handle_batch_actions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body =
+        match extract_body_or_reject(&state, "telemetry_action_batch_rejected", &headers, body) {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+    let body_bytes = Some(body.len());
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(val) => val,
         Err(err) => {
-            return (StatusCode::BAD_REQUEST, format!("Invalid JSON body: {err}")).into_response();
+            return reject_ingest_request(
+                &state,
+                "telemetry_action_batch_rejected",
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON body: {err}"),
+                body_bytes,
+            );
         }
     };
     let Some(obj) = payload.as_object() else {
-        return (
+        return reject_ingest_request(
+            &state,
+            "telemetry_action_batch_rejected",
             StatusCode::BAD_REQUEST,
-            "Action batch payload must be a JSON object.",
-        )
-            .into_response();
+            "Action batch payload must be a JSON object.".into(),
+            body_bytes,
+        );
     };
     let raw_actions = match obj.get("actions") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(items)) => items.clone(),
         Some(_) => {
-            return (StatusCode::BAD_REQUEST, "'actions' must be a JSON array.").into_response();
+            return reject_ingest_request(
+                &state,
+                "telemetry_action_batch_rejected",
+                StatusCode::BAD_REQUEST,
+                "'actions' must be a JSON array.".into(),
+                body_bytes,
+            );
         }
     };
 
     let batch_limit = state.config.manifest.batch_max_events;
     if raw_actions.len() > batch_limit {
-        tracing::warn!(
-            event = "telemetry_action_batch_rejected_oversized",
-            received = raw_actions.len(),
-            limit = batch_limit,
-            "Rejecting oversized telemetry action batch"
-        );
-        return (
+        return reject_ingest_request(
+            &state,
+            "telemetry_action_batch_rejected",
             StatusCode::PAYLOAD_TOO_LARGE,
             format!("Telemetry action batch exceeds limit of {batch_limit}."),
-        )
-            .into_response();
+            body_bytes,
+        );
     }
 
+    // C80: Store valid actions and report individual rejected items instead of losing the whole batch.
     let preview_max_chars = state.config.manifest.preview_max_chars;
     let debug_preview_enabled = state.config.manifest.debug_preview_enabled;
     let debug_preview_max_chars = state.config.manifest.debug_preview_max_chars;
     let mut actions = Vec::with_capacity(raw_actions.len());
+    let mut rejected: Vec<Value> = Vec::new();
     for (idx, item) in raw_actions.into_iter().enumerate() {
         match serde_json::from_value::<TelemetryActionEvent>(item) {
             Ok(action) => match action.into_checked(
@@ -595,61 +692,74 @@ async fn handle_batch_actions(State(state): State<Arc<AppState>>, body: Bytes) -
                 debug_preview_max_chars,
             ) {
                 Ok(checked) => actions.push(checked),
-                Err(err) => {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        format!("Invalid TelemetryActionEvent at index {idx}: {err}"),
-                    )
-                        .into_response();
-                }
+                Err(err) => rejected.push(json!({ "index": idx, "reason": err.to_string() })),
             },
-            Err(err) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    format!("Invalid TelemetryActionEvent at index {idx}: {err}"),
-                )
-                    .into_response();
-            }
+            Err(err) => rejected.push(json!({ "index": idx, "reason": err.to_string() })),
         }
     }
 
-    let received = actions.len();
+    let accepted = actions.len();
     let inserted = match state.store.upsert_actions(actions).await {
         Ok(n) => n,
-        Err(err) => return storage_err_response(err),
+        Err(err) => {
+            state.record_rejected_request();
+            return storage_err_response(err);
+        }
     };
     state.record_action_ingest(inserted);
+    if !rejected.is_empty() {
+        tracing::warn!(
+            event = "telemetry_action_batch_partial_reject",
+            accepted = accepted,
+            inserted = inserted,
+            rejected = rejected.len(),
+            "Some telemetry action records were rejected while valid records were stored"
+        );
+    }
     (
         StatusCode::ACCEPTED,
-        Json(json!({ "accepted": received, "inserted": inserted })),
+        Json(json!({ "accepted": accepted, "inserted": inserted, "rejected": rejected })),
     )
         .into_response()
 }
 
-fn otlp_err_response(err: OtlpDecodeError) -> Response {
-    match err {
-        OtlpDecodeError::UnsupportedMediaType(msg) => {
-            (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg).into_response()
-        }
-        OtlpDecodeError::PayloadTooLarge(msg) => {
-            (StatusCode::PAYLOAD_TOO_LARGE, msg).into_response()
-        }
-        OtlpDecodeError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
-    }
+fn otlp_err_response(
+    state: &AppState,
+    err: OtlpDecodeError,
+    body_bytes: Option<usize>,
+) -> Response {
+    let (status, msg) = match err {
+        OtlpDecodeError::UnsupportedMediaType(msg) => (StatusCode::UNSUPPORTED_MEDIA_TYPE, msg),
+        OtlpDecodeError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+        OtlpDecodeError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+    };
+    reject_ingest_request(state, "otlp_ingest_rejected", status, msg, body_bytes)
 }
 
 async fn handle_otlp_traces(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     if !state.config.manifest.otlp_ingest_enabled {
-        return (
+        let content_len = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        return reject_ingest_request(
+            &state,
+            "otlp_ingest_rejected",
             StatusCode::FORBIDDEN,
-            "Local OTLP trace ingest is disabled in instance configuration.",
-        )
-            .into_response();
+            "Local OTLP trace ingest is disabled in instance configuration.".into(),
+            content_len,
+        );
     }
+
+    let body = match extract_body_or_reject(&state, "otlp_ingest_rejected", &headers, body) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let body_bytes = Some(body.len());
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -660,11 +770,13 @@ async fn handle_otlp_traces(
         Some(v) => match v.to_str() {
             Ok(s) => Some(s.to_string()),
             Err(_) => {
-                return (
+                return reject_ingest_request(
+                    &state,
+                    "otlp_ingest_rejected",
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "Unsupported Content-Encoding header for OTLP traces.",
-                )
-                    .into_response();
+                    "Unsupported Content-Encoding header for OTLP traces.".into(),
+                    body_bytes,
+                );
             }
         },
     };
@@ -674,10 +786,11 @@ async fn handle_otlp_traces(
     })
     .await;
 
-    let (format, spans) = match decode_res {
+    let decoded = match decode_res {
         Ok(Ok(parsed)) => parsed,
-        Ok(Err(err)) => return otlp_err_response(err),
+        Ok(Err(err)) => return otlp_err_response(&state, err, body_bytes),
         Err(err) => {
+            state.record_rejected_request();
             tracing::error!(event = "otlp_decode_join_error", error = %err);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -687,19 +800,33 @@ async fn handle_otlp_traces(
         }
     };
 
-    let inserted = match state.store.upsert_spans(spans).await {
+    let inserted = match state.store.upsert_spans(decoded.spans).await {
         Ok(n) => n,
-        Err(err) => return storage_err_response(err),
+        Err(err) => {
+            state.record_rejected_request();
+            return storage_err_response(err);
+        }
     };
     state.record_span_ingest(inserted);
+    if decoded.rejected_spans > 0 {
+        tracing::warn!(
+            event = "otlp_ingest_partial_success",
+            inserted = inserted,
+            rejected_spans = decoded.rejected_spans,
+            reason = decoded.error_message.as_deref().unwrap_or("invalid span"),
+            "Stored valid OTLP spans while skipping malformed spans"
+        );
+    }
 
-    let mut response = match format {
-        OtlpFormat::Protobuf => (StatusCode::OK, Bytes::new()).into_response(),
-        OtlpFormat::Json => (StatusCode::OK, Json(json!({}))).into_response(),
-    };
+    let response_bytes = encode_otlp_response(
+        decoded.format,
+        decoded.rejected_spans,
+        decoded.error_message.as_deref(),
+    );
+    let mut response = (StatusCode::OK, Bytes::from(response_bytes)).into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_static(format.response_content_type()),
+        HeaderValue::from_static(decoded.format.response_content_type()),
     );
     response
 }
@@ -2770,7 +2897,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert_eq!(
             read_body_json(resp).await,
-            json!({"accepted": 1, "inserted": 1})
+            json!({"accepted": 1, "inserted": 1, "rejected": []})
         );
 
         // Duplicate delivery is idempotent (inserted == 0)
@@ -2790,8 +2917,35 @@ mod tests {
         assert_eq!(dup.status(), StatusCode::ACCEPTED);
         assert_eq!(
             read_body_json(dup).await,
-            json!({"accepted": 1, "inserted": 0})
+            json!({"accepted": 1, "inserted": 0, "rejected": []})
         );
+
+        // 3b. C80: Partial success on turn batch — one invalid float latency_ms does not drop valid turns!
+        let partial_turns = json!({
+            "turns": [
+                {"turn_id": "turn-good-after-bad", "created_at": "2026-04-22T12:00:02Z", "latency_ms": 120},
+                {"turn_id": "turn-bad-float", "created_at": "2026-04-22T12:00:03Z", "latency_ms": 1.5}
+            ]
+        });
+        let partial_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/telemetry/turns/batch")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(partial_turns.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial_resp.status(), StatusCode::ACCEPTED);
+        let partial_body = read_body_json(partial_resp).await;
+        assert_eq!(partial_body["accepted"], json!(1));
+        assert_eq!(partial_body["inserted"], json!(1));
+        assert_eq!(partial_body["rejected"].as_array().unwrap().len(), 1);
+        assert_eq!(partial_body["rejected"][0]["index"], json!(1));
 
         // 4. Action batch enforces debug_preview_enabled=false and secret redaction
         let action_batch = json!({
@@ -2825,7 +2979,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert_eq!(
             read_body_json(resp).await,
-            json!({"accepted": 1, "inserted": 1})
+            json!({"accepted": 1, "inserted": 1, "rejected": []})
         );
 
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -2951,8 +3105,10 @@ mod tests {
         )
         .await;
         assert_eq!(health["collector"]["ingested_events"], json!(0));
-        assert_eq!(health["collector"]["ingested_turns"], json!(1));
+        assert_eq!(health["collector"]["ingested_turns"], json!(2));
         assert_eq!(health["collector"]["ingested_actions"], json!(1));
+        // The oversized batch above (413) must be recorded in rejected_requests (C79).
+        assert_eq!(health["collector"]["rejected_requests"], json!(1));
     }
 
     #[tokio::test]
@@ -3238,6 +3394,77 @@ mod tests {
         // 6. No live SSE refresh frame emitted by OTLP ingest
         assert!(sse_rx.try_recv().is_err());
 
+        // 6b. C80: OTLP JSON partial success stores valid spans and returns partialSuccess body
+        let partial_otlp = json!({
+            "resourceSpans": [{"scopeSpans": [{"spans": [
+                {
+                    "traceId": "abcdef0123456789abcdef0123456789",
+                    "spanId": "1111000011110000",
+                    "name": ""
+                },
+                {
+                    "traceId": "00000000000000000000000000000000",
+                    "spanId": "2222000022220000",
+                    "name": "bad"
+                }
+            ]}]}]
+        });
+        let ps_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(partial_otlp.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ps_resp.status(), StatusCode::OK);
+        let ps_json = read_body_json(ps_resp).await;
+        assert_eq!(ps_json["partialSuccess"]["rejectedSpans"], json!("1"));
+        let saved_ps = state
+            .store
+            .list_spans_for_trace("abcdef0123456789abcdef0123456789".to_string())
+            .await
+            .unwrap();
+        assert_eq!(saved_ps.len(), 1);
+        assert_eq!(saved_ps[0].name, "unknown");
+
+        // 6c. C79: Oversized raw body (> 1 MiB) and 413/415 rejections increment rejected_requests
+        let over_1mb = vec![b'x'; ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES + 128];
+        let over_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(over_1mb))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(over_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let health_after = read_body_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/admin/health")
+                        .header("authorization", "Bearer admin-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        // gzip bomb (413) + bad content-type (415) + >1MiB body (413) = 3 rejected requests
+        assert_eq!(health_after["collector"]["rejected_requests"], json!(3));
+
         // 7. Disabled otlp_ingest_enabled refuses authenticated requests with 403 and unauthenticated with 401
         let (_dis_dir, disabled_state) = test_state_with_flags(50, false, false).await;
         let disabled_app = build_router(disabled_state);
@@ -3267,5 +3494,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(disabled_auth.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn http_returns_503_when_sqlite_write_lock_exceeds_busy_timeout() {
+        // C78: An external SQLite writer holding BEGIN IMMEDIATE longer than busy_timeout must
+        // yield HTTP 503 Service Unavailable (retryable by OTel exporters), never HTTP 500.
+        let (dir, state) = test_state_with_flags(50, false, true).await;
+        let db_path = dir.path().join("collector.db");
+        state
+            .store
+            .set_sqlite_busy_timeout_for_test(Duration::from_millis(100))
+            .await
+            .unwrap();
+        let app = build_router(Arc::clone(&state));
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let otlp_payload = json!({
+            "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": "0123456789abcdef0123456789abcdef",
+                "spanId": "1122334455667788",
+                "name": "busy-test"
+            }]}]}]
+        });
+        let otlp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/traces")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(otlp_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ev_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/activity/events")
+                    .header("authorization", "Bearer ingest-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_string(&mk_event(
+                            "evt-503-test",
+                            TaskActivityType::ToolPhase,
+                            TaskActivityStage::Running,
+                            "Busy test",
+                            "2026-04-22T12:00:00Z",
+                            1,
+                        ))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+
+        assert_eq!(otlp_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ev_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

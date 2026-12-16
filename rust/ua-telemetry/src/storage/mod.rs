@@ -607,23 +607,25 @@ impl TelemetryStore {
 
     pub async fn upsert_activity_events(
         &self,
-        mut events: Vec<TaskActivityEvent>,
+        events: Vec<TaskActivityEvent>,
     ) -> Result<usize, StorageError> {
-        // C70: Strip NUL characters and validate 32-bit sequence bounds uniformly across SQLite
-        // and PostgreSQL so neither backend rejects a whole batch differently.
-        for event in &mut events {
-            event
-                .sanitize_and_validate()
-                .map_err(|err| StorageError::InvalidArgument(err.to_string()))?;
+        // C70 / C83(3): Sanitize, validate 32-bit sequence bounds, and wrap in Checked<T>
+        // before handing to either backend.
+        let mut checked = Vec::with_capacity(events.len());
+        for event in events {
+            checked.push(
+                event
+                    .into_checked()
+                    .map_err(|err| StorageError::InvalidArgument(err.to_string()))?,
+            );
         }
-        self.upsert_sanitized_activity_events(events).await
+        self.upsert_checked_activity_events(checked).await
     }
 
-    /// Persist events that the HTTP boundary already validated with `sanitize_and_validate`
-    /// without scanning every field a second time (C77(6)).
-    pub(crate) async fn upsert_sanitized_activity_events(
+    /// Persist already-validated `Checked<TaskActivityEvent>` rows without re-scanning (C83(3)).
+    pub async fn upsert_checked_activity_events(
         &self,
-        events: Vec<TaskActivityEvent>,
+        events: Vec<Checked<TaskActivityEvent>>,
     ) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store.upsert_activity_events(events).await,
@@ -718,14 +720,28 @@ impl TelemetryStore {
         }
     }
 
+    /// Maximum spans written inside a single write transaction so large OTLP batches release
+    /// `telemetry_seq` and allow concurrent live progress writes to interleave (C81).
+    pub const MAX_SPANS_PER_TX: usize = 500;
+
     pub async fn upsert_spans(
         &self,
-        spans: Vec<Checked<TelemetrySpan>>,
+        mut spans: Vec<Checked<TelemetrySpan>>,
     ) -> Result<usize, StorageError> {
-        match self {
-            Self::Sqlite(store) => store.upsert_spans(spans).await,
-            Self::Postgres(store) => store.upsert_spans(spans).await,
+        if spans.is_empty() {
+            return Ok(0);
         }
+        let mut total_inserted = 0usize;
+        while !spans.is_empty() {
+            let chunk_len = spans.len().min(Self::MAX_SPANS_PER_TX);
+            let rest = spans.split_off(chunk_len);
+            let chunk = std::mem::replace(&mut spans, rest);
+            total_inserted += match self {
+                Self::Sqlite(store) => store.upsert_spans(chunk).await?,
+                Self::Postgres(store) => store.upsert_spans(chunk).await?,
+            };
+        }
+        Ok(total_inserted)
     }
 
     /// List every stored span belonging to `trace_id`, ordered by `start_time_unix_nano ASC, span_id ASC`.
@@ -833,6 +849,17 @@ impl TelemetryStore {
     }
 
     /// Reclaim up to `max_pages` freelist pages on SQLite (no-op returning 0 on PostgreSQL).
+    #[cfg(test)]
+    pub(crate) async fn set_sqlite_busy_timeout_for_test(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), StorageError> {
+        match self {
+            Self::Sqlite(store) => store.set_busy_timeout_for_test(timeout).await,
+            Self::Postgres(_) => Ok(()),
+        }
+    }
+
     pub async fn incremental_vacuum(&self, max_pages: usize) -> Result<usize, StorageError> {
         match self {
             Self::Sqlite(store) => store

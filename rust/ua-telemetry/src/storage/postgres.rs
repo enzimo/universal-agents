@@ -362,10 +362,10 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
                 "require" => {
                     cfg.channel_binding(ChannelBinding::Require);
                 }
-                other => {
-                    return Err(StorageError::InvalidArgument(format!(
-                        "Unsupported PostgreSQL channel_binding '{other}'. Expected disable, prefer, or require."
-                    )));
+                _ => {
+                    return Err(StorageError::InvalidArgument(
+                        "Unsupported PostgreSQL channel_binding. Expected disable, prefer, or require.".into(),
+                    ));
                 }
             },
             "target_session_attrs" => match value.trim().to_ascii_lowercase().as_str() {
@@ -375,18 +375,23 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
                 "read-write" => {
                     cfg.target_session_attrs(TargetSessionAttrs::ReadWrite);
                 }
-                other => {
-                    return Err(StorageError::InvalidArgument(format!(
-                        "Unsupported PostgreSQL target_session_attrs '{other}'. Expected any or read-write."
-                    )));
+                _ => {
+                    return Err(StorageError::InvalidArgument(
+                        "Unsupported PostgreSQL target_session_attrs. Expected any or read-write."
+                            .into(),
+                    ));
                 }
             },
             unknown => {
-                // C02/C08/C68: Name ONLY a valid-looking libpq key; never echo mistyped URIs or passwords.
-                let safe_label = format_safe_dsn_key_label(unknown);
-                return Err(StorageError::InvalidArgument(format!(
-                    "Unsupported PostgreSQL DSN setting {safe_label}. Supported settings: host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, options, connect_timeout, application_name, channel_binding, target_session_attrs."
-                )));
+                // C02/C08/C68/C76/C83(2): Name ONLY a known libpq setting; use a full sentence otherwise.
+                if let Some(known) = known_libpq_setting_name(unknown) {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "Unsupported PostgreSQL DSN setting '{known}'. Supported settings: host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, options, connect_timeout, application_name, channel_binding, target_session_attrs."
+                    )));
+                }
+                return Err(StorageError::InvalidArgument(
+                    "The PostgreSQL connection string has a setting this collector does not support (name not shown). Supported settings: host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, options, connect_timeout, application_name, channel_binding, target_session_attrs.".into(),
+                ));
             }
         }
     }
@@ -615,13 +620,12 @@ const KNOWN_LIBPQ_SETTING_NAMES: &[&str] = &[
     "replication",
 ];
 
-fn format_safe_dsn_key_label(raw: &str) -> String {
+fn known_libpq_setting_name(raw: &str) -> Option<&'static str> {
     let trimmed = raw.trim();
-    if KNOWN_LIBPQ_SETTING_NAMES.contains(&trimmed) {
-        format!("'{trimmed}'")
-    } else {
-        "a setting name that is not valid".to_string()
-    }
+    KNOWN_LIBPQ_SETTING_NAMES
+        .iter()
+        .copied()
+        .find(|&name| name == trimmed)
 }
 
 fn parse_keyword_dsn_into_params(
@@ -671,10 +675,14 @@ fn parse_keyword_dsn_into_params(
                     if let Some(escaped) = chars.next() {
                         value.push(escaped);
                     } else {
-                        let safe_label = format_safe_dsn_key_label(&key.to_ascii_lowercase());
-                        return Err(StorageError::InvalidArgument(format!(
-                            "PostgreSQL DSN value for {safe_label} ends with trailing backslash."
-                        )));
+                        let lower_key = key.to_ascii_lowercase();
+                        let msg = match known_libpq_setting_name(&lower_key) {
+                            Some(known) => format!(
+                                "PostgreSQL DSN value for '{known}' ends with a trailing backslash."
+                            ),
+                            None => "A PostgreSQL DSN setting value ends with a trailing backslash (setting name not shown).".to_string(),
+                        };
+                        return Err(StorageError::InvalidArgument(msg));
                     }
                 } else if c == '\'' {
                     closed = true;
@@ -684,10 +692,14 @@ fn parse_keyword_dsn_into_params(
                 }
             }
             if !closed {
-                let safe_label = format_safe_dsn_key_label(&key.to_ascii_lowercase());
-                return Err(StorageError::InvalidArgument(format!(
-                    "PostgreSQL DSN value for {safe_label} has an unterminated single quote."
-                )));
+                let lower_key = key.to_ascii_lowercase();
+                let msg = match known_libpq_setting_name(&lower_key) {
+                    Some(known) => format!(
+                        "PostgreSQL DSN value for '{known}' has an unterminated single quote."
+                    ),
+                    None => "A PostgreSQL DSN setting value has an unterminated single quote (setting name not shown).".to_string(),
+                };
+                return Err(StorageError::InvalidArgument(msg));
             }
         } else {
             while let Some(&c) = chars.peek() {
@@ -1131,12 +1143,16 @@ fn error_chain_contains_io_error(err: &(dyn std::error::Error + 'static)) -> boo
 ///
 /// Transient: class 08 (connection exception), class 53 (insufficient resources, e.g. 53300
 /// too_many_connections), 57P01 (admin_shutdown), 57P02 (crash_shutdown), 57P03
-/// (cannot_connect_now / starting up), and 55P03 (lock_not_available).
+/// (cannot_connect_now / starting up), 55P03 (lock_not_available), 57014 (query_canceled /
+/// lock or statement timeout), 40P01 (deadlock_detected), and 40001 (serialization_failure) (C78).
 /// Permanent: class 28 (auth), 3D000 (unknown database), 42501 (privilege), and all others.
 pub(crate) fn is_transient_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || code.starts_with("53")
-        || matches!(code, "57P01" | "57P02" | "57P03" | "55P03")
+        || matches!(
+            code,
+            "57P01" | "57P02" | "57P03" | "55P03" | "57014" | "40P01" | "40001"
+        )
 }
 
 fn map_pg_err(err: tokio_postgres::Error) -> StorageError {
@@ -1447,7 +1463,7 @@ impl PostgresStore {
     /// check, and a single `telemetry_seq` batch increment right before inserts (C45, C48).
     pub async fn upsert_activity_events(
         &self,
-        events: Vec<TaskActivityEvent>,
+        events: Vec<Checked<TaskActivityEvent>>,
     ) -> Result<usize, StorageError> {
         self.require_writable()?;
         if events.is_empty() {
@@ -1456,6 +1472,7 @@ impl PostgresStore {
         let mut seen = HashSet::with_capacity(events.len());
         let unique_events: Vec<TaskActivityEvent> = events
             .into_iter()
+            .map(Checked::into_inner)
             .filter(|e| seen.insert(e.activity_event_id.clone()))
             .collect();
         let candidate_ids: Vec<String> = unique_events
