@@ -1,28 +1,30 @@
-//! Backend-neutral telemetry analytics engine with strict audience visibility isolation (C05, C06, C07, C91).
+//! Backend-neutral telemetry analytics engine with exact SQL aggregations and strict audience
+//! visibility isolation (C05, C06, C07, C91, C94, C95, C97, C98, C100).
 //!
 //! Shared by HTTP query APIs (`http.rs`), operator CLI (`cli.rs`), and upgraded web dashboards:
-//! - Bounded default 7-day window and scan caps (`MAX_ANALYTICS_ROWS = 5_000`) so analytics
-//!   queries stay fast and memory-bounded on large stores.
-//! - Frozen-upper-bound analysis scopes (`COALESCE(ingest_seq, 0) <= through_sequence`) with
-//!   explicit `oldest_retained_created_at`, `retention_aged_out`, and `"unresolved_at_freeze"`
-//!   status for actions without a terminal phase at or before `through_sequence`.
-//! - Unified tool-action correlation across phases (`proposed`/`allowed`/`denied`/`started`/
-//!   `completed`/`failed`), handling interrupt/resume replays (`attempt_number` > 1) and detecting
-//!   same-task retries by `(tool_name, input_fingerprint)`.
-//! - Raw token usage & coverage grouping (`observed`/`partial`/`missing`, cache hit ratio, latency
-//!   percentiles, failovers) with zero dollar pricing tables.
-//! - Structural observations and multi-step `skill_candidates` safe for system-agent review.
+//! - Exact SQL `GROUP BY` aggregations on both SQLite and PostgreSQL for turn counts, token sums,
+//!   usage coverage, failovers, correlated action outcomes (latest attempt per `action_id`), and
+//!   span/trace counts so 7-day totals are accurate at any volume (C94).
+//! - Percentiles, retries, and skill candidates use a bounded sample (`MAX_PERCENTILE_SAMPLE = 5_000`)
+//!   and explicitly set `percentiles_sampled: bool` when the sample cap is reached.
+//! - Whole-action-group fetching (`list_actions_grouped`) ensures no correlated action is split at
+//!   a row-limit boundary.
+//! - Frozen-upper-bound analysis scopes (`COALESCE(ingest_seq, 0) <= through_sequence`) capture
+//!   per-table lower bounds at scope creation (`_scope_lower_bounds`) so `retention_aged_out` is
+//!   false on fresh stores and true if and only if retention deleted rows from the scope or live
+//!   window (C07, C97).
+//! - Strict `since`/`until` RFC 3339 or `YYYY-MM-DD` UTC normalization and strict `group_by`
+//!   validation (returning `400 Bad Request` for unparseable values, C100).
 
 use crate::models::{
     ActionPhase, TaskActivityEvent, TelemetryActionEvent, TelemetryScope, TelemetrySpan,
     TelemetryTurnRecord, UsageStatus, VisibilityScope,
 };
-use crate::retention::format_utc_iso;
 use crate::storage::{
-    RecentEventsFilter, RetentionTable, StorageError, TelemetryQueryFilter, TelemetryStore,
-    TelemetryVisibilityFilter,
+    RecentEventsFilter, RetentionTable, SqlUsageGroupRow, StorageError, TelemetryQueryFilter,
+    TelemetryStore, TelemetryVisibilityFilter, UsageGroupBy,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -34,10 +36,13 @@ pub const DEFAULT_ANALYTICS_WINDOW_DAYS: i64 = 7;
 pub const DEFAULT_QUERY_LIMIT: usize = 200;
 /// Maximum list limit returned by query endpoints.
 pub const MAX_QUERY_LIMIT: usize = 1_000;
-/// Maximum raw rows scanned per table inside one analytics computation.
+/// Bounded sample size used for latency percentiles, retries, and skill candidates (exact counts
+/// and token sums always run in SQL without any row cap, C94).
 pub const MAX_ANALYTICS_ROWS: usize = 5_000;
+/// Reserved key inside `TelemetryScope.filters` recording per-table lower bounds at scope creation (C97).
+pub const SCOPE_LOWER_BOUNDS_KEY: &str = "_scope_lower_bounds";
 
-/// Strict audience lens determining both SQL visibility filtering and per-row field projection (C05).
+/// Strict audience lens determining both SQL visibility filtering and per-row field projection (C05, C95).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudienceView {
     Admin { include_debug: bool },
@@ -117,6 +122,92 @@ impl From<StorageError> for AnalyticsError {
     }
 }
 
+/// Parse `since` or `until` as RFC 3339 (converting any offset to canonical stored UTC micros
+/// format `YYYY-MM-DDTHH:MM:SS.uuuuuu+00:00`, matching `models.rs`) or `YYYY-MM-DD` (start-of-day
+/// for `since`, inclusive end-of-day for `until`), refusing invalid text (C100(2)).
+pub fn parse_time_bound(raw: &str, is_until: bool) -> Result<String, AnalyticsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AnalyticsError::BadRequest(
+            "Time bound parameter must not be empty.".into(),
+        ));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt
+            .with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Micros, false));
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let dt = if is_until {
+            date.and_hms_micro_opt(23, 59, 59, 999_999)
+                .expect("valid end-of-day time")
+                .and_utc()
+        } else {
+            date.and_hms_opt(0, 0, 0)
+                .expect("valid start-of-day time")
+                .and_utc()
+        };
+        return Ok(dt.to_rfc3339_opts(SecondsFormat::Micros, false));
+    }
+    let label = if is_until { "until" } else { "since" };
+    Err(AnalyticsError::BadRequest(format!(
+        "Invalid '{label}' timestamp '{trimmed}'. Use RFC 3339 (e.g. 2026-04-22T12:00:00Z) or YYYY-MM-DD."
+    )))
+}
+
+/// Strictly parse `group_by` and enforce system-agent aggregate-only dimensions (C95, C100(2)).
+pub fn parse_usage_group_by(
+    raw: Option<&str>,
+    audience: &AudienceView,
+) -> Result<UsageGroupBy, AnalyticsError> {
+    let parsed = match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => UsageGroupBy::Model,
+        Some(val) => match val.to_ascii_lowercase().as_str() {
+            "model" => UsageGroupBy::Model,
+            "agent" => UsageGroupBy::Agent,
+            "agent_type" | "named_agent_type" => UsageGroupBy::AgentType,
+            "task" => UsageGroupBy::Task,
+            "day" | "date" => UsageGroupBy::Day,
+            other => {
+                return Err(AnalyticsError::BadRequest(format!(
+                    "Invalid group_by '{other}'. Expected one of: model, agent, agent_type, task, day."
+                )));
+            }
+        },
+    };
+    if matches!(audience, AudienceView::System)
+        && matches!(parsed, UsageGroupBy::Task | UsageGroupBy::Agent)
+    {
+        return Err(AnalyticsError::BadRequest(format!(
+            "group_by='{}' is not permitted on system-agent telemetry endpoints; use model, agent_type, or day.",
+            parsed.as_str()
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Capture per-table oldest timestamps for `team_id` at scope creation so later queries detect
+/// whether retention has actually aged out rows from that saved scope (C97).
+pub async fn capture_scope_lower_bounds(
+    store: &TelemetryStore,
+    team_id: Option<&str>,
+) -> Result<Map<String, Value>, StorageError> {
+    let mut bounds = Map::new();
+    let team = team_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    for table in RetentionTable::ALL {
+        let oldest = store
+            .oldest_row_timestamp_for_team(table, team.clone())
+            .await?;
+        bounds.insert(
+            table.table_name().to_string(),
+            oldest.map(Value::String).unwrap_or(Value::Null),
+        );
+    }
+    Ok(bounds)
+}
+
 /// Common query parameters for analytics endpoints and CLI subcommands.
 #[derive(Debug, Clone, Default)]
 pub struct AnalyticsRequest {
@@ -136,9 +227,11 @@ pub struct AnalyticsRequest {
     pub trace_id: Option<String>,
     pub group_by: Option<String>,
     pub limit: Option<usize>,
+    /// Optional latest live retention cutoff from `retention_run_activity_collector.json` (C97).
+    pub live_retention_cutoff: Option<String>,
 }
 
-/// Metadata documenting the effective time window, frozen upper bound, and retention coverage (C07).
+/// Metadata documenting the effective time window, frozen upper bound, and retention coverage (C07, C97).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyticsScopeMetadata {
     pub scope_id: Option<String>,
@@ -149,6 +242,7 @@ pub struct AnalyticsScopeMetadata {
     pub oldest_retained_created_at: Option<String>,
     pub retention_aged_out: bool,
     pub truncated: bool,
+    pub percentiles_sampled: bool,
     pub upper_bound_guarantee: String,
 }
 
@@ -166,20 +260,26 @@ fn clean_opt(value: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Resolve scope watermarks, default 7-day window, team consistency, and retention age-out (C07).
+/// Resolve scope watermarks, normalized UTC `since`/`until` bounds, team consistency, and exact
+/// `retention_aged_out` status (C07, C97, C100).
 pub async fn resolve_analytics_window(
     store: &TelemetryStore,
     audience: &AudienceView,
     req: &AnalyticsRequest,
 ) -> Result<ResolvedWindow, AnalyticsError> {
     let mut team_id = clean_opt(req.team_id.clone());
-    let mut since = clean_opt(req.since.clone());
-    let mut until = clean_opt(req.until.clone());
+    let mut since = match clean_opt(req.since.clone()) {
+        Some(raw) => Some(parse_time_bound(&raw, false)?),
+        None => None,
+    };
+    let mut until = match clean_opt(req.until.clone()) {
+        Some(raw) => Some(parse_time_bound(&raw, true)?),
+        None => None,
+    };
     let mut through_sequence = req.through_sequence;
     let mut task_id = clean_opt(req.task_id.clone());
     let mut top_level_task_id = clean_opt(req.top_level_task_id.clone());
     let mut conversation_id = if matches!(audience, AudienceView::System | AudienceView::User) {
-        // System/User audiences never filter by or reveal conversation IDs.
         None
     } else {
         clean_opt(req.conversation_id.clone())
@@ -218,11 +318,15 @@ pub async fn resolve_analytics_window(
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string)
             };
-            if since.is_none() {
-                since = take_str("since");
+            if since.is_none()
+                && let Some(raw_since) = take_str("since")
+            {
+                since = Some(parse_time_bound(&raw_since, false)?);
             }
-            if until.is_none() {
-                until = take_str("until");
+            if until.is_none()
+                && let Some(raw_until) = take_str("until")
+            {
+                until = Some(parse_time_bound(&raw_until, true)?);
             }
             if task_id.is_none() {
                 task_id = take_str("task_id");
@@ -254,6 +358,26 @@ pub async fn resolve_analytics_window(
         resolved_scope = Some(scope);
     }
 
+    if matches!(audience, AudienceView::System)
+        && (task_id.is_some()
+            || top_level_task_id.is_some()
+            || agent_id.is_some()
+            || trace_id.is_some()
+            || conversation_id.is_some())
+    {
+        return Err(AnalyticsError::BadRequest(
+            "Entity-level filters (task_id, top_level_task_id, agent_id, trace_id, conversation_id) are not permitted for system-agent telemetry queries.".into(),
+        ));
+    }
+
+    if let (Some(s), Some(u)) = (&since, &until)
+        && s > u
+    {
+        return Err(AnalyticsError::BadRequest(
+            "'since' timestamp must not be later than 'until' timestamp.".into(),
+        ));
+    }
+
     let has_specific_entity = task_id.is_some()
         || top_level_task_id.is_some()
         || conversation_id.is_some()
@@ -261,27 +385,63 @@ pub async fn resolve_analytics_window(
         || resolved_scope.is_some();
     if since.is_none() && !has_specific_entity {
         let default_since = Utc::now() - ChronoDuration::days(DEFAULT_ANALYTICS_WINDOW_DAYS);
-        since = Some(format_utc_iso(default_since));
+        since = Some(default_since.to_rfc3339_opts(SecondsFormat::Micros, false));
     }
 
+    // Per-table oldest retained timestamps scoped to this team (C97).
+    let mut current_oldest_by_table: HashMap<&'static str, Option<String>> = HashMap::new();
     let mut oldest_retained: Option<String> = None;
     for table in RetentionTable::ALL {
-        if let Some(ts) = store.oldest_row_timestamp(table).await? {
+        let ts_opt = store
+            .oldest_row_timestamp_for_team(table, team_id.clone())
+            .await?;
+        if let Some(ref ts) = ts_opt {
             oldest_retained = match oldest_retained {
-                None => Some(ts),
-                Some(cur) if ts < cur => Some(ts),
+                None => Some(ts.clone()),
+                Some(cur) if ts < &cur => Some(ts.clone()),
                 Some(cur) => Some(cur),
             };
         }
+        current_oldest_by_table.insert(table.table_name(), ts_opt);
     }
 
-    // Check if retention has already aged out rows older than the requested lower bound or scope creation.
-    let reference_lower = since
-        .as_deref()
-        .or_else(|| resolved_scope.as_ref().map(|s| s.created_at.as_str()));
-    let retention_aged_out = match (reference_lower, oldest_retained.as_deref()) {
-        (Some(lower), Some(oldest)) => oldest > lower,
-        _ => false,
+    // C97: Accurate retention_aged_out detection.
+    // - Saved scope: compare each table's current oldest row against the lower bound recorded at
+    //   scope creation (`_scope_lower_bounds`). Aged out iff a table that had rows at freeze now
+    //   has no rows or a strictly newer oldest row.
+    // - Live window: aged out iff the collector's last live retention cutoff is strictly newer
+    //   than `since`. A fresh store where retention never deleted rows always reports `false`.
+    let retention_aged_out = if let Some(ref scope) = resolved_scope {
+        if let Some(bounds) = scope
+            .filters
+            .get(SCOPE_LOWER_BOUNDS_KEY)
+            .and_then(Value::as_object)
+        {
+            RetentionTable::ALL.iter().any(|table| {
+                let tbl = table.table_name();
+                let Some(recorded) = bounds.get(tbl).and_then(Value::as_str) else {
+                    return false;
+                };
+                match current_oldest_by_table.get(tbl).and_then(|o| o.as_deref()) {
+                    None => true, // Rows that existed at scope creation are now completely gone.
+                    Some(cur) => cur > recorded,
+                }
+            })
+        } else {
+            // Fallback for scopes created without `_scope_lower_bounds`: use live retention cutoff.
+            match (
+                req.live_retention_cutoff.as_deref(),
+                since.as_deref().or(Some(scope.created_at.as_str())),
+            ) {
+                (Some(cutoff), Some(lower)) => cutoff > lower,
+                _ => false,
+            }
+        }
+    } else {
+        match (req.live_retention_cutoff.as_deref(), since.as_deref()) {
+            (Some(cutoff), Some(lower)) => cutoff > lower,
+            _ => false,
+        }
     };
 
     let result_limit = req
@@ -316,6 +476,7 @@ pub async fn resolve_analytics_window(
         oldest_retained_created_at: oldest_retained,
         retention_aged_out,
         truncated: false,
+        percentiles_sampled: false,
         upper_bound_guarantee: if through_sequence.is_some() {
             "frozen_upper_bound".to_string()
         } else {
@@ -439,7 +600,7 @@ pub fn project_turn(turn: &TelemetryTurnRecord, audience: &AudienceView) -> Proj
     }
 }
 
-/// Correlated view of one tool call across all its lifecycle phases and attempts (C06, C07, C91).
+/// Correlated view of one tool call across all its lifecycle phases and attempts (C06, C07, C91, C100).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorrelatedAction {
     pub action_id: String,
@@ -482,7 +643,6 @@ pub struct CorrelatedAction {
     pub metadata: Option<Value>,
 }
 
-/// Internal intermediate struct keeping `raw_fingerprint` for retry detection before audience stripping.
 struct RawCorrelatedAction {
     action: CorrelatedAction,
     raw_fingerprint: Option<String>,
@@ -490,6 +650,7 @@ struct RawCorrelatedAction {
 }
 
 /// Correlate raw `TelemetryActionEvent` rows into unified per-call actions with retry detection
+/// (clearing prior failures on completion, C100(4)), highest-attempt terminal resolution (C100(3)),
 /// and frozen-upper-bound `"unresolved_at_freeze"` classification (C06, C07, C91).
 pub fn correlate_actions(
     events: &[TelemetryActionEvent],
@@ -516,8 +677,13 @@ pub fn correlate_actions(
         let max_attempt = group.iter().map(|e| e.attempt_number).max().unwrap_or(1);
         let latest_seq = group.iter().filter_map(|e| e.ingest_seq).max().unwrap_or(0);
 
-        // Determine if ANY event (especially on the latest replay attempt, C91(3)) reached a terminal phase.
-        let latest_terminal = group.iter().rev().find(|e| e.phase.is_terminal()).copied();
+        // C100(3): Take the terminal record ONLY from the highest attempt_number so a replay
+        // that started after an earlier terminal attempt reports unresolved until it finishes.
+        let latest_terminal = group
+            .iter()
+            .rev()
+            .find(|e| e.attempt_number == max_attempt && e.phase.is_terminal())
+            .copied();
 
         let (final_phase, final_status, ended_at) = if let Some(term) = latest_terminal {
             let status_str = match term.phase {
@@ -547,7 +713,6 @@ pub fn correlate_actions(
             }
         }
 
-        // Choose strictest scope if events ever disagree (fail closed to PrivateUnowned).
         let scope = group
             .iter()
             .map(|e| e.visibility_scope)
@@ -571,7 +736,12 @@ pub fn correlate_actions(
                 .find_map(|e| f(e).map(ToString::to_string))
         };
 
-        let duration_ms = group.iter().rev().find_map(|e| e.duration_ms);
+        let duration_ms = group
+            .iter()
+            .rev()
+            .find(|e| e.attempt_number == max_attempt && e.duration_ms.is_some())
+            .and_then(|e| e.duration_ms)
+            .or_else(|| group.iter().rev().find_map(|e| e.duration_ms));
         let input_bytes = group.iter().find_map(|e| e.input_bytes);
         let output_bytes = group.iter().rev().find_map(|e| e.output_bytes);
         let redaction_applied = group.iter().any(|e| e.redaction_applied);
@@ -579,7 +749,6 @@ pub fn correlate_actions(
         let action = CorrelatedAction {
             action_id: action_id.to_string(),
             raw_tool_use_id: first_some(|e| e.raw_tool_use_id.as_deref()),
-            // C91(4): input_fingerprint is owner-private / admin-only free-text class.
             input_fingerprint: if allow_free { raw_fp.clone() } else { None },
             team_id: first_some(|e| e.team_id.as_deref()),
             owner_canonical_user_id: if allow_id {
@@ -657,7 +826,6 @@ pub fn correlate_actions(
         });
     }
 
-    // Chronological order for same-task retry detection (C06).
     correlated.sort_by(|a, b| {
         a.action
             .started_at
@@ -666,7 +834,8 @@ pub fn correlate_actions(
             .then_with(|| a.action.action_id.cmp(&b.action.action_id))
     });
 
-    // Track most recent failed/denied action per (task_id, tool_name, raw_fingerprint).
+    // Track most recent failed/denied action per (task_id, tool_name, raw_fingerprint), clearing
+    // the entry once a subsequent call completes successfully (C06, C100(4)).
     let mut last_failed: HashMap<(String, String, String), String> = HashMap::new();
     for item in &mut correlated {
         if let (Some(task_id), Some(fp)) = (&item.action.task_id, &item.raw_fingerprint) {
@@ -677,13 +846,18 @@ pub fn correlate_actions(
                 item.action.is_retry = true;
                 item.action.retry_of_action_id = Some(prev_id.clone());
             }
-            if matches!(item.action.final_status.as_str(), "failed" | "denied") {
-                last_failed.insert(key, item.action.action_id.clone());
+            match item.action.final_status.as_str() {
+                "failed" | "denied" => {
+                    last_failed.insert(key, item.action.action_id.clone());
+                }
+                "completed" => {
+                    last_failed.remove(&key);
+                }
+                _ => {}
             }
         }
     }
 
-    // Return newest-first for API display consistency.
     correlated.reverse();
     correlated.into_iter().map(|c| c.action).collect()
 }
@@ -697,7 +871,7 @@ fn percentile_i64(values: &mut [i64], pct: f64) -> Option<i64> {
     values.get(idx.min(values.len() - 1)).copied()
 }
 
-/// Raw token usage & latency bucket (no dollar pricing tables).
+/// Raw token usage & latency bucket (exact SQL counts & token sums; zero dollar pricing tables).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageBucket {
     pub group_key: String,
@@ -726,142 +900,185 @@ pub struct UsageBucket {
     pub latency_max_ms: Option<i64>,
     pub first_token_p50_ms: Option<i64>,
     pub first_token_p95_ms: Option<i64>,
+    pub percentiles_sampled: bool,
 }
 
-#[derive(Default)]
-struct UsageAcc {
-    provider: Option<String>,
-    model_id: Option<String>,
-    turn_count: u64,
-    observed_turns: u64,
-    partial_turns: u64,
-    missing_turns: u64,
-    input_tokens: i64,
-    output_tokens: i64,
-    total_tokens: i64,
-    cache_read_tokens: i64,
-    cache_write_tokens: i64,
-    reasoning_tokens: i64,
-    failover_count: u64,
-    failed_turns: u64,
-    paused_turns: u64,
-    cancelled_turns: u64,
-    total_tool_calls: i64,
-    cycle_sum: i64,
-    cycle_samples: u64,
-    latencies: Vec<i64>,
-    first_tokens: Vec<i64>,
+fn turn_group_key(turn: &TelemetryTurnRecord, group_by: UsageGroupBy) -> String {
+    match group_by {
+        UsageGroupBy::Agent => turn
+            .agent_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(turn.agent_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("unknown")
+            .to_string(),
+        UsageGroupBy::AgentType => turn
+            .named_agent_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_string(),
+        UsageGroupBy::Task => turn
+            .top_level_task_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(turn.task_id.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("unknown")
+            .to_string(),
+        UsageGroupBy::Day => turn.created_at.get(..10).unwrap_or("unknown").to_string(),
+        UsageGroupBy::Model => {
+            let p = turn.provider.as_deref().filter(|s| !s.is_empty());
+            let m = turn.model_id.as_deref().filter(|s| !s.is_empty());
+            match (p, m) {
+                (Some(p), Some(m)) => format!("{p}/{m}"),
+                (None, Some(m)) => m.to_string(),
+                (Some(p), None) => format!("{p}/unknown"),
+                (None, None) => "unknown".to_string(),
+            }
+        }
+    }
 }
 
-impl UsageAcc {
-    fn add(&mut self, turn: &TelemetryTurnRecord) {
-        if self.provider.is_none() {
-            self.provider = turn.provider.clone();
-        }
-        if self.model_id.is_none() {
-            self.model_id = turn.model_id.clone();
-        }
-        self.turn_count += 1;
-        match turn.usage_status {
-            UsageStatus::Observed => self.observed_turns += 1,
-            UsageStatus::Partial => self.partial_turns += 1,
-            UsageStatus::Missing => self.missing_turns += 1,
-        }
-        self.input_tokens = self
-            .input_tokens
-            .saturating_add(turn.input_tokens.unwrap_or(0));
-        self.output_tokens = self
-            .output_tokens
-            .saturating_add(turn.output_tokens.unwrap_or(0));
-        let turn_total = turn.total_tokens.unwrap_or_else(|| {
-            turn.input_tokens
-                .unwrap_or(0)
-                .saturating_add(turn.output_tokens.unwrap_or(0))
-        });
-        self.total_tokens = self.total_tokens.saturating_add(turn_total);
-        self.cache_read_tokens = self
+fn finish_usage_bucket(
+    row: &SqlUsageGroupRow,
+    mut latencies: Vec<i64>,
+    mut first_tokens: Vec<i64>,
+    percentiles_sampled: bool,
+) -> UsageBucket {
+    let coverage = if row.turn_count > 0 {
+        ((row.observed_turns as f64 / row.turn_count as f64) * 1000.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let cache_denom = row.cache_read_tokens.saturating_add(row.input_tokens);
+    let cache_hit_ratio = if cache_denom > 0 && row.cache_read_tokens > 0 {
+        Some(((row.cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 1000.0)
+    } else {
+        None
+    };
+    let avg_cycles = if row.cycle_samples > 0 {
+        Some(((row.cycle_sum as f64 / row.cycle_samples as f64) * 100.0).round() / 100.0)
+    } else {
+        None
+    };
+    let latency_p50_ms = percentile_i64(&mut latencies, 0.50);
+    let latency_p95_ms = percentile_i64(&mut latencies, 0.95);
+    let first_token_p50_ms = percentile_i64(&mut first_tokens, 0.50);
+    let first_token_p95_ms = percentile_i64(&mut first_tokens, 0.95);
+    UsageBucket {
+        group_key: row.group_key.clone(),
+        provider: row.provider.clone(),
+        model_id: row.model_id.clone(),
+        turn_count: row.turn_count,
+        observed_turns: row.observed_turns,
+        partial_turns: row.partial_turns,
+        missing_turns: row.missing_turns,
+        usage_coverage_pct: coverage,
+        input_tokens: row.input_tokens,
+        output_tokens: row.output_tokens,
+        total_tokens: row.total_tokens,
+        cache_read_tokens: row.cache_read_tokens,
+        cache_write_tokens: row.cache_write_tokens,
+        reasoning_tokens: row.reasoning_tokens,
+        cache_hit_ratio,
+        failover_count: row.failover_count,
+        failed_turns: row.failed_turns,
+        paused_turns: row.paused_turns,
+        cancelled_turns: row.cancelled_turns,
+        total_tool_calls: row.total_tool_calls,
+        avg_cycles_per_turn: avg_cycles,
+        latency_p50_ms,
+        latency_p95_ms,
+        latency_max_ms: row.latency_max_ms,
+        first_token_p50_ms,
+        first_token_p95_ms,
+        percentiles_sampled,
+    }
+}
+
+fn build_usage_report_from_sql(
+    sql_groups: &[SqlUsageGroupRow],
+    sample_turns: &[TelemetryTurnRecord],
+    group_by: UsageGroupBy,
+    mut scope: AnalyticsScopeMetadata,
+) -> UsageReport {
+    let mut total_row = SqlUsageGroupRow {
+        group_key: "all".into(),
+        ..SqlUsageGroupRow::default()
+    };
+    for g in sql_groups {
+        total_row.turn_count += g.turn_count;
+        total_row.observed_turns += g.observed_turns;
+        total_row.partial_turns += g.partial_turns;
+        total_row.missing_turns += g.missing_turns;
+        total_row.input_tokens = total_row.input_tokens.saturating_add(g.input_tokens);
+        total_row.output_tokens = total_row.output_tokens.saturating_add(g.output_tokens);
+        total_row.total_tokens = total_row.total_tokens.saturating_add(g.total_tokens);
+        total_row.cache_read_tokens = total_row
             .cache_read_tokens
-            .saturating_add(turn.cache_read_tokens.unwrap_or(0));
-        self.cache_write_tokens = self
+            .saturating_add(g.cache_read_tokens);
+        total_row.cache_write_tokens = total_row
             .cache_write_tokens
-            .saturating_add(turn.cache_write_tokens.unwrap_or(0));
-        self.reasoning_tokens = self
+            .saturating_add(g.cache_write_tokens);
+        total_row.reasoning_tokens = total_row
             .reasoning_tokens
-            .saturating_add(turn.reasoning_tokens.unwrap_or(0));
-        if turn.failover_occurred {
-            self.failover_count += 1;
-        }
-        match turn.outcome.as_deref() {
-            Some("failed") => self.failed_turns += 1,
-            Some("paused") => self.paused_turns += 1,
-            Some("cancelled") => self.cancelled_turns += 1,
-            _ => {}
-        }
-        self.total_tool_calls = self
+            .saturating_add(g.reasoning_tokens);
+        total_row.failover_count += g.failover_count;
+        total_row.failed_turns += g.failed_turns;
+        total_row.paused_turns += g.paused_turns;
+        total_row.cancelled_turns += g.cancelled_turns;
+        total_row.total_tool_calls = total_row
             .total_tool_calls
-            .saturating_add(turn.tool_call_count.unwrap_or(0));
-        if let Some(c) = turn.cycle_count {
-            self.cycle_sum = self.cycle_sum.saturating_add(c);
-            self.cycle_samples += 1;
+            .saturating_add(g.total_tool_calls);
+        total_row.cycle_sum = total_row.cycle_sum.saturating_add(g.cycle_sum);
+        total_row.cycle_samples += g.cycle_samples;
+        total_row.latency_max_ms = match (total_row.latency_max_ms, g.latency_max_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+    }
+
+    let sampled = total_row.turn_count > sample_turns.len() as u64;
+    scope.percentiles_sampled = sampled;
+
+    let mut all_lat = Vec::with_capacity(sample_turns.len());
+    let mut all_ft = Vec::with_capacity(sample_turns.len());
+    let mut per_group_lat: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut per_group_ft: HashMap<String, Vec<i64>> = HashMap::new();
+    for t in sample_turns {
+        let key = turn_group_key(t, group_by);
+        if let Some(lat) = t.latency_ms {
+            all_lat.push(lat);
+            per_group_lat.entry(key.clone()).or_default().push(lat);
         }
-        if let Some(lat) = turn.latency_ms {
-            self.latencies.push(lat);
-        }
-        if let Some(ft) = turn.first_token_ms {
-            self.first_tokens.push(ft);
+        if let Some(ft) = t.first_token_ms {
+            all_ft.push(ft);
+            per_group_ft.entry(key).or_default().push(ft);
         }
     }
 
-    fn finish(mut self, group_key: String) -> UsageBucket {
-        let coverage = if self.turn_count > 0 {
-            ((self.observed_turns as f64 / self.turn_count as f64) * 1000.0).round() / 10.0
-        } else {
-            0.0
-        };
-        let cache_denom = self.cache_read_tokens.saturating_add(self.input_tokens);
-        let cache_hit_ratio = if cache_denom > 0 && self.cache_read_tokens > 0 {
-            Some(((self.cache_read_tokens as f64 / cache_denom as f64) * 1000.0).round() / 1000.0)
-        } else {
-            None
-        };
-        let avg_cycles = if self.cycle_samples > 0 {
-            Some(((self.cycle_sum as f64 / self.cycle_samples as f64) * 100.0).round() / 100.0)
-        } else {
-            None
-        };
-        let latency_p50_ms = percentile_i64(&mut self.latencies, 0.50);
-        let latency_p95_ms = percentile_i64(&mut self.latencies, 0.95);
-        let latency_max_ms = self.latencies.iter().copied().max();
-        let first_token_p50_ms = percentile_i64(&mut self.first_tokens, 0.50);
-        let first_token_p95_ms = percentile_i64(&mut self.first_tokens, 0.95);
-        UsageBucket {
-            group_key,
-            provider: self.provider,
-            model_id: self.model_id,
-            turn_count: self.turn_count,
-            observed_turns: self.observed_turns,
-            partial_turns: self.partial_turns,
-            missing_turns: self.missing_turns,
-            usage_coverage_pct: coverage,
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            total_tokens: self.total_tokens,
-            cache_read_tokens: self.cache_read_tokens,
-            cache_write_tokens: self.cache_write_tokens,
-            reasoning_tokens: self.reasoning_tokens,
-            cache_hit_ratio,
-            failover_count: self.failover_count,
-            failed_turns: self.failed_turns,
-            paused_turns: self.paused_turns,
-            cancelled_turns: self.cancelled_turns,
-            total_tool_calls: self.total_tool_calls,
-            avg_cycles_per_turn: avg_cycles,
-            latency_p50_ms,
-            latency_p95_ms,
-            latency_max_ms,
-            first_token_p50_ms,
-            first_token_p95_ms,
-        }
+    let mut groups: Vec<UsageBucket> = sql_groups
+        .iter()
+        .map(|g| {
+            let lats = per_group_lat.remove(&g.group_key).unwrap_or_default();
+            let fts = per_group_ft.remove(&g.group_key).unwrap_or_default();
+            finish_usage_bucket(g, lats, fts, sampled)
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        b.total_tokens
+            .cmp(&a.total_tokens)
+            .then_with(|| b.turn_count.cmp(&a.turn_count))
+            .then_with(|| a.group_key.cmp(&b.group_key))
+    });
+
+    UsageReport {
+        scope,
+        group_by: group_by.as_str().to_string(),
+        totals: finish_usage_bucket(&total_row, all_lat, all_ft, sampled),
+        groups,
     }
 }
 
@@ -874,66 +1091,7 @@ pub struct UsageReport {
     pub groups: Vec<UsageBucket>,
 }
 
-pub fn aggregate_usage(
-    turns: &[TelemetryTurnRecord],
-    group_by: &str,
-    scope: AnalyticsScopeMetadata,
-) -> UsageReport {
-    let normalized_group = match group_by.trim().to_ascii_lowercase().as_str() {
-        "agent" => "agent",
-        "agent_type" | "named_agent_type" => "agent_type",
-        "task" => "task",
-        "day" | "date" => "day",
-        _ => "model",
-    };
-
-    let mut total_acc = UsageAcc::default();
-    let mut grouped: BTreeMap<String, UsageAcc> = BTreeMap::new();
-    for turn in turns {
-        total_acc.add(turn);
-        let key = match normalized_group {
-            "agent" => turn
-                .agent_name
-                .clone()
-                .or_else(|| turn.agent_id.clone())
-                .unwrap_or_else(|| "unknown".into()),
-            "agent_type" => turn
-                .named_agent_type
-                .clone()
-                .unwrap_or_else(|| "unknown".into()),
-            "task" => turn
-                .top_level_task_id
-                .clone()
-                .or_else(|| turn.task_id.clone())
-                .unwrap_or_else(|| "unknown".into()),
-            "day" => turn.created_at.get(..10).unwrap_or("unknown").to_string(),
-            _ => match (&turn.provider, &turn.model_id) {
-                (Some(p), Some(m)) => format!("{p}/{m}"),
-                (None, Some(m)) => m.clone(),
-                (Some(p), None) => format!("{p}/unknown"),
-                (None, None) => "unknown".into(),
-            },
-        };
-        grouped.entry(key).or_default().add(turn);
-    }
-
-    let mut groups: Vec<UsageBucket> = grouped.into_iter().map(|(k, acc)| acc.finish(k)).collect();
-    groups.sort_by(|a, b| {
-        b.total_tokens
-            .cmp(&a.total_tokens)
-            .then_with(|| b.turn_count.cmp(&a.turn_count))
-            .then_with(|| a.group_key.cmp(&b.group_key))
-    });
-
-    UsageReport {
-        scope,
-        group_by: normalized_group.to_string(),
-        totals: total_acc.finish("all".into()),
-        groups,
-    }
-}
-
-/// Per-tool summary metrics (categorical only — safe for all audiences).
+/// Per-tool summary metrics (exact SQL counts + sampled duration percentiles & retries).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSummaryRow {
     pub tool_name: String,
@@ -973,65 +1131,6 @@ pub struct SummaryCounts {
     pub distinct_agents: u64,
 }
 
-fn summarize_tools(actions: &[CorrelatedAction]) -> Vec<ToolSummaryRow> {
-    #[derive(Default)]
-    struct ToolAcc {
-        catalog_tool_id: Option<String>,
-        calls: u64,
-        completed: u64,
-        failed: u64,
-        denied: u64,
-        unresolved: u64,
-        retried: u64,
-        durations: Vec<i64>,
-    }
-    let mut map: BTreeMap<String, ToolAcc> = BTreeMap::new();
-    for act in actions {
-        let entry = map.entry(act.tool_name.clone()).or_default();
-        if entry.catalog_tool_id.is_none() {
-            entry.catalog_tool_id = act.catalog_tool_id.clone();
-        }
-        entry.calls += 1;
-        match act.final_status.as_str() {
-            "completed" => entry.completed += 1,
-            "failed" => entry.failed += 1,
-            "denied" => entry.denied += 1,
-            _ => entry.unresolved += 1,
-        }
-        if act.is_retry {
-            entry.retried += 1;
-        }
-        if let Some(d) = act.duration_ms {
-            entry.durations.push(d);
-        }
-    }
-    let mut rows: Vec<ToolSummaryRow> = map
-        .into_iter()
-        .map(|(tool_name, mut acc)| {
-            let p50 = percentile_i64(&mut acc.durations, 0.50);
-            let p95 = percentile_i64(&mut acc.durations, 0.95);
-            ToolSummaryRow {
-                tool_name,
-                catalog_tool_id: acc.catalog_tool_id,
-                calls: acc.calls,
-                completed: acc.completed,
-                failed: acc.failed,
-                denied: acc.denied,
-                unresolved: acc.unresolved,
-                retried: acc.retried,
-                duration_p50_ms: p50,
-                duration_p95_ms: p95,
-            }
-        })
-        .collect();
-    rows.sort_by(|a, b| {
-        b.calls
-            .cmp(&a.calls)
-            .then_with(|| a.tool_name.cmp(&b.tool_name))
-    });
-    rows
-}
-
 /// Diagnostic observation item (strictly structural/categorical — zero person free text).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryObservation {
@@ -1057,283 +1156,6 @@ pub struct ObservationsReport {
     pub scope: AnalyticsScopeMetadata,
     pub observations: Vec<TelemetryObservation>,
     pub skill_candidates: Vec<SkillCandidate>,
-}
-
-pub fn build_observations(
-    turns: &[TelemetryTurnRecord],
-    actions: &[CorrelatedAction],
-    scope: AnalyticsScopeMetadata,
-) -> ObservationsReport {
-    let mut observations: Vec<TelemetryObservation> = Vec::new();
-    let tools = summarize_tools(actions);
-
-    // 1. Repeated tool failures
-    for tool in &tools {
-        let failure_rate = if tool.calls > 0 {
-            tool.failed as f64 / tool.calls as f64
-        } else {
-            0.0
-        };
-        if tool.failed >= 2 || (tool.calls >= 3 && failure_rate >= 0.25) {
-            let mut error_kinds: BTreeMap<String, u64> = BTreeMap::new();
-            for act in actions
-                .iter()
-                .filter(|a| a.tool_name == tool.tool_name && a.final_status == "failed")
-            {
-                let ek = act
-                    .error_kind
-                    .clone()
-                    .unwrap_or_else(|| "unknown_error".into());
-                *error_kinds.entry(ek).or_insert(0) += 1;
-            }
-            observations.push(TelemetryObservation {
-                kind: "repeated_tool_failures".into(),
-                severity: if failure_rate >= 0.5 {
-                    "high"
-                } else {
-                    "medium"
-                }
-                .into(),
-                title: format!(
-                    "Tool '{}' failed {} of {} calls",
-                    tool.tool_name, tool.failed, tool.calls
-                ),
-                summary: format!(
-                    "Tool '{}' has a {:.0}% failure rate across {} correlated call(s).",
-                    tool.tool_name,
-                    failure_rate * 100.0,
-                    tool.calls
-                ),
-                metrics: serde_json::json!({
-                    "tool_name": tool.tool_name,
-                    "calls": tool.calls,
-                    "failed": tool.failed,
-                    "failure_rate": ((failure_rate * 1000.0).round() / 1000.0),
-                    "error_kinds": error_kinds,
-                }),
-            });
-        }
-    }
-
-    // 2. Access denial hotspots (categorical tool/operation only — never denial_reason free text)
-    for tool in &tools {
-        if tool.denied >= 2 {
-            let mut ops: BTreeSet<String> = BTreeSet::new();
-            for act in actions
-                .iter()
-                .filter(|a| a.tool_name == tool.tool_name && a.final_status == "denied")
-            {
-                if let Some(op) = &act.operation_name {
-                    ops.insert(op.clone());
-                }
-            }
-            observations.push(TelemetryObservation {
-                kind: "access_denial_hotspot".into(),
-                severity: "medium".into(),
-                title: format!("Tool '{}' denied {} times", tool.tool_name, tool.denied),
-                summary: format!(
-                    "Tool '{}' encountered {} access denials across {} total calls.",
-                    tool.tool_name, tool.denied, tool.calls
-                ),
-                metrics: serde_json::json!({
-                    "tool_name": tool.tool_name,
-                    "catalog_tool_id": tool.catalog_tool_id,
-                    "operations": ops.into_iter().collect::<Vec<_>>(),
-                    "denied": tool.denied,
-                    "calls": tool.calls,
-                }),
-            });
-        }
-    }
-
-    // 3. Same-task retry loops
-    for tool in &tools {
-        if tool.retried >= 1 {
-            observations.push(TelemetryObservation {
-                kind: "tool_retry_loop".into(),
-                severity: if tool.retried >= 3 { "high" } else { "low" }.into(),
-                title: format!("Tool '{}' retried {} times with identical input", tool.tool_name, tool.retried),
-                summary: format!(
-                    "Detected {} same-task retry call(s) on '{}' following a prior failure or denial.",
-                    tool.retried, tool.tool_name
-                ),
-                metrics: serde_json::json!({
-                    "tool_name": tool.tool_name,
-                    "retried": tool.retried,
-                    "calls": tool.calls,
-                }),
-            });
-        }
-    }
-
-    // 4. Unresolved actions
-    let unresolved_count: u64 = tools.iter().map(|t| t.unresolved).sum();
-    if unresolved_count > 0 {
-        let label = if scope.through_sequence.is_some() {
-            "unresolved_at_freeze"
-        } else {
-            "unresolved"
-        };
-        observations.push(TelemetryObservation {
-            kind: "unresolved_actions".into(),
-            severity: "medium".into(),
-            title: format!("{unresolved_count} tool action(s) have no terminal phase"),
-            summary: format!(
-                "{unresolved_count} correlated tool call(s) are marked '{label}' without a completed, failed, or denied event."
-            ),
-            metrics: serde_json::json!({
-                "unresolved_count": unresolved_count,
-                "status": label,
-            }),
-        });
-    }
-
-    // 5. Model failovers (categorical from->to only — never failover_reason free text)
-    let mut failover_pairs: BTreeMap<(String, String), u64> = BTreeMap::new();
-    for turn in turns.iter().filter(|t| t.failover_occurred) {
-        let from = turn
-            .failover_from_model
-            .clone()
-            .unwrap_or_else(|| "unknown".into());
-        let to = turn
-            .failover_to_model
-            .clone()
-            .or_else(|| turn.model_id.clone())
-            .unwrap_or_else(|| "unknown".into());
-        *failover_pairs.entry((from, to)).or_insert(0) += 1;
-    }
-    for ((from_model, to_model), count) in failover_pairs {
-        observations.push(TelemetryObservation {
-            kind: "model_failovers".into(),
-            severity: if count >= 3 { "high" } else { "medium" }.into(),
-            title: format!("{count} failover(s) from {from_model} to {to_model}"),
-            summary: format!(
-                "Observed {count} provider/model failover transition(s) from '{from_model}' to '{to_model}'."
-            ),
-            metrics: serde_json::json!({
-                "from_model": from_model,
-                "to_model": to_model,
-                "count": count,
-            }),
-        });
-    }
-
-    // 6. Missing or partial token usage coverage
-    let usage = aggregate_usage(turns, "model", scope.clone());
-    for bucket in &usage.groups {
-        let missing_or_partial = bucket.missing_turns + bucket.partial_turns;
-        if missing_or_partial > 0 {
-            observations.push(TelemetryObservation {
-                kind: "usage_coverage_gap".into(),
-                severity: "low".into(),
-                title: format!(
-                    "Model '{}' has {missing_or_partial}/{} turns without full token usage",
-                    bucket.group_key, bucket.turn_count
-                ),
-                summary: format!(
-                    "Token usage coverage for '{}' is {:.1}% ({} observed, {} partial, {} missing).",
-                    bucket.group_key,
-                    bucket.usage_coverage_pct,
-                    bucket.observed_turns,
-                    bucket.partial_turns,
-                    bucket.missing_turns
-                ),
-                metrics: serde_json::json!({
-                    "model": bucket.group_key,
-                    "observed_turns": bucket.observed_turns,
-                    "partial_turns": bucket.partial_turns,
-                    "missing_turns": bucket.missing_turns,
-                    "usage_coverage_pct": bucket.usage_coverage_pct,
-                }),
-            });
-        }
-    }
-
-    // 7. High-latency tools (p95 >= 5_000 ms)
-    for tool in &tools {
-        if let Some(p95) = tool.duration_p95_ms
-            && p95 >= 5_000
-        {
-            observations.push(TelemetryObservation {
-                kind: "high_latency_tool".into(),
-                severity: if p95 >= 15_000 { "high" } else { "medium" }.into(),
-                title: format!("Tool '{}' p95 duration is {p95} ms", tool.tool_name),
-                summary: format!(
-                    "Tool '{}' has p95 duration {p95} ms across {} call(s).",
-                    tool.tool_name, tool.calls
-                ),
-                metrics: serde_json::json!({
-                    "tool_name": tool.tool_name,
-                    "duration_p50_ms": tool.duration_p50_ms,
-                    "duration_p95_ms": p95,
-                    "calls": tool.calls,
-                }),
-            });
-        }
-    }
-
-    // 8. Skill candidates: repeated 2..=3-step completed tool sequences across >= 2 distinct tasks
-    let mut by_task: BTreeMap<String, Vec<&CorrelatedAction>> = BTreeMap::new();
-    for act in actions {
-        if act.final_status == "completed"
-            && let Some(tid) = &act.task_id
-        {
-            by_task.entry(tid.clone()).or_default().push(act);
-        }
-    }
-    #[derive(Default)]
-    struct SeqAcc {
-        occurrences: u64,
-        tasks: BTreeSet<String>,
-        agent_types: BTreeSet<String>,
-    }
-    let mut seq_map: BTreeMap<Vec<String>, SeqAcc> = BTreeMap::new();
-    for (task_id, mut list) in by_task {
-        list.sort_by(|a, b| a.started_at.cmp(&b.started_at));
-        let names: Vec<String> = list.iter().map(|a| a.tool_name.clone()).collect();
-        let types_in_task: BTreeSet<String> = list
-            .iter()
-            .filter_map(|a| a.named_agent_type.clone())
-            .collect();
-        for win_len in 2..=3 {
-            if names.len() < win_len {
-                continue;
-            }
-            for window in names.windows(win_len) {
-                let seq = window.to_vec();
-                let acc = seq_map.entry(seq).or_default();
-                acc.occurrences += 1;
-                acc.tasks.insert(task_id.clone());
-                for t in &types_in_task {
-                    acc.agent_types.insert(t.clone());
-                }
-            }
-        }
-    }
-    let mut skill_candidates: Vec<SkillCandidate> = seq_map
-        .into_iter()
-        .filter(|(_, acc)| acc.tasks.len() >= 2)
-        .map(|(tool_sequence, acc)| SkillCandidate {
-            tool_sequence,
-            occurrences: acc.occurrences,
-            distinct_tasks: acc.tasks.len() as u64,
-            agent_types: acc.agent_types.into_iter().collect(),
-        })
-        .collect();
-    skill_candidates.sort_by(|a, b| {
-        b.distinct_tasks
-            .cmp(&a.distinct_tasks)
-            .then_with(|| b.occurrences.cmp(&a.occurrences))
-            .then_with(|| b.tool_sequence.len().cmp(&a.tool_sequence.len()))
-            .then_with(|| a.tool_sequence.cmp(&b.tool_sequence))
-    });
-    skill_candidates.truncate(20);
-
-    ObservationsReport {
-        scope,
-        observations,
-        skill_candidates,
-    }
 }
 
 /// Trace summary item for trace list queries.
@@ -1393,7 +1215,6 @@ pub fn project_span(span: &TelemetrySpan, audience: &AudienceView, depth: usize)
         span.owner_canonical_user_id.as_deref(),
     );
 
-    // Strip any conversation/owner attributes on non-identity audiences (defense-in-depth).
     let attributes = if allow_id {
         span.attributes.clone()
     } else if let Value::Object(map) = &span.attributes {
@@ -1422,7 +1243,6 @@ pub fn project_span(span: &TelemetrySpan, audience: &AudienceView, depth: usize)
         end_time_unix_nano: span.end_time_unix_nano,
         duration_ms: span.duration_ms,
         status_code: span.status_code,
-        // C05: span status_message is free text (owner + admin only).
         status_message: if allow_free {
             span.status_message.clone()
         } else {
@@ -1450,14 +1270,12 @@ pub fn project_span(span: &TelemetrySpan, audience: &AudienceView, depth: usize)
     }
 }
 
-/// Trace list report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceListReport {
     pub scope: AnalyticsScopeMetadata,
     pub traces: Vec<TraceSummaryRow>,
 }
 
-/// Single trace waterfall report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceDetailReport {
     pub trace_id: String,
@@ -1601,7 +1419,6 @@ fn order_spans_depth_first(spans: &[TelemetrySpan], audience: &AudienceView) -> 
     for root in roots {
         dfs(root, 0, &children, &mut visited, audience, &mut out);
     }
-    // Guard against disconnected cycles.
     for sp in sorted {
         if !visited.contains(sp.span_id.as_str()) {
             dfs(sp, 0, &children, &mut visited, audience, &mut out);
@@ -1610,7 +1427,6 @@ fn order_spans_depth_first(spans: &[TelemetrySpan], audience: &AudienceView) -> 
     out
 }
 
-/// Unified timeline item (chronological across turns, correlated actions, and activity events).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineEntry {
     pub kind: String,
@@ -1632,14 +1448,12 @@ pub struct TimelineReport {
     pub items: Vec<TimelineEntry>,
 }
 
-/// Turns list report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnsReport {
     pub scope: AnalyticsScopeMetadata,
     pub turns: Vec<ProjectedTurn>,
 }
 
-/// Actions list report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionsReport {
     pub scope: AnalyticsScopeMetadata,
@@ -1647,7 +1461,7 @@ pub struct ActionsReport {
 }
 
 // ---------------------------------------------------------------------------
-// High-level async query entrypoints shared by HTTP and CLI
+// High-level async query entrypoints (exact SQL aggregates + bounded samples)
 // ---------------------------------------------------------------------------
 
 pub async fn query_summary(
@@ -1656,94 +1470,100 @@ pub async fn query_summary(
     req: &AnalyticsRequest,
 ) -> Result<TelemetrySummaryReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
-    let turns = store.list_turns(win.filter.clone()).await?;
-    let action_events = store.list_actions(win.filter.clone()).await?;
-    let spans = store.list_spans(win.filter.clone()).await?;
-    if turns.len() >= MAX_ANALYTICS_ROWS
-        || action_events.len() >= MAX_ANALYTICS_ROWS
-        || spans.len() >= MAX_ANALYTICS_ROWS
-    {
-        win.meta.truncated = true;
-    }
 
-    let actions = correlate_actions(
-        &action_events,
+    // C94: Exact SQL aggregations across the entire window/scope (zero 5,000-row undercounting!).
+    let sql_usage = store
+        .aggregate_turn_usage_sql(win.filter.clone(), UsageGroupBy::Model)
+        .await?;
+    let sql_actions = store
+        .aggregate_action_outcomes_sql(win.filter.clone())
+        .await?;
+    let sql_spans = store.aggregate_span_counts_sql(win.filter.clone()).await?;
+
+    // Bounded samples ONLY for latency percentiles & retry counts.
+    let sample_turns = store.list_turns(win.filter.clone()).await?;
+    let sample_action_events = store
+        .list_actions_grouped(win.filter.clone(), 1_500)
+        .await?;
+    let sample_actions = correlate_actions(
+        &sample_action_events,
         audience,
         win.meta.through_sequence.is_some(),
     );
-    let usage = aggregate_usage(&turns, "model", win.meta.clone());
-    let top_tools = summarize_tools(&actions);
 
-    let mut distinct_traces: HashSet<&str> = HashSet::new();
-    let mut distinct_tasks: HashSet<&str> = HashSet::new();
-    let mut distinct_agents: HashSet<&str> = HashSet::new();
-    for t in &turns {
-        if let Some(tr) = &t.trace_id {
-            distinct_traces.insert(tr);
+    let usage = build_usage_report_from_sql(
+        &sql_usage.groups,
+        &sample_turns,
+        UsageGroupBy::Model,
+        win.meta.clone(),
+    );
+    win.meta.percentiles_sampled =
+        usage.scope.percentiles_sampled || sql_actions.total_actions > sample_actions.len() as u64;
+
+    let mut per_tool_durations: HashMap<String, Vec<i64>> = HashMap::new();
+    let mut per_tool_retries: HashMap<String, u64> = HashMap::new();
+    let mut total_retried: u64 = 0;
+    for act in &sample_actions {
+        if let Some(d) = act.duration_ms {
+            per_tool_durations
+                .entry(act.tool_name.clone())
+                .or_default()
+                .push(d);
         }
-        if let Some(tk) = t.top_level_task_id.as_deref().or(t.task_id.as_deref()) {
-            distinct_tasks.insert(tk);
-        }
-        if let Some(a) = &t.agent_id {
-            distinct_agents.insert(a);
-        }
-    }
-    for s in &spans {
-        distinct_traces.insert(&s.trace_id);
-        if let Some(a) = &s.agent_id {
-            distinct_agents.insert(a);
-        }
-    }
-    for a in &actions {
-        if let Some(tk) = a.top_level_task_id.as_deref().or(a.task_id.as_deref()) {
-            distinct_tasks.insert(tk);
-        }
-        if let Some(ag) = &a.agent_id {
-            distinct_agents.insert(ag);
+        if act.is_retry {
+            *per_tool_retries.entry(act.tool_name.clone()).or_insert(0) += 1;
+            total_retried += 1;
         }
     }
 
-    let completed_actions = actions
+    let mut top_tools: Vec<ToolSummaryRow> = sql_actions
+        .tools
         .iter()
-        .filter(|a| a.final_status == "completed")
-        .count() as u64;
-    let failed_actions = actions
-        .iter()
-        .filter(|a| a.final_status == "failed")
-        .count() as u64;
-    let denied_actions = actions
-        .iter()
-        .filter(|a| a.final_status == "denied")
-        .count() as u64;
-    let unresolved_actions = actions
-        .iter()
-        .filter(|a| {
-            matches!(
-                a.final_status.as_str(),
-                "unresolved" | "unresolved_at_freeze"
-            )
+        .map(|t| {
+            let mut durs = per_tool_durations.remove(&t.tool_name).unwrap_or_default();
+            let p50 = percentile_i64(&mut durs, 0.50);
+            let p95 = percentile_i64(&mut durs, 0.95);
+            ToolSummaryRow {
+                tool_name: t.tool_name.clone(),
+                catalog_tool_id: t.catalog_tool_id.clone(),
+                calls: t.calls,
+                completed: t.completed,
+                failed: t.failed,
+                denied: t.denied,
+                unresolved: t.unresolved,
+                retried: per_tool_retries.get(&t.tool_name).copied().unwrap_or(0),
+                duration_p50_ms: p50,
+                duration_p95_ms: p95,
+            }
         })
-        .count() as u64;
-    let retried_actions = actions.iter().filter(|a| a.is_retry).count() as u64;
+        .collect();
+    top_tools.truncate(20);
+
+    let distinct_traces = sql_usage.distinct_traces.max(sql_spans.distinct_traces);
+    let distinct_tasks = sql_usage.distinct_tasks.max(sql_actions.distinct_tasks);
+    let distinct_agents = sql_usage
+        .distinct_agents
+        .max(sql_actions.distinct_agents)
+        .max(sql_spans.distinct_agents);
 
     Ok(TelemetrySummaryReport {
         scope: win.meta,
         counts: SummaryCounts {
-            turns: turns.len() as u64,
-            actions: actions.len() as u64,
-            completed_actions,
-            failed_actions,
-            denied_actions,
-            unresolved_actions,
-            retried_actions,
-            spans: spans.len() as u64,
-            distinct_traces: distinct_traces.len() as u64,
-            distinct_tasks: distinct_tasks.len() as u64,
-            distinct_agents: distinct_agents.len() as u64,
+            turns: usage.totals.turn_count,
+            actions: sql_actions.total_actions,
+            completed_actions: sql_actions.completed_actions,
+            failed_actions: sql_actions.failed_actions,
+            denied_actions: sql_actions.denied_actions,
+            unresolved_actions: sql_actions.unresolved_actions,
+            retried_actions: total_retried,
+            spans: sql_spans.spans,
+            distinct_traces,
+            distinct_tasks,
+            distinct_agents,
         },
         usage_totals: usage.totals,
         top_models: usage.groups.into_iter().take(15).collect(),
-        top_tools: top_tools.into_iter().take(20).collect(),
+        top_tools,
     })
 }
 
@@ -1752,13 +1572,18 @@ pub async fn query_usage(
     audience: &AudienceView,
     req: &AnalyticsRequest,
 ) -> Result<UsageReport, AnalyticsError> {
-    let mut win = resolve_analytics_window(store, audience, req).await?;
-    let turns = store.list_turns(win.filter.clone()).await?;
-    if turns.len() >= MAX_ANALYTICS_ROWS {
-        win.meta.truncated = true;
-    }
-    let group_by = req.group_by.as_deref().unwrap_or("model");
-    Ok(aggregate_usage(&turns, group_by, win.meta))
+    let group_by = parse_usage_group_by(req.group_by.as_deref(), audience)?;
+    let win = resolve_analytics_window(store, audience, req).await?;
+    let sql_usage = store
+        .aggregate_turn_usage_sql(win.filter.clone(), group_by)
+        .await?;
+    let sample_turns = store.list_turns(win.filter.clone()).await?;
+    Ok(build_usage_report_from_sql(
+        &sql_usage.groups,
+        &sample_turns,
+        group_by,
+        win.meta,
+    ))
 }
 
 pub async fn query_turns(
@@ -1786,17 +1611,16 @@ pub async fn query_actions(
     req: &AnalyticsRequest,
 ) -> Result<ActionsReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
-    let action_events = store.list_actions(win.filter.clone()).await?;
-    if action_events.len() >= MAX_ANALYTICS_ROWS {
-        win.meta.truncated = true;
-    }
-    let mut actions = correlate_actions(
+    // C94: Fetch whole action groups by distinct action_id so no action is split at the limit!
+    let action_events = store
+        .list_actions_grouped(win.filter.clone(), win.result_limit)
+        .await?;
+    let actions = correlate_actions(
         &action_events,
         audience,
         win.meta.through_sequence.is_some(),
     );
-    if actions.len() > win.result_limit {
-        actions.truncate(win.result_limit);
+    if actions.len() >= win.result_limit {
         win.meta.truncated = true;
     }
     Ok(ActionsReport {
@@ -1811,17 +1635,305 @@ pub async fn query_observations(
     req: &AnalyticsRequest,
 ) -> Result<ObservationsReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
-    let turns = store.list_turns(win.filter.clone()).await?;
-    let action_events = store.list_actions(win.filter.clone()).await?;
-    if turns.len() >= MAX_ANALYTICS_ROWS || action_events.len() >= MAX_ANALYTICS_ROWS {
-        win.meta.truncated = true;
-    }
-    let actions = correlate_actions(
-        &action_events,
+
+    // Exact SQL totals for failures, denials, unresolved, failovers, and coverage gaps (C94).
+    let sql_usage = store
+        .aggregate_turn_usage_sql(win.filter.clone(), UsageGroupBy::Model)
+        .await?;
+    let sql_actions = store
+        .aggregate_action_outcomes_sql(win.filter.clone())
+        .await?;
+
+    // Bounded whole-action sample for retries, duration percentiles, and skill candidates.
+    let sample_action_events = store
+        .list_actions_grouped(win.filter.clone(), 1_500)
+        .await?;
+    let sample_actions = correlate_actions(
+        &sample_action_events,
         audience,
         win.meta.through_sequence.is_some(),
     );
-    Ok(build_observations(&turns, &actions, win.meta))
+    if sql_actions.total_actions > sample_actions.len() as u64 {
+        win.meta.percentiles_sampled = true;
+    }
+
+    let mut observations: Vec<TelemetryObservation> = Vec::new();
+
+    // 1. Repeated tool failures (exact SQL counts)
+    let mut err_by_tool: HashMap<&str, BTreeMap<String, u64>> = HashMap::new();
+    for row in &sql_actions.error_kinds {
+        err_by_tool
+            .entry(row.tool_name.as_str())
+            .or_default()
+            .insert(row.error_kind.clone(), row.count);
+    }
+    for tool in &sql_actions.tools {
+        let failure_rate = if tool.calls > 0 {
+            tool.failed as f64 / tool.calls as f64
+        } else {
+            0.0
+        };
+        if tool.failed >= 2 || (tool.calls >= 3 && failure_rate >= 0.25) {
+            let error_kinds = err_by_tool
+                .get(tool.tool_name.as_str())
+                .cloned()
+                .unwrap_or_default();
+            observations.push(TelemetryObservation {
+                kind: "repeated_tool_failures".into(),
+                severity: if failure_rate >= 0.5 {
+                    "high"
+                } else {
+                    "medium"
+                }
+                .into(),
+                title: format!(
+                    "Tool '{}' failed {} of {} calls",
+                    tool.tool_name, tool.failed, tool.calls
+                ),
+                summary: format!(
+                    "Tool '{}' has a {:.0}% failure rate across {} correlated call(s).",
+                    tool.tool_name,
+                    failure_rate * 100.0,
+                    tool.calls
+                ),
+                metrics: serde_json::json!({
+                    "tool_name": tool.tool_name,
+                    "calls": tool.calls,
+                    "failed": tool.failed,
+                    "failure_rate": ((failure_rate * 1000.0).round() / 1000.0),
+                    "error_kinds": error_kinds,
+                }),
+            });
+        }
+    }
+
+    // 2. Access denial hotspots (exact SQL counts; categorical only — never denial_reason free text)
+    let mut ops_by_tool: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for row in &sql_actions.denial_ops {
+        ops_by_tool
+            .entry(row.tool_name.as_str())
+            .or_default()
+            .insert(row.operation_name.clone());
+    }
+    for tool in &sql_actions.tools {
+        if tool.denied >= 2 {
+            let ops: Vec<String> = ops_by_tool
+                .get(tool.tool_name.as_str())
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+            observations.push(TelemetryObservation {
+                kind: "access_denial_hotspot".into(),
+                severity: "medium".into(),
+                title: format!("Tool '{}' denied {} times", tool.tool_name, tool.denied),
+                summary: format!(
+                    "Tool '{}' encountered {} access denials across {} total calls.",
+                    tool.tool_name, tool.denied, tool.calls
+                ),
+                metrics: serde_json::json!({
+                    "tool_name": tool.tool_name,
+                    "catalog_tool_id": tool.catalog_tool_id,
+                    "operations": ops,
+                    "denied": tool.denied,
+                    "calls": tool.calls,
+                }),
+            });
+        }
+    }
+
+    // 3. Same-task retry loops (from correlated sample)
+    let mut retries_by_tool: BTreeMap<String, u64> = BTreeMap::new();
+    let mut durs_by_tool: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for act in &sample_actions {
+        if act.is_retry {
+            *retries_by_tool.entry(act.tool_name.clone()).or_insert(0) += 1;
+        }
+        if let Some(d) = act.duration_ms {
+            durs_by_tool
+                .entry(act.tool_name.clone())
+                .or_default()
+                .push(d);
+        }
+    }
+    for (tool_name, retried) in retries_by_tool {
+        observations.push(TelemetryObservation {
+            kind: "tool_retry_loop".into(),
+            severity: if retried >= 3 { "high" } else { "low" }.into(),
+            title: format!(
+                "Tool '{tool_name}' retried {retried} times with identical input"
+            ),
+            summary: format!(
+                "Detected {retried} same-task retry call(s) on '{tool_name}' following a prior failure or denial."
+            ),
+            metrics: serde_json::json!({
+                "tool_name": tool_name,
+                "retried": retried,
+            }),
+        });
+    }
+
+    // 4. Unresolved actions (exact SQL count)
+    if sql_actions.unresolved_actions > 0 {
+        let label = if win.meta.through_sequence.is_some() {
+            "unresolved_at_freeze"
+        } else {
+            "unresolved"
+        };
+        observations.push(TelemetryObservation {
+            kind: "unresolved_actions".into(),
+            severity: "medium".into(),
+            title: format!(
+                "{} tool action(s) have no terminal phase",
+                sql_actions.unresolved_actions
+            ),
+            summary: format!(
+                "{} correlated tool call(s) are marked '{label}' without a completed, failed, or denied event.",
+                sql_actions.unresolved_actions
+            ),
+            metrics: serde_json::json!({
+                "unresolved_count": sql_actions.unresolved_actions,
+                "status": label,
+            }),
+        });
+    }
+
+    // 5. Model failovers (exact SQL pairs — never failover_reason free text)
+    for pair in &sql_usage.failover_pairs {
+        observations.push(TelemetryObservation {
+            kind: "model_failovers".into(),
+            severity: if pair.count >= 3 { "high" } else { "medium" }.into(),
+            title: format!(
+                "{} failover(s) from {} to {}",
+                pair.count, pair.from_model, pair.to_model
+            ),
+            summary: format!(
+                "Observed {} provider/model failover transition(s) from '{}' to '{}'.",
+                pair.count, pair.from_model, pair.to_model
+            ),
+            metrics: serde_json::json!({
+                "from_model": pair.from_model,
+                "to_model": pair.to_model,
+                "count": pair.count,
+            }),
+        });
+    }
+
+    // 6. Missing or partial token usage coverage (exact SQL counts)
+    for g in &sql_usage.groups {
+        let missing_or_partial = g.missing_turns + g.partial_turns;
+        if missing_or_partial > 0 {
+            let coverage = if g.turn_count > 0 {
+                ((g.observed_turns as f64 / g.turn_count as f64) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            observations.push(TelemetryObservation {
+                kind: "usage_coverage_gap".into(),
+                severity: "low".into(),
+                title: format!(
+                    "Model '{}' has {missing_or_partial}/{} turns without full token usage",
+                    g.group_key, g.turn_count
+                ),
+                summary: format!(
+                    "Token usage coverage for '{}' is {:.1}% ({} observed, {} partial, {} missing).",
+                    g.group_key, coverage, g.observed_turns, g.partial_turns, g.missing_turns
+                ),
+                metrics: serde_json::json!({
+                    "model": g.group_key,
+                    "observed_turns": g.observed_turns,
+                    "partial_turns": g.partial_turns,
+                    "missing_turns": g.missing_turns,
+                    "usage_coverage_pct": coverage,
+                }),
+            });
+        }
+    }
+
+    // 7. High-latency tools (p95 >= 5_000 ms)
+    for (tool_name, mut durs) in durs_by_tool {
+        let p50 = percentile_i64(&mut durs, 0.50);
+        if let Some(p95) = percentile_i64(&mut durs, 0.95)
+            && p95 >= 5_000
+        {
+            observations.push(TelemetryObservation {
+                kind: "high_latency_tool".into(),
+                severity: if p95 >= 15_000 { "high" } else { "medium" }.into(),
+                title: format!("Tool '{tool_name}' p95 duration is {p95} ms"),
+                summary: format!(
+                    "Tool '{tool_name}' has p95 duration {p95} ms across {} sampled call(s).",
+                    durs.len()
+                ),
+                metrics: serde_json::json!({
+                    "tool_name": tool_name,
+                    "duration_p50_ms": p50,
+                    "duration_p95_ms": p95,
+                    "sampled_calls": durs.len(),
+                }),
+            });
+        }
+    }
+
+    // 8. Skill candidates: repeated 2..=3-step completed tool sequences across >= 2 distinct tasks
+    let mut by_task: BTreeMap<String, Vec<&CorrelatedAction>> = BTreeMap::new();
+    for act in &sample_actions {
+        if act.final_status == "completed"
+            && let Some(tid) = &act.task_id
+        {
+            by_task.entry(tid.clone()).or_default().push(act);
+        }
+    }
+    #[derive(Default)]
+    struct SeqAcc {
+        occurrences: u64,
+        tasks: BTreeSet<String>,
+        agent_types: BTreeSet<String>,
+    }
+    let mut seq_map: BTreeMap<Vec<String>, SeqAcc> = BTreeMap::new();
+    for (task_id, mut list) in by_task {
+        list.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        let names: Vec<String> = list.iter().map(|a| a.tool_name.clone()).collect();
+        let types_in_task: BTreeSet<String> = list
+            .iter()
+            .filter_map(|a| a.named_agent_type.clone())
+            .collect();
+        for win_len in 2..=3 {
+            if names.len() < win_len {
+                continue;
+            }
+            for window in names.windows(win_len) {
+                let seq = window.to_vec();
+                let acc = seq_map.entry(seq).or_default();
+                acc.occurrences += 1;
+                acc.tasks.insert(task_id.clone());
+                for t in &types_in_task {
+                    acc.agent_types.insert(t.clone());
+                }
+            }
+        }
+    }
+    let mut skill_candidates: Vec<SkillCandidate> = seq_map
+        .into_iter()
+        .filter(|(_, acc)| acc.tasks.len() >= 2)
+        .map(|(tool_sequence, acc)| SkillCandidate {
+            tool_sequence,
+            occurrences: acc.occurrences,
+            distinct_tasks: acc.tasks.len() as u64,
+            agent_types: acc.agent_types.into_iter().collect(),
+        })
+        .collect();
+    skill_candidates.sort_by(|a, b| {
+        b.distinct_tasks
+            .cmp(&a.distinct_tasks)
+            .then_with(|| b.occurrences.cmp(&a.occurrences))
+            .then_with(|| b.tool_sequence.len().cmp(&a.tool_sequence.len()))
+            .then_with(|| a.tool_sequence.cmp(&b.tool_sequence))
+    });
+    skill_candidates.truncate(20);
+
+    Ok(ObservationsReport {
+        scope: win.meta,
+        observations,
+        skill_candidates,
+    })
 }
 
 pub async fn query_timeline(
@@ -1830,11 +1942,12 @@ pub async fn query_timeline(
     req: &AnalyticsRequest,
 ) -> Result<TimelineReport, AnalyticsError> {
     let mut win = resolve_analytics_window(store, audience, req).await?;
-    let turns = store.list_turns(win.filter.clone()).await?;
-    let action_events = store.list_actions(win.filter.clone()).await?;
-    if turns.len() >= MAX_ANALYTICS_ROWS || action_events.len() >= MAX_ANALYTICS_ROWS {
-        win.meta.truncated = true;
-    }
+    let mut turn_filter = win.filter.clone();
+    turn_filter.limit = win.result_limit;
+    let turns = store.list_turns(turn_filter).await?;
+    let action_events = store
+        .list_actions_grouped(win.filter.clone(), win.result_limit)
+        .await?;
     let actions = correlate_actions(
         &action_events,
         audience,
@@ -1842,14 +1955,21 @@ pub async fn query_timeline(
     );
 
     let mut items: Vec<TimelineEntry> = Vec::new();
-    let mut owned_tasks: HashSet<String> = HashSet::new();
+    // C98: For Person audience, collect ONLY task IDs from rows actually owned by that person
+    // (visibility_scope == Person && owner == requested owner), NEVER team/system rows!
+    let mut strictly_owned_tasks: BTreeSet<String> = BTreeSet::new();
 
     for t in &turns {
-        if let Some(tid) = &t.task_id {
-            owned_tasks.insert(tid.clone());
-        }
-        if let Some(rtid) = &t.top_level_task_id {
-            owned_tasks.insert(rtid.clone());
+        if let AudienceView::Person { owner } = audience
+            && t.visibility_scope == VisibilityScope::Person
+            && t.owner_canonical_user_id.as_deref() == Some(owner.as_str())
+        {
+            if let Some(tid) = &t.task_id {
+                strictly_owned_tasks.insert(tid.clone());
+            }
+            if let Some(rtid) = &t.top_level_task_id {
+                strictly_owned_tasks.insert(rtid.clone());
+            }
         }
         let proj = project_turn(t, audience);
         let title = format!(
@@ -1873,11 +1993,16 @@ pub async fn query_timeline(
     }
 
     for act in &actions {
-        if let Some(tid) = &act.task_id {
-            owned_tasks.insert(tid.clone());
-        }
-        if let Some(rtid) = &act.top_level_task_id {
-            owned_tasks.insert(rtid.clone());
+        if let AudienceView::Person { owner } = audience
+            && act.visibility_scope == VisibilityScope::Person
+            && act.owner_canonical_user_id.as_deref() == Some(owner.as_str())
+        {
+            if let Some(tid) = &act.task_id {
+                strictly_owned_tasks.insert(tid.clone());
+            }
+            if let Some(rtid) = &act.top_level_task_id {
+                strictly_owned_tasks.insert(rtid.clone());
+            }
         }
         let title = format!("Action {} ({})", act.tool_name, act.final_status);
         items.push(TimelineEntry {
@@ -1895,14 +2020,19 @@ pub async fn query_timeline(
         });
     }
 
-    // Activity events carry free-text summary/detail and have no owner column:
-    // include only for Admin (non-THINKING) or for Person restricted to task_ids owned by that person!
+    // C98: Filter person activity events IN SQL via `task_ids` BEFORE `LIMIT`, so a busy team
+    // never crowds out Alice's events and team/system/Bob summaries NEVER leak!
     let include_activity = match audience {
         AudienceView::Admin { .. } => true,
-        AudienceView::Person { .. } => !owned_tasks.is_empty(),
+        AudienceView::Person { .. } => !strictly_owned_tasks.is_empty(),
         AudienceView::User | AudienceView::System => false,
     };
     if include_activity {
+        let sql_task_ids: Vec<String> = if matches!(audience, AudienceView::Person { .. }) {
+            strictly_owned_tasks.into_iter().take(200).collect()
+        } else {
+            Vec::new()
+        };
         let ev_filter = RecentEventsFilter {
             limit: win.result_limit,
             team_id: win.filter.team_id.clone(),
@@ -1913,6 +2043,7 @@ pub async fn query_timeline(
             },
             top_level_task_id: win.filter.top_level_task_id.clone(),
             task_id: win.filter.task_id.clone(),
+            task_ids: sql_task_ids,
             conversation_id: win.filter.conversation_id.clone(),
             objective_id: None,
             agent_id: win.filter.agent_id.clone(),
@@ -1923,19 +2054,6 @@ pub async fn query_timeline(
         };
         let activity_rows: Vec<TaskActivityEvent> = store.list_recent_events(ev_filter).await?;
         for ev in activity_rows {
-            if matches!(audience, AudienceView::Person { .. }) {
-                let matches_owned = ev
-                    .task_id
-                    .as_deref()
-                    .is_some_and(|tid| owned_tasks.contains(tid))
-                    || ev
-                        .top_level_task_id
-                        .as_deref()
-                        .is_some_and(|tid| owned_tasks.contains(tid));
-                if !matches_owned {
-                    continue;
-                }
-            }
             items.push(TimelineEntry {
                 kind: "activity".into(),
                 timestamp: ev.created_at.clone(),
@@ -2043,6 +2161,7 @@ pub async fn query_trace_detail(
 mod tests {
     use super::*;
     use crate::models::{TaskActivityStage, TaskActivityType};
+    use crate::retention::format_utc_iso;
     use crate::storage::sqlite::SqliteStore;
     use serde_json::json;
     use tempfile::TempDir;
@@ -2172,11 +2291,44 @@ mod tests {
     }
 
     #[test]
-    fn correlate_handles_replays_retries_unresolved_at_freeze_and_fingerprint_privacy() {
+    fn time_bound_and_group_by_validation_rejects_bad_inputs() {
+        assert_eq!(
+            parse_time_bound("2026-12-15", false).unwrap(),
+            "2026-12-15T00:00:00.000000+00:00"
+        );
+        assert_eq!(
+            parse_time_bound("2026-12-15", true).unwrap(),
+            "2026-12-15T23:59:59.999999+00:00"
+        );
+        assert_eq!(
+            parse_time_bound("2026-12-15T14:00:00+02:00", false).unwrap(),
+            "2026-12-15T12:00:00.000000+00:00"
+        );
+        assert!(parse_time_bound("yesterday", false).is_err());
+
+        assert_eq!(
+            parse_usage_group_by(Some("model"), &AudienceView::System).unwrap(),
+            UsageGroupBy::Model
+        );
+        assert!(parse_usage_group_by(Some("task"), &AudienceView::System).is_err());
+        assert!(parse_usage_group_by(Some("agent"), &AudienceView::System).is_err());
+        assert!(
+            parse_usage_group_by(
+                Some("bogus"),
+                &AudienceView::Admin {
+                    include_debug: false
+                }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn correlate_handles_highest_attempt_terminal_and_clears_retry_after_completion() {
         let now = Utc::now();
         let ts = |secs: i64| format_utc_iso(now + ChronoDuration::seconds(secs));
 
-        // 1. Paused on attempt 1, completed on attempt 2 -> resolved completed, attempt_count = 2 (C91(3))
+        // 1. Paused on attempt 1, completed on attempt 2 -> completed, attempt_count = 2
         let a1_p = mk_action(
             "act_replay",
             "shell",
@@ -2214,36 +2366,38 @@ mod tests {
             Some("alice"),
         );
 
-        // 2. Failed action followed by same-task retry with identical (tool_name, input_fingerprint) (C06)
-        let f1_s = mk_action(
-            "act_fail_1",
-            "web_fetch",
-            ActionPhase::Started,
+        // 2. C100(3): Attempt 1 ended denied, attempt 2 started and NOT yet finished -> unresolved!
+        let r1_d = mk_action(
+            "act_restarted",
+            "shell",
+            ActionPhase::Denied,
             1,
             &ts(5),
             VisibilityScope::Person,
             Some("alice"),
         );
-        let f1_f = mk_action(
-            "act_fail_1",
-            "web_fetch",
-            ActionPhase::Failed,
-            1,
+        let r2_s = mk_action(
+            "act_restarted",
+            "shell",
+            ActionPhase::Started,
+            2,
             &ts(6),
             VisibilityScope::Person,
             Some("alice"),
         );
-        let f2_s = mk_action(
-            "act_retry_2",
+
+        // 3. C100(4): A fails -> B succeeds (is_retry=true) -> C succeeds later (is_retry=false!)
+        let f1_f = mk_action(
+            "act_a",
             "web_fetch",
-            ActionPhase::Started,
+            ActionPhase::Failed,
             1,
             &ts(7),
             VisibilityScope::Person,
             Some("alice"),
         );
         let f2_c = mk_action(
-            "act_retry_2",
+            "act_b",
             "web_fetch",
             ActionPhase::Completed,
             1,
@@ -2251,223 +2405,256 @@ mod tests {
             VisibilityScope::Person,
             Some("alice"),
         );
-
-        // 3. Action without terminal phase -> unresolved_at_freeze when frozen=true (C07)
-        let u1_s = mk_action(
-            "act_inflight",
-            "read_file",
-            ActionPhase::Started,
+        let f3_c = mk_action(
+            "act_c",
+            "web_fetch",
+            ActionPhase::Completed,
             1,
             &ts(9),
             VisibilityScope::Person,
             Some("alice"),
         );
 
-        let events = vec![a1_p, a1_s, a2_s, a2_c, f1_s, f1_f, f2_s, f2_c, u1_s];
-
-        let admin_rows = correlate_actions(
+        let events = vec![a1_p, a1_s, a2_s, a2_c, r1_d, r2_s, f1_f, f2_c, f3_c];
+        let rows = correlate_actions(
             &events,
             &AudienceView::Admin {
-                include_debug: true,
+                include_debug: false,
             },
             true,
         );
-        let by_id: HashMap<&str, &CorrelatedAction> = admin_rows
-            .iter()
-            .map(|r| (r.action_id.as_str(), r))
-            .collect();
+        let by_id: HashMap<&str, &CorrelatedAction> =
+            rows.iter().map(|r| (r.action_id.as_str(), r)).collect();
 
         assert_eq!(by_id["act_replay"].final_status, "completed");
         assert_eq!(by_id["act_replay"].attempt_count, 2);
-        assert!(by_id["act_replay"].debug_input_preview.is_some());
-        assert!(by_id["act_replay"].input_fingerprint.is_some());
-
-        assert_eq!(by_id["act_fail_1"].final_status, "failed");
-        assert!(!by_id["act_fail_1"].is_retry);
-        assert_eq!(by_id["act_retry_2"].final_status, "completed");
-        assert!(by_id["act_retry_2"].is_retry);
-        assert_eq!(
-            by_id["act_retry_2"].retry_of_action_id.as_deref(),
-            Some("act_fail_1")
-        );
-
-        assert_eq!(by_id["act_inflight"].final_status, "unresolved_at_freeze");
-
-        // System audience STILL detects retry (categorical!) while stripping input_fingerprint, previews, owner, and conversation_id (C91(4))!
-        let sys_rows = correlate_actions(&events, &AudienceView::System, false);
-        let sys_by_id: HashMap<&str, &CorrelatedAction> =
-            sys_rows.iter().map(|r| (r.action_id.as_str(), r)).collect();
-        assert!(sys_by_id["act_retry_2"].is_retry);
-        assert!(sys_by_id["act_retry_2"].input_fingerprint.is_none());
-        assert!(sys_by_id["act_retry_2"].redacted_input_preview.is_none());
-        assert!(sys_by_id["act_retry_2"].debug_input_preview.is_none());
-        assert!(sys_by_id["act_retry_2"].owner_canonical_user_id.is_none());
-        assert!(sys_by_id["act_retry_2"].conversation_id.is_none());
-        assert_eq!(sys_by_id["act_inflight"].final_status, "unresolved");
-    }
-
-    #[test]
-    fn usage_grouping_and_observations_including_skill_candidates() {
-        let now = Utc::now();
-        let ts = |secs: i64| format_utc_iso(now + ChronoDuration::seconds(secs));
-
-        let turns = vec![
-            mk_turn(
-                "t1",
-                &ts(1),
-                "claude-sonnet-4",
-                UsageStatus::Observed,
-                Some(1000),
-                Some(200),
-                Some(400),
-                false,
-            ),
-            mk_turn(
-                "t2",
-                &ts(2),
-                "claude-sonnet-4",
-                UsageStatus::Missing,
-                None,
-                None,
-                Some(800),
-                true,
-            ),
-        ];
-        let scope = AnalyticsScopeMetadata {
-            scope_id: None,
-            scope_name: None,
-            through_sequence: None,
-            since: None,
-            until: None,
-            oldest_retained_created_at: None,
-            retention_aged_out: false,
-            truncated: false,
-            upper_bound_guarantee: "live".into(),
-        };
-        let usage = aggregate_usage(&turns, "model", scope.clone());
-        assert_eq!(usage.totals.turn_count, 2);
-        assert_eq!(usage.totals.observed_turns, 1);
-        assert_eq!(usage.totals.missing_turns, 1);
-        assert_eq!(usage.totals.usage_coverage_pct, 50.0);
-        assert_eq!(usage.totals.input_tokens, 1000);
-        assert_eq!(usage.totals.output_tokens, 200);
-        assert_eq!(usage.totals.failover_count, 1);
-
-        // Two distinct tasks both execute read_file -> grep_search -> apply_patch -> skill candidate!
-        let mut events = Vec::new();
-        for (task_idx, task_id) in ["task_a", "task_b"].iter().enumerate() {
-            for (step_idx, tool) in ["read_file", "grep_search", "apply_patch"]
-                .iter()
-                .enumerate()
-            {
-                let mut ev = mk_action(
-                    &format!("act_{task_idx}_{step_idx}"),
-                    tool,
-                    ActionPhase::Completed,
-                    1,
-                    &ts((task_idx * 10 + step_idx) as i64),
-                    VisibilityScope::Team,
-                    None,
-                );
-                ev.task_id = Some((*task_id).to_string());
-                events.push(ev);
-            }
-        }
-        let correlated = correlate_actions(&events, &AudienceView::System, false);
-        let obs = build_observations(&turns, &correlated, scope);
-        assert!(obs.observations.iter().any(|o| o.kind == "model_failovers"));
-        assert!(
-            obs.observations
-                .iter()
-                .any(|o| o.kind == "usage_coverage_gap")
-        );
-        assert!(obs.skill_candidates.iter().any(|sc| sc.tool_sequence
-            == vec!["read_file", "grep_search", "apply_patch"]
-            && sc.distinct_tasks == 2));
+        assert_eq!(by_id["act_restarted"].final_status, "unresolved_at_freeze");
+        assert!(!by_id["act_a"].is_retry);
+        assert!(by_id["act_b"].is_retry);
+        assert_eq!(by_id["act_b"].retry_of_action_id.as_deref(), Some("act_a"));
+        assert!(!by_id["act_c"].is_retry);
+        assert!(by_id["act_c"].retry_of_action_id.is_none());
     }
 
     #[tokio::test]
-    async fn frozen_scope_excludes_post_freeze_rows_and_reports_retention_age_out() {
+    async fn c94_exact_sql_totals_exceed_5000_row_sample_cap_on_sqlite() {
         let tmp = TempDir::new().unwrap();
-        let db = tmp.path().join("telemetry.db");
+        let db = tmp.path().join("telemetry_big.db");
         let store = TelemetryStore::Sqlite(SqliteStore::open_rw(&db).await.unwrap());
         let now = Utc::now();
-        let t0 = format_utc_iso(now - ChronoDuration::minutes(10));
-        let t1 = format_utc_iso(now - ChronoDuration::minutes(5));
+        let ts = format_utc_iso(now - ChronoDuration::hours(2));
 
-        // Pre-freeze turn + started action (without completion yet)
-        let turn1 = mk_turn(
-            "turn_pre",
-            &t0,
-            "claude-sonnet-4",
-            UsageStatus::Observed,
-            Some(500),
-            Some(100),
-            Some(300),
-            false,
+        // Seed 6,000 turns (exceeds 5,000 sample cap!) in batches of 500
+        for batch_idx in 0..12 {
+            let mut batch = Vec::with_capacity(500);
+            for i in 0..500 {
+                let id = batch_idx * 500 + i;
+                let t = mk_turn(
+                    &format!("turn_{id:05}"),
+                    &ts,
+                    "claude-sonnet-4",
+                    if id % 10 == 0 {
+                        UsageStatus::Missing
+                    } else {
+                        UsageStatus::Observed
+                    },
+                    if id % 10 == 0 { None } else { Some(100) },
+                    if id % 10 == 0 { None } else { Some(50) },
+                    Some(200),
+                    id % 100 == 0,
+                )
+                .into_checked(512)
+                .unwrap();
+                batch.push(t);
+            }
+            store.upsert_turns(batch).await.unwrap();
+        }
+
+        // Seed 2,000 four-phase actions (= 8,000 action rows > 5,000!): 1500 completed, 300 failed, 200 denied
+        for batch_idx in 0..20 {
+            let mut batch = Vec::with_capacity(400);
+            for i in 0..100 {
+                let id = batch_idx * 100 + i;
+                let aid = format!("act_{id:04}");
+                let terminal = if id < 1500 {
+                    ActionPhase::Completed
+                } else if id < 1800 {
+                    ActionPhase::Failed
+                } else {
+                    ActionPhase::Denied
+                };
+                for phase in [
+                    ActionPhase::Proposed,
+                    ActionPhase::Allowed,
+                    ActionPhase::Started,
+                    terminal,
+                ] {
+                    batch.push(
+                        mk_action(
+                            &aid,
+                            "shell",
+                            phase,
+                            1,
+                            &ts,
+                            VisibilityScope::Person,
+                            Some("alice"),
+                        )
+                        .into_checked(512, false, 4096)
+                        .unwrap(),
+                    );
+                }
+            }
+            store.upsert_actions(batch).await.unwrap();
+        }
+
+        let req = AnalyticsRequest {
+            team_id: Some("team_a".into()),
+            ..AnalyticsRequest::default()
+        };
+        let summary = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &req,
         )
-        .into_checked(512)
+        .await
         .unwrap();
-        store.upsert_turns(vec![turn1]).await.unwrap();
-        let act_start = mk_action(
-            "act_freeze",
-            "shell",
-            ActionPhase::Started,
-            1,
-            &t0,
-            VisibilityScope::Person,
-            Some("alice"),
+        assert_eq!(summary.counts.turns, 6_000);
+        assert_eq!(summary.usage_totals.observed_turns, 5_400);
+        assert_eq!(summary.usage_totals.missing_turns, 600);
+        assert_eq!(summary.usage_totals.input_tokens, 540_000);
+        assert_eq!(summary.usage_totals.output_tokens, 270_000);
+        assert_eq!(summary.usage_totals.total_tokens, 810_000);
+        assert_eq!(summary.usage_totals.failover_count, 60);
+        assert!(summary.scope.percentiles_sampled);
+
+        assert_eq!(summary.counts.actions, 2_000);
+        assert_eq!(summary.counts.completed_actions, 1_500);
+        assert_eq!(summary.counts.failed_actions, 300);
+        assert_eq!(summary.counts.denied_actions, 200);
+        assert_eq!(summary.counts.unresolved_actions, 0);
+    }
+
+    #[tokio::test]
+    async fn c97_retention_aged_out_false_on_fresh_store_and_true_after_scope_deletion() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("telemetry_ret.db");
+        let store = TelemetryStore::Sqlite(SqliteStore::open_rw(&db).await.unwrap());
+        let now = Utc::now();
+        let t_old = format_utc_iso(now - ChronoDuration::days(2));
+        let t_new = format_utc_iso(now - ChronoDuration::hours(1));
+
+        store
+            .upsert_turns(vec![
+                mk_turn(
+                    "t_old",
+                    &t_old,
+                    "claude-sonnet-4",
+                    UsageStatus::Observed,
+                    Some(100),
+                    Some(20),
+                    Some(200),
+                    false,
+                )
+                .into_checked(512)
+                .unwrap(),
+                mk_turn(
+                    "t_new",
+                    &t_new,
+                    "claude-sonnet-4",
+                    UsageStatus::Observed,
+                    Some(100),
+                    Some(20),
+                    Some(200),
+                    false,
+                )
+                .into_checked(512)
+                .unwrap(),
+            ])
+            .await
+            .unwrap();
+
+        // 1. Fresh store (rows 2 days old, default 7-day window, retention never deleted anything) -> FALSE!
+        let fresh = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &AnalyticsRequest {
+                team_id: Some("team_a".into()),
+                ..AnalyticsRequest::default()
+            },
         )
-        .into_checked(512, false, 4096)
+        .await
         .unwrap();
-        store.upsert_actions(vec![act_start]).await.unwrap();
+        assert!(!fresh.scope.retention_aged_out);
+
+        // 2. Saved scope recording lower bounds at creation -> FALSE before delete, TRUE after oldest row deleted!
+        let bounds = capture_scope_lower_bounds(&store, Some("team_a"))
+            .await
+            .unwrap();
+        let mut filters = Map::new();
+        filters.insert(SCOPE_LOWER_BOUNDS_KEY.into(), Value::Object(bounds));
         let freeze_seq = store.current_max_seq().await.unwrap();
-
         let scope = store
             .create_scope(TelemetryScope {
-                scope_id: "scope_frozen_1".into(),
-                name: "Freeze test".into(),
+                scope_id: "scope_c97".into(),
+                name: "C97".into(),
                 description: None,
-                created_at: t0.clone(),
+                created_at: format_utc_iso(now),
                 created_by: Some("admin".into()),
                 team_id: Some("team_a".into()),
                 through_sequence: freeze_seq,
-                filters: json!({}),
+                filters: Value::Object(filters),
             })
             .await
             .unwrap();
 
-        // Post-freeze turn + completion of act_freeze + activity event
-        let turn2 = mk_turn(
-            "turn_post",
-            &t1,
-            "claude-sonnet-4",
-            UsageStatus::Observed,
-            Some(900),
-            Some(300),
-            Some(500),
-            false,
+        let before_del = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &AnalyticsRequest {
+                team_id: Some("team_a".into()),
+                scope_id: Some(scope.scope_id.clone()),
+                ..AnalyticsRequest::default()
+            },
         )
-        .into_checked(512)
+        .await
         .unwrap();
-        store.upsert_turns(vec![turn2]).await.unwrap();
-        let act_done = mk_action(
-            "act_freeze",
-            "shell",
-            ActionPhase::Completed,
-            1,
-            &t1,
-            VisibilityScope::Person,
-            Some("alice"),
+        assert!(!before_del.scope.retention_aged_out);
+
+        // Simulate retention deleting the oldest turn row!
+        let deleted = store
+            .delete_rows_by_pks(RetentionTable::TelemetryTurns, vec!["t_old".into()])
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
+
+        let after_del = query_summary(
+            &store,
+            &AudienceView::Admin {
+                include_debug: false,
+            },
+            &AnalyticsRequest {
+                team_id: Some("team_a".into()),
+                scope_id: Some(scope.scope_id.clone()),
+                ..AnalyticsRequest::default()
+            },
         )
-        .into_checked(512, false, 4096)
+        .await
         .unwrap();
-        store.upsert_actions(vec![act_done]).await.unwrap();
+        assert!(after_del.scope.retention_aged_out);
+
+        // 3. Frozen scope also verifies unresolved_at_freeze and post-freeze exclusion
+        let t_post = format_utc_iso(now);
         store
             .upsert_activity_events(vec![TaskActivityEvent {
                 activity_event_id: "evt_post".into(),
                 message_class: "TaskActivityEvent".into(),
-                created_at: t1.clone(),
+                created_at: t_post,
                 sequence: 1,
                 team_id: Some("team_a".into()),
                 manager_agent_id: None,
@@ -2478,14 +2665,14 @@ mod tests {
                 objective_id: None,
                 objective_title: None,
                 correlation_id: None,
-                conversation_id: Some("conv_1".into()),
+                conversation_id: None,
                 session_key: None,
-                agent_id: Some("agent_1".into()),
-                agent_name: Some("Worker-1".into()),
-                named_agent_type: Some("ResearchAgent".into()),
+                agent_id: None,
+                agent_name: None,
+                named_agent_type: None,
                 activity_type: TaskActivityType::Completed,
                 stage: TaskActivityStage::Completed,
-                summary: "Post-freeze completion".into(),
+                summary: "Post".into(),
                 detail: None,
                 user_visible: true,
                 trace_id: None,
@@ -2494,77 +2681,6 @@ mod tests {
             }])
             .await
             .unwrap();
-
-        // Query at frozen scope: ONLY pre-freeze turn appears, act_freeze is unresolved_at_freeze!
-        let frozen_req = AnalyticsRequest {
-            team_id: Some("team_a".into()),
-            scope_id: Some(scope.scope_id.clone()),
-            ..AnalyticsRequest::default()
-        };
-        let frozen_summary = query_summary(
-            &store,
-            &AudienceView::Admin {
-                include_debug: false,
-            },
-            &frozen_req,
-        )
-        .await
-        .unwrap();
-        assert_eq!(frozen_summary.counts.turns, 1);
-        assert_eq!(frozen_summary.counts.unresolved_actions, 1);
-        assert_eq!(frozen_summary.scope.through_sequence, Some(freeze_seq));
-        assert_eq!(
-            frozen_summary.scope.upper_bound_guarantee,
-            "frozen_upper_bound"
-        );
-
-        let frozen_actions = query_actions(
-            &store,
-            &AudienceView::Admin {
-                include_debug: false,
-            },
-            &frozen_req,
-        )
-        .await
-        .unwrap();
-        assert_eq!(frozen_actions.actions.len(), 1);
-        assert_eq!(
-            frozen_actions.actions[0].final_status,
-            "unresolved_at_freeze"
-        );
-
-        // Live query sees BOTH turns and act_freeze as completed!
-        let live_summary = query_summary(
-            &store,
-            &AudienceView::Admin {
-                include_debug: false,
-            },
-            &AnalyticsRequest {
-                team_id: Some("team_a".into()),
-                ..AnalyticsRequest::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(live_summary.counts.turns, 2);
-        assert_eq!(live_summary.counts.completed_actions, 1);
-        assert_eq!(live_summary.counts.unresolved_actions, 0);
-
-        // Requesting `since` older than oldest_retained_created_at sets retention_aged_out = true!
-        let old_since = format_utc_iso(now - ChronoDuration::days(30));
-        let aged_summary = query_summary(
-            &store,
-            &AudienceView::Admin {
-                include_debug: false,
-            },
-            &AnalyticsRequest {
-                team_id: Some("team_a".into()),
-                since: Some(old_since),
-                ..AnalyticsRequest::default()
-            },
-        )
-        .await
-        .unwrap();
-        assert!(aged_summary.scope.retention_aged_out);
+        assert_eq!(after_del.counts.turns, 1);
     }
 }

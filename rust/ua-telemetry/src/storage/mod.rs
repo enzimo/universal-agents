@@ -76,6 +76,8 @@ pub struct RecentEventsFilter {
     pub user_visible: Option<bool>,
     pub top_level_task_id: Option<String>,
     pub task_id: Option<String>,
+    /// Optional bounded list of task IDs matched in SQL (`task_id IN (...) OR top_level_task_id IN (...)`, C98).
+    pub task_ids: Vec<String>,
     pub conversation_id: Option<String>,
     pub objective_id: Option<String>,
     pub agent_id: Option<String>,
@@ -150,6 +152,124 @@ pub struct TableRowCounts {
     pub telemetry_spans: i64,
     pub telemetry_scopes: i64,
     pub current_seq: i64,
+    /// True when counts came from PostgreSQL `pg_class.reltuples` estimates rather than exact `COUNT(*)` (C99).
+    #[serde(default)]
+    pub estimated: bool,
+}
+
+/// Grouping dimension for exact SQL turn-usage aggregation (C94).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageGroupBy {
+    Model,
+    Agent,
+    AgentType,
+    Task,
+    Day,
+}
+
+impl UsageGroupBy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Agent => "agent",
+            Self::AgentType => "agent_type",
+            Self::Task => "task",
+            Self::Day => "day",
+        }
+    }
+}
+
+/// One exact SQL-aggregated usage group row (C94).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlUsageGroupRow {
+    pub group_key: String,
+    pub provider: Option<String>,
+    pub model_id: Option<String>,
+    pub turn_count: u64,
+    pub observed_turns: u64,
+    pub partial_turns: u64,
+    pub missing_turns: u64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub failover_count: u64,
+    pub failed_turns: u64,
+    pub paused_turns: u64,
+    pub cancelled_turns: u64,
+    pub total_tool_calls: i64,
+    pub cycle_sum: i64,
+    pub cycle_samples: u64,
+    pub latency_max_ms: Option<i64>,
+}
+
+/// Exact failover transition count from SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlFailoverPair {
+    pub from_model: String,
+    pub to_model: String,
+    pub count: u64,
+}
+
+/// Exact SQL aggregation across all matching `telemetry_turns` rows (no row cap, C94).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlUsageAggregation {
+    pub groups: Vec<SqlUsageGroupRow>,
+    pub failover_pairs: Vec<SqlFailoverPair>,
+    pub distinct_tasks: u64,
+    pub distinct_agents: u64,
+    pub distinct_traces: u64,
+}
+
+/// One exact SQL-aggregated tool outcome row (latest attempt per `action_id`, C94, C100(3)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlToolOutcomeRow {
+    pub tool_name: String,
+    pub catalog_tool_id: Option<String>,
+    pub calls: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub denied: u64,
+    pub unresolved: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlToolErrorKindRow {
+    pub tool_name: String,
+    pub error_kind: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlToolDenialOpRow {
+    pub tool_name: String,
+    pub operation_name: String,
+    pub count: u64,
+}
+
+/// Exact SQL aggregation across all matching correlated `telemetry_actions` (no row cap, C94).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlActionAggregation {
+    pub total_actions: u64,
+    pub completed_actions: u64,
+    pub failed_actions: u64,
+    pub denied_actions: u64,
+    pub unresolved_actions: u64,
+    pub distinct_tasks: u64,
+    pub distinct_agents: u64,
+    pub tools: Vec<SqlToolOutcomeRow>,
+    pub error_kinds: Vec<SqlToolErrorKindRow>,
+    pub denial_ops: Vec<SqlToolDenialOpRow>,
+}
+
+/// Exact SQL counts over `telemetry_spans`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SqlSpanCounts {
+    pub spans: u64,
+    pub distinct_traces: u64,
+    pub distinct_agents: u64,
 }
 
 /// Query filter for `list_lead_progress_events`.
@@ -167,6 +287,8 @@ pub struct LeadProgressQuery {
 pub struct SqliteDiagnostics {
     pub integrity_ok: bool,
     pub integrity_message: String,
+    /// Exact check executed (`"quick_check"` on HTTP path, `"integrity_check"` for CLI `--full`, C99).
+    pub integrity_check_kind: String,
     pub journal_mode: String,
     pub auto_vacuum: i64,
     pub page_count: i64,
@@ -957,6 +1079,61 @@ impl TelemetryStore {
         }
     }
 
+    /// Fetch ALL events belonging to the newest `max_actions` distinct `action_id`s matching `filter`
+    /// so correlated actions are never split at a row-limit boundary (C94).
+    pub async fn list_actions_grouped(
+        &self,
+        filter: TelemetryQueryFilter,
+        max_actions: usize,
+    ) -> Result<Vec<TelemetryActionEvent>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.list_actions_grouped(filter, max_actions).await,
+            Self::Postgres(store) => store.list_actions_grouped(filter, max_actions).await,
+        }
+    }
+
+    pub async fn aggregate_turn_usage_sql(
+        &self,
+        filter: TelemetryQueryFilter,
+        group_by: UsageGroupBy,
+    ) -> Result<SqlUsageAggregation, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.aggregate_turn_usage_sql(filter, group_by).await,
+            Self::Postgres(store) => store.aggregate_turn_usage_sql(filter, group_by).await,
+        }
+    }
+
+    pub async fn aggregate_action_outcomes_sql(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<SqlActionAggregation, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.aggregate_action_outcomes_sql(filter).await,
+            Self::Postgres(store) => store.aggregate_action_outcomes_sql(filter).await,
+        }
+    }
+
+    pub async fn aggregate_span_counts_sql(
+        &self,
+        filter: TelemetryQueryFilter,
+    ) -> Result<SqlSpanCounts, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.aggregate_span_counts_sql(filter).await,
+            Self::Postgres(store) => store.aggregate_span_counts_sql(filter).await,
+        }
+    }
+
+    pub async fn oldest_row_timestamp_for_team(
+        &self,
+        table: RetentionTable,
+        team_id: Option<String>,
+    ) -> Result<Option<String>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.oldest_row_timestamp_for_team(table, team_id).await,
+            Self::Postgres(store) => store.oldest_row_timestamp_for_team(table, team_id).await,
+        }
+    }
+
     pub async fn list_spans(
         &self,
         filter: TelemetryQueryFilter,
@@ -974,9 +1151,20 @@ impl TelemetryStore {
         }
     }
 
-    pub async fn sqlite_diagnostics(&self) -> Result<Option<SqliteDiagnostics>, StorageError> {
+    /// Fast table row counts for HTTP `doctor` (exact on SQLite; `pg_class.reltuples` on PostgreSQL, C99).
+    pub async fn estimated_table_row_counts(&self) -> Result<TableRowCounts, StorageError> {
         match self {
-            Self::Sqlite(store) => store.diagnostics().await.map(Some),
+            Self::Sqlite(store) => store.table_row_counts().await,
+            Self::Postgres(store) => store.estimated_table_row_counts().await,
+        }
+    }
+
+    pub async fn sqlite_diagnostics(
+        &self,
+        full_integrity: bool,
+    ) -> Result<Option<SqliteDiagnostics>, StorageError> {
+        match self {
+            Self::Sqlite(store) => store.diagnostics(full_integrity).await.map(Some),
             Self::Postgres(_) => Ok(None),
         }
     }

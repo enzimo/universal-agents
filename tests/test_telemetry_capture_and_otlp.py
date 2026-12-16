@@ -1047,6 +1047,16 @@ def test_bounded_preview_redaction_is_fast_on_large_payloads_and_catches_boundar
     assert prep_rows.raw_bytes > 5_000_000
     assert prep_rows.preview is not None and len(prep_rows.preview) == 512
 
+    # 4b. C100(5): 100,000-key mapping avoids O(n log n) sort and runs in < 50 ms!
+    huge_map = {f"key_{i}": f"val_{i}" for i in range(100_000)}
+    t_map = time.perf_counter()
+    prep_map = prepare_preview(huge_map, capture_settings=settings)
+    elapsed_map_ms = (time.perf_counter() - t_map) * 1000.0
+    assert elapsed_map_ms < 50.0, (
+        f"100k-key mapping preview took {elapsed_map_ms:.1f} ms (expected < 50 ms)"
+    )
+    assert prep_map.raw_bytes > 1_000_000
+
     # 5. 2 MB input fingerprint hashes quickly in C without giant JSON copy
     two_mb_input = {"path": "big.bin", "content": "c" * (2 * 1024 * 1024)}
     t2 = time.perf_counter()

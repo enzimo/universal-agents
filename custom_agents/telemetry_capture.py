@@ -279,19 +279,24 @@ class _BoundedPreviewCollector:
                 return
             self.total_bytes += 2  # {}
             self._append("{")
-            items = sorted(value.items(), key=lambda kv: str(kv[0]))
-            for idx, (k, v) in enumerate(items):
+            total_keys = len(value)
+            # Only sort keys for normal-sized mappings (<= 64 keys) so a 100k-key mapping
+            # never pays O(n log n) sorting cost on the agent event loop (C100).
+            if total_keys <= 64:
+                items_iter = iter(sorted(value.items(), key=lambda kv: str(kv[0])))
+            else:
+                items_iter = iter(value.items())
+            for idx, (k, v) in enumerate(items_iter):
                 if self._collected >= self._budget:
-                    # Estimate remaining key-value pairs in O(1) without walking huge maps.
-                    remaining_items = items[idx:]
-                    sample_count = min(len(remaining_items), 8)
-                    sample_bytes = sum(
-                        _utf8_len(str(rk)) + 6 + _estimate_value_bytes(rv, depth=0)
-                        for rk, rv in remaining_items[:sample_count]
-                    )
-                    self.total_bytes += int(
-                        round((sample_bytes / sample_count) * len(remaining_items))
-                    )
+                    remaining_count = total_keys - idx
+                    sample_bytes = _utf8_len(str(k)) + 6 + _estimate_value_bytes(v, depth=0)
+                    sampled = 1
+                    for rk, rv in items_iter:
+                        sample_bytes += _utf8_len(str(rk)) + 6 + _estimate_value_bytes(rv, depth=0)
+                        sampled += 1
+                        if sampled >= 8:
+                            break
+                    self.total_bytes += int(round((sample_bytes / sampled) * remaining_count))
                     return
                 if idx > 0:
                     self.total_bytes += 2  # ", "
