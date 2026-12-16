@@ -577,14 +577,74 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             assert "counts" not in res_err
 
         # ------------------------------------------------------------------
-        # 3c. Bounded trace span trimming & HTTP response byte cap (C114)
+        # 3b2. Ownerless non-system agent -> FAILS CLOSED (C121(4))
+        #      Only genuine system-origin work reads /system/*.
+        # ------------------------------------------------------------------
+        with (
+            _bound_agent(clean_agent),
+            patch.object(telemetry_tools, "verified_person_id", return_value=None),
+        ):
+            res_ownerless = json.loads(await telemetry_tools.get_telemetry_summary())
+            assert "error" in res_ownerless
+            assert "verified person" in res_ownerless["error"].lower()
+            assert "counts" not in res_ownerless
+
+        # ------------------------------------------------------------------
+        # 3c. Server-side max_spans cuts >512 KiB traces before HTTP serialization (C114, C116)
+        #     and byte-cap errors on get_telemetry_trace name only max_spans.
         # ------------------------------------------------------------------
         big_trace = "55555555555555555555555555555555"
         async with aiohttp.ClientSession() as session:
-            big_spans = [
-                _span(big_trace, f"55550000000000{i:02x}", "person", "alice", f"span-{i}")
-                for i in range(12)
-            ]
+            # Build 400 spans with realistic Strands-sized attributes (~1.6 KiB each -> >600 KiB raw).
+            def _rich_span(idx: int) -> dict:
+                sp = _span(
+                    big_trace,
+                    f"555500000000{idx:04x}",
+                    "person",
+                    "alice",
+                    f"span-{idx}",
+                )
+                if idx > 0:
+                    sp["parentSpanId"] = f"555500000000{idx - 1:04x}"
+                sp["attributes"].extend(
+                    [
+                        {"key": "gen_ai.system", "value": {"stringValue": "anthropic"}},
+                        {
+                            "key": "gen_ai.request.model",
+                            "value": {"stringValue": "claude-sonnet-4-20250514-" + ("x" * 120)},
+                        },
+                        {
+                            "key": "gen_ai.operation.name",
+                            "value": {"stringValue": "chat"},
+                        },
+                        {
+                            "key": "gen_ai.tool.name",
+                            "value": {"stringValue": "web_search_" + ("y" * 120)},
+                        },
+                        {
+                            "key": "gen_ai.usage.input_tokens",
+                            "value": {"intValue": str(1000 + idx)},
+                        },
+                        {
+                            "key": "gen_ai.usage.output_tokens",
+                            "value": {"intValue": str(250 + idx)},
+                        },
+                        {
+                            "key": "ua.top_level_task_id",
+                            "value": {"stringValue": "task_big_" + ("z" * 120)},
+                        },
+                        {
+                            "key": "ua.task_id",
+                            "value": {"stringValue": "subtask_big_" + ("w" * 120)},
+                        },
+                        {
+                            "key": "ua.agent_id",
+                            "value": {"stringValue": "worker_big_" + ("v" * 120)},
+                        },
+                    ]
+                )
+                return sp
+
             async with session.post(
                 f"{collector.base_url}/v1/traces",
                 headers=ingest_headers,
@@ -596,30 +656,52 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
                                     {"key": "service.name", "value": {"stringValue": "ua"}}
                                 ]
                             },
-                            "scopeSpans": [{"scope": {"name": "ua.test"}, "spans": big_spans}],
+                            "scopeSpans": [
+                                {
+                                    "scope": {"name": "ua.test"},
+                                    "spans": [_rich_span(i) for i in range(400)],
+                                }
+                            ],
                         }
                     ]
                 },
             ) as resp:
                 assert resp.status == 200
 
+            # Confirm the unbounded full trace exceeds 512 KiB on the wire.
+            async with session.get(
+                f"{collector.base_url}/api/agent/telemetry/person/traces/{big_trace}",
+                headers={"Authorization": "Bearer acq-agent-tok"},
+                params={"owner": "alice"},
+            ) as full_resp:
+                assert full_resp.status == 200
+                full_raw = await full_resp.read()
+                assert len(full_raw) > 512 * 1024
+
         with (
             _bound_agent(alice_agent),
             patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
         ):
             trimmed = json.loads(
-                await telemetry_tools.get_telemetry_trace(big_trace, max_spans=5)
+                await telemetry_tools.get_telemetry_trace(big_trace, max_spans=15)
             )
-            assert trimmed["span_count"] == 12
+            assert "error" not in trimmed
+            assert trimmed["span_count"] == 400
             assert trimmed["truncated"] is True
-            assert trimmed["returned_span_count"] == 5
-            assert len(trimmed["spans"]) == 5
+            assert trimmed["returned_span_count"] == 15
+            assert len(trimmed["spans"]) == 15
+            assert trimmed["spans"][0]["depth"] == 0
+            assert trimmed["spans"][-1]["depth"] == 14
 
             with patch.object(telemetry_tools, "_MAX_TRACE_FETCH_BYTES", 512):
-                capped = json.loads(await telemetry_tools.get_telemetry_trace(big_trace))
+                capped = json.loads(
+                    await telemetry_tools.get_telemetry_trace(big_trace, max_spans=15)
+                )
                 assert capped.get("truncated") is True
                 assert "error" in capped
-                assert "limit" in capped["error"].lower()
+                assert "max_spans" in capped["error"]
+                assert "tool_name" not in capped["error"]
+                assert "since/until" not in capped["error"]
 
         # ------------------------------------------------------------------
         # 4. Credential isolation: missing ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN fails closed

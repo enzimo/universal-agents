@@ -17,6 +17,12 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
+from runtime_settings.telemetry import (
+    DEBUG_PREVIEW_MAX_CHARS_MAX,
+    DEBUG_PREVIEW_MAX_CHARS_MIN,
+    PREVIEW_MAX_CHARS_MAX,
+    PREVIEW_MAX_CHARS_MIN,
+)
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from runtime_settings.values import deep_merge_dicts
 from runtime_settings.values import (
@@ -544,7 +550,8 @@ def _project_telemetry(
                 ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
             ),
             field_name="activity_collector.preview_max_chars",
-            max_value=8192,
+            min_value=PREVIEW_MAX_CHARS_MIN,
+            max_value=PREVIEW_MAX_CHARS_MAX,
         ),
         "activity_collector_debug_preview_enabled": bool(
             activity_collector_cfg.get(
@@ -558,7 +565,8 @@ def _project_telemetry(
                 ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
             ),
             field_name="activity_collector.debug_preview_max_chars",
-            max_value=16384,
+            min_value=DEBUG_PREVIEW_MAX_CHARS_MIN,
+            max_value=DEBUG_PREVIEW_MAX_CHARS_MAX,
         ),
         "activity_collector_otlp_ingest_enabled": bool(
             activity_collector_cfg.get(

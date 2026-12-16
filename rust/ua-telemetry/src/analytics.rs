@@ -1340,6 +1340,8 @@ pub struct TraceListReport {
 pub struct TraceDetailReport {
     pub trace_id: String,
     pub span_count: usize,
+    pub returned_span_count: usize,
+    pub truncated: bool,
     pub total_duration_ms: i64,
     pub spans: Vec<ProjectedSpan>,
 }
@@ -1451,37 +1453,26 @@ fn order_spans_depth_first(spans: &[TelemetrySpan], audience: &AudienceView) -> 
 
     let mut out = Vec::with_capacity(sorted.len());
     let mut visited: HashSet<&str> = HashSet::new();
-    fn dfs<'a>(
-        sp: &'a TelemetrySpan,
-        depth: usize,
-        children: &HashMap<&'a str, Vec<&'a TelemetrySpan>>,
-        visited: &mut HashSet<&'a str>,
-        audience: &AudienceView,
-        out: &mut Vec<ProjectedSpan>,
-    ) {
-        if !visited.insert(sp.span_id.as_str()) {
-            return;
+    // C115: iterative DFS with an explicit stack so a deep parent chain (e.g. 5,000 spans)
+    // can never overflow a Tokio worker thread's 2 MiB stack.
+    let mut stack: Vec<(&TelemetrySpan, usize)> = Vec::new();
+    for start in roots.into_iter().chain(sorted) {
+        if visited.contains(start.span_id.as_str()) {
+            continue;
         }
-        out.push(project_span(sp, audience, depth));
-        if let Some(kids) = children.get(sp.span_id.as_str()) {
-            for kid in kids {
-                dfs(
-                    kid,
-                    depth.saturating_add(1),
-                    children,
-                    visited,
-                    audience,
-                    out,
-                );
+        stack.push((start, 0));
+        while let Some((sp, depth)) = stack.pop() {
+            if !visited.insert(sp.span_id.as_str()) {
+                continue;
             }
-        }
-    }
-    for root in roots {
-        dfs(root, 0, &children, &mut visited, audience, &mut out);
-    }
-    for sp in sorted {
-        if !visited.contains(sp.span_id.as_str()) {
-            dfs(sp, 0, &children, &mut visited, audience, &mut out);
+            out.push(project_span(sp, audience, depth));
+            if let Some(kids) = children.get(sp.span_id.as_str()) {
+                for kid in kids.iter().rev() {
+                    if !visited.contains(kid.span_id.as_str()) {
+                        stack.push((kid, depth.saturating_add(1)));
+                    }
+                }
+            }
         }
     }
     out
@@ -2175,6 +2166,7 @@ pub async fn query_trace_detail(
     trace_id: &str,
     team_id: Option<String>,
     through_sequence: Option<i64>,
+    limit: Option<usize>,
 ) -> Result<Option<TraceDetailReport>, AnalyticsError> {
     let tid = trace_id.trim();
     if tid.is_empty() {
@@ -2204,14 +2196,31 @@ pub async fn query_trace_detail(
         .map(|s| s.end_time_unix_nano)
         .max()
         .unwrap_or(min_start);
-    let ordered = order_spans_depth_first(&spans, audience);
+    let mut ordered = order_spans_depth_first(&spans, audience);
+    let total_span_count = ordered.len();
     let max_span_dur = ordered.iter().map(|s| s.duration_ms).max().unwrap_or(0);
     let total_duration_ms = ((max_end.saturating_sub(min_start)) / 1_000_000)
         .max(max_span_dur)
         .max(0);
+    // C116: apply server-side span limit after depth-first ordering so large traces stay bounded
+    // over HTTP without forcing callers to download and discard the entire span tree.
+    let truncated = if let Some(raw_limit) = limit {
+        let cap = raw_limit.clamp(1, MAX_ANALYTICS_ROWS);
+        if ordered.len() > cap {
+            ordered.truncate(cap);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let returned_span_count = ordered.len();
     Ok(Some(TraceDetailReport {
         trace_id: tid.to_string(),
-        span_count: ordered.len(),
+        span_count: total_span_count,
+        returned_span_count,
+        truncated,
         total_duration_ms,
         spans: ordered,
     }))
@@ -2888,5 +2897,103 @@ mod tests {
             after_in_scope_del.scope.retention_aged_out,
             "deleting oldest row inside bounded scope must flip retention_aged_out=true"
         );
+    }
+
+    #[tokio::test]
+    async fn c115_c116_deep_span_chain_is_iterative_and_respects_limit() {
+        let dir = TempDir::new().unwrap();
+        let store = TelemetryStore::Sqlite(
+            SqliteStore::open_rw(&dir.path().join("deep.db"))
+                .await
+                .unwrap(),
+        );
+        let trace_id = "dddddddddddddddddddddddddddddddd";
+        let now_iso = format_utc_iso(Utc::now());
+        let base_ns: i64 = 1_750_000_000_000_000_000;
+
+        // Insert a 5,000-span linear parent chain in 500-span chunks (matching OTLP ingest).
+        for chunk_start in (0usize..5_000).step_by(500) {
+            let batch: Vec<crate::models::Checked<TelemetrySpan>> = (chunk_start
+                ..(chunk_start + 500))
+                .map(|i| {
+                    let span_id = format!("{i:016x}");
+                    let parent_span_id = if i == 0 {
+                        None
+                    } else {
+                        Some(format!("{:016x}", i - 1))
+                    };
+                    TelemetrySpan {
+                        span_row_id: format!("{trace_id}:{span_id}"),
+                        ingest_seq: None,
+                        trace_id: trace_id.to_string(),
+                        span_id,
+                        parent_span_id,
+                        service_name: Some("ua".into()),
+                        scope_name: Some("ua.test".into()),
+                        name: format!("span_{i}"),
+                        kind: 1,
+                        start_time_unix_nano: base_ns + (i as i64) * 1_000_000,
+                        end_time_unix_nano: base_ns + (i as i64 + 1) * 1_000_000,
+                        duration_ms: 1,
+                        status_code: 1,
+                        status_message: None,
+                        created_at: now_iso.clone(),
+                        team_id: Some("team_a".into()),
+                        owner_canonical_user_id: Some("alice".into()),
+                        visibility_scope: VisibilityScope::Person,
+                        top_level_task_id: None,
+                        task_id: None,
+                        agent_id: None,
+                        attributes: serde_json::json!({}),
+                        events: Vec::new(),
+                        resource: serde_json::json!({}),
+                    }
+                    .into_checked()
+                    .unwrap()
+                })
+                .collect();
+            store.upsert_spans(batch).await.unwrap();
+        }
+
+        // Unbounded query must survive a 5,000-deep chain without stack overflow (C115).
+        let full = query_trace_detail(
+            &store,
+            &AudienceView::Person {
+                owner: "alice".into(),
+            },
+            trace_id,
+            Some("team_a".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("trace exists");
+        assert_eq!(full.span_count, 5_000);
+        assert_eq!(full.returned_span_count, 5_000);
+        assert!(!full.truncated);
+        assert_eq!(full.spans.len(), 5_000);
+        assert_eq!(full.spans.iter().map(|s| s.depth).max(), Some(4_999));
+
+        // Bounded query cuts on the server while keeping total span_count intact (C116).
+        let capped = query_trace_detail(
+            &store,
+            &AudienceView::Person {
+                owner: "alice".into(),
+            },
+            trace_id,
+            Some("team_a".into()),
+            None,
+            Some(40),
+        )
+        .await
+        .unwrap()
+        .expect("trace exists");
+        assert_eq!(capped.span_count, 5_000);
+        assert_eq!(capped.returned_span_count, 40);
+        assert!(capped.truncated);
+        assert_eq!(capped.spans.len(), 40);
+        assert_eq!(capped.spans.first().unwrap().depth, 0);
+        assert_eq!(capped.spans.last().unwrap().depth, 39);
     }
 }

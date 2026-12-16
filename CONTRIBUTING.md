@@ -171,7 +171,13 @@ AnyDoc's `pdf-inspector` requires `ttf-parser 0.25.1`, which has
 [pdf-inspector 1.24.0](https://docs.rs/crate/pdf-inspector/1.24.0/source/Cargo.toml)
 still requires that parser. Retain AnyDoc's current API and document formats while
 tracking the upstream font-parser replacement; do not suppress the advisory.
-The yanked `chacha20 0.10.1` pin has been replaced by `0.10.2`.
+The yanked `chacha20 0.10.1` pin has been replaced by `0.10.2`, and the yanked
+`pin-project-lite 0.2.17` pin has been updated to the latest non-yanked patch release.
+`chrono 0.4.45` (`RUSTSEC-2026-0543`, unmaintained) was already present transitively
+through `cedar-policy-core`, `lopdf`, and `calamine` and is now also a direct
+dependency of `ua-telemetry` for RFC 3339 timestamp formatting/parsing; keep it
+tracked for a coordinated workspace migration to `jiff` or `time` rather than
+suppressing the advisory.
 ZIP 8 is also yanked and vulnerable. Until the document-converter dependencies
 publish compatible releases, checksum-verified source patches retain their current
 versions with ZIP 9.1.3. See [the source patch record](rust/vendor/README.md) for

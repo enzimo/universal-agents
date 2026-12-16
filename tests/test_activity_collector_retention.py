@@ -371,7 +371,8 @@ def test_python_retention_rules_and_upgrade_fixture_match_rust_collector(
     rust_rule_ids = [r["rule_id"] for r in result["outcomes"]]
     assert rust_rule_ids == py_rule_ids
 
-    # Verify scripts/upgrade_schema_fixture.py capture-telemetry parses cleanly into SQLite tables.
+    # Verify scripts/upgrade_schema_fixture.py capture-telemetry parses cleanly into SQLite tables
+    # AND appends to an existing Python capture file without overwriting its statements (C120).
     cap_path = tmp_path / "telemetry_capture.sql"
     assert capture_telemetry_schema(cap_path, dialect="sqlite") == 0
     stmts = read_statements(cap_path)
@@ -388,3 +389,17 @@ def test_python_retention_rules_and_upgrade_fixture_match_rust_collector(
         } <= found
     finally:
         conn.close()
+
+    existing_cap = tmp_path / "existing_capture.sql"
+    existing_cap.write_text(
+        "-- release: 0.10.0\nCREATE TABLE IF NOT EXISTS python_side_table (id TEXT PRIMARY KEY);\n",
+        encoding="utf-8",
+    )
+    assert capture_telemetry_schema(existing_cap, dialect="sqlite") == 0
+    combined = read_statements(existing_cap)
+    assert any("python_side_table" in s for s in combined)
+    assert any("telemetry_turns" in s for s in combined)
+    # Re-running capture-telemetry on the same file does not duplicate statements.
+    before_len = len(combined)
+    assert capture_telemetry_schema(existing_cap, dialect="sqlite") == 0
+    assert len(read_statements(existing_cap)) == before_len

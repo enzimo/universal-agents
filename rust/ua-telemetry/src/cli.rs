@@ -626,6 +626,7 @@ where
         &trace_id,
         req.team_id,
         req.through_sequence,
+        req.limit,
     )
     .await
     .map_err(|e| e.to_string())?
@@ -1605,6 +1606,8 @@ mod tests {
         let detail = TraceDetailReport {
             trace_id: "tr_cyc".into(),
             span_count: 3,
+            returned_span_count: 3,
+            truncated: false,
             total_duration_ms: 30,
             spans: vec![
                 mk_span("a", Some("b"), 0),

@@ -2219,6 +2219,7 @@ async fn run_trace_detail_query(
         &trace_id,
         req.team_id,
         req.through_sequence,
+        req.limit,
     )
     .await
     {

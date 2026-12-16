@@ -46,6 +46,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
+use rustls_pki_types::pem::PemObject as _;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
@@ -994,7 +995,7 @@ fn load_root_cert_store(
         })?;
         let mut reader = BufReader::new(file);
         let mut added = 0usize;
-        for cert_res in rustls_pemfile::certs(&mut reader) {
+        for cert_res in CertificateDer::pem_reader_iter(&mut reader) {
             let cert = cert_res.map_err(|err| {
                 StorageError::InvalidArgument(format!(
                     "Invalid PEM certificate in sslrootcert '{}': {err}",
@@ -4190,7 +4191,10 @@ CduMkG80nQ==
 
     fn parse_single_pem_der(pem: &str) -> CertificateDer<'static> {
         let mut reader = BufReader::new(pem.as_bytes());
-        rustls_pemfile::certs(&mut reader).next().unwrap().unwrap()
+        CertificateDer::pem_reader_iter(&mut reader)
+            .next()
+            .unwrap()
+            .unwrap()
     }
 
     #[test]

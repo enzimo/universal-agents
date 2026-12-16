@@ -31,6 +31,7 @@ from strands import tool
 from custom_agents.access_runtime import verified_person_id
 from custom_agents.telemetry_capture import (
     _has_unverified_person_claim,
+    _is_system_origin,
     _lookup_active_task_and_info,
 )
 from custom_tools.provider_contract import ToolProvider
@@ -49,7 +50,7 @@ _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _MAX_AGENT_RESULT_LIMIT = 200
 _MAX_AGENT_RESPONSE_BYTES = 262_144  # 256 KiB cap for standard telemetry responses (C114)
 _MAX_TRACE_FETCH_BYTES = 524_288  # 512 KiB raw fetch cap before span trimming (C114)
-_DEFAULT_TRACE_MAX_SPANS = 100
+_DEFAULT_TRACE_MAX_SPANS = 40  # C116: fits under 20k-token per-call budget even for full Strands spans
 _HARD_TRACE_MAX_SPANS = 200
 
 
@@ -111,7 +112,14 @@ def _resolve_agent_telemetry_audience(agent: Any) -> tuple[str, str | None]:
             "Unable to verify who this task belongs to; telemetry inspection is refused until identity is verified."
         )
 
-    return "system", None
+    # C121(4): Restrict system-wide aggregate view to genuine system-origin work
+    # (system agents or timer/self-requested runs), matching the documented rule.
+    if _is_system_origin(agent, metas):
+        return "system", None
+
+    raise _TelemetryAccessError(
+        "Telemetry inspection requires either a verified person request or a system maintenance run."
+    )
 
 
 def _resolve_collector_base_url(agent: Any) -> str:
@@ -173,6 +181,7 @@ async def _fetch_collector_json(
     path: str,
     params: Mapping[str, Any] | None = None,
     max_response_bytes: int = _MAX_AGENT_RESPONSE_BYTES,
+    over_limit_hint: str = "Narrow the query with since/until, tool_name, task_id, or a smaller limit.",
 ) -> dict[str, Any]:
     base_url = _resolve_collector_base_url(agent)
     token = _resolve_agent_query_token(agent)
@@ -201,8 +210,7 @@ async def _fetch_collector_json(
                     return {
                         "error": (
                             f"Telemetry response exceeded the {max_response_bytes // 1024} KiB "
-                            "agent context limit. Narrow the query with since/until, tool_name, "
-                            "task_id, or a smaller limit."
+                            f"agent context limit. {over_limit_hint}"
                         ),
                         "truncated": True,
                     }
@@ -495,9 +503,9 @@ async def get_telemetry_trace(
 ) -> str:
     """Inspect the span tree of one local metadata-only OTLP trace visible to the verified person.
 
-    Bounds the returned spans (default 100, maximum 200) and response size so large traces
-    never overflow model context. Returns 404 for another person's or unverified trace;
-    refused on system maintenance runs.
+    Cuts on the collector to at most ``max_spans`` spans (default 40, maximum 200) and bounds
+    response size so large traces never overflow model context. Returns 404 for another person's
+    or unverified trace; refused on system maintenance runs.
     """
     try:
         agent = _require_agent()
@@ -515,17 +523,18 @@ async def get_telemetry_trace(
         cleaned_trace = _clean_text(trace_id)
         if not cleaned_trace:
             return json.dumps({"error": "trace_id is required."})
-        encoded = urllib.parse.quote(cleaned_trace, safe="")
-        data = await _fetch_collector_json(
-            agent,
-            path=f"/api/agent/telemetry/person/traces/{encoded}",
-            params={"owner": owner},
-            max_response_bytes=_MAX_TRACE_FETCH_BYTES,
-        )
         span_cap = _clamp_limit(
             max_spans,
             default=_DEFAULT_TRACE_MAX_SPANS,
             maximum=_HARD_TRACE_MAX_SPANS,
+        )
+        encoded = urllib.parse.quote(cleaned_trace, safe="")
+        data = await _fetch_collector_json(
+            agent,
+            path=f"/api/agent/telemetry/person/traces/{encoded}",
+            params={"owner": owner, "limit": str(span_cap)},
+            max_response_bytes=_MAX_TRACE_FETCH_BYTES,
+            over_limit_hint="Pass a smaller max_spans value (for example, max_spans=20).",
         )
         spans = data.get("spans")
         if isinstance(spans, list) and len(spans) > span_cap:

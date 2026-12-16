@@ -23,8 +23,8 @@ Capture a release from a run that passes, with its Cedar authorizer and
 telemetry collector built (``cargo build -p ua-cedar-authorizer -p ua-telemetry``)
 so the access and telemetry tests run:
 ``scripts/run_tests.sh fast --capture-schema FILE``. To append the Rust
-``ua-telemetry`` SQLite schema to a capture (since ``ua-telemetry`` owns its
-tables in Rust rather than Python's ``sqlite3``), run:
+``ua-telemetry`` SQLite schema to that capture file (or create a standalone
+capture file when ``FILE`` does not exist yet), run:
 
     scripts/upgrade_schema_fixture.py capture-telemetry FILE
 
@@ -48,7 +48,6 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from activity_collector.binary import resolve_telemetry_binary  # noqa: E402
 from storage.sqlite_vec_support import load_sqlite_vec  # noqa: E402
 
 HEADER = """-- Oldest form of every table, index and trigger the {label} releases created (SQLite),
@@ -289,7 +288,14 @@ def _split_sql_statements(raw_sql: str) -> list[str]:
 
 
 def capture_telemetry_schema(out: Path, *, dialect: str = "sqlite") -> int:
-    """Export canonical Rust ``ua-telemetry`` DDL as a capture file for ``merge`` / ``diff`` (C09)."""
+    """Export canonical Rust ``ua-telemetry`` DDL into ``out`` (C09, C120).
+
+    If ``out`` already exists (for example, produced by ``--capture-schema``),
+    its release header, skipped-test lines, and existing SQL statements are
+    preserved and non-duplicate telemetry statements are appended.
+    """
+    from activity_collector.binary import resolve_telemetry_binary
+
     binary = resolve_telemetry_binary()
     proc = subprocess.run(
         [str(binary), "schema", "--dialect", dialect],
@@ -301,11 +307,24 @@ def capture_telemetry_schema(out: Path, *, dialect: str = "sqlite") -> int:
         raise SystemExit(
             f"ua-telemetry schema --dialect {dialect} failed (exit {proc.returncode}): {proc.stderr.strip()}"
         )
-    statements = _split_sql_statements(proc.stdout)
+    telemetry_statements = _split_sql_statements(proc.stdout)
+    if out.exists():
+        existing_text = out.read_text(encoding="utf-8")
+        existing_statements = set(read_statements(out))
+        to_append = [stmt for stmt in telemetry_statements if stmt not in existing_statements]
+        suffix = "".join(f"{stmt};\n" for stmt in to_append)
+        if existing_text and not existing_text.endswith("\n"):
+            existing_text += "\n"
+        out.write_text(existing_text + suffix, encoding="utf-8")
+        print(
+            f"{out}: appended {len(to_append)} statement(s) from ua-telemetry ({dialect}); "
+            f"kept {len(existing_statements)} existing statement(s)"
+        )
+        return 0
     release = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
-    lines = [f"{RELEASE}{release}\n"] + [f"{stmt};\n" for stmt in statements]
+    lines = [f"{RELEASE}{release}\n"] + [f"{stmt};\n" for stmt in telemetry_statements]
     out.write_text("".join(lines), encoding="utf-8")
-    print(f"{out}: {len(statements)} statement(s) captured from ua-telemetry ({dialect})")
+    print(f"{out}: {len(telemetry_statements)} statement(s) captured from ua-telemetry ({dialect})")
     return 0
 
 

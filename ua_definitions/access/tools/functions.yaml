@@ -842,9 +842,10 @@ tools:
     provider: telemetry
     display_name: Scoped telemetry inspection
     description: >-
-      Inspect raw token usage and coverage, correlated tool actions, diagnostic
-      observations, and local traces strictly within the caller's verified
-      visibility scope.
+      Inspect model token usage and coverage, failed or denied tool calls and
+      correlated actions, task timelines, latency and failovers, diagnostic
+      observations, and local traces within the caller's verified visibility
+      scope.
     tool_sets: [team_lead_runtime, system_duties]
     functions:
       get_telemetry_summary: read

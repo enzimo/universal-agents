@@ -3138,15 +3138,27 @@ class AccessDecisionHook:
         tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
         initial_task_id = _bound_task_id()
         attempt_number = self._next_action_attempt(initial_task_id, op_id)
-        input_fp = compute_input_fingerprint(function, arguments)
-        capture_settings = get_agent_capture_settings(self.agent)
-        # Resolve verified owner/scope/lineage and bounded input preview once per call (C85, C86, C89).
-        telemetry_ctx = resolve_telemetry_context(self.agent, task_id=initial_task_id)
-        prepared_input = (
-            prepare_preview(arguments, capture_settings=capture_settings)
-            if arguments is not None
-            else None
-        )
+        # C121(5): Guard telemetry prep so a capture fault can never block a tool access decision.
+        try:
+            input_fp = compute_input_fingerprint(function, arguments)
+            capture_settings = get_agent_capture_settings(self.agent)
+            # Resolve verified owner/scope/lineage and bounded input preview once per call (C85, C86, C89).
+            telemetry_ctx = resolve_telemetry_context(self.agent, task_id=initial_task_id)
+            prepared_input = (
+                prepare_preview(arguments, capture_settings=capture_settings)
+                if arguments is not None
+                else None
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "Telemetry capture preparation failed in access hook; continuing without preview. "
+                "event=access_hook_telemetry_prep_failed tool=%s error=%s",
+                function,
+                exc,
+            )
+            input_fp = None
+            telemetry_ctx = None
+            prepared_input = None
         # Emit 'proposed' here where op_id and the complete tool input are known (C85).
         self._emit_action(
             action_id=op_id,

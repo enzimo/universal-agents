@@ -28,6 +28,12 @@ ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV = "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN
 
 ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV = "ACTIVITY_COLLECTOR_POSTGRES_DSN"
 
+# Shared preview size bounds matching Rust ActivityCollectorRuntimeManifestV1 (C121(3)).
+PREVIEW_MAX_CHARS_MIN = 64
+PREVIEW_MAX_CHARS_MAX = 2_048
+DEBUG_PREVIEW_MAX_CHARS_MIN = 512
+DEBUG_PREVIEW_MAX_CHARS_MAX = 4_096
+
 
 class CollectorSqliteStorageSettings(BaseModel):
     path: Optional[str] = STORAGE_DEFAULTS.activity_collector_db_path.value
@@ -179,13 +185,19 @@ class ActivityCollectorSettings(BaseModel):
             raise ValueError(
                 "activity_collector.max_buffered_events must be at most 100000."
             )
-        if info.field_name == "preview_max_chars" and (parsed < 64 or parsed > 2_048):
+        if info.field_name == "preview_max_chars" and (
+            parsed < PREVIEW_MAX_CHARS_MIN or parsed > PREVIEW_MAX_CHARS_MAX
+        ):
             raise ValueError(
-                "activity_collector.preview_max_chars must be between 64 and 2048."
+                f"activity_collector.preview_max_chars must be between "
+                f"{PREVIEW_MAX_CHARS_MIN} and {PREVIEW_MAX_CHARS_MAX}."
             )
-        if info.field_name == "debug_preview_max_chars" and (parsed < 512 or parsed > 4_096):
+        if info.field_name == "debug_preview_max_chars" and (
+            parsed < DEBUG_PREVIEW_MAX_CHARS_MIN or parsed > DEBUG_PREVIEW_MAX_CHARS_MAX
+        ):
             raise ValueError(
-                "activity_collector.debug_preview_max_chars must be between 512 and 4096."
+                f"activity_collector.debug_preview_max_chars must be between "
+                f"{DEBUG_PREVIEW_MAX_CHARS_MIN} and {DEBUG_PREVIEW_MAX_CHARS_MAX}."
             )
         return parsed
 
