@@ -55,6 +55,21 @@ class _Records:
         return self.records.get(task_id)
 
 
+@pytest.fixture(autouse=True)
+def _route_fail_subtask_to_spy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_agents import subtask_watchdog_runtime
+
+    real_fail = subtask_watchdog_runtime._fail_subtask_and_reconcile_parent
+
+    async def _dispatch(agent, **kwargs):
+        spy = getattr(agent, "fail_subtask_spy", None)
+        if spy is not None:
+            return await spy(**kwargs)
+        return await real_fail(agent, **kwargs)
+
+    monkeypatch.setattr(subtask_watchdog_runtime, "_fail_subtask_and_reconcile_parent", _dispatch)
+
+
 def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: list | None = None,
                     records: Optional[_Records] = None, lane_seconds: float = 0.0,
                     withdrawn: bool = True) -> SimpleNamespace:
@@ -74,7 +89,7 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
         id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
         _logger=logging.getLogger("test.team_directory"),
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run), get_pending_subtasks=lambda: subtasks, get_parent_task_id=lambda task_id: f"parent_of_{task_id}", get_task_info=lambda task_id: None, is_terminal_state=lambda state: False, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "request_1")),
-        _fail_subtask_and_reconcile_parent=AsyncMock(), _delegated_task_repository=records or _Records(),
+        fail_subtask_spy=AsyncMock(), _delegated_task_repository=records or _Records(),
         _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
         team_comms=SimpleNamespace(),
     )
@@ -160,13 +175,13 @@ async def test_a_subtask_nobody_took_from_the_departed_agents_mailbox_is_failed(
     await agent_exited(owner, member("worker_1", "Researcher-1"), "exiting")
 
     failed = sorted(call.kwargs["subtask_info"].task.task_id
-                    for call in owner._fail_subtask_and_reconcile_parent.await_args_list)
+                    for call in owner.fail_subtask_spy.await_args_list)
     assert failed == ["sub_1", "sub_3"]
     # Its message was withdrawn via protocol 1 task.stop to work.team (sub_1 has no record to say where it is).
     owner._protocol1_work_bridge.send_task_stop.assert_awaited_once()
     stop_kwargs = owner._protocol1_work_bridge.send_task_stop.await_args.kwargs
     assert stop_kwargs["task_id"] == "sub_3" and stop_kwargs["holder_agent_id"] is None
-    call = owner._fail_subtask_and_reconcile_parent.await_args_list[0]
+    call = owner.fail_subtask_spy.await_args_list[0]
     assert call.kwargs["parent_task_id"] == "parent_of_sub_1"
     assert "Researcher-1 left before taking it" in call.kwargs["error_message"]
     # Only the subtask fails: the parent's turn resumes to decide again (F6).
@@ -176,13 +191,13 @@ async def test_a_subtask_nobody_took_from_the_departed_agents_mailbox_is_failed(
 @pytest.mark.asyncio
 async def test_one_subtask_that_cannot_be_failed_does_not_keep_the_others_waiting(caplog) -> None:
     owner = directory_owner(pending=[subtask("sub_1", "worker_1"), subtask("sub_2", "worker_1")])
-    owner._fail_subtask_and_reconcile_parent.side_effect = [OSError("database is locked"), None]
+    owner.fail_subtask_spy.side_effect = [OSError("database is locked"), None]
 
     with caplog.at_level(logging.INFO):
         await agent_exited(owner, member("worker_1", "Researcher-1"), "exiting")
 
     assert [call.kwargs["subtask_info"].task.task_id
-            for call in owner._fail_subtask_and_reconcile_parent.await_args_list] == ["sub_1", "sub_2"]
+            for call in owner.fail_subtask_spy.await_args_list] == ["sub_1", "sub_2"]
     assert "event=team_agent_left_subtask_fail_error" in caplog.text and "subtask_id=sub_1" in caplog.text
 
 
@@ -206,7 +221,7 @@ async def test_requests_waiting_on_a_departed_worker_are_failed_side_by_side(
         if started[-1] == "sub_1":
             await turn_of_a.wait()  # request_a's parent turn is still running
 
-    owner._fail_subtask_and_reconcile_parent = AsyncMock(side_effect=fail)
+    owner.fail_subtask_spy = AsyncMock(side_effect=fail)
     exiting = asyncio.create_task(agent_exited(owner, member("worker_1", "Researcher-1"), "exiting"))
     for _ in range(100):
         if "sub_3" in started:
@@ -249,7 +264,7 @@ async def test_a_subtask_a_worker_took_is_left_to_custody_recovery(record, caplo
     with caplog.at_level(logging.INFO):
         await agent_exited(owner, member("worker_1", "Researcher-1"), "session_closed")
 
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
     assert "event=team_agent_left_subtask_kept" in caplog.text
 
 
@@ -267,7 +282,7 @@ async def test_a_subtask_whose_message_cannot_be_withdrawn_is_not_failed(record,
     with caplog.at_level(logging.INFO):
         await agent_exited(owner, member("worker_1", "Researcher-1"), "session_closed")
 
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
     assert f"event={event}" in caplog.text
 
 
@@ -278,7 +293,7 @@ async def test_when_the_records_cannot_be_read_nothing_is_failed(caplog) -> None
     with caplog.at_level(logging.ERROR):
         await agent_exited(owner, member("worker_1", "Researcher-1"), "exiting")
 
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
     assert "event=team_agent_left_subtask_unread" in caplog.text
 
 
@@ -290,7 +305,7 @@ async def test_a_second_agent_with_the_same_name_cannot_fail_the_first_ones_subt
 
     await agent_exited(owner, member("worker_9", "Researcher-1"), "exiting")
 
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
 
 
 # -- the host hands each agent its views in order (AgentProcessHost._team_changed) -----------------
@@ -382,7 +397,7 @@ async def test_a_restored_agent_fails_only_subtasks_whose_target_left_for_good()
 
     await check_departed_targets(owner, reader)
 
-    [call] = owner._fail_subtask_and_reconcile_parent.await_args_list
+    [call] = owner.fail_subtask_spy.await_args_list
     assert call.kwargs["subtask_info"].task.task_id == "sub_1"
     assert "Researcher-1 left before taking it" in call.kwargs["error_message"]
 
@@ -398,7 +413,7 @@ async def test_a_restored_agent_reads_its_waiting_subtasks_once_and_says_when_it
         await check_departed_targets(owner, _Reader())
 
     assert "event=team_exit_recovery_unread" in caplog.text
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -428,11 +443,11 @@ async def test_an_agent_that_restored_its_work_checks_it_once_the_view_is_read(m
         check = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(restored(), loop))
         await asyncio.sleep(0.2)
         if not view_read_first:
-            owner._fail_subtask_and_reconcile_parent.assert_not_awaited()  # it waits for the view
+            owner.fail_subtask_spy.assert_not_awaited()  # it waits for the view
             reader.ready.set()
         await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.wait_for(check, 2), loop))
 
-        owner._fail_subtask_and_reconcile_parent.assert_awaited_once()
+        owner.fail_subtask_spy.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -450,7 +465,7 @@ async def test_an_agent_whose_host_stops_before_the_view_is_read_checks_nothing(
     host._stop.set()
     await asyncio.wait_for(check, 2)
 
-    owner._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    owner.fail_subtask_spy.assert_not_awaited()
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", None)
     assert report_restored_work(owner) is None  # without the launcher there is no host and nothing to check
 
@@ -504,7 +519,7 @@ async def test_the_host_hands_on_who_left_for_good_but_not_who_went_quiet() -> N
         await _settle(loop, 0.2)
 
         failed = [call.kwargs["subtask_info"].task.task_id
-                  for call in owner._fail_subtask_and_reconcile_parent.await_args_list]
+                  for call in owner.fail_subtask_spy.await_args_list]
         assert failed == ["sub_1"]
 
 
@@ -540,7 +555,7 @@ def requester(tmp_path):
                            _delegated_task_repository=records,
                            _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
                            team_comms=SimpleNamespace(),
-                           _logger=logging.getLogger("test.requester"), _fail_subtask_and_reconcile_parent=AsyncMock())
+                           _logger=logging.getLogger("test.requester"), fail_subtask_spy=AsyncMock())
 
 
 WORKER_B = member("worker_b", "Researcher-B")
@@ -557,7 +572,7 @@ def _claim(requester, worker: str) -> None:
 async def test_a_subtask_still_waiting_in_the_departed_workers_mailbox_is_failed(requester) -> None:
     await agent_exited(requester, WORKER_B, "exiting")
 
-    [call] = requester._fail_subtask_and_reconcile_parent.await_args_list
+    [call] = requester.fail_subtask_spy.await_args_list
     assert (call.kwargs["parent_task_id"], call.kwargs["subtask_info"].task.task_id) == ("task_parent", "task_sub")
 
 
@@ -565,9 +580,7 @@ async def test_a_subtask_still_waiting_in_the_departed_workers_mailbox_is_failed
 async def test_a_departure_fails_only_the_untaken_subtask_and_resumes_the_parent(requester) -> None:
     """F6 with the real failure step: the parent and a sibling subtask another worker holds go on."""
 
-    from functools import partial
 
-    from custom_agents import subtask_watchdog_runtime
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
@@ -582,8 +595,7 @@ async def test_a_departure_fails_only_the_untaken_subtask_and_resumes_the_parent
     requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
     requester._resume_parent_task_if_ready = AsyncMock()
     requester._send_task_error_response = AsyncMock()
-    requester._fail_subtask_and_reconcile_parent = partial(
-        subtask_watchdog_runtime._fail_subtask_and_reconcile_parent, requester)
+    requester.fail_subtask_spy = None
 
     await agent_exited(requester, WORKER_B, "exiting")
 
@@ -603,9 +615,7 @@ async def test_a_parent_the_failure_step_could_not_resume_is_resumed_once_more_w
         requester, caplog, parent_waits, event, resumes) -> None:
     """C07: the subtask is already failed, so the watchdog no longer sees it; nothing else would resume the parent."""
 
-    from functools import partial
 
-    from custom_agents import subtask_watchdog_runtime
     from custom_messages.enums import ProgressState
 
     manager = requester.task_manager
@@ -614,8 +624,7 @@ async def test_a_parent_the_failure_step_could_not_resume_is_resumed_once_more_w
     requester.name = "TeamLead"
     requester._runtime_coordinator = lambda: SimpleNamespace(defer_subtask_failure_if_blocked=lambda **_: False)
     requester._resume_parent_task_if_ready = AsyncMock(side_effect=[OSError("database is locked"), None])
-    requester._fail_subtask_and_reconcile_parent = partial(
-        subtask_watchdog_runtime._fail_subtask_and_reconcile_parent, requester)
+    requester.fail_subtask_spy = None
 
     with caplog.at_level(logging.INFO):
         await agent_exited(requester, WORKER_B, "exiting")
@@ -637,7 +646,7 @@ async def test_a_handed_back_subtask_another_worker_runs_is_not_failed_when_its_
 
     await agent_exited(requester, WORKER_B, "exiting")
 
-    requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    requester.fail_subtask_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -653,7 +662,7 @@ async def test_a_handback_the_requester_has_not_finished_handling_fails_nothing(
 
     await agent_exited(requester, WORKER_B, "exiting")
 
-    requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    requester.fail_subtask_spy.assert_not_awaited()
     requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
 
 
@@ -685,7 +694,7 @@ async def test_a_claim_that_arrives_after_the_exit_was_seen_finds_its_subtask_st
     await agent_exited(requester, WORKER_B, "session_closed")
     _claim(requester, "worker_b2")  # the restarted worker reports what it holds
 
-    requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    requester.fail_subtask_spy.assert_not_awaited()
     requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
     assert requester._delegated_task_repository.get("team_one", "task_sub").status == "running"
 
@@ -701,7 +710,7 @@ async def test_a_handback_keeps_repeated_holders_in_order(requester) -> None:
     assert record.holders == ["worker_b", "worker_c", "worker_b"]
     await agent_exited(requester, WORKER_B, "session_closed")
     requester._protocol1_work_bridge.send_task_stop.assert_not_awaited()
-    requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    requester.fail_subtask_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -713,7 +722,7 @@ async def test_a_crashed_workers_claimed_subtask_is_left_for_its_restart_to_take
     await agent_exited(requester, WORKER_B, "session_closed")
     _claim(requester, "worker_b2")  # report_held_delegated_tasks(recovered=True) from the restarted worker
 
-    requester._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    requester.fail_subtask_spy.assert_not_awaited()
     record = requester._delegated_task_repository.get("team_one", "task_sub")
     assert record.holder_agent_id == "worker_b2" and record.status == "running"
 

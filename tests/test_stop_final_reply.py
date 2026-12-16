@@ -2,18 +2,18 @@
 
 import asyncio
 import logging
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from custom_agents import control_runtime
-from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from tests.task_work_support import TurnHost, register_turn
+from custom_agents.control_runtime import cancel_task_tree_locally
 
 
 @pytest.fixture
@@ -27,9 +27,6 @@ def agent(tmp_path):
         _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={},
     )
     agent._consume_stop_reason = lambda task_id: agent._stop_reasons_by_task_id.pop(task_id, None)
-    # The agent's real wrapper, not a stand-in that takes any keyword: the
-    # handler's keywords must match what the agent accepts (#79's send_response).
-    agent._cancel_task_tree_locally = MethodType(UniversalAgent._cancel_task_tree_locally, agent)
     assert manager.add_task(
         Task(task_id="request", task_type=MessageMetaType.REQUEST, problem_statement="work"),
         MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),
@@ -102,7 +99,8 @@ async def test_explicit_stop_owns_the_reply_when_cleanup_is_late(agent, monkeypa
 @pytest.mark.parametrize("send_response", [True, False])
 async def test_agent_cancel_wrapper_passes_the_reply_choice_on(agent, send_response):
     info = agent.task_manager.get_task_info("request")
-    result = await agent._cancel_task_tree_locally(
+    result = await cancel_task_tree_locally(
+    agent,
         task_info=info, reason="stop", signal_pending_subtasks=False, send_response=send_response,
     )
     assert result["cancelled_task_count"] == 1

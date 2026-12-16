@@ -189,8 +189,11 @@ async def _cancel_task(agent: Any, handback: WorkerHandbackRecord, reason: str) 
     parent_id = await manager.operations_runtime.run(manager.get_parent_task_id, task_id)
     subtask = await manager.operations_runtime.run(manager.get_task_info, task_id)
     if parent_id is not None and subtask is not None:
+        from custom_agents import subtask_watchdog_runtime
+
         # The lead's own delegation: fail it so the parent turn resumes.
-        await agent._fail_subtask_and_reconcile_parent(
+        await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+            agent,
             parent_task_id=parent_id,
             subtask_info=subtask,
             error_message=reason,

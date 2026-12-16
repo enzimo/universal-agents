@@ -83,7 +83,6 @@ from custom_messages.enums import (
 )
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref, task_work
-from custom_tools.tool_stop import ToolStop
 from runtime_settings.timed_waits import TimedWaitLimits
 from tests.broker_access_support import (
     TEST_TEAM,
@@ -221,10 +220,9 @@ def _make_runtime_agent(
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
-        _recover_stalled_subtasks=AsyncMock(),
         _logger=logging.getLogger("test.timed_wait_runtime"),
     )
     return agent
@@ -234,6 +232,7 @@ async def _run_real_scheduler_pass(agent: Any, monkeypatch: pytest.MonkeyPatch) 
     """Invoke scheduled_runtime._scheduler_pass with unrelated housekeeping stubbed out."""
 
     monkeypatch.setattr(scheduled_runtime, "observe_liveness", lambda _a: None)
+    monkeypatch.setattr("custom_agents.subtask_watchdog_runtime._recover_stalled_subtasks", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "check_queue_pressure", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", AsyncMock(return_value=0))
     monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", AsyncMock(return_value=0))

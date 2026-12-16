@@ -70,6 +70,7 @@ from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id, new_id_suffix
 from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_scheduler_key
 from tests.test_live_team_services import broker  # noqa: F401 - isolated NATS fixture
+from custom_agents import delegation_runtime
 
 
 pytestmark = [
@@ -1603,7 +1604,7 @@ def _register_manager_delegation(
         target_agent_name=None,
         publish_sequence=None,
     )
-    outbound_subtask = manager._task_request_transport_copy(subtask)
+    outbound_subtask = delegation_runtime._task_request_transport_copy(subtask)
     assert "plan_id" not in outbound_subtask.model_dump()
     assert outbound_subtask.execution_history == []
     return MessageEnvelope(

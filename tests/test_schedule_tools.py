@@ -270,13 +270,18 @@ class _LoopAgent:
     async def _refresh_self_agent_state(self):
         return None
 
-    async def _recover_stalled_subtasks(self):
+
+def _patch_loop_agent_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _noop_watchdog(_agent):
         return None
 
-    async def _enqueue_fired_scheduled_task(self, schedule_id, scheduled_message, **_fire_details):
-        self.enqueued.append((schedule_id, scheduled_message.schedule_id))
-        self._should_exit.set()
+    async def _record_enqueued(agent, schedule_id, scheduled_message, **_fire_details):
+        agent.enqueued.append((schedule_id, scheduled_message.schedule_id))
+        agent._should_exit.set()
         return True
+
+    monkeypatch.setattr("custom_agents.subtask_watchdog_runtime._recover_stalled_subtasks", _noop_watchdog)
+    monkeypatch.setattr("custom_agents.scheduled_runtime.enqueue_fired_scheduled_task", _record_enqueued)
 
 
 def test_schedule_tools_create_pause_resume_disable_and_remove(tmp_path: Path):
@@ -482,7 +487,8 @@ def test_record_scheduled_run_updates_bounded_memory_and_notification_decision(
     assert memory.state.domain["last_event_id"] == "goal:gakpo:47"
 
 
-def test_scheduler_loop_updates_schedule_with_claim_token_after_acceptance():
+def test_scheduler_loop_updates_schedule_with_claim_token_after_acceptance(monkeypatch):
+    _patch_loop_agent_runtime(monkeypatch)
     scheduled_message = ScheduledMessage(
         schedule_id="sched_loop",
         next_fire_at=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
@@ -507,12 +513,13 @@ def test_scheduler_loop_updates_schedule_with_claim_token_after_acceptance():
     }
 
 
-def test_the_lead_claims_parallel_schedules_while_ordinary_work_holds_the_main_lane():
+def test_the_lead_claims_parallel_schedules_while_ordinary_work_holds_the_main_lane(monkeypatch):
     """Owner, 2026-10-29: a schedule set up in a parallel thread runs independently of other work.
 
     Before, no schedule was claimed while the main lane was busy, so its runs
     started late. A worker has no parallel lanes and still waits.
     """
+    _patch_loop_agent_runtime(monkeypatch)
 
     scheduled_message = ScheduledMessage(
         schedule_id="sched_parallel",

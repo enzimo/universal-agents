@@ -1519,7 +1519,6 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
 
     from custom_agents.structured_llm_messages import TaskQueryAction
     from custom_agents.turn_action_outbox_runtime import (
-        _comms_message_from_turn_action,
         _execute_turn_action_record,
     )
     from custom_agents.turn_work_notes import action_starts_wait, decision_finishes_task, leaves_task_open
@@ -1579,10 +1578,8 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         named_agent_type_queue_map={},
         _agent_id_by_name={},
         _logger=logging.getLogger("test_c14"),
-        _comms_message_from_turn_action=lambda act: _comms_message_from_turn_action(None, act),
         _apply_runtime_content_defaults=_identity_defaults,
         _validate_task_turn_llm_output=lambda **_kw: None,
-        _parsed_comms_routing_snapshot=lambda _msg, _hdr: {},
         _validate_outbound_request_routing=lambda **_kw: None,
         _suppress_post_activation_plan_bypass=_none_async,
         _schedule_after_action_report_batch_review=_schedule_aar,
@@ -1691,10 +1688,8 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
         _agent_id_by_name={},
         task_manager=SimpleNamespace(runtime_state_store=coord_ledger._repository, operations_runtime=_DirectOps(), complete_task=lambda tid, _ts: (coord_completed.append(tid), [fake_batch])[1], get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in coord_completed else None, runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda rid: coord_record if rid == "act-c14-2" else None, mark_turn_action_record=lambda _rid, **_kw: None)),
         _logger=logging.getLogger("test_c14"),
-        _comms_message_from_turn_action=lambda act: _comms_message_from_turn_action(None, act),
         _apply_runtime_content_defaults=_identity_defaults,
         _validate_task_turn_llm_output=lambda **_kw: None,
-        _parsed_comms_routing_snapshot=lambda _msg, _hdr: {},
         _validate_outbound_request_routing=lambda **_kw: None,
         _suppress_post_activation_plan_bypass=_none_async,
     )

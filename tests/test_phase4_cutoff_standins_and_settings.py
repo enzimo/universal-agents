@@ -89,6 +89,7 @@ from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 from tests.task_work_support import TurnHost, bind_task
+from custom_agents import turn_action_outbox_runtime
 
 
 def test_cutoff_waiting_rule_defaults_and_projection(tmp_path: Path) -> None:
@@ -1525,7 +1526,6 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
     agent.named_agent_type_queue_map["WebResearchAgent"] = "team-c11_WebResearchAgent"
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
     agent._protocol1_work_bridge = bridge
-    agent._verify_delegation_target = AsyncMock(return_value=True)
 
     # Batch with 3 delegations:
     # 1. Explicit deadline earlier than parent + explicit expected_offline_until.
@@ -1552,13 +1552,14 @@ async def test_turn_action_outbox_delegation_populates_deadline_and_inherits_par
             ),
         ]
     )
-    runtime_decision = agent._turn_decision_from_structured_output(model_decision)
+    runtime_decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, model_decision)
     assert runtime_decision is not None
     task_info = manager.get_task_info("parent-c11")
     assert task_info is not None
 
     bind_task("parent-c11")
-    await agent._execute_turn_decision_outbox(
+    await turn_action_outbox_runtime._execute_turn_decision_outbox(
+    agent,
         decision=runtime_decision,
         incoming_content=parent_task,
         incoming_header=task_info.header,

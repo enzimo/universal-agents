@@ -94,6 +94,7 @@ from tests.test_question_answer_files import (
     _sections,
 )
 from tests.test_turn_files_recording import _files_entries, _messages, _outside, _own, _upload
+from custom_agents import turn_action_outbox_runtime
 
 pytestmark = pytest.mark.integration
 
@@ -195,7 +196,8 @@ async def _turn(agent: Any, task_id: str, actions: list[Any]) -> Any:
     manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, NOW)
     use_agent(agent, task_id)
     info = manager.get_task_info(task_id)
-    return await agent._execute_turn_decision_outbox(
+    return await turn_action_outbox_runtime._execute_turn_decision_outbox(
+    agent,
         decision=StructuredAgentTurnDecision(actions=actions),
         incoming_content=info.task,
         incoming_header=info.header,
@@ -453,7 +455,8 @@ class _LeadTurns:
         self.prompts.append(_prompt(self.lead, msg_content, msg_header, msg_meta))
         p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         sent_before = len(_sent(self.lead))
-        result = await self.lead._execute_turn_decision_outbox(
+        result = await turn_action_outbox_runtime._execute_turn_decision_outbox(
+    self.lead,
             decision=StructuredAgentTurnDecision(
                 actions=[
                     TaskResponseAction(

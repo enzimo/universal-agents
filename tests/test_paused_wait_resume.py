@@ -625,8 +625,11 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     )
     agent = _fake_agent(manager, interrupt_id="i-c15")
     agent._interrupted_turn_sessions[TASK].start_notes = None
-    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
-    agent._clear_active_execution_context = lambda: None
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
     agent._logger = logging.getLogger("test.c15")
 
@@ -721,8 +724,11 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     agent._interrupted_turn_sessions[TASK].start_notes = TurnStartNotes.read(TASK, "Initial start note.", None)
     agent._interrupted_turn_sessions[TASK].pending_recovery_directive = recovery_a
     agent._pending_interrupt_responses[TASK] = _timed_steering("i-c39-wait")
-    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
-    agent._clear_active_execution_context = lambda: None
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
     agent._logger = logging.getLogger("test.c39")
 

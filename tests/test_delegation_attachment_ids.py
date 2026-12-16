@@ -86,6 +86,7 @@ from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     _upload,
     _verify_keys,
 )
+from custom_agents import turn_action_outbox_runtime
 
 pytestmark = pytest.mark.integration
 
@@ -194,7 +195,8 @@ async def _run_turn(agent: Any, task_id: str, actions: list[Any]) -> Any:
     manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, NOW)
     use_agent(agent, task_id)
     info = manager.get_task_info(task_id)
-    return await agent._execute_turn_decision_outbox(
+    return await turn_action_outbox_runtime._execute_turn_decision_outbox(
+    agent,
         decision=StructuredAgentTurnDecision(actions=actions),
         incoming_content=info.task,
         incoming_header=info.header,

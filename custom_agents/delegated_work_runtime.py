@@ -806,7 +806,10 @@ async def fail_after_worker_losses(
         limit,
         ",".join(record.holders),
     )
-    await agent._fail_subtask_and_reconcile_parent(
+    from custom_agents import subtask_watchdog_runtime
+
+    await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+        agent,
         parent_task_id=record.parent_task_id,
         subtask_info=subtask,
         error_message=message,

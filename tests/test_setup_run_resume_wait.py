@@ -42,7 +42,6 @@ from custom_messages.records.tool_setup_runs import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
-from custom_tools.tool_stop import ToolStop
 
 TASK = "task-lead"
 AGENT_ID = "agent-lead"
@@ -80,8 +79,9 @@ def lead(tmp_path: Path) -> SimpleNamespace:
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda task_id: ToolStop(agent_id=AGENT_ID, task_id=task_id),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.setup_run_resume_wait"),
     )
@@ -905,8 +905,9 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.setup_run_c09"),
         _agent_id_by_name={},
@@ -1030,8 +1031,9 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.f7"),
         _agent_id_by_name={},

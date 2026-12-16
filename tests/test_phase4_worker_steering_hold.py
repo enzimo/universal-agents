@@ -1814,17 +1814,33 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     def _consume_stop_reason(tid: str) -> Optional[str]:
         return worker._stop_reasons_by_task_id.pop(tid, None)
 
-    async def _cancel_tree_locally(**kwargs: Any) -> Any:
-        cancel_invocations.append(
-            {
-                "reason": kwargs["reason"],
-                "send_response": kwargs.get("send_response", True),
-            }
-        )
-        return await cancel_task_tree_locally(worker, **kwargs)
+    import contextvars
+
+    orig_cancel_tree = cancel_task_tree_locally
+    orig_handle_interrupted = handle_interrupted_turn
+    in_interrupted_turn: contextvars.ContextVar[bool] = contextvars.ContextVar(
+        "in_interrupted_turn", default=False
+    )
+
+    async def _tracked_interrupted_turn(*args: Any, **kwargs: Any) -> Any:
+        token = in_interrupted_turn.set(True)
+        try:
+            return await orig_handle_interrupted(*args, **kwargs)
+        finally:
+            in_interrupted_turn.reset(token)
+
+    async def _cancel_tree_locally(target_agent: Any, **kwargs: Any) -> Any:
+        if in_interrupted_turn.get():
+            cancel_invocations.append(
+                {
+                    "reason": kwargs["reason"],
+                    "send_response": kwargs.get("send_response", True),
+                }
+            )
+        return await orig_cancel_tree(target_agent, **kwargs)
 
     worker._consume_stop_reason = _consume_stop_reason
-    worker._cancel_task_tree_locally = _cancel_tree_locally
+    monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", _cancel_tree_locally)
     worker._finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)
@@ -1958,7 +1974,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         try:
             await executor.process_llm_interaction(sub_info.task, sub_info.header, sub_info.meta)
         except asyncio.CancelledError:
-            await handle_interrupted_turn(worker, task_id="sub_c33", task_info=sub_info)
+            await _tracked_interrupted_turn(worker, task_id="sub_c33", task_info=sub_info)
 
     turn_host_task = asyncio.create_task(_run_turn_host())
     await asyncio.wait_for(entered_commit_wait.wait(), timeout=2.0)
@@ -2016,7 +2032,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     handle_task_stop's finally block preserves _stop_reasons_by_task_id until handle_interrupted_turn
     consumes it — yielding exactly 1 cancel reply with the real reason (0 on awaiting_custody)."""
 
-    from custom_agents.control_runtime import cancel_task_tree_locally, handle_interrupted_turn
+    from custom_agents.control_runtime import handle_interrupted_turn
     from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
     from custom_agents.task_manager import TaskManager
     from custom_agents.turn_registry import TaskWork
@@ -2076,7 +2092,6 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         _logger=logging.getLogger("test.c38"),
     )
     worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
-    worker._cancel_task_tree_locally = lambda **kw: cancel_task_tree_locally(worker, **kw)
     worker._finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)

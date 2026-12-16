@@ -100,30 +100,33 @@ async def test_real_interrupt_resume_checks_waits_and_saves_work_before_dispatch
     )
     dispatched = []
 
-    async def outbox(**kwargs):
+    async def outbox(_agent, **kwargs):
         assert manager.count_started_waits("run_1") == waits + 1
         dispatched.append(kwargs["decision"])
         return info.task
 
     agent = SimpleNamespace(
         id="worker_1", turn_executor=executor, task_manager=manager, _logger=executor.logger,
-        _execute_turn_decision_outbox=outbox, _apply_task_processing_result=AsyncMock(),
+        _apply_task_processing_result=AsyncMock(),
         _interrupted_turn_sessions={"run_1": session}, _strands_agent=sdk,
         # A resumed turn checks for unread guidance after its call (task_steering_runtime).
         _pending_proactive_task_steering={},
     )
     steering = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id="run_1")
     response = [{"interruptResponse": {"interruptId": paused.interrupts[0].id, "response": "approved"}}]
-    call = _run_resumed_turn(agent, session, steering, info, response, ToolStop(agent_id=agent.id, task_id="run_1"))
-    if waits == 5:
-        with pytest.raises(TaskWaitLimitReached):
+    from unittest.mock import patch
+
+    with patch("custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox", new=outbox):
+        call = _run_resumed_turn(agent, session, steering, info, response, ToolStop(agent_id=agent.id, task_id="run_1"))
+        if waits == 5:
+            with pytest.raises(TaskWaitLimitReached):
+                await call
+            assert not dispatched and manager.count_started_waits("run_1") == 5
+        else:
             await call
-        assert not dispatched and manager.count_started_waits("run_1") == 5
-    else:
-        await call
-        assert dispatched == [ESCALATE]
-        last_note = turn_work_notes(manager.get_task("run_1"))[-1]
-        assert [(item["tool"], item["status"]) for item in last_note.details["tool_calls"]] == [
-            ("edit_after_access", "success"),
-        ]
-        assert "StructuredAgentTurnDecision" not in json.dumps(last_note.details["tool_calls"])
+            assert dispatched == [ESCALATE]
+            last_note = turn_work_notes(manager.get_task("run_1"))[-1]
+            assert [(item["tool"], item["status"]) for item in last_note.details["tool_calls"]] == [
+                ("edit_after_access", "success"),
+            ]
+            assert "StructuredAgentTurnDecision" not in json.dumps(last_note.details["tool_calls"])

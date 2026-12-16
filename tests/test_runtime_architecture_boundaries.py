@@ -1012,7 +1012,7 @@ def test_capability_attachments_and_tool_groups_are_gone() -> None:
             7,
             25,
         ),
-        ("custom_agents/strands_agent.py", "UniversalAgent", 230, 1_815),
+        ("custom_agents/strands_agent.py", "UniversalAgent", 134, 1_615),
         ("custom_agents/task_manager.py", "TaskManager", 96, 1_156),
         (
             "secure_tool_broker/service.py",
@@ -1607,19 +1607,19 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.change_review_runtime": 3,
     "custom_agents.contract_drain": 8,
     "custom_agents.contract_drain_state": 1,
-    "custom_agents.control_runtime": 18,
+    "custom_agents.control_runtime": 17,
     "custom_agents.conversation_attachments": 1,
     "custom_agents.custody_loss": 6,
-    "custom_agents.delegated_work_runtime": 16,
+    "custom_agents.delegated_work_runtime": 15,
     "custom_agents.delegation_wake": 3,
     "custom_agents.endpoint_refresh": 1,
     "custom_agents.execution_lanes_runtime": 39,
     "custom_agents.history_cleanup": 3,
-    "custom_agents.internal_improvement_runtime": 41,
+    "custom_agents.internal_improvement_runtime": 40,
     "custom_agents.knowledge_curation_runtime": 1,
     "custom_agents.label_intent": 1,
     "custom_agents.lead_steering_runtime": 3,
-    "custom_agents.lease_loss_wind_down": 35,
+    "custom_agents.lease_loss_wind_down": 34,
     "custom_agents.live_controls": 6,
     "custom_agents.liveness_observation": 4,
     "custom_agents.local_schedule_policy": 3,
@@ -1631,7 +1631,6 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.model_failover_runtime": 7,
     "custom_agents.model_tool_limit": 2,
     "custom_agents.objective_work_completion": 2,
-    "custom_agents.orphaned_subtasks": 2,
     "custom_agents.orphaned_work_takeover": 14,
     "custom_agents.paused_wait_resume": 12,
     "custom_agents.pending_report_runtime": 2,
@@ -1656,7 +1655,7 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.schedule_worker_settings": 1,
     "custom_agents.scheduled_run_contexts": 1,
     "custom_agents.scheduled_run_failures": 4,
-    "custom_agents.scheduled_runtime": 97,
+    "custom_agents.scheduled_runtime": 94,
     "custom_agents.sent_files_runtime": 9,
     "custom_agents.shared_work_runtime": 4,
     "custom_agents.skill_catalog_runtime": 13,
@@ -1668,13 +1667,13 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.status_findings": 2,
     "custom_agents.storage_usage_runtime": 4,
     "custom_agents.strands_agent": 6,
-    "custom_agents.strands_agent_builder": 13,
+    "custom_agents.strands_agent_builder": 12,
     "custom_agents.strands_parts": 2,
     "custom_agents.strands_team": 4,
     "custom_agents.stuck_schedules": 4,
     "custom_agents.stuck_tasks": 3,
     "custom_agents.stuck_work": 5,
-    "custom_agents.subtask_watchdog_runtime": 20,
+    "custom_agents.subtask_watchdog_runtime": 19,
     "custom_agents.system_schedule_changes": 1,
     "custom_agents.task_admission_runtime": 4,
     "custom_agents.task_context_runtime": 2,
@@ -1685,9 +1684,9 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.task_queue_notifications": 3,
     "custom_agents.task_queue_safety": 4,
     "custom_agents.task_state_transitions": 4,
-    "custom_agents.task_steering_runtime": 61,
+    "custom_agents.task_steering_runtime": 58,
     "custom_agents.task_terminalization_runtime": 7,
-    "custom_agents.team_directory": 25,
+    "custom_agents.team_directory": 24,
     "custom_agents.timed_wait_runtime": 8,
     "custom_agents.tool_loading": 1,
     "custom_agents.tool_setup_runtime": 1,
@@ -1697,7 +1696,7 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.verified_sender": 2,
     "custom_agents.work_ledger": 1,
     "custom_agents.worker_handback_runtime": 39,
-    "custom_agents.worker_interruption_escalation": 11,
+    "custom_agents.worker_interruption_escalation": 10,
     "custom_agents.worker_pool_controller": 19,
     "custom_agents.worker_pool_reviews": 1,
     "custom_agents.worker_result_reports": 1,
@@ -1718,8 +1717,8 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_tools.providers.worker_pools": 3,
     "custom_tools.task_uploads": 1,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 127
-MAX_R1_PRIVATE_FIELD_SITES = 1016
+MAX_R1_PRIVATE_FIELD_CHANNELS = 126
+MAX_R1_PRIVATE_FIELD_SITES = 1000
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -2644,6 +2643,38 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     )
     assert len(tm_test_hits) == 1
 
+    # 16. Removed UniversalAgent forwarder guard catches attribute reads, getattr/hasattr lookups,
+    #     test plain assignments, and object.__setattr__ patches on agent handles.
+    planted_ua_prod = ast.parse(
+        "def f(agent, lead, delegation_runtime):\n"
+        "    a = agent._cancel_task_tree_locally()\n"
+        "    b = getattr(lead, '_verify_delegation_target', None)\n"
+        "    c = hasattr(agent, '_probe_live_named_agent_type')\n"
+        "    ok = delegation_runtime._verify_delegation_target(lead, 'Worker')\n"
+        "    return a, b, c, ok\n"
+    )
+    ua_prod_hits = _find_removed_forwarder_prod_violations(
+        planted_ua_prod,
+        "custom_agents/sneaky.py",
+        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+        _UNIVERSAL_AGENT_RECEIVER_NAMES,
+    )
+    assert len(ua_prod_hits) == 3
+
+    planted_ua_test = ast.parse(
+        "def test_sneaky(agent, lead, monkeypatch, delegation_runtime):\n"
+        "    agent._cancel_task_tree_locally = lambda **kw: None\n"
+        "    object.__setattr__(lead, '_probe_subtask_task_status', lambda **kw: None)\n"
+        "    monkeypatch.setattr(delegation_runtime, '_verify_delegation_target', lambda *a: True)\n"
+    )
+    ua_test_hits = _find_removed_forwarder_test_plain_assignments(
+        planted_ua_test,
+        "tests/test_sneaky.py",
+        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+        _UNIVERSAL_AGENT_RECEIVER_NAMES,
+    )
+    assert len(ua_test_hits) == 2
+
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
     {
@@ -2794,11 +2825,25 @@ def _find_removed_forwarder_prod_violations(
     receiver_names: frozenset[str],
 ) -> list[str]:
     """Flag removed forwarder attribute reads or getattr/hasattr/setattr lookups in production code."""
+    own_class_methods: dict[int, set[str]] = {}
+    for cls_node in ast.walk(tree):
+        if isinstance(cls_node, ast.ClassDef) and cls_node.name not in {"UniversalAgent", "TaskManager"}:
+            defined = {
+                item.name
+                for item in cls_node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if defined & removed_names:
+                for child in ast.walk(cls_node):
+                    own_class_methods[id(child)] = defined
+
     violations: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in removed_names:
             recv = ast.unparse(node.value)
             if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                continue
+            if recv == "self" and node.attr in own_class_methods.get(id(node), ()):
                 continue
             if recv in receiver_names:
                 violations.append(f"{rel_path}:{node.lineno} accesses removed forwarder {recv}.{node.attr}")
@@ -2814,6 +2859,8 @@ def _find_removed_forwarder_prod_violations(
             recv = ast.unparse(node.args[0])
             if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
                 continue
+            if recv == "self" and node.args[1].value in own_class_methods.get(id(node), ()):
+                continue
             violations.append(
                 f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
             )
@@ -2826,18 +2873,31 @@ def _find_removed_forwarder_test_plain_assignments(
     removed_names: frozenset[str],
     receiver_names: frozenset[str],
 ) -> list[str]:
-    """Flag plain attribute assignments to removed forwarders on TaskManager handles in tests."""
+    """Flag plain attribute assignments or object.__setattr__ patches to removed forwarders in tests."""
     violations: list[str] = []
     for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
-            continue
-        for target in node.targets:
-            if isinstance(target, ast.Attribute) and target.attr in removed_names:
-                recv = ast.unparse(target.value)
-                if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
-                    continue
-                if recv in receiver_names or recv.endswith(".task_manager"):
-                    violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr in removed_names:
+                    recv = ast.unparse(target.value)
+                    if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                        continue
+                    if recv in receiver_names or recv.endswith(".task_manager"):
+                        violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__setattr__"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if recv in receiver_names or recv.endswith(".task_manager"):
+                violations.append(
+                    f"{rel_path}:{node.lineno} object.__setattr__({recv}, {node.args[1].value!r}, ...) patches removed forwarder"
+                )
     return violations
 
 
@@ -2901,5 +2961,124 @@ def test_removed_task_manager_forwarders_are_not_referenced() -> None:
             )
         )
     assert not test_violations, "Removed TaskManager forwarders assigned on TaskManager handles in tests:\n" + "\n".join(
+        test_violations
+    )
+
+
+_REMOVED_UNIVERSAL_AGENT_FORWARDERS: frozenset[str] = frozenset(
+    {
+        "_announce_execution_state",
+        "_attempted_subtask_timeout_thresholds",
+        "_build_shared_work_context",
+        "_build_turn_summary",
+        "_cancel_task_tree_locally",
+        "_clear_active_execution_context",
+        "_comms_message_from_turn_action",
+        "_complete_local_task_finalization_after_dispatch",
+        "_create_subtask_request",
+        "_discard_runtime_state_for_team_change",
+        "_enqueue_fired_scheduled_task",
+        "_enqueue_heartbeat_items",
+        "_execute_turn_action_record",
+        "_execute_turn_action_with_recovery",
+        "_execute_turn_decision_outbox",
+        "_fail_recovered_executing_task",
+        "_fail_subtask_and_reconcile_parent",
+        "_format_subtask_timeout_threshold",
+        "_format_tool_count_summary",
+        "_handle_task_query_message",
+        "_handle_task_response",
+        "_handle_tool_setup_result",
+        "_is_heartbeat_launcher",
+        "_model_failover_retry_strategy_config",
+        "_next_due_subtask_timeout_threshold",
+        "_notify_user_delegated_work_started",
+        "_parse_runtime_pause_decision",
+        "_parsed_comms_routing_snapshot",
+        "_prepare_local_task_finalization_before_dispatch",
+        "_probe_live_named_agent_type",
+        "_probe_subtask_task_status",
+        "_provider_overload_error_summary",
+        "_record_delegation_subtask_abort",
+        "_record_model_invocation_success",
+        "_record_subtask_timeout_probe",
+        "_recover_stalled_subtasks",
+        "_refresh_shared_work_count",
+        "_request_subtask_stop",
+        "_resolve_control_target_task_info",
+        "_resolve_manager_identity",
+        "_schedule_turn_action_recovery",
+        "_scheduler_loop",
+        "_send_control_status_response",
+        "_send_task_cancel_response",
+        "_set_active_execution_context",
+        "_should_fail_stale_executing_recovery",
+        "_stop_task_execution",
+        "_subtask_timeout_probe_summary",
+        "_task_request_transport_copy",
+        "_task_response_history_transport_copy",
+        "_task_status_extends_subtask_wait",
+        "_turn_action_retry_delay_seconds",
+        "_turn_decision_from_comms_message",
+        "_turn_decision_from_structured_output",
+        "_verify_delegation_target",
+        "refresh_runtime_llm_selection",
+    }
+)
+
+_UNIVERSAL_AGENT_RECEIVER_NAMES: frozenset[str] = frozenset(
+    {
+        "self",
+        "agent",
+        "lead",
+        "worker",
+        "owner",
+        "requester",
+        "runtime",
+        "host",
+        "subject",
+        "replacement",
+        "UniversalAgent",
+    }
+)
+
+
+def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
+    """Removed UniversalAgent runtime forwarders stay deleted and unreferenced across prod and test assignments."""
+    assert _REMOVED_UNIVERSAL_AGENT_FORWARDERS, "removed UniversalAgent forwarder list must not be empty"
+    ua_path = REPO_ROOT / "custom_agents/strands_agent.py"
+    ua_tree = _parsed_ast(ua_path)
+    ua_cls = next(
+        (n for n in ua_tree.body if isinstance(n, ast.ClassDef) and n.name == "UniversalAgent"),
+        None,
+    )
+    assert ua_cls is not None, "UniversalAgent class not found"
+    current_methods = {
+        n.name for n in ua_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    reintroduced = sorted(current_methods & _REMOVED_UNIVERSAL_AGENT_FORWARDERS)
+    assert not reintroduced, f"Removed UniversalAgent forwarders reintroduced: {reintroduced}"
+
+    prod_violations: list[str] = []
+    for path in sorted(_production_module_map().values()):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        prod_violations.extend(
+            _find_removed_forwarder_prod_violations(
+                _parsed_ast(path), rel, _REMOVED_UNIVERSAL_AGENT_FORWARDERS, _UNIVERSAL_AGENT_RECEIVER_NAMES
+            )
+        )
+    assert not prod_violations, "Removed UniversalAgent forwarders referenced in production:\n" + "\n".join(
+        prod_violations
+    )
+
+    test_violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        test_violations.extend(
+            _find_removed_forwarder_test_plain_assignments(
+                _parsed_ast(path), rel, _REMOVED_UNIVERSAL_AGENT_FORWARDERS, _UNIVERSAL_AGENT_RECEIVER_NAMES
+            )
+        )
+    assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(
         test_violations
     )

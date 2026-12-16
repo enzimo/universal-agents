@@ -1278,7 +1278,9 @@ async def _handle_task_query_for_parent(
                 if original_query is not None and original_query.allowed_decisions
                 else self._runtime_pause_allowed_decisions(recoverable_trigger)
             )
-            decision = self._parse_runtime_pause_decision(
+            from custom_agents.runtime_budget_policy import parse_runtime_pause_decision
+
+            decision = parse_runtime_pause_decision(
                 task_query_msg.message,
                 allowed_decisions=allowed_decisions,
             )
@@ -1380,7 +1382,10 @@ async def _handle_task_query_for_parent(
                     == RecoverablePauseTrigger.PROVIDER_OVERLOADED
                     else "Requester stopped the task after a runtime budget pause."
                 )
-                await self._cancel_task_tree_locally(
+                from custom_agents.control_runtime import cancel_task_tree_locally
+
+                await cancel_task_tree_locally(
+                    self,
                     task_info=parent_task_info,
                     reason=cancel_reason,
                     signal_pending_subtasks=True,
@@ -2293,7 +2298,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
             lanes = getattr(self, "_execution_lanes", None)
             mark_announced = getattr(lanes, "mark_announced", None)
             if not callable(mark_announced) or mark_announced(lane):
-                await self._announce_execution_state()
+                await self._refresh_self_agent_state()
             task_result: Union[
                 Task,
                 TaskQuery,
@@ -2713,11 +2718,13 @@ async def _handle_task_response(
         ]
         if non_coord_history:
             history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            from custom_agents import delegation_runtime
+
             subtask_info = await self.task_manager.operations_runtime.run(
                 self.task_manager.update_task_result,
                 subtask_info.task.task_id,
                 TaskResultUpdate(
-                    execution_history=self._task_response_history_transport_copy(
+                    execution_history=delegation_runtime._task_response_history_transport_copy(
                         history_source
                     )
                 ),

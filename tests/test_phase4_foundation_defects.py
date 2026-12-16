@@ -790,7 +790,6 @@ class _B5AgentHost(TurnHost):
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
     _execution_scope = UniversalAgent._execution_scope
-    _announce_execution_state = UniversalAgent._announce_execution_state
     process_llm_interaction = UniversalAgent.process_llm_interaction
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
     _resume_interrupted_task_turn = UniversalAgent._resume_interrupted_task_turn

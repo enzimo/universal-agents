@@ -542,7 +542,9 @@ async def _dispatch_heartbeat_item_to_worker(
 ) -> Optional[bool]:
     if not item.target_agent_type:
         return None
-    target_available = await agent._verify_delegation_target(item.target_agent_type)
+    from custom_agents import delegation_runtime
+
+    target_available = await delegation_runtime._verify_delegation_target(agent, item.target_agent_type)
     if not target_available:
         agent._logger.error(
             "[%s] Heartbeat item %s was not dispatched because target role %s "
@@ -2035,7 +2037,9 @@ async def _scheduler_pass(
     await check_queue_pressure(agent)
     # A failing watchdog step must not skip the steps below on every pass while its cause lasts.
     try:
-        await agent._recover_stalled_subtasks()
+        from custom_agents import subtask_watchdog_runtime
+
+        await subtask_watchdog_runtime._recover_stalled_subtasks(agent)
     except Exception:
         agent._logger.exception(
             "The delegated-task watchdog failed in this pass; the pass goes on. "
@@ -2244,7 +2248,8 @@ async def _fire_claimed_schedule(
             from custom_agents.schedule_worker_controller import schedule_ready_for_admission
 
             if await agent.task_manager.operations_runtime.run(partial(schedule_ready_for_admission, agent), scheduled_message):
-                accepted = await agent._enqueue_fired_scheduled_task(
+                accepted = await enqueue_fired_scheduled_task(
+                    agent,
                     schedule_id, scheduled_message,
                     **({"schedule_admission": admission} if admission is not None else {}),
                     claim_token=claim_token,

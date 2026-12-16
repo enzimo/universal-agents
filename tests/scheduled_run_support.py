@@ -17,7 +17,6 @@ import asyncio
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
@@ -33,7 +32,7 @@ from custom_agents import access_runtime, agent_requests
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.scheduled_runtime import _fire_claimed_schedule, enqueue_fired_scheduled_task
+from custom_agents.scheduled_runtime import _fire_claimed_schedule
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -735,7 +734,6 @@ def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> Sim
         _ensure_request_timezone=lambda meta, top_level_request: meta,
         _logger=logging.getLogger("test.worker"),
     )
-    worker._enqueue_fired_scheduled_task = partial(enqueue_fired_scheduled_task, worker)
     return worker
 
 

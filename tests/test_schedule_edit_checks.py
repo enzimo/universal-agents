@@ -61,6 +61,7 @@ from storage.config import resolve_storage_settings
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json
+from custom_agents import turn_action_outbox_runtime
 
 TEAM = "team_1"
 PERSON_A = "person_a"
@@ -218,11 +219,12 @@ def test_a_schedule_action_never_replaces_a_stored_schedule(tmp_path: Path, stor
     runtime_form = _schedule_action(schedule_id=schedule_a.schedule_id)
     runtime_form["actions"][0]["scheduled_message"]["payload"]["task_type"] = "request"
     runtime_form["actions"][1]["task"]["task_type"] = "response"
-    decision = agent._turn_decision_from_structured_output(runtime_form)
+    decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, runtime_form)
 
     with caplog.at_level(logging.WARNING):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+    agent,
                 decision=decision, incoming_content=task, incoming_header=header, incoming_meta=meta,
             )
         )

@@ -494,7 +494,6 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         _strands_generation=1,
         task_manager=tm,
         _context_engine=None,
-        _model_failover_retry_strategy_config=lambda: None,
         _context_debug_dump_plugin=None,
         instance_root=str(tmp_path / "inst"),
         workspace_dir=str(tmp_path / "inst" / "workspaces"),

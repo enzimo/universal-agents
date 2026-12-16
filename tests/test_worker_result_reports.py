@@ -39,6 +39,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
+from custom_agents import turn_action_outbox_runtime
 
 REPORT = "Audit findings: linked the home page to five pages."
 
@@ -201,7 +202,8 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     ).to_runtime_decision()
     info = manager.get_task_info(parent.task_id)
     with pytest.raises(TurnActionRecoveryScheduled):
-        await agent._execute_turn_decision_outbox(
+        await turn_action_outbox_runtime._execute_turn_decision_outbox(
+    agent,
             decision=decision, incoming_content=parent, incoming_header=info.header, incoming_meta=info.meta,
         )
     report_record = next(record for record in manager.execution_state.turn_action_outbox.values() if record.action_type == "delegate_task")

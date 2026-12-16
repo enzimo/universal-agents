@@ -353,9 +353,17 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
                 was_announced = bool(is_ann(lane)) if callable(is_ann) else (steps > 0)
     finally:
         if was_announced:
-            announce = getattr(agent, "_announce_execution_state", None)
-            if callable(announce):
-                await announce()
+            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            if callable(refresh):
+                await refresh()
+            else:
+                import logging
+
+                logging.getLogger(__name__).warning(
+                    "Agent is missing _refresh_self_agent_state while finishing execution lane. "
+                    "event=execution_lane_missing_refresh_hook lane=%s",
+                    lane,
+                )
         # Its Strands agent goes with it; an interrupted session keeps its own.
         state.parts.pop(lane, None)
 

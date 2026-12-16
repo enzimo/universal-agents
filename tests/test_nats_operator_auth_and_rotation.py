@@ -526,9 +526,6 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 async def _self_refresh_loop(self) -> None:
                     await self._should_exit.wait()
 
-                async def _scheduler_loop(self) -> None:
-                    await self._should_exit.wait()
-
                 async def _cleanup_nats_runtime_on_exit(
                     self, adapter: Any, *, close_adapter: bool = True
                 ) -> None:
@@ -542,6 +539,10 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 # Signal immediate clean exit right after attach_agent runs.
                 agent._should_exit.set()
 
+            async def _wait_exit(agent_obj: Any) -> None:
+                await agent_obj._should_exit.wait()
+
+            monkeypatch.setattr("custom_agents.strands_agent.scheduler_loop", _wait_exit)
             monkeypatch.setattr("custom_agents.strands_agent.assign_partition_agent_id", AsyncMock())
             monkeypatch.setattr("custom_agents.strands_agent.attach_agent", _fake_attach)
             monkeypatch.setattr("custom_agents.strands_agent.AgentStateStore", lambda **_kw: SimpleNamespace())

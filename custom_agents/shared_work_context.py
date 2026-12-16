@@ -315,15 +315,15 @@ def _resolve_turn_identity(agent: Any, meta: Any, *, task_id: str = "") -> tuple
 async def refresh_shared_work_count_cache(
     agent: Any,
     meta: Any,
+    task_id: Optional[str] = "",
     *,
-    task_id: str = "",
     now: Optional[datetime] = None,
     monotonic_now: Optional[float] = None,
     ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
 ) -> Optional[PersonWorkCount]:
     """Ensure the 60s count cache has a fresh entry without blocking the event loop (C52)."""
 
-    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
+    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id or "")
     if not team_id or not person_id:
         return None
     mono = time.monotonic() if monotonic_now is None else float(monotonic_now)
@@ -719,8 +719,8 @@ def _assemble_shared_work_context(
 def build_shared_work_context_for_agent(
     agent: Any,
     meta: Any,
+    task_id: Optional[str] = "",
     *,
-    task_id: str = "",
     now: Optional[datetime] = None,
     monotonic_now: Optional[float] = None,
     ttl_seconds: float = SHARED_WORK_COUNT_CACHE_TTL_SECONDS,
@@ -729,7 +729,7 @@ def build_shared_work_context_for_agent(
 
     if agent is None or meta is None:
         return SharedWorkContext()
-    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id)
+    team_id, person_id, request_id, active_tid = _resolve_turn_identity(agent, meta, task_id=task_id or "")
     if not team_id:
         return SharedWorkContext()
     moment = (now or utc_now()).astimezone(timezone.utc)

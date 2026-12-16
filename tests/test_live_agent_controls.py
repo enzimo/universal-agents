@@ -56,12 +56,27 @@ async def _until(condition, timeout: float = 20.0) -> None:
         await asyncio.sleep(0.05)
 
 
+@pytest.fixture(autouse=True)
+def _route_fail_subtask_to_spy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_agents import subtask_watchdog_runtime
+
+    real_fail = subtask_watchdog_runtime._fail_subtask_and_reconcile_parent
+
+    async def _dispatch(agent, **kwargs):
+        spy = getattr(agent, "fail_subtask_spy", None)
+        if spy is not None:
+            return await spy(**kwargs)
+        return await real_fail(agent, **kwargs)
+
+    monkeypatch.setattr(subtask_watchdog_runtime, "_fail_subtask_and_reconcile_parent", _dispatch)
+
+
 def stand_in(agent_id: str, name: str, agent_type: str, *, is_lead: bool, pending: list | None = None):
     agent = SimpleNamespace(
         id=agent_id, name=name, named_agent_type=agent_type, team_id=TEAM, is_team_lead=is_lead, paused=False,
         is_executing=False, current_task=None, _should_exit=asyncio.Event(), _runtime_loop=asyncio.get_running_loop(),
         known_agents=AgentStatusMap(), _agent_id_by_name={}, _logger=logging.getLogger(f"test.{agent_id}"),
-        _fail_subtask_and_reconcile_parent=AsyncMock(), tasks={},
+        fail_subtask_spy=AsyncMock(), tasks={},
         _delegated_task_repository=SimpleNamespace(get=lambda team_id, task_id: None),
     )
 
@@ -218,8 +233,8 @@ async def test_the_lead_asks_pauses_and_probes_a_worker_and_sees_it_leave(
             # The worker leaves: the lead fails the subtask it asked Researcher-1 for, and forgets it.
             await asyncio.wrap_future(worker_host.detach(worker_id))
             await _until(lambda: worker_id not in lead.known_agents.agent_map)
-            await _until(lambda: lead._fail_subtask_and_reconcile_parent.await_count == 1, timeout=5)
-            assert lead._fail_subtask_and_reconcile_parent.await_args.kwargs["subtask_info"] is subtask
+            await _until(lambda: lead.fail_subtask_spy.await_count == 1, timeout=5)
+            assert lead.fail_subtask_spy.await_args.kwargs["subtask_info"] is subtask
         finally:
             # Stopped also when a check above fails, so the test ends rather than hangs.
             await worker_host.stop()

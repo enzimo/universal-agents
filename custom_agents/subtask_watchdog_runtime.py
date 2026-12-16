@@ -1187,8 +1187,8 @@ async def _record_subtask_timeout_probe(
     timestamp: str,
     final_probe: bool = False,
 ) -> None:
-    threshold_label = self._format_subtask_timeout_threshold(threshold)
-    extends_wait = self._task_status_extends_subtask_wait(status)
+    threshold_label = _format_subtask_timeout_threshold(threshold)
+    extends_wait = _task_status_extends_subtask_wait(self, status)
     target_label = (
         getattr(subtask_info.meta, "to_agent_name", None)
         or getattr(subtask_info.meta, "to_named_agent_type", None)
@@ -1289,7 +1289,8 @@ async def _next_due_subtask_timeout_threshold(
     age_seconds: float,
     timeout_seconds: float,
 ) -> Optional[float]:
-    attempted = await self._attempted_subtask_timeout_thresholds(
+    attempted = await _attempted_subtask_timeout_thresholds(
+    self,
         parent_task_id=parent_task_id,
         subtask_id=subtask_info.task.task_id,
         cycle_started_at=cycle_started_at,
@@ -1507,7 +1508,7 @@ async def _watchdog_probe(
     """
 
     try:
-        return True, await agent._probe_subtask_task_status(subtask_info=subtask_info, holder_agent_id=holder_agent_id)
+        return True, await _probe_subtask_task_status(agent, subtask_info=subtask_info, holder_agent_id=holder_agent_id)
     except TaskProbeNotPossible as blocked:
         waits = blocked.clears and (overdue_seconds is None or overdue_seconds <= timeout_seconds)
         _log_probe_not_possible(agent, parent_task_id, subtask_info.task.task_id, blocked.reason, waits=waits,
@@ -1589,7 +1590,8 @@ async def _recover_stalled_subtasks(self) -> None:
         if last_update_at is None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
-        threshold = await self._next_due_subtask_timeout_threshold(
+        threshold = await _next_due_subtask_timeout_threshold(
+    self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             cycle_started_at=last_timestamp,
@@ -1618,7 +1620,8 @@ async def _recover_stalled_subtasks(self) -> None:
         if not asked:
             continue
         now_ts = datetime.now(timezone.utc).isoformat()
-        await self._record_subtask_timeout_probe(
+        await _record_subtask_timeout_probe(
+    self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             threshold=threshold,
@@ -1643,7 +1646,8 @@ async def _recover_stalled_subtasks(self) -> None:
         if not asked:
             continue
         timeout_probe_ts = datetime.now(timezone.utc).isoformat()
-        await self._record_subtask_timeout_probe(
+        await _record_subtask_timeout_probe(
+    self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             threshold=1.0,
@@ -1654,9 +1658,10 @@ async def _recover_stalled_subtasks(self) -> None:
             timestamp=timeout_probe_ts,
             final_probe=True,
         )
-        if self._task_status_extends_subtask_wait(status):
+        if _task_status_extends_subtask_wait(self, status):
             continue
-        probe_summary = await self._subtask_timeout_probe_summary(
+        probe_summary = await _subtask_timeout_probe_summary(
+    self,
             parent_task_id=parent_task_id,
             subtask_id=subtask_info.task.task_id,
             cycle_started_at=cycle_started_at,
@@ -1707,7 +1712,8 @@ async def _recover_stalled_subtasks(self) -> None:
                     )
                     recovered_any = True
                     continue
-        await self._fail_subtask_and_reconcile_parent(
+        await _fail_subtask_and_reconcile_parent(
+    self,
             parent_task_id=parent_task_id,
             subtask_info=subtask_info,
             error_message=(

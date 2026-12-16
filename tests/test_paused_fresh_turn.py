@@ -263,18 +263,22 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
     # The person decides; the resumed turn reads the guidance before its decision is carried out.
     carried_out = []
 
-    async def outbox(**kwargs: Any) -> Any:
+    async def outbox(_agent: Any, **kwargs: Any) -> Any:
         carried_out.append(kwargs["decision"])
         return manager.get_task_info(TASK).task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._execute_turn_decision_outbox = outbox
     runtime._apply_task_processing_result = AsyncMock()
     manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
     answers = [
         {"interruptResponse": {"interruptId": record.interrupt_id, "response": ANSWER}} for record in session.interrupts
     ]
-    with task_work(TASK):
+    from unittest.mock import patch
+
+    with task_work(TASK), patch(
+        "custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox",
+        new=outbox,
+    ):
         await _run_resumed_turn(
             runtime,
             session,
@@ -482,7 +486,7 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
     manager = host.task_manager
     carried_out: list[Any] = []
 
-    async def outbox(**kwargs: Any) -> Any:
+    async def outbox(_agent: Any, **kwargs: Any) -> Any:
         carried_out.append(kwargs["decision"])
         return Task(task_id=task_id, task_type=MessageMetaType.RESPONSE, answer=ANSWER_WITHOUT_GUIDANCE)
 
@@ -493,11 +497,15 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
         release_turn_start_notes=manager.release_turn_start_notes,
     )
     host.turn_executor = executor
-    host._execute_turn_decision_outbox = outbox
     host._apply_task_processing_result = AsyncMock()
     saved = host._interrupted_turn_sessions[task_id]
     answers = [{"interruptResponse": {"interruptId": r.interrupt_id, "response": ANSWER}} for r in saved.interrupts]
-    with task_work(task_id):
+    from unittest.mock import patch
+
+    with task_work(task_id), patch(
+        "custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox",
+        new=outbox,
+    ):
         content = await _run_resumed_turn(
             host, saved, TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=task_id),
             manager.get_task_info(task_id), answers, ToolStop(agent_id="lead", task_id=task_id),

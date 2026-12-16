@@ -32,7 +32,6 @@ from custom_messages.enums import (
     ProgressState,
     TaskSteeringType,
 )
-from custom_tools.tool_stop import ToolStop
 
 
 @pytest.fixture
@@ -162,7 +161,7 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         ],
     )
 
-    async def dispatch(**kwargs):
+    async def dispatch(_agent, **kwargs):
         assert manager.plan_coordinator.begin_final_review_if_needed(
             task.task_id, attempted_answer="Audit complete with caveats"
         )
@@ -185,12 +184,12 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         _pending_proactive_task_steering={},
         _strands_agent=sdk,
         _strands_agent_replacement_required=True,
-        _set_active_execution_context=lambda task_id: ToolStop(agent_id="manager", task_id=task_id),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),
-        _execute_turn_decision_outbox=dispatch,
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,
             yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session
@@ -202,7 +201,10 @@ async def test_access_resume_clears_old_blocker_before_final_review(
             ),
         ),
     )
-    await resume_interrupted_task_turn(agent, task.task_id)
+    from unittest.mock import patch
+
+    with patch("custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox", new=dispatch):
+        await resume_interrupted_task_turn(agent, task.task_id)
     if interrupt_again:
         agent.turn_executor.prepare_turn_decision.assert_not_awaited()
         assert (

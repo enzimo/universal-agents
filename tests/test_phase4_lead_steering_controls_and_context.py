@@ -859,7 +859,6 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         paused=False,
         task_manager=real_tm,
         process_llm_interaction=_fake_process_llm_interaction,
-        _announce_execution_state=AsyncMock(return_value=None),
         _refresh_self_agent_state=AsyncMock(return_value=None),
         _finalize_conversation_turn=AsyncMock(return_value=None),
         _notify_context_after_turn=AsyncMock(return_value=None),
@@ -1196,11 +1195,14 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         task_manager=tm,
         _interrupted_turn_sessions={"root_f7": _make_session()},
         _pending_interrupt_responses={"root_f7": _make_steering()},
-        _set_active_execution_context=lambda _tid: SimpleNamespace(is_requested=lambda: False),
-        _clear_active_execution_context=lambda: None,
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.f7"),
     )
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, _tid: SimpleNamespace(is_requested=lambda: False),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
 
     # 1. Steering arrives while root_f7 is paused on a local blocker: returns False (blocked)
     #    but records priority_requested so it is NOT stranded once the blocker clears!

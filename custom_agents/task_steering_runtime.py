@@ -952,8 +952,10 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         session.start_notes = TurnStartNotes.append_trailing_directive(
             getattr(session, "start_notes", None), task_id, pending_recovery_directive
         )
+    from custom_agents.turn_registry import end_turn, start_turn
+
     # A resumed turn is a new turn: it gets its own stop for its commands.
-    tool_stop = agent._set_active_execution_context(task_id)
+    tool_stop = start_turn(agent, task_id)
     shutdown_cancelled = False
     try:
         try:
@@ -986,7 +988,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         await stop_tool_calls(tool_stop, agent._logger, reason=TURN_CANCELLED_REASON)
         raise
     finally:
-        agent._clear_active_execution_context()
+        end_turn(agent)
         await agent._refresh_self_agent_state()
         if not shutdown_cancelled:
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
@@ -1121,7 +1123,10 @@ async def _run_resumed_turn(
     )
 
     try:
-        content = await agent._execute_turn_decision_outbox(
+        from custom_agents import turn_action_outbox_runtime
+
+        content = await turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=outcome.decision,
             incoming_content=session.msg_content,
             incoming_header=session.msg_header,

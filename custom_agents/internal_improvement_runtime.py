@@ -1064,9 +1064,10 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
     record here; before step 7b a status probe right after the launch usually missed it.
     """
     from custom_agents.agent_instantiation_service import AgentInstantiationService
+    from custom_agents import delegation_runtime
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
-    if await agent._probe_live_named_agent_type(INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
+    if await delegation_runtime._probe_live_named_agent_type(agent, INTERNAL_IMPROVEMENT_AGENT_TYPE) is not None:
         return True
     if (
         not agent.is_team_lead

@@ -751,7 +751,6 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         instance_config_path=str(layout.root / "instance_config.yaml"),
         agent_definition_path=None,
         _refresh_skills_plugins=lambda: None,
-        _model_failover_retry_strategy_config=lambda: None,
         _configure_model=lambda: object(),
     )
 

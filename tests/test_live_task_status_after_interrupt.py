@@ -65,6 +65,7 @@ from tests.test_live_team_services import (
     until_team_services_serve,
 )
 from tests.test_turn_action_outbox import _make_agent, _make_task_manager
+from custom_agents import subtask_watchdog_runtime
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -296,7 +297,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         bridge_task = asyncio.create_task(worker_bridge.run(worker_msg_host, bridge_stop))
 
         try:
-            before = await requester._probe_subtask_task_status(subtask_info=child)
+            before = await subtask_watchdog_runtime._probe_subtask_task_status(requester, subtask_info=child)
             assert before is not None and before.is_known_task and before.responder_agent_id == worker.id
 
             # Deliver the person's interrupt answer over live NATS: gateway -> svc.team (tasks.steer)
@@ -327,7 +328,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
 
             # While held_resume holds the resumed turn open, BOTH the requester's protocol 1 task.probe
             # on the worker's live address AND the gateway's tasks.probe over svc.team still succeed!
-            after = await requester._probe_subtask_task_status(subtask_info=child)
+            after = await subtask_watchdog_runtime._probe_subtask_task_status(requester, subtask_info=child)
             assert after is not None, "Approval resume blocked the worker's task probes"
             assert after.is_known_task and after.responder_agent_id == worker.id
 

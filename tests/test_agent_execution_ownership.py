@@ -50,7 +50,6 @@ class RuntimeHost(TurnHost):
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
     _execution_scope = UniversalAgent._execution_scope
-    _announce_execution_state = UniversalAgent._announce_execution_state
     process_llm_interaction = UniversalAgent.process_llm_interaction
     _resume_parent_task_if_ready = UniversalAgent._resume_parent_task_if_ready
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
@@ -298,11 +297,13 @@ async def test_user_stop_cancels_sdk_child_without_cancelling_its_owner(host):
     invoke = host.turn_executor.process_llm_interaction
 
     async def tracked_invoke(content, header, meta):
-        UniversalAgent._set_active_execution_context(host, content.task_id)
+        from custom_agents.turn_registry import end_turn, start_turn
+
+        start_turn(host, content.task_id)
         try:
             return await invoke(content, header, meta)
         finally:
-            UniversalAgent._clear_active_execution_context(host)
+            end_turn(host)
 
     host.turn_executor.process_llm_interaction = tracked_invoke
     task = Task(task_id="stopped", task_type=MessageMetaType.REQUEST, problem_statement="wait")

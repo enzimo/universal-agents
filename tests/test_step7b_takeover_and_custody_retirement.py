@@ -134,7 +134,6 @@ def _real_agent(
         _active_turn_handle=None,
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _request_subtask_stop=AsyncMock(return_value=True),
         _send_task_error_response=AsyncMock(),
     )
 

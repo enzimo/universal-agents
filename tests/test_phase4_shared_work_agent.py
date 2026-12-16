@@ -97,7 +97,6 @@ from custom_tools.providers.shared_work import (
     shared_work,
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
-from custom_tools.tool_stop import ToolStop
 from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -263,9 +262,10 @@ def _make_agent(
         _pending_proactive_task_steering={},
         _scheduler_wake=asyncio.Event(),
         paused=True,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _should_exit=asyncio.Event(),
-        _set_active_execution_context=lambda tid: ToolStop(agent_id="agent_lead_1", task_id=tid),
-        _clear_active_execution_context=lambda: None,
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.shared_work_agent"),
     )
@@ -2819,7 +2819,6 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     )
     agent._recoverable_trigger_from_task_history = lambda _t: None
     agent._runtime_budget_trigger_enabled = lambda _t: False
-    agent._task_response_history_transport_copy = lambda t: list(t.execution_history)
     async def _noop_resume(_parent_id: str) -> None:
         return None
     agent._resume_parent_task_if_ready = _noop_resume

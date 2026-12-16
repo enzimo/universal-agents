@@ -1255,14 +1255,23 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
         _agent_id_by_name={},
         task_manager=fake_tm,
         _logger=logging.getLogger("test.c37"),
-        _comms_message_from_turn_action=lambda _act: comms,
         _apply_runtime_content_defaults=_identity_defaults,
         _validate_task_turn_llm_output=lambda **_k: None,
-        _parsed_comms_routing_snapshot=lambda _c, _h: {},
         _validate_outbound_request_routing=lambda **_k: None,
         _suppress_post_activation_plan_bypass=_noop_suppress,
-        _create_subtask_request=_fake_create_subtask,
         _turn_action_outbox_int=lambda _k, default: default,
+    )
+    monkeypatch.setattr(
+        "custom_agents.turn_action_outbox_runtime._comms_message_from_turn_action",
+        lambda _agent, _act: comms,
+    )
+    monkeypatch.setattr(
+        "custom_agents.sdk.strands.turn._parsed_comms_routing_snapshot",
+        lambda _c, _h: {},
+    )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._create_subtask_request",
+        lambda _agent, *args, **kwargs: _fake_create_subtask(*args, **kwargs),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
 

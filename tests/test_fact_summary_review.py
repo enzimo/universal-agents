@@ -869,6 +869,10 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
         return meta
 
     monkeypatch.setattr("custom_agents.strands_agent.sign_memory_review", _fake_sign)
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
 
     dummy_lead = SimpleNamespace(
         id="lead_1",
@@ -878,7 +882,6 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
         named_agent_type_queue_map={},
         memory_config={},
         _logger=logging.getLogger("test_dispatch"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         team_comms=SimpleNamespace(
             send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))
         ),
@@ -1007,6 +1010,10 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
     )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
     dummy_lead = SimpleNamespace(
         id="lead_1",
         name="TeamArchitect",
@@ -1015,7 +1022,6 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
         named_agent_type_queue_map={},
         memory_config={},
         _logger=logging.getLogger("test_real_dispatch"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         team_comms=SimpleNamespace(
             send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))
         ),
@@ -1253,6 +1259,10 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
     )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
     dummy_lead = SimpleNamespace(
         id="lead_1",
         name="TeamArchitect",
@@ -1261,7 +1271,6 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
         named_agent_type_queue_map={},
         memory_config={},
         _logger=logging.getLogger("test_c22_dispatch"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         team_comms=SimpleNamespace(
             send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))
         ),
@@ -1970,7 +1979,6 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         user_name_postfix="user",
         memory_config={},
         _logger=logging.getLogger("test_p1_bridge"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         _protocol1_work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
         _protocol1_host=None,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
@@ -2350,6 +2358,10 @@ def test_quiet_timer_turn_with_post_turn_fact_summary_prunes_both_threads(
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
     )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
     dummy_lead = SimpleNamespace(
         id="lead_1",
         name="TeamArchitect",
@@ -2358,7 +2370,6 @@ def test_quiet_timer_turn_with_post_turn_fact_summary_prunes_both_threads(
         named_agent_type_queue_map={},
         memory_config={},
         _logger=logging.getLogger("test_gr1"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=lambda **kw: sent.append(kw))),
     )
     dummy_lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)

@@ -631,12 +631,14 @@ async def _delegation_wait_notification_already_sent(self, task_id: str) -> bool
 async def _notify_user_delegated_work_started(
     self,
     *,
-    parent_task_id: str,
+    parent_task_id: Optional[str],
     delegated_task_id: Optional[str],
     target_named_agent_type: Optional[str],
 ) -> bool:
     """Send one nonterminal progress note for an interactive delegated task."""
 
+    if not parent_task_id:
+        return False
     parent_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
@@ -1059,7 +1061,7 @@ async def _schedule_turn_action_recovery(
         and record.phase in automatic_retry_phases
         and record.attempt_count < max_auto_attempts
     ):
-        retry_delay = self._turn_action_retry_delay_seconds(record.attempt_count + 1)
+        retry_delay = _turn_action_retry_delay_seconds(self, record.attempt_count + 1)
         retry_at = datetime.now(timezone.utc) + timedelta(seconds=retry_delay)
         await self.task_manager.operations_runtime.run(
             self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
@@ -1421,9 +1423,12 @@ async def _execute_turn_action_record(
             increment_attempt=True,
         )
         task_id = action.task.task_id or record.source_task_id
+        from custom_agents import subtask_watchdog_runtime
+
         if (
             not task_id
-            or not await self._complete_local_task_finalization_after_dispatch(
+            or not await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+                self,
                 task_id=task_id,
                 after_action_report_sent=False,
             )
@@ -1460,7 +1465,7 @@ async def _execute_turn_action_record(
         agent_id=self.id,
     )
     _validate_manager_mediated_worker_delegation(self, action)
-    comms_message = self._comms_message_from_turn_action(action)
+    comms_message = _comms_message_from_turn_action(self, action)
     if comms_message is None:
         raise RuntimeError(f"Unsupported turn action type: {type(action).__name__}")
 
@@ -1528,7 +1533,9 @@ async def _execute_turn_action_record(
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
     )
-    parsed_comms_snapshot = self._parsed_comms_routing_snapshot(comms_message, header)
+    from custom_agents.sdk.strands import turn as llm_turn_runtime
+
+    parsed_comms_snapshot = llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)
     if (
         isinstance(content, Task)
         and content.task_type == MessageMetaType.REQUEST
@@ -1654,7 +1661,10 @@ async def _execute_turn_action_record(
                             )
                         else:
                             resolved_delegated_attachments.append(cleaned_ref)
-                task_info = await self._create_subtask_request(
+                from custom_agents import delegation_runtime
+
+                task_info = await delegation_runtime._create_subtask_request(
+                    self,
                     comms_message,
                     attachment_ids=resolved_delegated_attachments,
                 )
@@ -1663,7 +1673,9 @@ async def _execute_turn_action_record(
                 raise RuntimeError(
                     "Failed to register delegated subtask locally; aborting outbound dispatch."
                 )
-            content = self._task_request_transport_copy(task_info.task)
+            from custom_agents import delegation_runtime
+
+            content = delegation_runtime._task_request_transport_copy(task_info.task)
             header = task_info.header
             meta = task_info.meta
             delegated_target_type = getattr(
@@ -1910,7 +1922,10 @@ async def _execute_turn_action_record(
                             delivery_state=DELIVERY_STATE_NOTIFICATION_QUEUED,
                             delivery_via="runtime_notify_user",
                         )
-                    if await self._prepare_local_task_finalization_before_dispatch(
+                    from custom_agents import subtask_watchdog_runtime
+
+                    if await subtask_watchdog_runtime._prepare_local_task_finalization_before_dispatch(
+                        self,
                         incoming_task=incoming_content,
                         outgoing_task=content,
                     ):
@@ -2228,11 +2243,14 @@ async def _execute_turn_action_record(
                 routing_key = await _current_exact_route(
                     self, header, routing_key, target_named_agent_type, target_agent_name
                 )
-            elif not await self._verify_delegation_target(target_named_agent_type, None):
-                raise RuntimeError(
-                    "Delegated task was not published because its worker type is not "
-                    "registered."
-                )
+            else:
+                from custom_agents import delegation_runtime
+
+                if not await delegation_runtime._verify_delegation_target(self, target_named_agent_type, None):
+                    raise RuntimeError(
+                        "Delegated task was not published because its worker type is not "
+                        "registered."
+                    )
         await _record_delegation_before_publish(self, content, meta, delegated_target_type)
         out_env = MessageEnvelope(msg_content=content, msg_meta=meta, msg_header=header)
         from custom_agents.protocol1_work import send_agent_outbound
@@ -2368,7 +2386,10 @@ async def _execute_turn_action_record(
             record_id,
             phase="post_publish_finalize",
         )
-        await self._complete_local_task_finalization_after_dispatch(
+        from custom_agents import subtask_watchdog_runtime
+
+        await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+            self,
             task_id=local_finalization_task_id,
             after_action_report_sent=after_action_report_sent,
         )
@@ -2524,7 +2545,9 @@ async def _complete_published_delegation(self: Any, *, record: Any, action: Any)
             f"Runtime action {record.action_id} published delegated subtask {subtask_id}, "
             "but the local task record is missing."
         )
-    content = self._task_request_transport_copy(task_info.task)
+    from custom_agents import delegation_runtime
+
+    content = delegation_runtime._task_request_transport_copy(task_info.task)
     await self.task_manager.operations_runtime.run(
         self.task_manager.runtime_operations_coordinator.mark_turn_action_record, record.action_id, status="dispatched", phase="publish",
     )
@@ -2555,7 +2578,8 @@ async def _execute_turn_action_with_recovery(
     structured_output_details: Optional[Dict[str, Any]] = None,
 ) -> ContentType:
     try:
-        return await self._execute_turn_action_record(
+        return await _execute_turn_action_record(
+    self,
             record_id=record_id,
             action=action,
             incoming_content=incoming_content,
@@ -2571,7 +2595,8 @@ async def _execute_turn_action_with_recovery(
         )
         if confirmed is not None:
             return confirmed
-        await self._schedule_turn_action_recovery(
+        await _schedule_turn_action_recovery(
+    self,
             batch_id=batch_id,
             action_id=record_id,
             exc=exc,
@@ -2655,7 +2680,7 @@ async def _execute_turn_decision_outbox(
             raise RuntimeError(
                 "Cannot execute multi-action turn without a source task id."
             )
-        comms_message = self._comms_message_from_turn_action(decision.actions[0])
+        comms_message = _comms_message_from_turn_action(self, decision.actions[0])
         if comms_message is None:
             raise RuntimeError(
                 f"Unsupported turn action type: {type(decision.actions[0]).__name__}"
@@ -2751,7 +2776,8 @@ async def _execute_turn_decision_outbox(
             await self.task_manager.operations_runtime.run(
                 coordinator.update_batch_action_index, lease_id, record.action_index
             )
-            result_content = await self._execute_turn_action_with_recovery(
+            result_content = await _execute_turn_action_with_recovery(
+    self,
                 batch_id=batch.batch_id,
                 record_id=record.action_id,
                 action=action,

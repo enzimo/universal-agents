@@ -427,17 +427,20 @@ async def test_an_unsigned_exit_pause_or_resume_changes_nothing_and_names_its_cl
 
 
 @pytest.mark.asyncio
-async def test_a_task_stop_still_arrives_as_a_control_message() -> None:
+async def test_a_task_stop_still_arrives_as_a_control_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_agents import control_runtime
     from custom_agents.strands_agent import UniversalAgent
 
-    agent = stand_in_agent(_resolve_control_target_task_info=AsyncMock(return_value=None),
-                           _send_control_status_response=AsyncMock(),
-                           task_manager=SimpleNamespace(current_task_id=None))
+    resolve_target = AsyncMock(return_value=None)
+    send_status = AsyncMock()
+    monkeypatch.setattr(control_runtime, "_resolve_control_target_task_info", resolve_target)
+    monkeypatch.setattr(control_runtime, "_send_control_status_response", send_status)
+    agent = stand_in_agent(task_manager=SimpleNamespace(current_task_id=None))
     content, header, meta = _unsigned_control("stop", claimed_sender="lead_1")
     content.target_task_id = "task_9"
 
     await UniversalAgent.handle_control_message(agent, control_instruction=content, msg_header=header, msg_meta=meta)
 
-    agent._resolve_control_target_task_info.assert_awaited_once()
-    assert agent._send_control_status_response.await_args.kwargs["status_text"] == (
+    resolve_target.assert_awaited_once()
+    assert send_status.await_args.kwargs["status_text"] == (
         "No active task matched the stop request.")
