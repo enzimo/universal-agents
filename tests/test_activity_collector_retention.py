@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.runtime_config import build_collector_runtime_settings
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from runtime_hosting.manifest_rendering import render_activity_collector_runtime_manifest
@@ -305,10 +304,10 @@ def test_schema_cli_emits_sqlite_and_postgres_canonical_ddl() -> None:
     assert "ingest_seq BIGINT" in pg_proc.stdout
 
 
-def test_f13_collector_runtime_settings_uses_instance_layout_retention_paths(
+def test_f13_collector_runtime_manifest_uses_instance_layout_retention_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F13: Manifest and CollectorRuntimeSettings carry InstanceLayout retention paths without hardcoded names."""
+    """F13: ActivityCollectorRuntimeManifestV1 carries InstanceLayout retention paths without hardcoded names."""
     monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-tok-test")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-tok-test")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "ingest-tok-test")
@@ -317,13 +316,6 @@ def test_f13_collector_runtime_settings_uses_instance_layout_retention_paths(
         instance_root=str(tmp_path / "instance"),
         team_id="team_act",
         timezone="UTC",
-    )
-    runtime_cfg = build_collector_runtime_settings(instance)
-    assert runtime_cfg.retention_record_path == instance.layout.row_retention_record_path(
-        "activity_collector"
-    )
-    assert runtime_cfg.retention_grace_state_path == instance.layout.row_retention_record_path(
-        "manager"
     )
 
     manifest = render_activity_collector_runtime_manifest(instance)

@@ -317,18 +317,8 @@ async fn handle_healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
-fn validate_ingested_activity_event(event: &TaskActivityEvent) -> Result<(), String> {
-    if event.activity_event_id.trim().is_empty() {
-        return Err("activity_event_id must not be empty.".to_string());
-    }
-    if chrono::DateTime::parse_from_rfc3339(event.created_at.trim()).is_err() {
-        return Err("created_at must be a valid RFC 3339 timestamp.".to_string());
-    }
-    Ok(())
-}
-
 async fn handle_single_event(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let event: TaskActivityEvent = match serde_json::from_slice(&body) {
+    let mut event: TaskActivityEvent = match serde_json::from_slice(&body) {
         Ok(ev) => ev,
         Err(err) => {
             return (
@@ -338,8 +328,8 @@ async fn handle_single_event(State(state): State<Arc<AppState>>, body: Bytes) ->
                 .into_response();
         }
     };
-    if let Err(msg) = validate_ingested_activity_event(&event) {
-        return (StatusCode::BAD_REQUEST, msg).into_response();
+    if let Err(err) = event.sanitize_and_validate() {
+        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
     let should_broadcast = !event.activity_type.is_team_wide_excluded();
     let inserted = match state.store.upsert_activity_events(vec![event]).await {
@@ -397,11 +387,11 @@ async fn handle_batch_events(State(state): State<Arc<AppState>>, body: Bytes) ->
     let mut events = Vec::with_capacity(raw_events.len());
     for (idx, item) in raw_events.into_iter().enumerate() {
         match serde_json::from_value::<TaskActivityEvent>(item) {
-            Ok(ev) => {
-                if let Err(msg) = validate_ingested_activity_event(&ev) {
+            Ok(mut ev) => {
+                if let Err(err) = ev.sanitize_and_validate() {
                     return (
                         StatusCode::BAD_REQUEST,
-                        format!("Invalid TaskActivityEvent at index {idx}: {msg}"),
+                        format!("Invalid TaskActivityEvent at index {idx}: {err}"),
                     )
                         .into_response();
                 }

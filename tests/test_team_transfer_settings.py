@@ -1039,3 +1039,55 @@ def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_de
     imported_v30 = GatewayInstanceConfig.load(target_v30 / "instance_config.yaml")
     assert imported_v30.agent.worker_pools.start_failure_backoff_seconds == 15.0
     assert imported_v30.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
+
+
+def test_version_30_export_takes_activity_collector_telemetry_defaults_and_v31_carries_choices(
+    tmp_path: Path,
+) -> None:
+    """C67: Settings v31 adds activity_collector preview/OTLP fields; v30 exports take defaults and v31 carries choices."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV30(SettingsSection):
+        schema_version = 30
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            record = SettingV1(path=("heartbeat", "enabled"), value=False)
+            return SectionExport(records=[record.model_dump(mode="json")])
+
+    path_v30, _ = _old_instance(tmp_path / "src-v30-telemetry")
+    target_v30 = tmp_path / "from-v30-telemetry"
+    plan_v30 = _import(
+        _export(tmp_path / "src-v30-telemetry", path_v30, ExportedAsV30()),
+        target_v30,
+        dry_run=False,
+    )
+    assert not plan_v30.by_outcome(RecordOutcome.REFUSED)
+    imported_v30 = GatewayInstanceConfig.load(target_v30 / "instance_config.yaml")
+    assert imported_v30.activity_collector.preview_max_chars == 512
+    assert imported_v30.activity_collector.debug_preview_enabled is False
+    assert imported_v30.activity_collector.debug_preview_max_chars == 4096
+    assert imported_v30.activity_collector.otlp_ingest_enabled is True
+
+    def set_telemetry(config: Any) -> None:
+        config.activity_collector.preview_max_chars = 1024
+        config.activity_collector.debug_preview_enabled = True
+        config.activity_collector.debug_preview_max_chars = 2048
+        config.activity_collector.otlp_ingest_enabled = False
+
+    path_v31, _ = _old_instance(tmp_path / "src-v31-telemetry", set_telemetry)
+    out_v31 = _export(tmp_path / "src-v31-telemetry", path_v31)
+    carried = {record.dotted: record.value for record in _records(out_v31)}
+    assert carried["activity_collector.preview_max_chars"] == 1024
+    assert carried["activity_collector.debug_preview_enabled"] is True
+    assert carried["activity_collector.debug_preview_max_chars"] == 2048
+    assert carried["activity_collector.otlp_ingest_enabled"] is False
+
+    target_v31 = tmp_path / "to-v31-telemetry"
+    plan_v31 = _import(out_v31, target_v31, dry_run=False)
+    assert not plan_v31.by_outcome(RecordOutcome.REFUSED)
+    imported_v31 = GatewayInstanceConfig.load(target_v31 / "instance_config.yaml")
+    assert imported_v31.activity_collector.preview_max_chars == 1024
+    assert imported_v31.activity_collector.debug_preview_enabled is True
+    assert imported_v31.activity_collector.debug_preview_max_chars == 2048
+    assert imported_v31.activity_collector.otlp_ingest_enabled is False

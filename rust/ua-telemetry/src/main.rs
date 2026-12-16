@@ -164,7 +164,9 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
 
     let _ = shutdown_tx.send(true);
     if let Some(handle) = retention_handle {
-        match tokio::time::timeout(Duration::from_secs(15), handle).await {
+        // C73d: Retention checks shutdown between batches; 8s stays safely inside the launcher's
+        // 10s SIGTERM grace window so shutdown finishes cleanly without SIGKILL.
+        match tokio::time::timeout(Duration::from_secs(8), handle).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -176,7 +178,7 @@ async fn cmd_serve(args: &[String]) -> Result<(), String> {
             Err(_) => {
                 tracing::warn!(
                     event = "store_retention_shutdown_timeout",
-                    "Retention background task did not exit within 15s during shutdown"
+                    "Retention background task did not exit within 8s during shutdown"
                 );
             }
         }

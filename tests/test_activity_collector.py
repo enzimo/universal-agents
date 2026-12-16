@@ -980,3 +980,192 @@ async def test_conversation_progress_collapses_consecutive_waiting_on_agent_pres
         ]
         assert progress["steps"][1]["created_at"] == (base + timedelta(seconds=2)).isoformat()
         assert progress["steps"][3]["created_at"] == (base + timedelta(seconds=45)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_assistant_cli_run_activity_collector_stops_cleanly_on_sigterm(
+    collector_config: GatewayInstanceConfig, tmp_path
+) -> None:
+    """C69: Sending SIGTERM to `assistant_cli run-activity-collector` terminates ua-telemetry and frees its port."""
+
+    import os
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    from tests.telemetry_support import (
+        pick_free_loopback_port,
+        resolve_test_telemetry_binary,
+    )
+
+    binary = resolve_test_telemetry_binary()
+    port = pick_free_loopback_port()
+    collector_config.activity_collector.bind_host = "127.0.0.1"
+    collector_config.activity_collector.bind_port = port
+    cfg_path = tmp_path / "instance" / "instance_config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    collector_config.save(cfg_path)
+
+    env = dict(os.environ)
+    env["UA_TELEMETRY_BIN"] = str(binary)
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(repo_root / "assistant_cli.py"),
+            "run-activity-collector",
+            "--config",
+            str(cfg_path),
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        async with aiohttp.ClientSession(base_url=f"http://127.0.0.1:{port}") as session:
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    raise AssertionError(
+                        f"assistant_cli run-activity-collector exited early ({proc.returncode}):\n{err}\n{out}"
+                    )
+                try:
+                    async with session.get("/healthz", timeout=aiohttp.ClientTimeout(total=0.5)) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.05)
+            assert ready, "collector did not become ready on /healthz"
+
+        proc.send_signal(signal.SIGTERM)
+        rc = await asyncio.to_thread(proc.wait, 5.0)
+        assert rc == 0, f"expected clean exit 0 on SIGTERM after execve, got {rc}"
+
+        # Port must be immediately free for rebinding (no orphaned ua-telemetry process).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_activity_collector_postgres_binary_end_to_end_and_dedicated_dsn(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C09(4) / C65: Real ua-telemetry binary runs end-to-end on PostgreSQL with DSN only in instance_config.yaml."""
+
+    import json
+    import os
+    from urllib.parse import quote
+    from uuid import uuid4
+    from storage.postgres_connection import connect_postgres
+    from tests.telemetry_support import run_telemetry_retention
+
+    base_dsn = str(
+        os.environ.get("LIVE_TEST_POSTGRES_DSN")
+        or os.environ.get("UA_TEST_POSTGRES_DSN")
+        or os.environ.get("TEST_POSTGRES_DSN")
+        or os.environ.get("POSTGRES_DSN")
+        or ""
+    ).strip()
+    if not base_dsn:
+        pytest.skip(
+            "Set LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN) to run postgres-marked collector tests."
+        )
+
+    schema = f"ua_py_pg_{uuid4().hex[:10]}"
+    with connect_postgres(base_dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+
+    # Keep POSTGRES_DSN and ACTIVITY_COLLECTOR_POSTGRES_DSN absent from the process env so the test
+    # proves C02: a DSN stored only in instance_config.yaml reaches ua-telemetry via
+    # inject_collector_postgres_dsn and ActivityCollectorRuntimeManifestV1.
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "pg-user-token")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "pg-admin-token")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "pg-ingest-token")
+
+    sep = "&" if "?" in base_dsn else "?"
+    schema_dsn = f"{base_dsn}{sep}options={quote(f'-c search_path={schema}', safe='')}"
+
+    config = GatewayInstanceConfig.create(
+        instance_name="collector-pg-e2e",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_pg_e2e",
+        timezone="UTC",
+    )
+    config.activity_collector.storage.backend = "postgres"
+    config.activity_collector.storage.postgres.dsn = schema_dsn
+
+    try:
+        async with RunningTelemetryCollector(config) as collector:
+            client = collector.client
+            assert client is not None
+            ev = _event(
+                event_id="evt-pg-bin-1",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="PostgreSQL binary ingest works.",
+                created_at="2026-04-22T12:00:00+00:00",
+                sequence=1,
+            )
+            ev.team_id = "team_pg_e2e"
+            r = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer pg-ingest-token"},
+                json={"events": [ev.model_dump(mode="json")]},
+            )
+            assert r.status == 202
+            assert (await r.json())["inserted"] == 1
+
+            summary_resp = await client.get(
+                "/api/user/team-summary",
+                headers={"Authorization": "Bearer pg-user-token"},
+            )
+            assert summary_resp.status == 200
+            summary = await summary_resp.json()
+            assert summary["team"]["team_id"] == "team_pg_e2e"
+            assert any(
+                item["activity_event_id"] == "evt-pg-bin-1"
+                for item in summary["recent_activity"]
+            )
+
+            health_resp = await client.get(
+                "/api/admin/health",
+                headers={"Authorization": "Bearer pg-admin-token"},
+            )
+            assert health_resp.status == 200
+            health = await health_resp.json()
+            assert health["repository"]["total_events"] == 1
+            assert health["collector"]["ingested_events"] == 1
+
+        ret_proc = run_telemetry_retention(config, dry_run=True)
+        assert ret_proc.returncode == 0, ret_proc.stderr
+        ret_payload = json.loads(ret_proc.stdout)
+        assert ret_payload["succeeded"] is True
+        assert ret_payload["dry_run"] is True
+    finally:
+        with connect_postgres(base_dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            conn.commit()

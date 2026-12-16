@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from assistant_gateway.runtime_config import build_collector_runtime_settings
-
 import argparse
 import asyncio
 import contextlib
@@ -4492,19 +4490,33 @@ async def _run_activity_collector_service(
     from runtime_hosting.manifests import RUNTIME_MANIFEST_FILENAMES
 
     config = _load_gateway_instance_config(config_path, env_path=env_path)
+    try:
+        command = build_telemetry_serve_command()
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+
     manifest = render_activity_collector_runtime_manifest(config)
     manifests_dir = config.instance_root_path / "runtime" / "service-manifests"
     manifests_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = manifests_dir / RUNTIME_MANIFEST_FILENAMES["activity_collector"]
-    manifest_path.write_text(
-        manifest.model_dump_json(indent=2) + "\n",
+    tmp_path = manifest_path.with_suffix(f"{manifest_path.suffix}.tmp.{os.getpid()}")
+    tmp_path.write_text(
+        json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+    tmp_path.replace(manifest_path)
 
     child_env = dict(os.environ)
     child_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
     inject_collector_postgres_dsn(config, child_env, source_env=child_env)
-    command = build_telemetry_serve_command()
+
+    # C69: Replace the Python wrapper directly on POSIX so SIGTERM/SIGINT, PID, and exit code
+    # belong to ua-telemetry with no orphaned child holding the port.
+    if hasattr(os, "execve"):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execve(command[0], command, child_env)
+
     proc = await asyncio.create_subprocess_exec(*command, env=child_env)
     try:
         returncode = await proc.wait()

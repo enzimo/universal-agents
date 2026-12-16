@@ -1195,3 +1195,148 @@ def test_activity_collector_command_and_scoped_telemetry_secrets(tmp_path: Path)
     )
     assert injected["ACTIVITY_COLLECTOR_POSTGRES_DSN"] == "postgresql://u:dedicated@db:5432/act"
 
+
+def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C66: An in-app scope='all' restart re-renders the collector manifest before respawning ua-telemetry."""
+    import json
+    from docker.launch_headless import (
+        build_activity_collector_restart_refresher,
+        run_supervised,
+    )
+    from runtime_hosting.manifest_rendering import write_runtime_manifests
+
+    config = _make_config(tmp_path)
+    config.retention.activity_events_days = 45
+    config_path = tmp_path / "instance" / "instance_config.yaml"
+    config.save(config_path)
+
+    manifest_paths = write_runtime_manifests(
+        config, config.instance_root_path / "runtime" / "service-manifests"
+    )
+    collector_manifest_path = next(
+        p for p in manifest_paths if json.loads(p.read_text())["service"] == "activity_collector"
+    )
+    assert json.loads(collector_manifest_path.read_text())["activity_events_days"] == 45
+
+    events: list[str] = []
+    manifest_days_seen_at_collector_start: list[int] = []
+
+    def fake_popen(command, *, cwd=None, env=None, pass_fds=()):
+        del cwd, pass_fds
+        name = command[0]
+        events.append(f"start:{name}")
+        if name == "activity":
+            payload = json.loads(collector_manifest_path.read_text(encoding="utf-8"))
+            manifest_days_seen_at_collector_start.append(payload["activity_events_days"])
+        return _SupervisedProcess(name, events)
+
+    restart_delivered = False
+
+    def fake_pop_restart(_path):
+        nonlocal restart_delivered
+        if not restart_delivered:
+            restart_delivered = True
+            # Operator saves a new retention period (45 -> 365) before triggering restart scope='all'.
+            updated = GatewayInstanceConfig.load(config_path)
+            updated.retention.activity_events_days = 365
+            updated.save(config_path)
+            return {"scope": "all", "reason": "settings changed", "request_path": "req.json"}
+        return None
+
+    monkeypatch.setattr("docker.launch_headless.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("docker.launch_headless.time.sleep", lambda _seconds: None)
+    monkeypatch.setattr("docker.launch_headless.pop_runtime_restart_request", fake_pop_restart)
+
+    refresher = build_activity_collector_restart_refresher(
+        config_path=config_path,
+        manifest_path=collector_manifest_path,
+        source_env={},
+        collector_dsn_from_operator_env=False,
+    )
+    run_supervised(
+        manager_command=["manager"],
+        gateway_command=["gateway"],
+        activity_collector_command=["activity"],
+        manager_env={},
+        gateway_env={},
+        activity_collector_env={"UA_RUNTIME_MANIFEST": str(collector_manifest_path)},
+        refresh_activity_collector=refresher,
+    )
+
+    assert manifest_days_seen_at_collector_start == [45, 365]
+    assert json.loads(collector_manifest_path.read_text())["activity_events_days"] == 365
+
+
+def test_missing_telemetry_binary_refuses_launch_before_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C71 / C08(4): Missing ua-telemetry refuses cleanly with exit 2 before DB or manifest setup."""
+    import docker.launch_headless as lh
+
+    config = _make_config(tmp_path)
+    config_path = tmp_path / "instance" / "instance_config.yaml"
+    config.save(config_path)
+
+    setup_called: list[str] = []
+    monkeypatch.setattr(lh, "validate_runtime_layout", lambda _cfg: None)
+    monkeypatch.setattr(
+        lh, "prepare_instance_databases", lambda *_a, **_kw: setup_called.append("db")
+    )
+    monkeypatch.setattr(
+        lh, "write_runtime_manifests", lambda *_a, **_kw: setup_called.append("manifests")
+    )
+    monkeypatch.setenv("UA_TELEMETRY_BIN", str(tmp_path / "does-not-exist" / "ua-telemetry"))
+    monkeypatch.setattr(sys, "argv", ["launch_headless.py", "--config", str(config_path)])
+
+    with caplog.at_level(logging.ERROR, logger="docker.launch_headless"):
+        code = lh.main()
+
+    assert code == 2
+    assert setup_called == []
+    assert "event=telemetry_binary_missing" in caplog.text
+    assert "Headless launch refused." in caplog.text
+
+
+def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_mode(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """C72: Upgraded team.env gains ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN once; environment mode warns cleanly."""
+    from instance_upgrades.telemetry_credentials import ensure_agent_query_token_for_launch
+    from internal_credentials import parse_env_file
+    from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
+
+    config = _make_config(tmp_path)
+    env_path = tmp_path / "instance" / "team.env"
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("ACTIVITY_COLLECTOR_USER_TOKEN=acu_existing\n", encoding="utf-8")
+    inherited: dict[str, str] = {"ACTIVITY_COLLECTOR_USER_TOKEN": "acu_existing"}
+
+    with caplog.at_level(logging.INFO, logger="instance_upgrades.telemetry_credentials"):
+        added_first = ensure_agent_query_token_for_launch(config, env_path, inherited)
+    assert added_first is True
+    token_first = inherited["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"]
+    assert token_first.startswith("acq_")
+    assert parse_env_file(env_path)["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"] == token_first
+    assert "event=upgrade_added_internal_credential" in caplog.text
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" in caplog.text
+    assert token_first not in caplog.text
+
+    # Second run is a no-op and keeps the exact same token.
+    added_second = ensure_agent_query_token_for_launch(config, env_path, inherited)
+    assert added_second is False
+    assert parse_env_file(env_path)["ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"] == token_first
+
+    # Environment-mode installs do not write a file and log one clear warning.
+    caplog.clear()
+    config.launch.secrets_source = SECRETS_SOURCE_ENVIRONMENT
+    env_only: dict[str, str] = {}
+    with caplog.at_level(logging.WARNING, logger="instance_upgrades.telemetry_credentials"):
+        added_env_mode = ensure_agent_query_token_for_launch(config, None, env_only)
+    assert added_env_mode is False
+    assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" not in env_only
+    assert "event=telemetry_agent_query_token_missing" in caplog.text
+    assert "generate_internal_credentials" in caplog.text
+
+

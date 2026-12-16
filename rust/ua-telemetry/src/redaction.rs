@@ -184,13 +184,22 @@ fn apply_step(text: &mut String, changed: &mut bool, updated: String) {
     }
 }
 
+/// Remove NUL (`U+0000`) characters that PostgreSQL TEXT columns reject (C70).
+pub fn strip_nul(text: &str) -> String {
+    if text.contains('\0') {
+        text.replace('\0', "")
+    } else {
+        text.to_string()
+    }
+}
+
 /// Redact secrets, credentials, payment cards, IBANs, and SSNs from text.
 /// Returns `(redacted_text, changed)`.
 pub fn redact_sensitive_text(input: &str) -> (String, bool) {
     if input.is_empty() {
         return (String::new(), false);
     }
-    let mut text = input.to_string();
+    let mut text = strip_nul(input);
     let mut changed = false;
 
     let updated = PRIVATE_KEY_RE
@@ -291,19 +300,21 @@ pub fn redact_sensitive_text(input: &str) -> (String, bool) {
     (text, changed)
 }
 
-/// Truncate text cleanly at a UTF-8 character boundary to at most `max_chars` characters.
+/// Truncate text cleanly at a UTF-8 character boundary to at most `max_chars` characters,
+/// stripping any embedded NUL characters (C70).
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let count = text.chars().count();
+    let clean = strip_nul(text);
+    let count = clean.chars().count();
     if count <= max_chars {
-        return text.to_string();
+        return clean;
     }
     if max_chars == 1 {
         return "…".to_string();
     }
-    let prefix: String = text.chars().take(max_chars - 1).collect();
+    let prefix: String = clean.chars().take(max_chars - 1).collect();
     format!("{prefix}…")
 }
 

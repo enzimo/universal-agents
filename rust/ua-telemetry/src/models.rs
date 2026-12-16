@@ -4,7 +4,8 @@
 use crate::redaction::{
     MAX_SPAN_ATTRIBUTES_JSON_BYTES, MAX_SPAN_RESOURCE_JSON_BYTES, MAX_SPAN_STATUS_MESSAGE_CHARS,
     filter_otlp_attributes, filter_otlp_events, is_allowed_otlp_attribute_key,
-    is_allowed_otlp_resource_key, redact_sensitive_text, sanitize_preview, truncate_chars,
+    is_allowed_otlp_resource_key, redact_sensitive_text, sanitize_preview, strip_nul,
+    truncate_chars,
 };
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,7 +66,8 @@ fn normalize_rfc3339_utc(field: &str, raw: &str) -> Result<(String, bool), Valid
 const MAX_METADATA_KEY_LEN: usize = 64;
 
 fn validate_key_id(field: &str, raw: &str) -> Result<String, ValidationError> {
-    let trimmed = raw.trim();
+    let cleaned = strip_nul(raw);
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Err(ValidationError(format!("{field} must not be empty")));
     }
@@ -87,10 +89,26 @@ fn is_valid_metadata_key(key: &str) -> bool {
 
 fn sanitize_opt_id(opt: &mut Option<String>) {
     if let Some(raw) = opt.take() {
-        let trimmed = raw.trim();
+        let cleaned = strip_nul(&raw);
+        let trimmed = cleaned.trim();
         if !trimmed.is_empty() {
             *opt = Some(truncate_chars(trimmed, MAX_ID_CHARS));
         }
+    }
+}
+
+fn strip_nul_in_json(value: Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(strip_nul(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_nul_in_json).collect()),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(strip_nul(&k), strip_nul_in_json(v));
+            }
+            Value::Object(out)
+        }
+        other => other,
     }
 }
 
@@ -467,6 +485,63 @@ pub struct TaskActivityEvent {
     pub span_id: Option<String>,
     #[serde(default = "default_empty_object")]
     pub details: Value,
+}
+
+impl TaskActivityEvent {
+    /// Strip NUL characters (rejected by PostgreSQL TEXT columns) and validate cross-backend
+    /// invariants (`activity_event_id`, RFC 3339 `created_at`, 32-bit `sequence`) (C70).
+    pub fn sanitize_and_validate(&mut self) -> Result<(), ValidationError> {
+        self.activity_event_id = strip_nul(&self.activity_event_id);
+        if self.activity_event_id.trim().is_empty() {
+            return Err(ValidationError(
+                "activity_event_id must not be empty.".into(),
+            ));
+        }
+        self.message_class = strip_nul(&self.message_class);
+        self.created_at = strip_nul(&self.created_at);
+        if DateTime::parse_from_rfc3339(self.created_at.trim()).is_err() {
+            return Err(ValidationError(
+                "created_at must be a valid RFC 3339 timestamp.".into(),
+            ));
+        }
+        if i32::try_from(self.sequence).is_err() {
+            return Err(ValidationError(format!(
+                "sequence value {} exceeds 32-bit integer range.",
+                self.sequence
+            )));
+        }
+        for field in [
+            &mut self.team_id,
+            &mut self.manager_agent_id,
+            &mut self.manager_name,
+            &mut self.top_level_task_id,
+            &mut self.task_id,
+            &mut self.parent_task_id,
+            &mut self.objective_id,
+            &mut self.objective_title,
+            &mut self.correlation_id,
+            &mut self.conversation_id,
+            &mut self.session_key,
+            &mut self.agent_id,
+            &mut self.agent_name,
+            &mut self.named_agent_type,
+            &mut self.detail,
+            &mut self.trace_id,
+            &mut self.span_id,
+        ] {
+            if let Some(val) = field.as_mut()
+                && val.contains('\0')
+            {
+                *val = strip_nul(val);
+            }
+        }
+        if self.summary.contains('\0') {
+            self.summary = strip_nul(&self.summary);
+        }
+        let raw_details = std::mem::replace(&mut self.details, Value::Object(Map::new()));
+        self.details = strip_nul_in_json(raw_details);
+        Ok(())
+    }
 }
 
 /// Privacy visibility classification derived strictly from verified task identity (C05).
@@ -902,6 +977,12 @@ impl TelemetryActionEvent {
         check_non_negative("output_bytes", self.output_bytes)?;
 
         self.attempt_number = self.attempt_number.max(1);
+        if i32::try_from(self.attempt_number).is_err() {
+            return Err(ValidationError(format!(
+                "attempt_number value {} exceeds 32-bit integer range.",
+                self.attempt_number
+            )));
+        }
         self.action_event_id =
             deterministic_action_event_id(&self.action_id, self.phase, self.attempt_number);
 

@@ -386,6 +386,7 @@ async fn try_acquire_single_flight(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rule_for_table(
     store: &TelemetryStore,
     table: RetentionTable,
@@ -394,6 +395,7 @@ async fn run_rule_for_table(
     dry_run: bool,
     batch_size: usize,
     deadline: Instant,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> RetentionRuleOutcome {
     let table_name = table.table_name().to_string();
     let rule_id = table.rule_id().to_string();
@@ -457,6 +459,10 @@ async fn run_rule_for_table(
     let eff_batch = batch_size.max(1);
 
     loop {
+        if shutdown.is_some_and(|rx| *rx.borrow()) {
+            more_remaining = true;
+            break;
+        }
         if batches_run > 0 && Instant::now() >= deadline {
             more_remaining = true;
             break;
@@ -600,14 +606,34 @@ pub async fn run_retention_once(
     store: &TelemetryStore,
     cfg: &RetentionConfig,
 ) -> Result<RetentionPassResult, StorageError> {
-    run_retention_once_at(store, cfg, Utc::now()).await
+    run_retention_once_at_with_shutdown(store, cfg, Utc::now(), None).await
+}
+
+/// Execute one production retention pass that cooperatively stops between delete batches when
+/// `shutdown` becomes `true` (C73d).
+pub async fn run_retention_once_with_shutdown(
+    store: &TelemetryStore,
+    cfg: &RetentionConfig,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<RetentionPassResult, StorageError> {
+    run_retention_once_at_with_shutdown(store, cfg, Utc::now(), Some(shutdown)).await
 }
 
 /// Internal deterministic entry point used by tests (never exposed as a production CLI flag).
+#[cfg(test)]
 pub(crate) async fn run_retention_once_at(
     store: &TelemetryStore,
     cfg: &RetentionConfig,
     now: DateTime<Utc>,
+) -> Result<RetentionPassResult, StorageError> {
+    run_retention_once_at_with_shutdown(store, cfg, now, None).await
+}
+
+async fn run_retention_once_at_with_shutdown(
+    store: &TelemetryStore,
+    cfg: &RetentionConfig,
+    now: DateTime<Utc>,
+    shutdown: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> Result<RetentionPassResult, StorageError> {
     let started = Instant::now();
     let Some(lock) = try_acquire_single_flight(store, cfg).await? else {
@@ -662,6 +688,26 @@ pub(crate) async fn run_retention_once_at(
             });
             continue;
         }
+        if shutdown.is_some_and(|rx| *rx.borrow()) {
+            outcomes.push(RetentionRuleOutcome {
+                rule_id: table.rule_id().to_string(),
+                table: table.table_name().to_string(),
+                setting_group: SETTING_GROUP_ACTIVITY_EVENTS.to_string(),
+                retention_days: cfg.activity_events_days,
+                rows: 0,
+                total_rows: 0,
+                related_rows: BTreeMap::new(),
+                files: 0,
+                bytes: 0,
+                dry_run: effective_dry_run,
+                oldest_kept: None,
+                more_remaining: true,
+                failed: false,
+                error: None,
+                skipped: false,
+            });
+            continue;
+        }
         let outcome = run_rule_for_table(
             store,
             table,
@@ -670,6 +716,7 @@ pub(crate) async fn run_retention_once_at(
             effective_dry_run,
             cfg.batch_size,
             deadline,
+            shutdown,
         )
         .await;
         if !outcome.failed {
@@ -840,7 +887,7 @@ pub async fn run_retention_loop(
         if *shutdown.borrow() {
             break;
         }
-        if let Err(err) = run_retention_once(&store, &cfg).await {
+        if let Err(err) = run_retention_once_with_shutdown(&store, &cfg, &shutdown).await {
             tracing::warn!(
                 event = "store_retention_loop_error",
                 owner = OWNER_ACTIVITY_COLLECTOR,

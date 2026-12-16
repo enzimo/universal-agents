@@ -1898,6 +1898,54 @@ def build_activity_collector_command(
     return build_telemetry_serve_command()
 
 
+def build_activity_collector_restart_refresher(
+    *,
+    config_path: Path,
+    manifest_path: Path,
+    source_env: Mapping[str, str],
+    collector_dsn_from_operator_env: bool,
+) -> Callable[[dict[str, str]], None]:
+    """Re-render the collector manifest and re-inject config-sourced Postgres DSN on restart (C66)."""
+
+    from activity_collector.binary import inject_collector_postgres_dsn
+    from runtime_hosting.manifest_rendering import (
+        render_activity_collector_runtime_manifest,
+    )
+    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+
+    def _refresh(collector_env: dict[str, str]) -> None:
+        try:
+            refreshed_config = GatewayInstanceConfig.load_for_process(config_path)
+            manifest = render_activity_collector_runtime_manifest(refreshed_config)
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = manifest_path.with_suffix(
+                f"{manifest_path.suffix}.tmp.{os.getpid()}"
+            )
+            temporary.write_text(
+                json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True)
+                + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(manifest_path)
+            collector_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+            if not collector_dsn_from_operator_env:
+                collector_env.pop(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV, None)
+                inject_collector_postgres_dsn(
+                    refreshed_config,
+                    collector_env,
+                    source_env=source_env,
+                )
+        except Exception as exc:
+            LOGGER.error(
+                "Could not refresh activity collector manifest before restart; keeping previous manifest. "
+                "event=activity_collector_manifest_refresh_failed path=%s error=%s",
+                manifest_path,
+                exc,
+            )
+
+    return _refresh
+
+
 def build_adapter_host_command(
     config_path: Path,
     *,
@@ -2554,6 +2602,7 @@ def run_supervised(
     adapter_host_env: Mapping[str, str] | None = None,
     startup_agent_envs: Mapping[str, Mapping[str, str]] | None = None,
     settings_environment: SettingsEnvironment | None = None,
+    refresh_activity_collector: Callable[[dict[str, str]], None] | None = None,
     agent_pass_fds: tuple[int, ...] = (),
     first_start_tasks: tuple[tuple[str, list[str], Mapping[str, str]], ...] = (),
     message_services: MessageServices | None = None,
@@ -2764,10 +2813,13 @@ def run_supervised(
             "Restarting activity collector after runtime restart request: %s",
             " ".join(activity_collector_command),
         )
+        refreshed_collector_env = restart_env(activity_collector_env, "activity collector")
+        if refresh_activity_collector is not None:
+            refresh_activity_collector(refreshed_collector_env)
         activity_collector = subprocess.Popen(
             activity_collector_command,
             cwd=REPO_ROOT,
-            env=restart_env(activity_collector_env, "activity collector"),
+            env=refreshed_collector_env,
         )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
@@ -3126,6 +3178,13 @@ def main() -> int:
     except RuntimeLayoutError as exc:
         LOGGER.error("Headless launch refused. %s", exc)
         return 2
+    # C71 / C08(4): Locate the Rust ua-telemetry binary before preparing databases, writing
+    # manifests, or modifying team.env so missing-binary failures refuse cleanly without mutations.
+    try:
+        activity_collector_command = build_activity_collector_command(config_path)
+    except FileNotFoundError as exc:
+        LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
+        return 2
     # Before anything starts: holding the run lock proves that no agent process
     # of an earlier run is alive, so their unfinished worker starts can be
     # cleared (runtime_hosting.process_run).
@@ -3182,6 +3241,16 @@ def main() -> int:
             config,
             env_path=env_path,
             allow_legacy_signing_keys=not authority_upgrade_complete,
+        )
+        from instance_upgrades.telemetry_credentials import (
+            ensure_agent_query_token_for_launch,
+        )
+
+        ensure_agent_query_token_for_launch(
+            config,
+            env_path,
+            inherited_env,
+            logger=LOGGER,
         )
         authority_tokens_after_authority = prepare_authority_tokens_for_launch(
             config,
@@ -3297,11 +3366,22 @@ def main() -> int:
     gateway_env = service_envs.gateway
     activity_collector_env = dict(service_envs.activity_collector)
     from activity_collector.binary import inject_collector_postgres_dsn
+    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
 
+    collector_dsn_from_operator_env = bool(
+        str(runtime_env.get(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV) or "").strip()
+        or str(runtime_env.get(f"{ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV}_FILE") or "").strip()
+    )
     inject_collector_postgres_dsn(
         config,
         activity_collector_env,
         source_env=runtime_env,
+    )
+    refresh_activity_collector = build_activity_collector_restart_refresher(
+        config_path=config_path,
+        manifest_path=manifest_paths_by_service[PROCESS_ACTIVITY_COLLECTOR],
+        source_env=runtime_env,
+        collector_dsn_from_operator_env=collector_dsn_from_operator_env,
     )
     secure_tool_broker_env = service_envs.secure_broker
     execution_controller_env = service_envs.execution_controller
@@ -3330,7 +3410,6 @@ def main() -> int:
             renamed=renamed_secrets,
         ).items()
     }
-    activity_collector_command = build_activity_collector_command(config_path)
     gateway_command = build_gateway_command(config_path, gateway_args)
     secure_tool_broker_command = build_secure_tool_broker_command(config_path)
     execution_controller_command = (
@@ -3429,6 +3508,7 @@ def main() -> int:
         restart_request_dir=config.instance_root_path / "runtime" / "restart_requests",
         startup_agent_envs=startup_agent_envs,
         settings_environment=settings_environment,
+        refresh_activity_collector=refresh_activity_collector,
         agent_pass_fds=process_run.pass_fds(),
         first_start_tasks=first_start_tasks,
         message_services=message_services,

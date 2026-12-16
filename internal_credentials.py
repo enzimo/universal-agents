@@ -159,6 +159,7 @@ def internal_credential_names(request: InternalCredentialRequest) -> tuple[str, 
         "ACTIVITY_COLLECTOR_USER_TOKEN",
         "ACTIVITY_COLLECTOR_ADMIN_TOKEN",
         "ACTIVITY_COLLECTOR_INGEST_TOKEN",
+        "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN",
     ]
     if request.include_web_chat_token:
         names.append("WEB_CHAT_AUTH_TOKEN")

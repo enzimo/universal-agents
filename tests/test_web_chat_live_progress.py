@@ -23,7 +23,6 @@ from assistant_gateway.application.web_chat_live_progress import (
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from assistant_gateway.runtime_config import build_collector_runtime_settings
 from assistant_gateway.runtime_ports import (
     OwnershipPrivateResourceAuthorizer,
     SystemGatewayIdentitySecrets,

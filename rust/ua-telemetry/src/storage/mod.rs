@@ -607,8 +607,15 @@ impl TelemetryStore {
 
     pub async fn upsert_activity_events(
         &self,
-        events: Vec<TaskActivityEvent>,
+        mut events: Vec<TaskActivityEvent>,
     ) -> Result<usize, StorageError> {
+        // C70: Strip NUL characters and validate 32-bit sequence bounds uniformly across SQLite
+        // and PostgreSQL so neither backend rejects a whole batch differently.
+        for event in &mut events {
+            event
+                .sanitize_and_validate()
+                .map_err(|err| StorageError::InvalidArgument(err.to_string()))?;
+        }
         match self {
             Self::Sqlite(store) => store.upsert_activity_events(events).await,
             Self::Postgres(store) => store.upsert_activity_events(events).await,
@@ -1638,7 +1645,7 @@ pub(crate) mod tests {
             description: None,
             created_at: "2026-04-22T12:01:00Z".into(),
             created_by: Some("admin".into()),
-            team_id: Some(team),
+            team_id: Some(team.clone()),
             through_sequence: max_seq,
             filters: json!({}),
         };
@@ -1847,6 +1854,214 @@ pub(crate) mod tests {
             let oldest = store.oldest_row_timestamp(tbl).await.unwrap();
             assert!(oldest.is_some(), "recent rows must survive in {tbl:?}");
         }
+
+        // 7. C70 & C73c: NUL bytes in previews/labels/ids/activity events store cleanly on both
+        //    SQLite and PostgreSQL without 22021 errors; 32-bit sequence/attempt limits fail
+        //    uniformly; team-less events match on distinct_teams across backends.
+        let health_before = store.get_health().await.unwrap();
+        let mut nul_ev = TaskActivityEvent {
+            activity_event_id: format!("evt-nul\0-{suffix}"),
+            message_class: "TaskActivityEvent".into(),
+            created_at: "2026-04-22T12:15:00+00:00".into(),
+            sequence: 100,
+            team_id: None,
+            manager_agent_id: None,
+            manager_name: None,
+            top_level_task_id: None,
+            task_id: None,
+            parent_task_id: None,
+            objective_id: None,
+            objective_title: None,
+            correlation_id: None,
+            conversation_id: None,
+            session_key: None,
+            agent_id: Some("ag\0-nul".into()),
+            agent_name: Some("Agent\0Nul".into()),
+            named_agent_type: None,
+            activity_type: TaskActivityType::ToolPhase,
+            stage: TaskActivityStage::Running,
+            summary: "Summary\0with\0nul".into(),
+            detail: Some("Detail\0nul".into()),
+            user_visible: true,
+            trace_id: None,
+            span_id: None,
+            details: json!({"k\0ey": "val\0ue"}),
+        };
+        assert_eq!(
+            store
+                .upsert_activity_events(vec![nul_ev.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        let health_after = store.get_health().await.unwrap();
+        assert!(
+            health_after.distinct_teams >= 2,
+            "team_id=None must count under COALESCE(team_id, '') on SQLite and PostgreSQL (got {})",
+            health_after.distinct_teams
+        );
+        if health_before.distinct_teams == 1 {
+            assert_eq!(health_after.distinct_teams, 2);
+        }
+        let mut bad_seq_ev = nul_ev.clone();
+        bad_seq_ev.activity_event_id = format!("evt-bad-seq-{suffix}");
+        bad_seq_ev.sequence = i64::from(i32::MAX) + 1;
+        assert!(matches!(
+            store.upsert_activity_events(vec![bad_seq_ev]).await,
+            Err(StorageError::InvalidArgument(_))
+        ));
+        nul_ev.sanitize_and_validate().unwrap();
+        assert!(!nul_ev.summary.contains('\0'));
+
+        let nul_turn = TelemetryTurnRecord {
+            turn_id: format!("turn-nul\0-{suffix}"),
+            ingest_seq: None,
+            created_at: "2026-04-22T12:15:01Z".into(),
+            team_id: Some(team.clone()),
+            owner_canonical_user_id: Some("alice\0".into()),
+            visibility_scope: VisibilityScope::Person,
+            conversation_id: None,
+            top_level_task_id: None,
+            task_id: None,
+            parent_task_id: None,
+            objective_id: None,
+            schedule_id: None,
+            agent_id: None,
+            agent_name: Some("Lead\0Name".into()),
+            named_agent_type: None,
+            provider: Some("anthropic".into()),
+            model_id: Some("claude\0-sonnet".into()),
+            usage_status: UsageStatus::Observed,
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            total_tokens: Some(2),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            latency_ms: Some(1),
+            first_token_ms: None,
+            cycle_count: Some(1),
+            tool_call_count: Some(0),
+            failover_occurred: false,
+            failover_from_model: None,
+            failover_to_model: None,
+            failover_reason: None,
+            outcome: Some("ok".into()),
+            error_kind: None,
+            trace_id: None,
+            span_id: None,
+            metadata: json!({"note": "a\0b"}),
+        }
+        .into_checked(512)
+        .unwrap();
+        assert_eq!(store.upsert_turns(vec![nul_turn]).await.unwrap(), 1);
+
+        let nul_action = TelemetryActionEvent {
+            action_event_id: String::new(),
+            action_id: format!("act-nul\0-{suffix}"),
+            raw_tool_use_id: Some("tu\0-1".into()),
+            input_fingerprint: None,
+            ingest_seq: None,
+            created_at: "2026-04-22T12:15:02Z".into(),
+            team_id: Some(team.clone()),
+            owner_canonical_user_id: Some("alice".into()),
+            visibility_scope: VisibilityScope::Person,
+            conversation_id: None,
+            top_level_task_id: None,
+            task_id: None,
+            parent_task_id: None,
+            objective_id: None,
+            agent_id: None,
+            agent_name: None,
+            named_agent_type: None,
+            tool_name: "file_read\0".into(),
+            catalog_tool_id: None,
+            operation_name: None,
+            phase: ActionPhase::Completed,
+            status: Some("ok\0".into()),
+            duration_ms: Some(1),
+            error_kind: None,
+            denial_reason: None,
+            attempt_number: 1,
+            redacted_input_preview: Some("in\0put".into()),
+            redacted_output_preview: Some("PK\x03\x04\0\0binary".into()),
+            debug_input_preview: None,
+            debug_output_preview: None,
+            input_bytes: Some(12),
+            output_bytes: Some(12),
+            redaction_applied: false,
+            trace_id: None,
+            span_id: None,
+            metadata: json!({}),
+        }
+        .into_checked(512, false, 4096)
+        .unwrap();
+        assert!(
+            !nul_action
+                .inner()
+                .redacted_output_preview
+                .as_deref()
+                .unwrap()
+                .contains('\0')
+        );
+        assert_eq!(store.upsert_actions(vec![nul_action]).await.unwrap(), 1);
+
+        let mut bad_attempt_action = TelemetryActionEvent {
+            action_event_id: String::new(),
+            action_id: format!("act-bad-att-{suffix}"),
+            raw_tool_use_id: None,
+            input_fingerprint: None,
+            ingest_seq: None,
+            created_at: "2026-04-22T12:15:02Z".into(),
+            team_id: Some(team.clone()),
+            owner_canonical_user_id: None,
+            visibility_scope: VisibilityScope::Team,
+            conversation_id: None,
+            top_level_task_id: None,
+            task_id: None,
+            parent_task_id: None,
+            objective_id: None,
+            agent_id: None,
+            agent_name: None,
+            named_agent_type: None,
+            tool_name: "file_read".into(),
+            catalog_tool_id: None,
+            operation_name: None,
+            phase: ActionPhase::Completed,
+            status: None,
+            duration_ms: None,
+            error_kind: None,
+            denial_reason: None,
+            attempt_number: (i32::MAX as u32) + 1,
+            redacted_input_preview: None,
+            redacted_output_preview: None,
+            debug_input_preview: None,
+            debug_output_preview: None,
+            input_bytes: None,
+            output_bytes: None,
+            redaction_applied: false,
+            trace_id: None,
+            span_id: None,
+            metadata: json!({}),
+        };
+        assert!(
+            bad_attempt_action
+                .normalize_and_validate(512, false, 4096)
+                .is_err()
+        );
+
+        let mut nul_span = bare_span(
+            &format!("tr-nul\0-{suffix}"),
+            "sp-nul\0",
+            Some(&team),
+            VisibilityScope::System,
+            None,
+        );
+        nul_span.name = "span\0name".into();
+        nul_span.status_message = Some("err\0msg".into());
+        let nul_span_checked = nul_span.into_checked().unwrap();
+        assert!(!nul_span_checked.inner().name.contains('\0'));
+        assert_eq!(store.upsert_spans(vec![nul_span_checked]).await.unwrap(), 1);
     }
 
     #[test]

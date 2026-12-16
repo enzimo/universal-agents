@@ -239,6 +239,13 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
         .or_else(|| trimmed.strip_prefix("postgres://"))
     {
         parse_uri_into_params(rest, &mut params)?;
+    } else if trimmed.contains("://") {
+        // C68: Never pass a mistyped URI scheme into the keyword parser where the password could
+        // be treated as a setting name.
+        return Err(StorageError::InvalidArgument(
+            "Unsupported PostgreSQL DSN URI scheme; expected 'postgres://' or 'postgresql://'."
+                .into(),
+        ));
     } else {
         parse_keyword_dsn_into_params(trimmed, &mut params)?;
     }
@@ -370,14 +377,10 @@ pub fn parse_postgres_dsn(raw_dsn: &str) -> Result<ParsedPostgresDsn, StorageErr
                 }
             },
             unknown => {
-                // C02/C08: Name ONLY the unknown key (capped/sanitized); never echo value or password.
-                let safe_key: String = unknown
-                    .chars()
-                    .take(64)
-                    .map(|c| if c.is_ascii_graphic() { c } else { '?' })
-                    .collect();
+                // C02/C08/C68: Name ONLY a valid-looking libpq key; never echo mistyped URIs or passwords.
+                let safe_label = format_safe_dsn_key_label(unknown);
                 return Err(StorageError::InvalidArgument(format!(
-                    "Unsupported PostgreSQL DSN setting '{safe_key}'. Supported settings: host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, options, connect_timeout, application_name, channel_binding, target_session_attrs."
+                    "Unsupported PostgreSQL DSN setting {safe_label}. Supported settings: host, hostaddr, port, user, password, dbname, sslmode, sslrootcert, options, connect_timeout, application_name, channel_binding, target_session_attrs."
                 )));
             }
         }
@@ -562,6 +565,20 @@ fn parse_uri_into_params(
     Ok(())
 }
 
+fn format_safe_dsn_key_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 32
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        format!("'{trimmed}'")
+    } else {
+        "a setting name that is not valid".to_string()
+    }
+}
+
 fn parse_keyword_dsn_into_params(
     input: &str,
     params: &mut HashMap<String, String>,
@@ -609,8 +626,9 @@ fn parse_keyword_dsn_into_params(
                     if let Some(escaped) = chars.next() {
                         value.push(escaped);
                     } else {
+                        let safe_label = format_safe_dsn_key_label(&key.to_ascii_lowercase());
                         return Err(StorageError::InvalidArgument(format!(
-                            "PostgreSQL DSN value for '{key}' ends with trailing backslash."
+                            "PostgreSQL DSN value for {safe_label} ends with trailing backslash."
                         )));
                     }
                 } else if c == '\'' {
@@ -621,8 +639,9 @@ fn parse_keyword_dsn_into_params(
                 }
             }
             if !closed {
+                let safe_label = format_safe_dsn_key_label(&key.to_ascii_lowercase());
                 return Err(StorageError::InvalidArgument(format!(
-                    "PostgreSQL DSN value for '{key}' has an unterminated single quote."
+                    "PostgreSQL DSN value for {safe_label} has an unterminated single quote."
                 )));
             }
         } else {
@@ -1736,7 +1755,7 @@ impl PostgresStore {
         let client = self.get_client().await?;
         let stmt = client
             .prepare_cached(
-                "SELECT COUNT(*)::BIGINT, COUNT(DISTINCT team_id)::BIGINT, MAX(created_at) \
+                "SELECT COUNT(*)::BIGINT, COUNT(DISTINCT COALESCE(team_id, ''))::BIGINT, MAX(created_at) \
                  FROM activity_events",
             )
             .await
@@ -2887,7 +2906,33 @@ mod tests {
         let err_kw = parse_postgres_dsn(&kw).unwrap_err();
         let msg_kw = err_kw.to_string();
         assert!(msg_kw.contains("gssencmode"));
-        assert!(!msg_kw.contains(secret));
+        assert!(
+            !msg_kw
+                .to_ascii_lowercase()
+                .contains(&secret.to_ascii_lowercase())
+        );
+
+        // C68: Mistyped URLs (missing colon, SQLAlchemy scheme, quoted URL, unterminated quote)
+        // must NEVER leak passwords in error output (checked case-insensitively).
+        let mixed_secret = "S3cretPw99Zz";
+        for bad in [
+            format!("postgresql//ua:{mixed_secret}@db.example.internal:5432/ua?sslmode=require"),
+            format!(
+                "postgresql+psycopg://ua:{mixed_secret}@db.example.internal:5432/ua?sslmode=require"
+            ),
+            format!(
+                "\"postgresql://ua:{mixed_secret}@db.example.internal:5432/ua?sslmode=require\""
+            ),
+            format!("postgresql//ua:{mixed_secret}@db:5432/ua='unterminated"),
+        ] {
+            let err = parse_postgres_dsn(&bad).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.to_ascii_lowercase()
+                    .contains(&mixed_secret.to_ascii_lowercase()),
+                "mistyped DSN error leaked secret: {msg}"
+            );
+        }
     }
 
     const TEST_CA_PEM: &str = "\
@@ -3329,7 +3374,7 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQCI1paTF/xTAF8ZsvsFTOg8
             .await
             .unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0].activity_event_id, "evt-pg-legacy");
+        assert_eq!(events[0].activity_event_id, "evt-legacy-py");
         assert_eq!(
             events[0].summary,
             "Legacy event written by Python model_dump_json"

@@ -24,13 +24,14 @@ def resolve_telemetry_binary(
     env: Mapping[str, str] | None = None,
     allow_path_lookup: bool = True,
 ) -> Path:
-    """Resolve the ``ua-telemetry`` executable deterministically.
+    """Resolve the ``ua-telemetry`` executable deterministically (matching ``access_control.cedar``).
 
     Search order:
     1. ``UA_TELEMETRY_BIN`` environment variable (must point to an existing executable if set).
-    2. Workspace build outputs: ``target/release/ua-telemetry``, then ``target/debug/ua-telemetry``.
+    2. ``PATH`` lookup when ``allow_path_lookup`` is True (so installed copies in
+       ``$install_home/bin`` or ``/usr/local/bin`` take precedence over leftover build folders).
     3. Installed system location: ``/usr/local/bin/ua-telemetry``.
-    4. Optional ``PATH`` lookup (disabled in tests so tests never pick up an ambient binary).
+    4. Workspace build outputs: ``target/release/ua-telemetry``, then ``target/debug/ua-telemetry``.
     """
 
     source = os.environ if env is None else env
@@ -43,19 +44,22 @@ def resolve_telemetry_binary(
             f"{UA_TELEMETRY_BIN_ENV}={override!r} does not point to an executable ua-telemetry binary."
         )
 
+    if allow_path_lookup:
+        discovered = shutil.which(
+            UA_TELEMETRY_BINARY_NAME,
+            path=source.get("PATH"),
+        )
+        if discovered:
+            return Path(discovered).resolve()
+
     candidates = (
+        Path("/usr/local/bin") / UA_TELEMETRY_BINARY_NAME,
         REPO_ROOT / "target" / "release" / UA_TELEMETRY_BINARY_NAME,
         REPO_ROOT / "target" / "debug" / UA_TELEMETRY_BINARY_NAME,
-        Path("/usr/local/bin") / UA_TELEMETRY_BINARY_NAME,
     )
     for candidate in candidates:
         if _is_executable_file(candidate):
             return candidate.resolve()
-
-    if allow_path_lookup:
-        discovered = shutil.which(UA_TELEMETRY_BINARY_NAME)
-        if discovered:
-            return Path(discovered).resolve()
 
     raise FileNotFoundError(
         "Could not locate the Rust 'ua-telemetry' binary. Build it with "

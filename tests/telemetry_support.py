@@ -11,6 +11,7 @@ import os
 import signal
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Mapping
@@ -18,8 +19,9 @@ from typing import Any, Mapping
 import aiohttp
 
 from activity_collector.binary import (
+    REPO_ROOT,
+    UA_TELEMETRY_BIN_ENV,
     inject_collector_postgres_dsn,
-    resolve_telemetry_binary,
 )
 from assistant_gateway.config import GatewayInstanceConfig
 from runtime_hosting.manifest_rendering import (
@@ -27,12 +29,48 @@ from runtime_hosting.manifest_rendering import (
 )
 
 ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES = 1_048_576
+_BUILD_LOCK = threading.Lock()
+_BUILT_TEST_BINARY: Path | None = None
 
 
 def resolve_test_telemetry_binary() -> Path:
-    """Resolve the built ``ua-telemetry`` binary without ambient PATH lookup or skipping."""
+    """Resolve the test ``ua-telemetry`` binary without ambient PATH or stale release binaries (C09(1), C65).
 
-    return resolve_telemetry_binary(allow_path_lookup=False)
+    If ``UA_TELEMETRY_BIN`` is explicitly set, uses that executable directly (failing loudly if
+    missing). Otherwise builds ``target/debug/ua-telemetry`` once per test process with
+    ``cargo build --locked -p ua-telemetry`` and returns that exact path.
+    """
+
+    global _BUILT_TEST_BINARY
+    override = str(os.environ.get(UA_TELEMETRY_BIN_ENV) or "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve()
+        raise FileNotFoundError(
+            f"{UA_TELEMETRY_BIN_ENV}={override!r} does not point to an executable ua-telemetry binary."
+        )
+
+    with _BUILD_LOCK:
+        if _BUILT_TEST_BINARY is not None and _BUILT_TEST_BINARY.is_file():
+            return _BUILT_TEST_BINARY
+        build = subprocess.run(
+            ["cargo", "build", "--locked", "-p", "ua-telemetry"],
+            cwd=REPO_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if build.returncode != 0:
+            raise RuntimeError(
+                f"Failed to build ua-telemetry for tests (exit {build.returncode}):\n"
+                f"{build.stderr}\n{build.stdout}"
+            )
+        target = (REPO_ROOT / "target" / "debug" / "ua-telemetry").resolve()
+        if not (target.is_file() and os.access(target, os.X_OK)):
+            raise FileNotFoundError(f"Expected built binary at {target}")
+        _BUILT_TEST_BINARY = target
+        return target
 
 
 def pick_free_loopback_port() -> int:
