@@ -391,7 +391,7 @@ def write_fake_sudo(
         "        sys.exit(0)\n"
         "    sys.stderr.write('sudo: a password is required\\n')\n"
         "    sys.exit(1)\n"
-        "if '--' in args:\n"
+        "if '-n' in args and '--' in args:\n"
         "    if behavior != 'nopasswd' and not stamp.is_file():\n"
         "        sys.stderr.write('sudo: a password is required\\n')\n"
         "        sys.exit(1)\n"
