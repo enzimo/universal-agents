@@ -53,7 +53,7 @@ def start(service, config=None):
             "POSTGRES_PASSWORD=postgres",
             "--env",
             "POSTGRES_USER=postgres",
-            "postgres:16-alpine",
+            "postgres:18-alpine",
         ]
     )
     (Path(os.environ["UA_CI_CACHE"]) / "docker-used").touch()

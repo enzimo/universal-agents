@@ -10,6 +10,7 @@ from aiohttp import web
 from access_control.people import is_administrator
 from assistant_gateway.federation_client import FederationAuthorityClient
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import SignedInAccessHandlers
+from runtime_settings.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
 
 LOGGER = logging.getLogger(__name__)
 ADMIN_ONLY_TEXT = "Administrator role is required to manage federation, team links, and external peers."
@@ -87,6 +88,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
 
     async def propose_pairing(self, request: web.Request) -> web.Response:
         person_id = self._require_admin(request, write=True)
+        if not federation_active():
+            return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
         payload = await self._json_payload(request)
         return self._json_response(
             await self._client().propose_pairing(
@@ -108,6 +111,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         decision = str(payload.get("decision", "")).strip()
         if decision not in {"approve", "deny"}:
             raise web.HTTPBadRequest(text="decision must be 'approve' or 'deny'.")
+        if decision == "approve" and not federation_active():
+            return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
         return self._json_response(
             await self._client().decide_pairing(
                 pairing_id=pairing_id,
@@ -138,6 +143,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
 
     async def create_invite(self, request: web.Request) -> web.Response:
         person_id = self._require_admin(request, write=True)
+        if not federation_active():
+            return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
         payload = await self._json_payload(request)
         return self._json_response(
             await self._client().create_invite(
@@ -200,6 +207,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
 
     async def propose_external_peer(self, request: web.Request) -> web.Response:
         person_id = self._require_admin(request, write=True)
+        if not federation_active():
+            return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
         payload = await self._json_payload(request)
         return self._json_response(
             await self._client().propose_external_peer(
@@ -223,6 +232,8 @@ class WebsiteFederationHandlers(SignedInAccessHandlers):
         decision = str(payload.get("decision", "")).strip()
         if decision not in {"approve", "deny"}:
             raise web.HTTPBadRequest(text="decision must be 'approve' or 'deny'.")
+        if decision == "approve" and not federation_active():
+            return self._json_response({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
         return self._json_response(
             await self._client().decide_external_peer(
                 peer_id=peer_id,

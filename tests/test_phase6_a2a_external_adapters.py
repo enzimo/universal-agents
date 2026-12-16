@@ -143,7 +143,14 @@ def test_outside_agent_boundary_enforced_by_wire_verifier() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_bidirectional_a2a_http_pinning_auth_and_states() -> None:
+async def test_live_bidirectional_a2a_http_pinning_auth_and_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from runtime_settings import protocol_features
+
+    # Exercise the underlying A2A adapter explicitly; default-inactive refusal
+    # is verified in tests/test_phase04_protocol_features_inactive.py.
+    monkeypatch.setattr(protocol_features, "FEDERATION_ACTIVE", True)
     inbound_seen: list[dict[str, Any]] = []
     token = "a2a-secret-token-live-test"
 

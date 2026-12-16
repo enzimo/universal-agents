@@ -1206,8 +1206,10 @@ class PostgresObjectiveRepository(_RelationalObjectiveRepository):
             if not must_acquire:
                 yield
                 return
+            # Session-level pg_try_advisory_lock must own a dedicated unpooled socket
+            # so closing the lease connection ends the PostgreSQL session immediately (C59).
             pg_lease = acquire_pg_advisory_lease(
-                self._connect,
+                lambda: connect_postgres(self._dsn, pooled=False),
                 namespace=_LIFECYCLE_LOCK_NAMESPACE,
                 lock_key=lock_key,
                 owner_prefix="objlock",

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, cast
 import yaml
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from config_backup_retention import prune_config_backups
 from config_file_updates import config_revision, replace_config_file
 from storage.backends import (
@@ -54,7 +54,10 @@ from storage.config import (
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.access_workflows import AccessWorkflowSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.instance_layout import (
+    InstanceLayout,
+    resolve_instance_path as _resolve_instance_path,
+)
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
     present_removed_location_settings,
@@ -216,19 +219,6 @@ def _migrate_instance_to_layout(migrated: Dict[str, Any]) -> None:
         storage["sqlite"] = sqlite
         state["storage"] = storage
         migrated["state"] = state
-
-
-def _resolve_instance_path(
-    raw_path: Optional[str], *, instance_root_path: Path
-) -> Optional[str]:
-    if not raw_path:
-        return None
-    target_path = Path(raw_path).expanduser()
-    if not target_path.is_absolute():
-        target_path = (instance_root_path / target_path).resolve()
-    else:
-        target_path = target_path.resolve()
-    return str(target_path)
 
 
 def _is_path_within(root: Path, candidate: Path) -> bool:
@@ -402,6 +392,11 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "transport.process_consumer_inactive_threshold_seconds": "Expiry delay for unbound process-scoped JetStream consumers.",
     "transport.nats": "NATS operator-mode account and user credential settings.",
     "transport.nats.credential_lifetime_seconds": "Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.",
+    "transport.tls": "TLS certificate settings for external tls:// NATS servers (ignored on loopback-only nats://).",
+    "transport.tls.ca_cert_path": "Optional path to a PEM CA certificate bundle for verifying a private-CA external NATS server (or set NATS_TLS_CA_CERT). Relative paths are resolved from the instance folder.",
+    "transport.tls.client_cert_path": "Optional path to a PEM client certificate for mTLS with an external NATS server (requires client_key_path; or set NATS_TLS_CLIENT_CERT). Relative paths are resolved from the instance folder.",
+    "transport.tls.client_key_path": "Optional path to a PEM client private key for mTLS with an external NATS server (requires client_cert_path; or set NATS_TLS_CLIENT_KEY). Relative paths are resolved from the instance folder.",
+    "transport.tls.check_hostname": "Verify the external NATS server's certificate hostname (true by default; or set NATS_TLS_CHECK_HOSTNAME).",
     "transport.queues": "Every team's protocol 1 work and dead-letter streams and the installation-wide blob store stream. NATS sets each stream's whole byte limit aside when it creates the stream, so a team reserves partitions x partition plus the other four team limits, plus max_bytes.blobs once for the installation.",
     "transport.queues.max_bytes": "Byte limit of each stream, by kind (1 MiB = 1,048,576 bytes; at least 1 MiB). Lowering one drops nothing: a stream above it refuses new messages until it drains.",
     "transport.queues.max_bytes.partition": "Each of a team's partition streams, which hold the inboxes and control queues of the partition's agents. Must be at least 5 x max_messages_per_subject x (263,168 bytes + 128 bytes storage overhead) (10,531,840 at a cap of 8), so lower the cap with it.",
@@ -2157,6 +2152,8 @@ class LaunchSettings(BaseModel):
 
 
 class GatewayInstanceConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     _config_path: Optional[Path] = PrivateAttr(default=None)
     _source_revision: str | None = PrivateAttr(default=None)
 
@@ -2539,6 +2536,17 @@ class GatewayInstanceConfig(BaseModel):
                     "launch.env_file_path must live outside workspaces/."
                 )
             self.launch.env_file_path = str(resolved_env_path)
+        for tls_field in ("ca_cert_path", "client_cert_path", "client_key_path"):
+            raw_tls_path = getattr(self.transport.tls, tls_field)
+            if raw_tls_path:
+                setattr(
+                    self.transport.tls,
+                    tls_field,
+                    _resolve_instance_path(
+                        raw_tls_path,
+                        instance_root_path=self.instance_root_path,
+                    ),
+                )
         # The broker always runs, so its credential folder must always stay
         # out of the agents' area.
         if _is_path_within(self.workspace_path, self.broker_credentials_path):

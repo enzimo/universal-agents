@@ -25,49 +25,13 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_found"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "request_closed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_request_closed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_own_request"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_own_request"
     }
   ]
 }

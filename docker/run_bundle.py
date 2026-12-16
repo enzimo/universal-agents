@@ -48,9 +48,14 @@ from env_secrets import PROCESS_POSTGRES, environment_for, materialize_secret_fi
 from instance_upgrades.nats_auth_cleanup import (
     cleanup_bundled_nats_auth_env_file,
     inspect_early_nats_auth,
+    precheck_early_nats_auth,
     strip_bundled_ambient_nats_auth_env,
 )
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+    validate_nats_endpoints_tls_policy,
+)
 from instance_upgrades.protocol1_ids import (
     CHECK_FAILED_EVENT,
     Protocol1IdCheckFailed,
@@ -326,6 +331,7 @@ def build_bundle_runtime_env(
     env = dict(base_env if ambient_env is None else ambient_env)
     drop_supplied_bundled_store_dir(env, source="the container's environment", logger=LOGGER)
     servers = bundle_nats_servers(config, env=base_env, bundled_nats_enabled=bundled_nats_enabled)
+    validate_nats_endpoints_tls_policy(servers, setting_name="NATS_SERVERS")
     env["TRANSPORT_TYPE"] = TRANSPORT_DEFAULTS.type.value
     env["NATS_URL"] = servers[0]
     env["NATS_SERVERS"] = ",".join(servers)
@@ -333,6 +339,7 @@ def build_bundle_runtime_env(
         env["NATS_JETSTREAM_ENABLED"] = "true"
     reject_removed_nats_auth_env_vars(base_env)
     reject_removed_nats_auth_env_vars(env)
+    reject_plaintext_remote_nats_env_vars(env)
     _bundle_postgres_env(config, env, base_env)
     return env
 
@@ -587,11 +594,18 @@ def check_ids_then_upgrade_config(
             except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
                 raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
 
-        refusal = protocol1_id_check_refusal(
-            config,
-            find_store,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
+        try:
+            refusal = protocol1_id_check_refusal(
+                config,
+                find_store,
+                allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+            )
+        finally:
+            # Release any idle pooled connection opened during the startup check
+            # so the bundle process does not hold a session open on bundled Postgres (C60).
+            from storage.postgres_connection import close_postgres_pools
+
+            close_postgres_pools()
         if refusal:
             return refusal
     try:
@@ -681,6 +695,8 @@ def start_postgres() -> subprocess.Popen[bytes]:
                 str(INTERNAL_POSTGRES_PORT),
                 "-k",
                 "/tmp",
+                "-c",
+                "max_connections=200",
             )
         ),
     ]
@@ -836,6 +852,11 @@ def run_supervised_bundle(
                 timeout_seconds=BUNDLE_NATS_SHUTDOWN_TIMEOUT_SECONDS,
             )
         if postgres is not None:
+            # Ensure this bundle supervisor holds no idle pooled PostgreSQL sessions
+            # before sending SIGTERM (smart shutdown) to bundled PostgreSQL (C60).
+            from storage.postgres_connection import close_postgres_pools
+
+            close_postgres_pools()
             terminate_process(
                 postgres,
                 "postgres",
@@ -852,6 +873,18 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    try:
+        # Check raw saved YAML and env NATS auth/TLS policy before building the config model
+        # so external NATS refusals print one clean sentence (never a raw Pydantic dump) and
+        # preserve external legacy-auth refusal ordering before any disk mutation.
+        precheck_early_nats_auth(
+            config_path,
+            args.env,
+            env_loader=load_env_file_values,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        LOGGER.error("Bundle launch refused. %s", exc)
+        return 2
     try:
         # Only the saved file, upgraded in memory: the file itself is upgraded only after the
         # id check passed (run_supervised_bundle). Startup agent types protocol 1 cannot carry

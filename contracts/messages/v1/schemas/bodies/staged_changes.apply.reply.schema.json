@@ -395,27 +395,7 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "record_busy"
-        },
-        "retry_at": {
-          "$ref": "../common.schema.json#/$defs/timestamp"
-        },
-        "claim": {
-          "description": "When another request's claim made it wait: that claim.",
-          "$ref": "../common.schema.json#/$defs/busy_claim"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "retry_at"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_record_busy_with_retry_at"
     },
     {
       "type": "object",

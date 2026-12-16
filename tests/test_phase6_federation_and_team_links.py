@@ -108,7 +108,14 @@ def test_quota_tracker_and_peer_person_validation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_federation_pairing_invites_team_links_and_external_peers(tmp_path: Path) -> None:
+async def test_live_federation_pairing_invites_team_links_and_external_peers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from runtime_settings import protocol_features
+
+    # Exercise the underlying Protocol 1.2 engine explicitly; default-inactive refusal
+    # is verified in tests/test_phase04_protocol_features_inactive.py.
+    monkeypatch.setattr(protocol_features, "FEDERATION_ACTIVE", True)
     port = _free_port()
     store_dir = tmp_path / "nats-store"
     store_dir.mkdir()

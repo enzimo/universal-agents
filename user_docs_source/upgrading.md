@@ -449,14 +449,24 @@ supported, because it may not read what a newer one saved.
     (`<service_root>/data/jetstream/$G`) are drained into `UA1_DLQ_<team>`
     (`upgrade_old_format`) with administrator Access Inbox notices before
     removing `jetstream/$G/`.
-  - **External NATS server:** remove any `NATS_USER`, `NATS_PASSWORD`,
-    `NATS_CREDENTIALS_FILE`, or `*_FILE` variables from `team.env`, Compose
-    files, and Docker secrets, and remove any non-empty `transport.nats_user`,
-    `transport.nats_password`, or `transport.credentials_file` fields from
-    `instance_config.yaml` before starting 0.10 (external NATS deployments
-    refuse non-empty legacy NATS auth variables and fields at startup before
-    modifying any files on disk; team-transfer imports drop those retired
-    fields from older `settings` exports automatically). Prepare the server in operator
+  - **External NATS server:**
+    - Switch `NATS_URL`, `NATS_SERVERS`, `transport.nats_url`, and
+      `transport.nats_servers` to `tls://` before starting this release.
+      Plaintext `nats://` is refused for non-loopback addresses at startup
+      (before anything on disk changes) and at connect time; loopback
+      addresses (`127.0.0.1`, `localhost`, `::1`) remain allowed on `nats://`.
+      If the server uses a private CA, set `transport.tls.ca_cert_path` or
+      `NATS_TLS_CA_CERT` (and `transport.tls.client_cert_path` /
+      `transport.tls.client_key_path` or `NATS_TLS_CLIENT_CERT` /
+      `NATS_TLS_CLIENT_KEY` for mTLS).
+    - Remove any `NATS_USER`, `NATS_PASSWORD`,
+      `NATS_CREDENTIALS_FILE`, or `*_FILE` variables from `team.env`, Compose
+      files, and Docker secrets, and remove any non-empty `transport.nats_user`,
+      `transport.nats_password`, or `transport.credentials_file` fields from
+      `instance_config.yaml` before starting 0.10 (external NATS deployments
+      refuse non-empty legacy NATS auth variables and fields at startup before
+      modifying any files on disk; team-transfer imports drop those retired
+      fields from older `settings` exports automatically). Prepare the server in operator
     mode first (drain
     any queued 0.9 `<prefix>_WORK` work before switching to a fresh operator
     account, since streams in an old non-operator account are not visible in

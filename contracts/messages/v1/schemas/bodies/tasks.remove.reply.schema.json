@@ -67,68 +67,16 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "queue_changed"
-        },
-        "current_digest": {
-          "$ref": "../common.schema.json#/$defs/record_version"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "current_digest"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_queue_changed_with_digest"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_found"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_allowed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "runtime_error"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
     }
   ]
 }

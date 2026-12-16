@@ -64,7 +64,10 @@ depend on review.
 - Turn on the Git hooks once in every clone:
   `git config core.hooksPath .githooks`. They check staged files and the
   commit email (pre-commit), the commit message (commit-msg), and every
-  commit a push would upload (pre-push).
+  commit a push would upload (pre-push). The `pre-push` hook also runs
+  `tests/test_runtime_architecture_boundaries.py` (~25 s) using `.venv/bin/pytest`
+  in the current checkout or main repository (so git worktrees run it too),
+  skipping with a notice to stderr only when no `.venv` is present.
 - The **Personal details** workflow runs the checker's tests, then checks
   tracked files and only the commits each push or pull request adds
   (`--github-event`). A manual run checks every commit, and so does a run
@@ -189,7 +192,11 @@ cargo build --locked --workspace
 
 When a change touches stored tables, also run `./scripts/run_tests.sh upgrade -q`:
 it starts store-created databases with the previous minor version's ordinary
-tables, as an instance upgraded in place has them. The complete historical
+tables, as an instance upgraded in place has them. For PostgreSQL schema changes,
+run `./scripts/run_tests.sh upgrade-postgres -q` with `LIVE_TEST_POSTGRES_DSN`
+pointing at a PostgreSQL 18 instance (CI runs this in `postgres-live`); after a
+release, refresh the PostgreSQL fixture with `scripts/capture_postgres_schema.py capture`.
+The complete historical
 vector schema and a saved embedding have a dedicated test because embedding
 dimensions vary between tests. Both SQLite drivers are covered. When a test
 opens a shared store only in spawned processes, initialize it in the parent

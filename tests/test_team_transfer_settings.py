@@ -1039,3 +1039,85 @@ def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_de
     imported_v30 = GatewayInstanceConfig.load(target_v30 / "instance_config.yaml")
     assert imported_v30.agent.worker_pools.start_failure_backoff_seconds == 15.0
     assert imported_v30.agent.worker_pools.start_failure_max_backoff_seconds == 900.0
+
+
+def test_transport_tls_settings_stay_behind_on_export_and_are_refused_on_import(
+    tmp_path: Path,
+) -> None:
+    """C20: transport.tls.* belongs to each host's local deployment and never transfers."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    def set_tls(config: Any) -> None:
+        config.transport.tls.ca_cert_path = "/etc/nats/ca.pem"
+        config.transport.tls.client_cert_path = "/etc/nats/client.pem"
+        config.transport.tls.client_key_path = "/etc/nats/client.key"
+        config.transport.tls.check_hostname = False
+        config.heartbeat.enabled = False
+
+    path, _ = _old_instance(tmp_path / "src-tls", set_tls)
+    out = _export(tmp_path / "src-tls", path)
+    carried = {record.dotted: record.value for record in _records(out)}
+    assert carried["heartbeat.enabled"] is False
+    assert not any(key.startswith("transport.tls") for key in carried)
+
+    class CraftedWithTls(SettingsSection):
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [
+                SettingV1(path=("transport", "tls", "ca_cert_path"), value="/other-host/ca.pem"),
+                SettingV1(path=("transport", "tls", "client_cert_path"), value="/other-host/client.pem"),
+                SettingV1(path=("transport", "tls", "client_key_path"), value="/other-host/client.key"),
+                SettingV1(path=("transport", "tls", "check_hostname"), value=False),
+                SettingV1(path=("heartbeat", "enabled"), value=False),
+            ]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    crafted_dir = tmp_path / "crafted"
+    crafted_dir.mkdir()
+    target = tmp_path / "dst-tls"
+    plan = _import(_export(crafted_dir, path, CraftedWithTls()), target, dry_run=False)
+    outcomes = {record.key: record for record in plan.records}
+    for key in (
+        "transport.tls.ca_cert_path",
+        "transport.tls.client_cert_path",
+        "transport.tls.client_key_path",
+        "transport.tls.check_hostname",
+    ):
+        assert outcomes[key].outcome is RecordOutcome.REFUSED
+        assert "this instance keeps its own" in outcomes[key].reason
+    assert outcomes["heartbeat.enabled"].outcome is RecordOutcome.IMPORT
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.transport.tls.ca_cert_path is None
+    assert imported.transport.tls.client_cert_path is None
+    assert imported.transport.tls.client_key_path is None
+    assert imported.transport.tls.check_hostname is True
+    assert imported.heartbeat.enabled is False
+
+
+def test_settings_version_30_imports_cleanly_without_transport_tls(tmp_path: Path) -> None:
+    """Group 3: a settings/30 export (pre-transport.tls) imports and keeps the destination's TLS defaults."""
+
+    from assistant_gateway.config import GatewayInstanceConfig
+
+    class ExportedAsV30(SettingsSection):
+        schema_version = 30
+
+        def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
+            records = [
+                SettingV1(path=("heartbeat", "enabled"), value=False),
+                SettingV1(
+                    path=("agent", "worker_pools", "start_failure_backoff_seconds"),
+                    value=25.0,
+                ),
+            ]
+            return SectionExport(records=[record.model_dump(mode="json") for record in records])
+
+    path, _ = _old_instance(tmp_path / "src-v30-upgrade")
+    target = tmp_path / "dst-v30-upgrade"
+    plan = _import(_export(tmp_path / "src-v30-upgrade", path, ExportedAsV30()), target, dry_run=False)
+    assert not plan.by_outcome(RecordOutcome.REFUSED)
+    imported = GatewayInstanceConfig.load(target / "instance_config.yaml")
+    assert imported.heartbeat.enabled is False
+    assert imported.agent.worker_pools.start_failure_backoff_seconds == 25.0
+    assert imported.transport.tls.ca_cert_path is None
+    assert imported.transport.tls.check_hostname is True

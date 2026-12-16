@@ -28,8 +28,17 @@ test("buildFederationCardModel keeps TeamLead recommendation strictly advisory",
     },
   });
   assert.equal(card.matchingCode, "M4N8-P2QX");
+  assert.equal(card.approvalEnabled, false);
+  assert.match(card.inactiveNotice, /not yet active/i);
   assert.equal(card.recommendation.label, "TeamLead recommendation (advisory only)");
   assert.equal(card.recommendation.suggestedDecision, "narrow");
+
+  const activeCard = buildFederationCardModel(
+    { pairing_id: "fpair_2", peer: "inst_gamma", matching_code: "M4N8P2QX", state: "pending" },
+    { federationActive: true }
+  );
+  assert.equal(activeCard.approvalEnabled, true);
+  assert.equal(activeCard.inactiveNotice, null);
 });
 
 test("buildExternalPeerCardModel and decide helpers post exact payloads", async () => {
@@ -48,6 +57,8 @@ test("buildExternalPeerCardModel and decide helpers post exact payloads", async 
   });
   assert.equal(card.protocol, "A2A");
   assert.equal(card.matchingCode, "R6T9-W3YB");
+  assert.equal(card.approvalEnabled, false);
+  assert.match(card.inactiveNotice, /not yet active/i);
 
   const calls = [];
   const fakeFetch = async (url, init) => {

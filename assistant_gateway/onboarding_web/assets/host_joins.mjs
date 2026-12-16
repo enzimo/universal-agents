@@ -10,6 +10,9 @@
 
 export const HOST_JOINS_API = "/api/web-chat/host-joins";
 export const HOST_INVITES_API = "/api/web-chat/host-invites";
+export const REMOTE_HOSTS_ACTIVE = false;
+export const REMOTE_HOSTS_INACTIVE_NOTICE =
+  "Remote hosts (Protocol 1.1) are not yet active in this release because workers do not enforce remote access or custody checks yet. Run workers on the same machine as the team; you can still list earlier requests.";
 
 function el(doc, tag, className, text) {
   const node = doc.createElement(tag);
@@ -22,7 +25,11 @@ function el(doc, tag, className, text) {
   return node;
 }
 
-export function renderHostJoinCard(doc, join, { onDecide } = {}) {
+export function renderHostJoinCard(
+  doc,
+  join,
+  { onDecide, remoteHostsActive = REMOTE_HOSTS_ACTIVE } = {}
+) {
   const card = el(doc, "article", "access-inbox-card host-join-card");
   card.dataset.joinId = String(join.join_id || "");
 
@@ -60,17 +67,24 @@ export function renderHostJoinCard(doc, join, { onDecide } = {}) {
     card.appendChild(rec);
   }
 
+  if (join.state === "pending" && !remoteHostsActive) {
+    card.appendChild(
+      el(doc, "p", "host-join-inactive-notice", REMOTE_HOSTS_INACTIVE_NOTICE)
+    );
+  }
+
   if (join.state === "pending" && typeof onDecide === "function") {
     const actions = el(doc, "div", "host-join-actions");
-    const approveBtn = el(doc, "button", "btn btn-primary", "Approve host");
-    approveBtn.type = "button";
-    approveBtn.addEventListener("click", () => onDecide(join.join_id, "approve"));
+    if (remoteHostsActive) {
+      const approveBtn = el(doc, "button", "btn btn-primary", "Approve host");
+      approveBtn.type = "button";
+      approveBtn.addEventListener("click", () => onDecide(join.join_id, "approve"));
+      actions.appendChild(approveBtn);
+    }
 
     const denyBtn = el(doc, "button", "btn btn-secondary", "Deny");
     denyBtn.type = "button";
     denyBtn.addEventListener("click", () => onDecide(join.join_id, "deny"));
-
-    actions.appendChild(approveBtn);
     actions.appendChild(denyBtn);
     card.appendChild(actions);
   }

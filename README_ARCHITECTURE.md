@@ -360,6 +360,59 @@ each. They run in parallel on as many workers as the team allows:
   pending `terminalization_records` before rolling back to an older binary (any
   remaining tasks whose custody row is still open can be finished with
   `--fail-runtime-task` after upgrading again).
+- **Single-task runtime snapshot writes** (`custom_agents/task_manager_runtime_snapshots.py`,
+  `storage/runtime_state_repository.py`). `RuntimeSnapshotV3` rows are stored split
+  into a compact header (`active_task_runtime`) and per-record rows
+  (`active_task_runtime_records`). Audited single-task call sites in `TaskManager`,
+  `TaskManagerTerminalizationMixin`, and `task_message_runtime` (plan-summary updates,
+  post-query activity saves, Protocol 1 custody updates, pre-archive `archive_id`
+  writes, terminalization progress updates, and admitted-root attachment updates)
+  pass `single_task=True` to `_persist_runtime_state`, which routes through
+  `save_task_runtime_task` so unrelated task histories are not re-serialized. A site
+  may opt into `single_task=True` only when every unsaved change since the last save
+  is confined to `tasks[task_id]`, `terminalization_records[task_id]`, or newly
+  inserted/updated entries in `task_to_plan_id`, `task_to_objective_id`, or
+  `plan_to_objective_id` (audited sites are pinned by an AST test in
+  `tests/test_runtime_snapshot_contract.py`). Before each single-task write,
+  `RuntimeSnapshotCoordinator` compares cached digests of the storage header and all
+  18 `MAP_SECTIONS`; unexpected drift logs `WARNING` with
+  `event=single_task_save_fell_back` (naming the section and, for
+  `terminalization_records`, `drifted_task_id`) and falls back to a full
+  `save_task_runtime` write, and any failed save clears the cached digests so the
+  next save takes the full path. `UA_VERIFY_SINGLE_TASK_SAVES` is a test-only switch
+  enabled in `tests/conftest.py` (not an operator configuration setting) that reads
+  back every single-task save and fails the test on any divergence from a full
+  snapshot capture.
+- **PostgreSQL connection pool** (`storage/postgres_connection.py`,
+  `PostgresConnection`, `connect_postgres`, `close_postgres_pools`):
+  `PostgresConnection` reuses native `psycopg.Connection` handles through a
+  process-local, stdlib-backed non-blocking idle pool. Pooled connections must
+  carry no session state, and session-level advisory lock connections
+  (`storage/db_locks.py`, `PersonDepartureRepository`, `ObjectiveRepository`)
+  open with `connect_postgres(..., pooled=False)` so they are never pooled and
+  closing them always terminates the PostgreSQL session immediately; releasing a
+  wrapper also replaces its inner handle with a closed stand-in so a closed
+  wrapper can never touch a parked or re-checked-out connection. Checkout never
+  blocks: when an idle connection is available for the DSN it is reused (LIFO)
+  after verifying idle TTL (45s), local health (`closed`/`broken`/IDLE
+  transaction status), and a `SELECT 1` + rollback ping when idle at least 5s
+  or when a zero-timeout socket readability poll detects pending server input /
+  EOF (closing and transparently replacing stale connections on failure);
+  otherwise a fresh connection is opened immediately with
+  `prepare_threshold=None` so pooled sessions do not accumulate server-side
+  prepared statements. On clean release, healthy IDLE `psycopg.Connection`
+  instances reset `read_only=None` (restoring the server/DSN default) and park
+  up to 1 idle connection per DSN and 4 total across all DSNs (evicting the
+  globally oldest idle connection when the total cap is reached); excess,
+  dirty, exception-exit, or non-psycopg test double connections are closed
+  immediately. Bundled PostgreSQL starts with `-c max_connections=200` in
+  `docker/run_bundle.py`, and `validate_postgres_connection` uses `pooled=False`
+  so startup health checks never park an idle connection. A daemon timer
+  closes expired idle connections after 45s even when a process goes quiet (and
+  stops once the pool is empty). Forked children reset the pool lock-free
+  (`os.register_at_fork`) without closing parent sockets, `atexit` and
+  `docker/run_bundle.py` close idle handles before bundled PostgreSQL shutdown,
+  and `tests/conftest.py` calls `close_postgres_pools()` after every test.
 - **Worker pool controller** (`custom_agents/worker_pool_controller.py`, trusted
   code in the team host loop). For each worker type it reads waiting tasks, idle
   workers asking and the oldest wait from NATS, plus running, starting and
@@ -2971,7 +3024,15 @@ and, for web requests, a web API tool (`http:*`) that covers the host; other
 hosts are refused. With authorization enabled, the access service
 (`access_control/decisions.py`) then decides with Cedar whether both the agent
 and the person it works for hold that level through grants, which live in the
-manager storage (`storage/access_repository.py`).
+manager storage (`storage/access_repository.py`). Ancestor grants in
+`AccessService.valid_grants` and `AccessService.plan_grants` are batch-loaded
+through `AccessRepository.get_many` in at most 8 breadth-first rounds (with
+chunked SQL `IN (...)` queries and deliberately no fallback to per-id `get`, so
+any grant store passed to `AccessService` must implement `get_many`). Inside
+`team_services/process.py`, all access decision services (`KnowledgeOperations`,
+`TeamAccessRequestService`, `SharedWorkOperations`, and `TaskAccessListBuilder`)
+share one `CedarAccessClient` evaluator process that `serve_team` closes on
+shutdown after in-flight requests drain.
 
 Every function tool call is decided the same way by one Strands
 `BeforeToolCallEvent` hook that runs last (`custom_agents/access_runtime.py`),
@@ -7630,13 +7691,18 @@ the desktop app never offers an older version.
   leave its creation to the workers. Normal and upgrade CI profiles run as
   separate matrix jobs, each with its own 75-minute budget; checks that do not
   depend on the database (access-policy validation, SkillSpector, the GitHub
-  skill-installation canary, runner tests) run only in the normal job. PostgreSQL stores run the same steps
-  through `ensure_column`; the option covers SQLite only, and a one-off
-  comparison of PostgreSQL tables from the same releases (2026-11-01) found
-  the same changes. Tables first created in the current minor version's
-  releases and PostgreSQL-only tables are not covered: a change to them is
-  checked by comparing the `CREATE` statements with the last release tag
-  (AGENTS.md, "Change-specific requirements").
+  skill-installation canary, runner tests) run only in the normal job. PostgreSQL
+  in-place upgrades are covered by `tests/fixtures/upgrade/<minor>-postgres.sql`,
+  captured from real release tags by `scripts/capture_postgres_schema.py capture`
+  (which replays every PostgreSQL store initializer oldest-first and orders
+  `CREATE TABLE` statements by foreign-key dependencies). `scripts/run_tests.sh
+  upgrade-postgres` (and CI's `postgres-live` job on PostgreSQL 18) replays that
+  fixture into an isolated schema and runs `open_all_postgres_stores` against it,
+  covering PostgreSQL-only tables such as `knowledge_page_search` as well as shared
+  stores through `ensure_column`. Tables first created in the current minor
+  version's releases are not yet in the previous minor fixture: compare their
+  `CREATE` statements with the last release tag before pushing (AGENTS.md,
+  "Change-specific requirements").
 
 When a minor version ships, the upgrade steps for releases before the previous
 minor version are removed, as the team transfer's conversion steps are.
@@ -10112,6 +10178,8 @@ frames, and adds zero-turn fixed-message reminders:
 
 ## Remote Hosts, Protocol 1.1 Pairing, Remote Access, and Custody Windows
 
+> **Current release status (disabled in this release; no setting turns it on):** Non-loopback NATS TLS enforcement (`tls://`, `transport.tls.*` / `NATS_TLS_*`) is **active today**. Remote host pairing, invites, remote host joins, and renewals of remote hosts are **disabled at admission** (`runtime_settings/protocol_features.py`: `remote_hosts_active() == False`; no configuration setting enables them). `team_services/process.py` already constructs and runs `TeamBlockListPublisher` (`team_services/block_list.py`), `TaskAccessListBuilder`/`TaskAccessListNotifier` (`team_services/access_lists.py`, calling `certificate_tools` in `access_control/remote_access.py`), and `CustodyWindowRenewalService` (`team_services/custody_renewal.py`), but no worker process enforces those records yet because `RemoteAccessDecider` (`access_control/remote_access.py`) and `HostCustodyWindowGuard` (`custom_agents/custody_window_guard.py`) have no production callers. The authority (`installation_authority/service.py`), Gateway Inbox HTTP routes (`website_handlers/host_joins.py`), CLI (`assistant_cli.py hosts`), and advisory tool (`recommend_host_join`) refuse new remote joins, invites, approvals, recommendations, and renewals of previously approved remote hosts cleanly (`event=remote_host_admission_inactive`); read-only listing via the CLI and deny/revoke/retire cleanup through the running authority API remain available.
+
 Protocol `1.1` extends Protocol `1.0` additively so worker hosts can run on
 remote machines (including laptops and intermittent hosts) without opening
 direct database connections or widening trust boundaries:
@@ -10122,11 +10190,16 @@ direct database connections or widening trust boundaries:
   authority operations: `host_joins.list`, `host_joins.decide`,
   `host_joins.recommend`, `host_invites.create`, `host_invites.list`,
   `host_invites.revoke`, and `hosts.retire`.
-- **TLS between machines and local NATS leaf servers (`custom_transport/tls_policy.py`):**
-  `require_tls_for_remote_nats_endpoints` rejects plaintext `nats://` addresses
-  for any non-loopback host (`tls://` or `nats+tls://` required; loopback
-  remains permitted for local processes talking to a local NATS server or local
-  leaf node). `render_hub_tls_leafnode_block` and
+- **TLS between machines and local NATS leaf servers (`custom_transport/tls_policy.py`, `custom_transport/nats_adapter.py`, `runtime_settings/transport.py`):**
+  `require_tls_for_remote_nats_endpoints` (enforced at settings/launcher startup and
+  before socket open in both `bootstrap_join_connection` and
+  `NatsTransportAdapter.connect`) rejects plaintext `nats://` addresses and
+  non-`tls://` schemes for any non-loopback host (`tls://` required;
+  loopback `127.0.0.1`/`localhost`/`::1` remains permitted for local processes
+  talking to a local NATS server or local leaf node, and mixing loopback plaintext
+  with `tls://` in one server list is refused). Operators connecting to a
+  private-CA external NATS server configure `transport.tls.ca_cert_path` (or
+  `NATS_TLS_CA_CERT`) and optional mTLS `client_cert_path`/`client_key_path`. `render_hub_tls_leafnode_block` and
   `render_remote_leaf_server_config` configure TLS hub-to-leaf links, set
   `max_control_line: 32768` so operator-mode host NATS user JWTs connect
   cleanly, and map `$JS.API.>` and `$KV.>` to the hub's JetStream domain
@@ -10160,7 +10233,7 @@ direct database connections or widening trust boundaries:
   never commit stale results. Remote workers coordinate on shared team resources
   through signed `shared_work.claim` and `shared_work.release` requests on
   `svc.team`.
-- **Host pairing, invites, retirement, and Gateway Inbox (`installation_authority/joins.py`, `installation_authority/service.py`, `assistant_gateway/host_joins_client.py`, `assistant_gateway/interactive_apps/website_handlers/host_joins.py`, `assistant_cli/_hosts.py`, `custom_agents/runtime_control_tools.py`):**
+- **Host pairing, invites, retirement, and Gateway Inbox (`installation_authority/joins.py`, `installation_authority/service.py`, `assistant_gateway/host_joins_client.py`, `assistant_gateway/interactive_apps/website_handlers/host_joins.py`, `assistant_gateway/onboarding_web/assets/host_joins.mjs`, `assistant_cli.py`, `custom_tools/providers/runtime_control.py`):**
   Unlisted remote hosts that connect with `host.join` enter a `pending` queue on
   the installation authority with a deterministic 8-character Crockford Base32
   `review_code` (`derive_review_code`) derived from installation, runtime,
@@ -10180,6 +10253,8 @@ direct database connections or widening trust boundaries:
   `tests/host_joins_ui.test.mjs`.
 
 ### Protocol 1.2 Outside Participants: Federation, Team Links, and External Adapters
+
+> **Current release status (federation and external peers disabled in this release; no setting turns them on; same-installation team links active):** Same-installation signed `team_link.<from_team>.<to_team>` delegation (lead/team_services only) is **active today**. Cross-installation federation pairing and external A2A/ACP peer pairing and traffic are **disabled** (`runtime_settings/protocol_features.py`: `federation_active() == False`; no configuration setting enables them) because `FederationQuotaTracker` (`team_services/federation_quotas.py`) and `A2AEdgeAdapter` (`external_adapters/a2a.py`) have no production callers yet. Proposals, approvals, invites, recommendations, cross-installation frames arriving at `LiveHost.verify`, and inbound/outbound A2A adapter calls are refused cleanly (`event=federation_admission_inactive`, `event=federation_traffic_inactive`); read-only listing via the CLI and deny/revoke cleanup through the running authority API remain available.
 
 - **Additive Protocol `1.2` message contract (`contracts/messages/v1/`):**
   Extends `state/agreement.schema.json` with optional `contract_sha256`,

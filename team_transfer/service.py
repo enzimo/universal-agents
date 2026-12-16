@@ -20,6 +20,7 @@ backup. Import never guesses how to repair partially written state.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -100,7 +101,17 @@ class ExportReport:
 def export_source(config_path: str | Path) -> ExportSource:
     from assistant_gateway.config import GatewayInstanceConfig
 
-    config: GatewayInstanceConfig = GatewayInstanceConfig.load_for_process(config_path)
+    # Exporting reads the instance's saved settings without connecting to NATS; leave shell
+    # NATS_URL / NATS_SERVERS inspection to team_transfer.operator_secrets so stray or
+    # unreadable shell NATS variables produce its explicit notices rather than aborting export.
+    export_env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"NATS_URL", "NATS_SERVERS"}
+    }
+    config: GatewayInstanceConfig = GatewayInstanceConfig.load_for_process(
+        config_path, env=export_env
+    )
     return ExportSource(
         config=config,
         layout=config.layout,

@@ -658,8 +658,10 @@ class PersonDepartureRepository:
 
         lock_key = _departure_lock_key(team_id, person_id)
         if self.dialect is POSTGRES:
+            # Session-level pg_try_advisory_lock must own a dedicated unpooled socket
+            # so closing the lease connection ends the PostgreSQL session immediately (C59).
             pg_lease = acquire_pg_advisory_lease(
-                self._connect,
+                lambda: connect_postgres(str(self.settings.postgres_dsn), pooled=False),
                 namespace=_DEPARTURE_LOCK_NAMESPACE,
                 lock_key=lock_key,
                 owner_prefix="deplock",

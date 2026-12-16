@@ -914,11 +914,33 @@ class AccessRepository:
             }
         )
 
+    _GET_MANY_CHUNK_SIZE = 500
+
     def get(self, grant_id: str) -> GrantV1 | None:
         p = self.dialect.bind
         with self._connect() as conn:
             row = conn.execute(f"SELECT * FROM access_grants WHERE grant_id={p}", (grant_id,)).fetchone()
         return self._grant_from_row(row) if row else None
+
+    def get_many(self, grant_ids: Iterable[str]) -> dict[str, GrantV1]:
+        """Fetch multiple grants by id in chunked ``IN (...)`` queries, keyed by ``grant_id``."""
+        unique_ids = list(dict.fromkeys(grant_ids))
+        if not unique_ids:
+            return {}
+        p = self.dialect.bind
+        found: dict[str, GrantV1] = {}
+        with self._connect() as conn:
+            for offset in range(0, len(unique_ids), self._GET_MANY_CHUNK_SIZE):
+                chunk = unique_ids[offset : offset + self._GET_MANY_CHUNK_SIZE]
+                placeholders = ",".join(p for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM access_grants WHERE grant_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    grant = self._grant_from_row(row)
+                    found[grant.grant_id] = grant
+        return found
 
     def for_subjects(
         self, team_id: str, subjects: Iterable[SubjectRefV1], *, statuses: Iterable[GrantStatus] = (GrantStatus.ACTIVE,)

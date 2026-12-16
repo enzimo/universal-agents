@@ -49,8 +49,8 @@ def _saved_instance(tmp_path: Path) -> Path:
     )
     config.llm.provider = "litellm"
     config.llm.model_id = "old/model"
-    config.transport.nats_url = "nats://nats.operator:4333"
-    config.transport.nats_servers = ["nats://nats.operator:4333"]
+    config.transport.nats_url = "tls://nats.operator:4333"
+    config.transport.nats_servers = ["tls://nats.operator:4333"]
     return config.save()
 
 
@@ -123,7 +123,7 @@ def test_a_setting_saved_while_running_applies_after_the_in_app_restart(tmp_path
         assert reads.get("transport.nats_url") == LOCAL_NATS
         loaded = GatewayInstanceConfig.load_for_process(saved_path, env=manager_env)
         assert loaded.resolve_manager_storage_settings(env=manager_env).postgres_dsn == BUNDLED_DSN
-        assert GatewayInstanceConfig.load_saved(saved_path).transport.nats_url == "nats://nats.operator:4333"
+        assert GatewayInstanceConfig.load_saved(saved_path).transport.nats_url == "tls://nats.operator:4333"
     # Loading and restarting never write the saved file.
     assert saved_path.read_bytes() == saved_bytes
 

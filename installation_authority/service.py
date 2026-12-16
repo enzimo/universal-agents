@@ -169,6 +169,12 @@ from installation_authority.refusals import AuthorityStartRefused
 from installation_authority.revocation import LifetimeWaitRevoker, NatsRevoker, RevocationOutcome
 from release_version import release_version
 from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.protocol_features import (
+    FEDERATION_INACTIVE_MESSAGE,
+    REMOTE_HOSTS_INACTIVE_MESSAGE,
+    federation_active,
+    remote_hosts_active,
+)
 
 AUTHORITY_ROLE = "installation_authority"
 CERTIFICATE_LIFETIME = timedelta(days=30)
@@ -2124,6 +2130,13 @@ class InstallationAuthority:
         approved = self._joins.approved_host(runtime)
         if approved is None:
             return None
+        if not remote_hosts_active():
+            self.logger.warning(
+                "Refusing approved remote host while Protocol 1.1 remote hosts are inactive. "
+                "event=remote_host_admission_inactive runtime=%s",
+                runtime,
+            )
+            return None
         scope = approved["scope"]
         return ExpectedHost(
             runtime=str(approved["runtime"]),
@@ -2168,6 +2181,13 @@ class InstallationAuthority:
         if refused is not None:
             return refused
         body = verified.raw["body"]
+        if str(body["decision"]) == "approve" and not remote_hosts_active():
+            self.logger.warning(
+                "Refusing host_joins.decide(approve) while Protocol 1.1 remote hosts are inactive. "
+                "event=remote_host_admission_inactive join_id=%s",
+                body["join_id"],
+            )
+            return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
         async with self._issue_lock:
             outcome, join_record, message = self._joins.decide_join(
                 str(body["join_id"]),
@@ -2186,6 +2206,8 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "lead_host")
         if refused is not None:
             return refused
+        if not remote_hosts_active():
+            return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
         body = verified.raw["body"]
         async with self._issue_lock:
             outcome, join_record, message = self._joins.recommend_join(
@@ -2204,6 +2226,12 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
+        if not remote_hosts_active():
+            self.logger.warning(
+                "Refusing host_invites.create while Protocol 1.1 remote hosts are inactive. "
+                "event=remote_host_admission_inactive"
+            )
+            return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
         body = verified.raw["body"]
         scope = body["scope"]
         scope_err = validate_scope_bounds(scope, known_teams=self._known_teams())
@@ -2413,6 +2441,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            if not federation_active():
+                self.logger.warning(
+                    "Refusing federation.propose while Protocol 1.2 federation is inactive. "
+                    "event=federation_admission_inactive peer=%s",
+                    body.get("peer", ""),
+                )
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.propose_pairing(
                     peer=str(body["peer"]),
@@ -2436,6 +2471,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            if str(body["decision"]) == "approve" and not federation_active():
+                self.logger.warning(
+                    "Refusing federation.decide(approve) while Protocol 1.2 federation is inactive. "
+                    "event=federation_admission_inactive pairing_id=%s",
+                    body["pairing_id"],
+                )
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.decide_pairing(
                     str(body["pairing_id"]),
@@ -2456,6 +2498,8 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "lead_host")
             if refused is not None:
                 return refused
+            if not federation_active():
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.recommend_pairing(
                     str(body["pairing_id"]),
@@ -2490,6 +2534,12 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            if not federation_active():
+                self.logger.warning(
+                    "Refusing federation_invites.create while Protocol 1.2 federation is inactive. "
+                    "event=federation_admission_inactive"
+                )
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             scope_err = validate_federation_scope(body["scope"], known_teams=self._known_teams())
             if scope_err is not None:
                 return {"outcome": "invalid_scope", "message": scope_err}
@@ -2596,6 +2646,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            if not federation_active():
+                self.logger.warning(
+                    "Refusing external_peers.propose while Protocol 1.2 federation is inactive. "
+                    "event=federation_admission_inactive adapter_id=%s",
+                    body.get("adapter_id", ""),
+                )
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.propose_external_peer(
                     adapter_id=str(body["adapter_id"]),
@@ -2618,6 +2675,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            if str(body["decision"]) == "approve" and not federation_active():
+                self.logger.warning(
+                    "Refusing external_peers.decide(approve) while Protocol 1.2 federation is inactive. "
+                    "event=federation_admission_inactive peer_id=%s",
+                    body["peer_id"],
+                )
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.decide_external_peer(
                     str(body["peer_id"]),
@@ -2636,6 +2700,8 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "lead_host")
             if refused is not None:
                 return refused
+            if not federation_active():
+                return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.recommend_external_peer(
                     str(body["peer_id"]),
@@ -2749,6 +2815,19 @@ class InstallationAuthority:
             approved_remote_tools: Optional[tuple[str, ...]] = None
             raw_invite = body.get("invite")
             if expected is None and (raw_invite is not None or str(body.get("deployment") or "local") != "local"):
+                if not remote_hosts_active():
+                    self.logger.warning(
+                        "Refusing remote host.join while Protocol 1.1 remote hosts are inactive. "
+                        "event=remote_host_admission_inactive runtime=%s deployment=%s has_invite=%s",
+                        runtime,
+                        body.get("deployment"),
+                        raw_invite is not None,
+                    )
+                    return {
+                        "outcome": "denied",
+                        "reason": "not_approved",
+                        "message": REMOTE_HOSTS_INACTIVE_MESSAGE,
+                    }
                 requested_scope: dict[str, Any] = {
                     "teams": list(body["teams"]),
                     "roles": list(body["roles"]),
@@ -2864,6 +2943,17 @@ class InstallationAuthority:
                             "retry_after_seconds": DEFAULT_RETRY_AFTER_SECONDS,
                         }
             elif expected is None:
+                if not remote_hosts_active() and self._joins.approved_host(runtime) is not None:
+                    self.logger.warning(
+                        "Refusing approved remote host claiming local deployment while Protocol 1.1 remote hosts are inactive. "
+                        "event=remote_host_admission_inactive runtime=%s",
+                        runtime,
+                    )
+                    return {
+                        "outcome": "denied",
+                        "reason": "not_approved",
+                        "message": REMOTE_HOSTS_INACTIVE_MESSAGE,
+                    }
                 expected = self._approved_remote_expected(runtime)
             if approved_remote_tools is None and "tools" in effective_body and effective_body["tools"] is not None:
                 approved_remote_tools = tuple(str(t) for t in effective_body["tools"])
@@ -3274,7 +3364,20 @@ class InstallationAuthority:
         async with self._issue_lock:
             all_expected = read_expected_hosts(self.layout.trust_expected_hosts_path)
             self._sync_expected_bootstrap_keys(all_expected, now)
-            expected = all_expected.get(certificate.runtime) or self._approved_remote_expected(certificate.runtime)
+            expected = all_expected.get(certificate.runtime)
+            if (
+                expected is None
+                and not remote_hosts_active()
+                and self._joins.approved_host(certificate.runtime) is not None
+            ):
+                self.logger.warning(
+                    "Refusing renewal for previously approved remote host while Protocol 1.1 remote hosts are inactive. "
+                    "event=remote_host_admission_inactive runtime=%s",
+                    certificate.runtime,
+                )
+                return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
+            if expected is None:
+                expected = self._approved_remote_expected(certificate.runtime)
 
             retry_key, body_sha256 = verified.frame.idempotency_key, _body_sha256(body)
             stored = self._ledger.renewal(retry_key, now)

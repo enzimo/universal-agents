@@ -1052,6 +1052,13 @@ Separate instance folders do not isolate records kept in the same schema.
 Storage can be SQLite or Postgres. Postgres-backed instances should keep DSNs in
 `team.env` or process env instead of `instance_config.yaml`.
 
+Each active Universal Agents process keeps at most 1 idle PostgreSQL connection
+per configured DSN (and at most 4 idle connections total across all DSNs), and
+closes idle connections automatically after 45 seconds without use. The bundled
+PostgreSQL server starts with `max_connections=200`. When sizing
+`max_connections` on an external PostgreSQL server, budget up to 1 idle
+connection per active process per distinct DSN plus peak concurrent bursts.
+
 Check:
 
 ```bash
@@ -1204,7 +1211,21 @@ existing file: keep it private and delete it after the import.
 The manager, gateway, and spawned agents communicate through NATS with
 JetStream-backed delivery where configured. Verify:
 
-- `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers.
+- `NATS_URL` or `NATS_SERVERS` points to reachable NATS servers. Any
+  non-loopback NATS endpoint **must** use `tls://` — plaintext `nats://` to
+  another host is refused at startup before any upgrade or connection runs
+  (loopback `127.0.0.1`, `localhost`, and `::1` remain allowed on `nats://`,
+  and mixing plaintext loopback entries with `tls://` entries in one server
+  list is refused). When your external NATS server uses a private CA
+  certificate, set `transport.tls.ca_cert_path` (or `NATS_TLS_CA_CERT`) to the
+  PEM CA bundle; for mTLS also set `transport.tls.client_cert_path` and
+  `transport.tls.client_key_path` (or `NATS_TLS_CLIENT_CERT` /
+  `NATS_TLS_CLIENT_KEY`). Relative certificate paths are resolved from the
+  instance folder. If processes connect over plaintext loopback
+  (`nats://127.0.0.1:4222`) to a member of a NATS cluster, set
+  `no_advertise: true` in that server's cluster block (or switch every server
+  to `tls://`), because the runtime closes plaintext loopback connections if
+  the server advertises non-loopback peers.
 - Shared username/password NATS login (`NATS_USER`, `NATS_PASSWORD`, their
   `*_FILE` forms, `NATS_CREDENTIALS_FILE`, and
   `transport.nats_user`/`transport.nats_password`/`transport.credentials_file`)

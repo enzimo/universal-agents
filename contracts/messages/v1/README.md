@@ -23,7 +23,7 @@ contract digest differs ("Versions").
 | `registry.yaml` | hand | the protocol label, refusal codes, and one entry per message kind and operation: delivery class, address, roles, admission, reply, expiry, signing and routing properties |
 | `transport.yaml` | hand | streams, consumers, key-value buckets, object store, limits and expiry per delivery class |
 | `team-topologies.yaml` | hand | who may send which kinds to whom in each team topology |
-| `schemas/` | hand | JSON Schema 2020-12 for the frame, shared values and every body, within the subset below |
+| `schemas/` | hand | JSON Schema 2020-12 for the frame, shared values and shared reply errors (`common.schema.json`: `reply_error_<outcome>`, with a shape suffix when one outcome has more than one shape), and every body, within the subset below |
 | `examples/` | hand, signed by the script | test keys; trust records (`trust/`); messages that must be accepted (`valid/`), and refusal cases that must be refused with a named code at a named place (`invalid/`) |
 | `signing-vectors/` | hand, signed by the script | keys, frames, an authority token and a state record with their exact signing bytes and signatures, and refused base64url spellings and public keys |
 | `generated/` | `scripts/export_message_contract.py` | JSON copies of the YAML files, per-role NATS permissions, the AsyncAPI 3.1 document, the compatibility record with the contract digest, and a digest manifest |
@@ -42,6 +42,16 @@ python scripts/export_message_contract.py
 
 `--check` regenerates in memory and fails on any difference, and on any file in a generated
 folder that the script did not write. `tests/test_message_contract.py` runs it.
+
+Generated models (`WireModel`, with `ConfigDict(defer_build=True)`) and per-kind
+`LazyTypeAdapter`s compile their pydantic-core validators on first use under `_WIRE_BUILD_LOCK`
+rather than at import time. That keeps process startup fast and light (~220 ms and ~46 MB RSS
+at import instead of ~550 ms and ~70 MB), trading a one-time ~17 ms build cost on the first
+validation of each kind (a long-running process that eventually validates every kind reaches
+roughly the same ~71 MB total). Because import no longer compiles every model,
+`tests/test_message_contract.py::test_every_generated_wire_model_and_adapter_rebuilds_cleanly`
+force-rebuilds every `WireModel` subclass and compiles every adapter in `KINDS` and
+`STATE_RECORDS` so an unbuildable schema still fails in the test suite.
 
 The AsyncAPI document has one channel per address, listing every kind sent there, and for
 each kind a send and a receive operation per destination, named by its audience target
@@ -294,7 +304,19 @@ refuses anything else.
   before a final newline, so a Python validator must refuse a value that ends with one
   (the tests replace a final `$` with `\Z`).
 - **Alternatives** (`oneOf`) are objects told apart by a string `const` property that
-  every alternative requires.
+  every alternative requires (including alternatives referenced via `$ref`).
+- **Shared reply errors:** A non-`ok` reply error shape used by two or more reply schemas
+  (without downward `$ref`s into `bodies/`) lives in `schemas/common.schema.json#/$defs/` as
+  `reply_error_<outcome>` (with a shape suffix when one outcome has multiple shapes). Three
+  rules are enforced by `tests/test_message_contract.py`:
+  1. Every `reply_error_*` definition in `common.schema.json` may reference only `#/$defs/`
+     inside `common.schema.json` and must be referenced by at least two reply schemas (if a
+     change drops its users below two, move the shape back inline and delete the unused `$def`).
+  2. No inline reply variant may duplicate a shared `reply_error_*` definition verbatim; point
+     to `../common.schema.json#/$defs/reply_error_*` instead. An inline variant that adds an
+     operation-specific `description` (such as `bodies/custody.decide.reply.schema.json`) is
+     intentionally allowed to stay inline so its refusal guidance stays next to that operation.
+  3. Every reply schema's resolved non-`ok` outcomes must match `registry.yaml`'s `reply.errors`.
 - **Generated names** must be unique: two kinds, definitions or nested objects that would
   produce one Python class name are refused.
 

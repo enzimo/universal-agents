@@ -3308,6 +3308,649 @@
         "target_agent_type"
       ],
       "additionalProperties": false
+    },
+    "reply_error_action_unavailable_with_status": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "action_unavailable"
+        },
+        "current_status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "active",
+            "paused",
+            "blocked",
+            "satisfied",
+            "failed",
+            "cancelled",
+            "abandoned",
+            "deleting",
+            "deleted"
+          ]
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_status"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_agent_exiting": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "agent_exiting"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_already_decided": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "already_decided"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_already_used": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "already_used"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_approval_required_with_change_id": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "approval_required"
+        },
+        "change_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "change_id"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_change_conflict_with_brief": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "change_conflict"
+        },
+        "case_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "brief": {
+          "$ref": "#/$defs/blob_ref"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "case_id",
+        "brief"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_changed_since_read_record_version": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "changed_since_read"
+        },
+        "current_version": {
+          "$ref": "#/$defs/record_version"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_version"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_changed_since_read_sha256": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "changed_since_read"
+        },
+        "current_version": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_version"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_confirmation_required": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "confirmation_required"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_contribution_not_pending": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "contribution_not_pending"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_direct_user_request_required": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "direct_user_request_required"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_feature_off": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "feature_off"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_invalid_request": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "invalid_request"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_invalid_request_with_reason": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "invalid_request"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 4096
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_invalid_scope": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "invalid_scope"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_limit_reached": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "limit_reached"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_merged_with_target": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "merged"
+        },
+        "merged_into": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "merged_into"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_missing_skills_list": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "missing_skills"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        },
+        "missing_skills": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 16384
+          },
+          "minItems": 1,
+          "maxItems": 1000
+        }
+      },
+      "required": [
+        "outcome",
+        "missing_skills"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_needs_person_decision_with_case_id": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "needs_person_decision"
+        },
+        "case_id": {
+          "$ref": "#/$defs/record_id"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_not_allowed": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "not_allowed"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_not_found": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "not_found"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_not_own_request": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "not_own_request"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_objective_link_refused": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "objective_link_refused"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_page_exists_with_version": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "page_exists"
+        },
+        "current_version": {
+          "$ref": "#/$defs/record_version"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_version"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_page_frozen": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "page_frozen"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_personal_space_unavailable": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "personal_space_unavailable"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_protocol_mismatch_details": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "protocol_mismatch"
+        },
+        "accepted": {
+          "$ref": "#/$defs/protocol_label"
+        },
+        "accepted_contract_sha256": {
+          "description": "The contract digest the installation authority runs, so a host that runs the same label can see that its contract differs (README, \"Versions\").",
+          "$ref": "#/$defs/contract_sha256"
+        },
+        "install": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "accepted",
+        "accepted_contract_sha256",
+        "install"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_queue_changed_with_digest": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "queue_changed"
+        },
+        "current_digest": {
+          "$ref": "#/$defs/record_version"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_digest"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_record_busy_with_retry_at": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "record_busy"
+        },
+        "retry_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "claim": {
+          "description": "When another request's claim made it wait: that claim.",
+          "$ref": "#/$defs/busy_claim"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "retry_at"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_repeats_recent_revision": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "repeats_recent_revision"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_request_closed": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "request_closed"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_request_closed_with_state": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "request_closed"
+        },
+        "request_state": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_runtime_error": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "runtime_error"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_schedule_worker_policy_revision_conflict": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "schedule_worker_policy_revision_conflict"
+        },
+        "current_policy_revision": {
+          "$ref": "#/$defs/count"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome",
+        "current_policy_revision"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_sensitive_content": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "sensitive_content"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
+    },
+    "reply_error_status_not_settable": {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "status_not_settable"
+        },
+        "message": {
+          "$ref": "#/$defs/short_text"
+        }
+      },
+      "required": [
+        "outcome"
+      ],
+      "additionalProperties": false
     }
   }
 }

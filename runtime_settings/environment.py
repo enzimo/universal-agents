@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+from pathlib import Path
 from typing import Any, Dict
 from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_READ_PATHS,
@@ -18,6 +19,7 @@ from default_values import (
     WEB_SERVICES_DEFAULTS,
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
+from runtime_settings.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
@@ -27,7 +29,15 @@ from runtime_settings.security import (
     reject_removed_tool_credential_env_vars,
 )
 from runtime_settings.services import CRAWL4AI_BASE_URL_ENV, reject_removed_web_service_env_vars
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    NATS_TLS_CA_CERT_ENV,
+    NATS_TLS_CHECK_HOSTNAME_ENV,
+    NATS_TLS_CLIENT_CERT_ENV,
+    NATS_TLS_CLIENT_KEY_ENV,
+    reject_plaintext_remote_nats_config,
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+)
 from runtime_settings.interactive_apps import (
     default_photon_app_config,
     default_signal_app_config,
@@ -41,7 +51,9 @@ from runtime_settings.values import (
 )
 
 
-def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
+def _apply_env_overrides(
+    config: Dict[str, Any], *, ignore_nats_env: bool = False
+) -> Dict[str, Any]:
     """
     Override config values with environment variables.
 
@@ -75,6 +87,8 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     reject_removed_secure_cli_env_var()
     reject_removed_web_service_env_vars()
     reject_removed_nats_auth_env_vars()
+    if not ignore_nats_env:
+        reject_plaintext_remote_nats_env_vars()
     # Ensure nested dicts exist
     if "transport" not in config:
         config["transport"] = {}
@@ -172,15 +186,16 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
     config["web_services"]["searxng"] = searxng
 
     config["transport"]["type"] = TRANSPORT_DEFAULTS.type.value
-    if env_value := os.getenv("NATS_URL"):
-        config["transport"]["nats_url"] = env_value
-        config["transport"]["nats_servers"] = [env_value]
-    if env_value := os.getenv("NATS_SERVERS"):
-        config["transport"]["nats_servers"] = [
-            item.strip()
-            for item in os.getenv("NATS_SERVERS", "").split(",")
-            if item.strip()
-        ]
+    if not ignore_nats_env:
+        if env_value := os.getenv("NATS_URL"):
+            config["transport"]["nats_url"] = env_value
+            config["transport"]["nats_servers"] = [env_value]
+        if env_value := os.getenv("NATS_SERVERS"):
+            config["transport"]["nats_servers"] = [
+                item.strip()
+                for item in os.getenv("NATS_SERVERS", "").split(",")
+                if item.strip()
+            ]
     if env_value := os.getenv("NATS_NAME"):
         config["transport"]["nats_name"] = env_value
     if env_value := os.getenv("NATS_SUBJECT_PREFIX"):
@@ -198,6 +213,35 @@ def _apply_env_overrides(config: Dict[str, Any]) -> Dict[str, Any]:
         config["transport"]["process_consumer_inactive_threshold_seconds"] = float(
             env_value or "0"
         )
+    tls_cfg = dict(config["transport"].get("tls") or {})
+    instance_root_raw = str(
+        os.getenv("TEAM_INSTANCE_ROOT")
+        or (config.get("agent") or {}).get("instance_root")
+        or ""
+    ).strip()
+    instance_root_path = Path(instance_root_raw).expanduser().resolve() if instance_root_raw else None
+    for env_name, field_name in (
+        (NATS_TLS_CA_CERT_ENV, "ca_cert_path"),
+        (NATS_TLS_CLIENT_CERT_ENV, "client_cert_path"),
+        (NATS_TLS_CLIENT_KEY_ENV, "client_key_path"),
+    ):
+        if env_value := os.getenv(env_name):
+            tls_cfg[field_name] = env_value.strip()
+        if instance_root_path is not None and tls_cfg.get(field_name):
+            resolved = resolve_instance_path(
+                str(tls_cfg[field_name]), instance_root_path=instance_root_path
+            )
+            if resolved is not None:
+                tls_cfg[field_name] = resolved
+    if env_value := os.getenv(NATS_TLS_CHECK_HOSTNAME_ENV):
+        tls_cfg["check_hostname"] = parse_bool_env_value(
+            NATS_TLS_CHECK_HOSTNAME_ENV,
+            env_value or "",
+        )
+    if tls_cfg:
+        config["transport"]["tls"] = tls_cfg
+    if not ignore_nats_env:
+        reject_plaintext_remote_nats_config(config)
 
     # LLM settings
     if env_value := os.getenv("LLM_PROVIDER"):

@@ -13,8 +13,9 @@ from assistant_gateway.config import GatewayInstanceConfig
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
     JetStreamStreamList,
+    NatsTlsOptions,
     NatsTransportAdapter,
-    NatsTransportConfig,
+    nats_transport_config_from_settings,
 )
 from custom_transport.nats_pull import UNHANDLED_RETURN_DELAY_SECONDS
 from custom_transport.unexpected_close import UnexpectedCloseHandler
@@ -50,6 +51,10 @@ class NatsGatewayManagerRuntimeSettings:
     work_max_age_seconds: float | None
     process_consumer_inactive_threshold_seconds: float
     layout_root: Path | None = None
+    tls_ca_cert_path: str | None = None
+    tls_client_cert_path: str | None = None
+    tls_client_key_path: str | None = None
+    tls_check_hostname: bool = True
 
     @classmethod
     def from_gateway_config(
@@ -79,6 +84,10 @@ class NatsGatewayManagerRuntimeSettings:
                 transport.process_consumer_inactive_threshold_seconds
             ),
             layout_root=config.instance_root_path,
+            tls_ca_cert_path=transport.tls.ca_cert_path,
+            tls_client_cert_path=transport.tls.client_cert_path,
+            tls_client_key_path=transport.tls.client_key_path,
+            tls_check_hostname=transport.tls.check_hostname,
         )
 
 
@@ -103,8 +112,26 @@ class NatsGatewayManagerRuntime:
                 adapter.set_unexpected_close_handler(on_unexpected_close)
         else:
             self._adapter = NatsTransportAdapter(
-                config=NatsTransportConfig(
-                    servers=list(settings.servers),
+                config=nats_transport_config_from_settings(
+                    NatsTlsOptions(
+                        ca_cert_path=(
+                            Path(settings.tls_ca_cert_path)
+                            if settings.tls_ca_cert_path
+                            else None
+                        ),
+                        client_cert_path=(
+                            Path(settings.tls_client_cert_path)
+                            if settings.tls_client_cert_path
+                            else None
+                        ),
+                        client_key_path=(
+                            Path(settings.tls_client_key_path)
+                            if settings.tls_client_key_path
+                            else None
+                        ),
+                        check_hostname=settings.tls_check_hostname,
+                    ),
+                    servers=settings.servers,
                     name=settings.name,
                     subject_prefix=settings.subject_prefix,
                     jetstream_enabled=settings.jetstream_enabled,

@@ -76,6 +76,14 @@ def recommend_host_join(
     altering the host's keys, endpoints, or scope.
     """
 
+    from runtime_settings.protocol_features import (
+        REMOTE_HOSTS_INACTIVE_MESSAGE,
+        remote_hosts_active,
+    )
+
+    if not remote_hosts_active():
+        return json.dumps({"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE})
+
     import asyncio
 
     from assistant_gateway.host_joins_client import HostJoinsAuthorityClient
@@ -128,6 +136,14 @@ def recommend_federation_link(
     'external_peer' (for an A2A/ACP peer_id). Only administrators may approve, narrow,
     deny, or revoke links; this tool never modifies keys, endpoints, or scope.
     """
+
+    from runtime_settings.protocol_features import (
+        FEDERATION_INACTIVE_MESSAGE,
+        federation_active,
+    )
+
+    if not federation_active():
+        return json.dumps({"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE})
 
     import asyncio
 

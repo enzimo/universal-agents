@@ -176,8 +176,10 @@ def load_schemas() -> dict[str, dict[str, Any]]:
         if schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
             raise ContractError(f"{relative}: $schema must name draft 2020-12")
         Draft202012Validator.check_schema(schema)
-        check_subset(relative, schema, "")
         schemas[relative] = schema
+    resolver = ModelWriter(schemas)
+    for relative, schema in schemas.items():
+        check_subset(relative, schema, "", resolver=resolver)
     return schemas
 
 
@@ -307,7 +309,7 @@ def _check_values(where: str, node: dict[str, Any], kind: Any) -> None:
             raise ContractError(f"{where}: {word} values must have type {kind}")
 
 
-def check_subset(name: str, node: Any, pointer: str) -> None:
+def check_subset(name: str, node: Any, pointer: str, *, resolver: "ModelWriter | None" = None) -> None:
     """Refuse anything outside the documented schema subset.
 
     The walk follows keywords, so a property or definition named like a keyword
@@ -352,14 +354,14 @@ def check_subset(name: str, node: Any, pointer: str) -> None:
         if problem:
             raise ContractError(f"{where}: pattern {node['pattern']!r} is not portable: {problem}")
     if "oneOf" in node:
-        discriminator(name, pointer, node)
+        discriminator(name, pointer, node, resolver=resolver)
     for word in ("properties", "$defs"):
         for key, child in node.get(word, {}).items():
-            check_subset(name, child, f"{pointer}/{word}/{key}")
+            check_subset(name, child, f"{pointer}/{word}/{key}", resolver=resolver)
     if "items" in node:
-        check_subset(name, node["items"], f"{pointer}/items")
+        check_subset(name, node["items"], f"{pointer}/items", resolver=resolver)
     for index, variant in enumerate(node.get("oneOf", [])):
-        check_subset(name, variant, f"{pointer}/oneOf/{index}")
+        check_subset(name, variant, f"{pointer}/oneOf/{index}", resolver=resolver)
 
 
 def literal(values: list[Any]) -> str:
@@ -373,10 +375,25 @@ def literal(values: list[Any]) -> str:
     return f"Annotated[{text}, BeforeValidator(exact_type({types}))]"
 
 
-def discriminator(name: str, pointer: str, node: dict[str, Any]) -> str:
+def alternatives(resolver: "ModelWriter | None", file: str, node: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Resolve every ``oneOf`` alternative of ``node``, following ``$ref`` entries."""
+
+    resolved: list[tuple[str, dict[str, Any]]] = []
+    for variant in node["oneOf"]:
+        vfile, vnode = file, variant
+        while "$ref" in vnode:
+            if resolver is None:
+                raise ContractError(f"{file}: oneOf $ref {vnode['$ref']!r} requires a schema resolver")
+            vfile, fragment = resolver.resolve(vfile, vnode["$ref"])
+            vnode = resolver.node(vfile, fragment)
+        resolved.append((vfile, vnode))
+    return resolved
+
+
+def discriminator(name: str, pointer: str, node: dict[str, Any], *, resolver: "ModelWriter | None" = None) -> str:
     """The property whose ``const`` tells the alternatives of a ``oneOf`` apart."""
 
-    variants = node["oneOf"]
+    variants = [variant for _vfile, variant in alternatives(resolver, name, node)]
     common: set[str] | None = None
     for variant in variants:
         consts = {key for key, value in variant.get("properties", {}).items() if "const" in value}
@@ -600,7 +617,11 @@ def token_binding_types(schemas: dict[str, dict[str, Any]]) -> list[str]:
     """
 
     bound_to = schemas["common.schema.json"]["$defs"]["authority_token"]["properties"]["bound_to"]
-    variants = {variant["properties"]["type"]["const"]: variant for variant in bound_to["oneOf"]}
+    resolver = ModelWriter(schemas)
+    variants = {
+        variant["properties"]["type"]["const"]: variant
+        for _vfile, variant in alternatives(resolver, "common.schema.json", bound_to)
+    }
     for name, variant in variants.items():
         if ("request_id" in variant["required"]) != (name == "root_task") or \
                 ("request_id" in variant["properties"]) != (name == "root_task"):
@@ -819,13 +840,16 @@ def check_wake_alternatives(where: str, entry: dict[str, Any], schemas: dict[str
         return
     *parent, key = str(wakes["by"]).split(".")
     resolver = ModelWriter(schemas)
-    alternatives = None
+    found_alternatives = None
     for file, node in schema_leaves(resolver, entry["body"], schemas[entry["body"]], parent, keep_one_of=True):
-        if "oneOf" in node and discriminator(file, "", node) == key:
-            alternatives = {variant["properties"][key]["const"] for variant in node["oneOf"]}
-    if alternatives is None or alternatives != set(wakes["values"]):
+        if "oneOf" in node and discriminator(file, "", node, resolver=resolver) == key:
+            found_alternatives = {
+                variant["properties"][key]["const"]
+                for _vfile, variant in alternatives(resolver, file, node)
+            }
+    if found_alternatives is None or found_alternatives != set(wakes["values"]):
         raise ContractError(f"{where}: wakes_model by {wakes['by']} must name a body oneOf and give each of its "
-                            f"alternatives {sorted(alternatives or [])} a value")
+                            f"alternatives {sorted(found_alternatives or [])} a value")
 
 
 def check_reply_errors(where: str, entry: dict[str, Any], schemas: dict[str, dict[str, Any]]) -> None:
@@ -1062,7 +1086,7 @@ def always_supplied(entry: dict[str, Any], schemas: dict[str, dict[str, Any]], f
         while "$ref" in node:
             file, fragment = resolver.resolve(file, node["$ref"])
             node = resolver.node(file, fragment)
-        variants = node.get("oneOf", [node])
+        variants = [variant for _vfile, variant in alternatives(resolver, file, node)] if "oneOf" in node else [node]
         if not all(step in variant.get("required", []) for variant in variants):
             return False
         node = variants[0]["properties"][step]
@@ -2849,7 +2873,7 @@ class ModelWriter:
         self.schemas = schemas
         self.blocks: list[str] = []
         self.names: dict[tuple[str, str], str] = {}
-        self.defined: set[str] = {"WireModel"}
+        self.defined: set[str] = {"WireModel", "LazyTypeAdapter"}
 
     def define(self, name: str, where: str) -> None:
         """Claim a generated name; a second schema with the same name would silently replace the first."""
@@ -2944,11 +2968,11 @@ class ModelWriter:
         return name
 
     def union(self, file: str, schema: dict[str, Any], name: str) -> str:
-        key = discriminator(file, "", schema)
+        key = discriminator(file, "", schema, resolver=self)
         members = []
-        for variant in schema["oneOf"]:
-            value = variant["properties"][key]["const"]
-            members.append(self.type_of(file, variant, name + class_name(str(value))))
+        for raw_variant, (_vfile, resolved_variant) in zip(schema["oneOf"], alternatives(self, file, schema)):
+            value = resolved_variant["properties"][key]["const"]
+            members.append(self.type_of(file, raw_variant, name + class_name(str(value))))
         return f"Annotated[Union[{', '.join(members)}], Field(discriminator={key!r})]"
 
 
@@ -2959,8 +2983,14 @@ def shape(writer: ModelWriter, file: str, schema: dict[str, Any]) -> Any:
         target_file, fragment = writer.resolve(file, schema["$ref"])
         return shape(writer, target_file, writer.node(target_file, fragment))
     if "oneOf" in schema:
-        key = discriminator(file, "", schema)
-        return {"one_of": key, "variants": {str(v["properties"][key]["const"]): shape(writer, file, v) for v in schema["oneOf"]}}
+        key = discriminator(file, "", schema, resolver=writer)
+        return {
+            "one_of": key,
+            "variants": {
+                str(vnode["properties"][key]["const"]): shape(writer, vfile, vnode)
+                for vfile, vnode in alternatives(writer, file, schema)
+            },
+        }
     if schema.get("type") == "object" and "properties" in schema:
         return {"properties": {prop: shape(writer, file, value) for prop, value in schema["properties"].items()}}
     if schema.get("type") == "array":
@@ -3009,21 +3039,59 @@ def render_python(registry: dict[str, Any], schemas: dict[str, dict[str, Any]], 
     header = '"""Generated by scripts/export_message_contract.py from contracts/messages/v1. Do not edit."""\n\n'
     models = header + (
         "from __future__ import annotations\n\n"
-        "from typing import Annotated, Any, Literal, Union\n\n"
+        "import threading\n"
+        "from typing import Annotated, Any, Callable, Literal, Self, Union\n\n"
         "from pydantic import MISSING, AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, TypeAdapter\n\n"
         "from custom_messages.wire.values import exact_type, validate_timestamp\n\n\n"
+        "_WIRE_BUILD_LOCK = threading.RLock()\n\n\n"
         "class WireModel(BaseModel):\n"
         "    \"\"\"Strict, immutable and closed to unknown fields; fields are read only under their wire names.\"\"\"\n\n"
-        "    model_config = ConfigDict(extra=\"forbid\", frozen=True, strict=True)\n\n\n"
+        "    model_config = ConfigDict(extra=\"forbid\", frozen=True, strict=True, defer_build=True)\n\n"
+        "    @classmethod\n"
+        "    def _ensure_built(cls) -> None:\n"
+        "        if not cls.__pydantic_complete__:\n"
+        "            with _WIRE_BUILD_LOCK:\n"
+        "                if not cls.__pydantic_complete__:\n"
+        "                    cls.model_rebuild()\n\n"
+        "    @classmethod\n"
+        "    def model_validate(cls, obj: Any, **kwargs: Any) -> Self:\n"
+        "        cls._ensure_built()\n"
+        "        return super().model_validate(obj, **kwargs)\n\n"
+        "    @classmethod\n"
+        "    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any) -> Self:\n"
+        "        cls._ensure_built()\n"
+        "        return super().model_validate_json(json_data, **kwargs)\n\n\n"
+        "class LazyTypeAdapter:\n"
+        "    \"\"\"Thread-safe lazy TypeAdapter deferring schema compilation until first validation.\"\"\"\n\n"
+        "    __slots__ = (\"_factory\", \"_adapter\")\n\n"
+        "    def __init__(self, factory: Callable[[], Any]) -> None:\n"
+        "        self._factory = factory\n"
+        "        self._adapter: TypeAdapter[Any] | None = None\n\n"
+        "    def build(self) -> TypeAdapter[Any]:\n"
+        "        adapter = self._adapter\n"
+        "        if adapter is not None:\n"
+        "            return adapter\n"
+        "        with _WIRE_BUILD_LOCK:\n"
+        "            adapter = self._adapter\n"
+        "            if adapter is None:\n"
+        "                adapter = TypeAdapter(self._factory())\n"
+        "                if not adapter.pydantic_complete:\n"
+        "                    adapter.rebuild(force=True)\n"
+        "                self._adapter = adapter\n"
+        "            return adapter\n\n"
+        "    def validate_python(self, instance: Any, /, **kwargs: Any) -> Any:\n"
+        "        return self.build().validate_python(instance, **kwargs)\n\n"
+        "    def dump_python(self, instance: Any, /, **kwargs: Any) -> Any:\n"
+        "        return self.build().dump_python(instance, **kwargs)\n\n\n"
     )
     models += "\n\n".join(writer.blocks)
     adapters = []
     for name, _entry, body, reply in kinds:
-        adapters.append(f"{class_name(name)}BodyAdapter = TypeAdapter({body})")
+        adapters.append(f"{class_name(name)}BodyAdapter = LazyTypeAdapter(lambda: {body})")
         if reply:
-            adapters.append(f"{class_name(name)}ReplyAdapter = TypeAdapter({reply})")
+            adapters.append(f"{class_name(name)}ReplyAdapter = LazyTypeAdapter(lambda: {reply})")
     for name, _entry, body in states:
-        adapters.append(f"{class_name(name)}StateAdapter = TypeAdapter({body})")
+        adapters.append(f"{class_name(name)}StateAdapter = LazyTypeAdapter(lambda: {body})")
     models += "\n\n" + "\n".join(adapters) + "\n"
 
     specs = []
