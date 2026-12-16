@@ -14,6 +14,7 @@ import json
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -453,19 +454,23 @@ def test_temporary_credential_transfer_carries_expiry_reapplies_ttl_and_upgrades
     assert upgraded[0]["credential_key"] == "legacy_v2_cred"
 
 
-def test_transfer_import_skips_expired_credential_revokes_destination_link_and_notifies_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A5 + C20 lead ruling: expired imported credential is skipped, destination link revoked with system actor, 1 notice, idempotent rerun."""
-
+def _setup_expired_transfer_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tool_id: str,
+    display_name: str,
+    host: str,
+    link_id: str,
+    credential_key: str,
+    now: datetime,
+    template: str | None = "Bearer {value}",
+) -> tuple[_FakeSealboxCli, Any, Any]:
     from dataclasses import replace
     from datetime import timedelta
     from types import SimpleNamespace
     from access_catalog.catalog import CatalogSource
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
     from custom_messages.contracts.access_v2 import (
-        AccessNoticeKind,
-        AccountLinkStatus,
         AccountLinkV1,
         AccountMode,
         CredentialInjectionV1,
@@ -478,61 +483,30 @@ def test_transfer_import_skips_expired_credential_revokes_destination_link_and_n
         ToolKind,
     )
     from secure_tool_broker.access_gate import BrokerAccessGate
-    from secure_tool_broker.credential_catalog import collect_credential, load_catalog
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-    from secure_tool_broker.credential_transfer import (
-        EXPIRED_BEFORE_IMPORT_REASON,
-        export_credentials,
-        import_credentials,
-    )
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings
     from tests.broker_access_support import broker_authority_verifier
 
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    scope = CredentialOwnerScope.user("usr_ana")
-
-    _use_store(tmp_path / "old", monkeypatch)
-    _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    saved = collect_credential(
-        {
-            "credential_key": "expiring_in_transit",
-            "display_name": "Expiring API",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}],
-        },
-        {"api_key": "soon-expired-secret"},
-        scope=scope,
-        expires_at=short_expiry,
-        allow_expiry_change=True,
-        now=now,
-    )
-    assert saved.status == "success", saved.error
-    records = export_credentials(TEST_TEAM, ["usr_ana"])
-    assert len(records) == 1
-
-    # Destination already imported the access section (active link exists for usr_ana -> expiring_in_transit).
     _use_store(tmp_path / "new", monkeypatch)
     destination = _FakeSealboxCli()
     _use_sealbox(destination, monkeypatch)
     access_store = AccessRepository(
         resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "new" / "access.db")}})
     )
+    inj_kwargs: dict[str, Any] = {
+        "placement": InjectionPlacement.HEADER,
+        "name": "Authorization",
+        "field": "api_key",
+    }
+    if template is not None:
+        inj_kwargs["template"] = template
     demo_tool = ToolDefinitionV1(
-        tool_id="http:transfer_demo",
+        tool_id=tool_id,
         kind=ToolKind.HTTP,
-        display_name="Transfer Demo",
+        display_name=display_name,
         account=AccountMode.LINKED_CREDENTIAL,
-        hosts=("transfer.demo.example",),
-        credential_injections=(
-            CredentialInjectionV1(
-                placement=InjectionPlacement.HEADER,
-                name="Authorization",
-                field="api_key",
-                template="Bearer {value}",
-            ),
-        ),
+        hosts=(host,),
+        credential_injections=(CredentialInjectionV1(**inj_kwargs),),
     )
     base_catalog = CatalogSource(None).current()
     custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
@@ -545,216 +519,39 @@ def test_transfer_import_skips_expired_credential_revokes_destination_link_and_n
     )
     access_store.create_link(
         AccountLinkV1(
-            link_id="link-transfer-expired",
+            link_id=link_id,
             team_id=TEST_TEAM,
-            tool_id="http:transfer_demo",
+            tool_id=tool_id,
             owner_kind=LinkOwnerKind.PERSON,
             owner_id="usr_ana",
             purpose=LinkPurpose.ACCOUNT,
-            credential_key="expiring_in_transit",
+            credential_key=credential_key,
             injections=demo_tool.credential_injections,
             created_by=SubjectRefV1(kind=SubjectKind.USER, id="usr_ana"),
             created_at_utc=now - timedelta(hours=1),
         )
     )
-
-    after_expiry = now + timedelta(minutes=20)
-    [outcome] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=after_expiry)
-    assert outcome.imported is False
-    assert outcome.reason == EXPIRED_BEFORE_IMPORT_REASON
-    assert outcome.retryable is False
-    assert destination.secrets == {}
-    assert "expiring_in_transit" not in load_catalog(scope=scope).credentials
-
-    # Destination link revoked by system role actor and exactly one notice sent.
-    expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
-    revoked = access_store.get_link("link-transfer-expired")
-    assert revoked is not None
-    assert revoked.status is AccountLinkStatus.REVOKED
-    assert revoked.revoked_by == expected_actor
-
-    notices = [n for n, _read in access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())]
-    assert len(notices) == 1
-    assert notices[0].kind is AccessNoticeKind.CREDENTIAL_EXPIRED
-    assert "/link http:transfer_demo" in notices[0].summary
-
-    # Re-running the same import adds no second revocation and no second notice.
-    [rerun] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=after_expiry)
-    assert rerun.imported is False
-    assert rerun.reason == EXPIRED_BEFORE_IMPORT_REASON
-    assert len(access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())) == 1
+    return destination, access_store, gate
 
 
-def test_transfer_import_expired_credential_is_retryable_when_link_revocation_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "case_id",
+    ["expired_in_transit", "flaky_link_revocation_retryable", "expired_before_export"],
+)
+def test_transfer_import_expired_credential_revokes_link_and_handles_retry_or_pre_export(
+    case_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C26: a failed link revocation on an expired import marks the outcome retryable; retrying finishes revocation with one notice."""
+    """A5, C20, C26, F5: expired credentials skip import, revoke destination link with system actor, and notify once."""
 
-    from dataclasses import replace
     from datetime import timedelta
-    from types import SimpleNamespace
-    from typing import Any
-    from access_catalog.catalog import CatalogSource
     from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from custom_messages.contracts.access_v2 import (
-        AccessNoticeKind,
-        AccountLinkStatus,
-        AccountLinkV1,
-        AccountMode,
-        CredentialInjectionV1,
-        InjectionPlacement,
-        LinkOwnerKind,
-        LinkPurpose,
-        SubjectKind,
-        SubjectRefV1,
-        ToolDefinitionV1,
-        ToolKind,
-    )
-    from secure_tool_broker.access_gate import BrokerAccessGate
-    from secure_tool_broker.credential_catalog import collect_credential
-    from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-    from secure_tool_broker.credential_transfer import (
-        EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON,
-        EXPIRED_BEFORE_IMPORT_REASON,
-        export_credentials,
-        import_credentials,
-    )
-    from storage.access_repository import AccessRepository
-    from storage.config import resolve_storage_settings
-    from tests.broker_access_support import broker_authority_verifier
-
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    scope = CredentialOwnerScope.user("usr_ana")
-
-    _use_store(tmp_path / "old", monkeypatch)
-    _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    saved = collect_credential(
-        {
-            "credential_key": "expiring_retry_link",
-            "display_name": "Expiring Retry API",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}],
-        },
-        {"api_key": "soon-expired-secret"},
-        scope=scope,
-        expires_at=short_expiry,
-        allow_expiry_change=True,
-        now=now,
-    )
-    assert saved.status == "success", saved.error
-    records = export_credentials(TEST_TEAM, ["usr_ana"])
-
-    _use_store(tmp_path / "new", monkeypatch)
-    _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    access_store = AccessRepository(
-        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "new" / "access.db")}})
-    )
-    demo_tool = ToolDefinitionV1(
-        tool_id="http:transfer_retry_demo",
-        kind=ToolKind.HTTP,
-        display_name="Transfer Retry Demo",
-        account=AccountMode.LINKED_CREDENTIAL,
-        hosts=("transfer-retry.demo.example",),
-        credential_injections=(
-            CredentialInjectionV1(
-                placement=InjectionPlacement.HEADER,
-                name="Authorization",
-                field="api_key",
-                template="Bearer {value}",
-            ),
-        ),
-    )
-    base_catalog = CatalogSource(None).current()
-    custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
-    gate = BrokerAccessGate(
-        catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=broker_authority_verifier(),
-        team_id=TEST_TEAM,
-        access=None,
-        links=access_store,
-    )
-    access_store.create_link(
-        AccountLinkV1(
-            link_id="link-transfer-retry",
-            team_id=TEST_TEAM,
-            tool_id="http:transfer_retry_demo",
-            owner_kind=LinkOwnerKind.PERSON,
-            owner_id="usr_ana",
-            purpose=LinkPurpose.ACCOUNT,
-            credential_key="expiring_retry_link",
-            injections=demo_tool.credential_injections,
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="usr_ana"),
-            created_at_utc=now - timedelta(hours=1),
-        )
-    )
-
-    real_revoke = access_store.revoke_link
-    attempts = {"count": 0}
-
-    def flaky_revoke(*args: Any, **kwargs: Any) -> Any:
-        attempts["count"] += 1
-        if attempts["count"] == 1:
-            raise RuntimeError("transient access store outage")
-        return real_revoke(*args, **kwargs)
-
-    monkeypatch.setattr(access_store, "revoke_link", flaky_revoke)
-
-    after_expiry = now + timedelta(minutes=20)
-    [first] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=after_expiry)
-    assert first.imported is False
-    assert first.retryable is True
-    assert first.reason == EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON
-    still_active = access_store.get_link("link-transfer-retry")
-    assert still_active is not None
-    assert still_active.status is AccountLinkStatus.ACTIVE
-
-    [second] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=after_expiry)
-    assert second.imported is False
-    assert second.retryable is False
-    assert second.reason == EXPIRED_BEFORE_IMPORT_REASON
-
-    expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
-    revoked = access_store.get_link("link-transfer-retry")
-    assert revoked is not None
-    assert revoked.status is AccountLinkStatus.REVOKED
-    assert revoked.revoked_by == expected_actor
-
-    notices = [n for n, _read in access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())]
-    assert len(notices) == 1
-    assert notices[0].kind is AccessNoticeKind.CREDENTIAL_EXPIRED
-    assert "/link http:transfer_retry_demo" in notices[0].summary
-
-
-def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F5: a credential already expired before export emits an expired_catalog_entry (no values) and import revokes its destination link."""
-
-    from dataclasses import replace
-    from datetime import timedelta
-    from types import SimpleNamespace
-    from access_catalog.catalog import CatalogSource
-    from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-    from custom_messages.contracts.access_v2 import (
-        AccessNoticeKind,
-        AccountLinkStatus,
-        AccountLinkV1,
-        AccountMode,
-        CredentialInjectionV1,
-        InjectionPlacement,
-        LinkOwnerKind,
-        LinkPurpose,
-        SubjectKind,
-        SubjectRefV1,
-        ToolDefinitionV1,
-        ToolKind,
-    )
-    from secure_tool_broker.access_gate import BrokerAccessGate
+    from custom_messages.contracts.access_v2 import AccessNoticeKind, AccountLinkStatus, SubjectKind, SubjectRefV1
     from secure_tool_broker.credential_catalog import (
         CatalogCredential,
         CatalogCredentialField,
         CatalogSourceRef,
+        collect_credential,
+        load_catalog,
     )
     from secure_tool_broker.credential_catalog_store import (
         CredentialCatalogStore,
@@ -762,107 +559,142 @@ def test_f5_expired_before_export_carries_key_only_and_revokes_destination_link(
         resolve_catalog_db_path,
     )
     from secure_tool_broker.credential_transfer import (
+        EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON,
         EXPIRED_BEFORE_IMPORT_REASON,
         credential_index,
         export_credentials,
         import_credentials,
     )
-    from storage.access_repository import AccessRepository
-    from storage.config import resolve_storage_settings
-    from tests.broker_access_support import broker_authority_verifier
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
-    past_expiry = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
     scope = CredentialOwnerScope.user("usr_ana")
-
     _use_store(tmp_path / "old", monkeypatch)
     _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
-        scope,
-        "expired_before_export",
-        CatalogCredential(
-            display_name="Expired Before Export",
-            purpose="test",
-            expires_at=past_expiry,
-            fields={
-                "api_key": CatalogCredentialField(
-                    kind="api_key",
-                    visibility="secret",
-                    resolution_order=[
-                        CatalogSourceRef(
-                            source="sealbox",
-                            item_id="old-item:api_key",
-                            item_name="old-item:api_key",
-                            field_ref="value",
-                        )
-                    ],
-                )
-            },
-        ).model_dump(mode="json", exclude_none=True),
-    )
 
-    exported = export_credentials(TEST_TEAM, ["usr_ana"])
-    assert len(exported) == 1
-    assert exported[0]["kind"] == "expired_catalog_entry"
-    assert exported[0]["credential_key"] == "expired_before_export"
-    assert exported[0]["expires_at"] == past_expiry
-    assert "secret_values" not in exported[0]
-    assert "credential" not in exported[0]
-    [idx] = credential_index(exported)
-    assert idx["key"] == "person:usr_ana/expired_catalog_entry/expired_before_export"
-
-    # Destination has the transferred active link from the access section.
-    _use_store(tmp_path / "new", monkeypatch)
-    _use_sealbox(_FakeSealboxCli(), monkeypatch)
-    access_store = AccessRepository(
-        resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "new" / "access.db")}})
-    )
-    demo_tool = ToolDefinitionV1(
-        tool_id="http:f5_demo",
-        kind=ToolKind.HTTP,
-        display_name="F5 Demo",
-        account=AccountMode.LINKED_CREDENTIAL,
-        hosts=("f5.demo.example",),
-        credential_injections=(
-            CredentialInjectionV1(placement=InjectionPlacement.HEADER, name="Authorization", field="api_key"),
-        ),
-    )
-    base_catalog = CatalogSource(None).current()
-    custom_catalog = replace(base_catalog, tools={**base_catalog.tools, demo_tool.tool_id: demo_tool})
-    gate = BrokerAccessGate(
-        catalogs=SimpleNamespace(current=lambda: custom_catalog),  # type: ignore[arg-type]
-        verifier=broker_authority_verifier(),
-        team_id=TEST_TEAM,
-        access=None,
-        links=access_store,
-    )
-    access_store.create_link(
-        AccountLinkV1(
-            link_id="link-f5-expired",
-            team_id=TEST_TEAM,
-            tool_id="http:f5_demo",
-            owner_kind=LinkOwnerKind.PERSON,
-            owner_id="usr_ana",
-            purpose=LinkPurpose.ACCOUNT,
-            credential_key="expired_before_export",
-            injections=demo_tool.credential_injections,
-            created_by=SubjectRefV1(kind=SubjectKind.USER, id="usr_ana"),
-            created_at_utc=now - timedelta(hours=1),
+    if case_id == "expired_before_export":
+        cred_key = "expired_before_export"
+        past_expiry = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+        CredentialCatalogStore(resolve_catalog_db_path()).put_credential(
+            scope,
+            cred_key,
+            CatalogCredential(
+                display_name="Expired Before Export",
+                purpose="test",
+                expires_at=past_expiry,
+                fields={
+                    "api_key": CatalogCredentialField(
+                        kind="api_key",
+                        visibility="secret",
+                        resolution_order=[
+                            CatalogSourceRef(
+                                source="sealbox",
+                                item_id="old-item:api_key",
+                                item_name="old-item:api_key",
+                                field_ref="value",
+                            )
+                        ],
+                    )
+                },
+            ).model_dump(mode="json", exclude_none=True),
         )
+        records = export_credentials(TEST_TEAM, ["usr_ana"])
+        assert len(records) == 1
+        assert records[0]["kind"] == "expired_catalog_entry"
+        assert records[0]["credential_key"] == cred_key
+        assert records[0]["expires_at"] == past_expiry
+        assert "secret_values" not in records[0]
+        assert "credential" not in records[0]
+        [idx] = credential_index(records)
+        assert idx["key"] == f"person:usr_ana/expired_catalog_entry/{cred_key}"
+        tool_id, display_name, host, link_id, import_now, template = (
+            "http:f5_demo",
+            "F5 Demo",
+            "f5.demo.example",
+            "link-f5-expired",
+            now,
+            None,
+        )
+    else:
+        is_retry = case_id == "flaky_link_revocation_retryable"
+        cred_key = "expiring_retry_link" if is_retry else "expiring_in_transit"
+        short_expiry = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        saved = collect_credential(
+            {
+                "credential_key": cred_key,
+                "display_name": "Expiring Retry API" if is_retry else "Expiring API",
+                "store_target": "sealbox",
+                "fields": [
+                    {"name": "api_key", "kind": "api_key", "visibility": "secret", "value_source": "user_input"}
+                ],
+            },
+            {"api_key": "soon-expired-secret"},
+            scope=scope,
+            expires_at=short_expiry,
+            allow_expiry_change=True,
+            now=now,
+        )
+        assert saved.status == "success", saved.error
+        records = export_credentials(TEST_TEAM, ["usr_ana"])
+        assert len(records) == 1
+        tool_id = "http:transfer_retry_demo" if is_retry else "http:transfer_demo"
+        display_name = "Transfer Retry Demo" if is_retry else "Transfer Demo"
+        host = "transfer-retry.demo.example" if is_retry else "transfer.demo.example"
+        link_id = "link-transfer-retry" if is_retry else "link-transfer-expired"
+        import_now, template = now + timedelta(minutes=20), "Bearer {value}"
+
+    destination, access_store, gate = _setup_expired_transfer_destination(
+        tmp_path,
+        monkeypatch,
+        tool_id=tool_id,
+        display_name=display_name,
+        host=host,
+        link_id=link_id,
+        credential_key=cred_key,
+        now=now,
+        template=template,
     )
 
-    [outcome] = import_credentials(exported, team_id=TEST_TEAM, access_gate=gate, now=now)
-    assert outcome.imported is False
-    assert outcome.retryable is False
-    assert outcome.reason == EXPIRED_BEFORE_IMPORT_REASON
+    if case_id == "flaky_link_revocation_retryable":
+        real_revoke = access_store.revoke_link
+        attempts = {"count": 0}
 
-    revoked = access_store.get_link("link-f5-expired")
+        def flaky_revoke(*args: Any, **kwargs: Any) -> Any:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient access store outage")
+            return real_revoke(*args, **kwargs)
+
+        monkeypatch.setattr(access_store, "revoke_link", flaky_revoke)
+        [first] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=import_now)
+        assert first.imported is False
+        assert first.retryable is True
+        assert first.reason == EXPIRED_BEFORE_IMPORT_LINK_RETRY_REASON
+        still_active = access_store.get_link(link_id)
+        assert still_active is not None and still_active.status is AccountLinkStatus.ACTIVE
+
+    [outcome] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=import_now)
+    assert outcome.imported is False
+    assert outcome.reason == EXPIRED_BEFORE_IMPORT_REASON
+    assert outcome.retryable is False
+    if case_id == "expired_in_transit":
+        assert destination.secrets == {}
+        assert cred_key not in load_catalog(scope=scope).credentials
+
+    expected_actor = SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
+    revoked = access_store.get_link(link_id)
     assert revoked is not None and revoked.status is AccountLinkStatus.REVOKED
-    assert revoked.revoked_by == SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, AGENT_ROLE_SYSTEM))
+    assert revoked.revoked_by == expected_actor
+
     notices = [n for n, _read in access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())]
     assert len(notices) == 1
     assert notices[0].kind is AccessNoticeKind.CREDENTIAL_EXPIRED
-    assert "/link http:f5_demo" in notices[0].summary
+    assert f"/link {tool_id}" in notices[0].summary
+
+    if case_id == "expired_in_transit":
+        [rerun] = import_credentials(records, team_id=TEST_TEAM, access_gate=gate, now=import_now)
+        assert rerun.imported is False
+        assert rerun.reason == EXPIRED_BEFORE_IMPORT_REASON
+        assert len(access_store.notices_for(TEST_TEAM, person_id="usr_ana", roles=())) == 1
 
 
 def test_f7_f10_transfer_export_and_import_hold_credential_key_lock(

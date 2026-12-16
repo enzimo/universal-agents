@@ -1375,6 +1375,111 @@ def claim_custody_record(
     )
 
 
+def seed_custody_task(
+    custody: TeamCustodyRepository,
+    *,
+    team_id: str = TEAM,
+    task_id: str,
+    root_task_id: str,
+    now: datetime = NOW,
+    holder_agent_id: str = "lead_1",
+    person_ref: Optional[str] = None,
+    parent_task_id: Optional[str] = None,
+    request_id: Optional[str] = None,
+    task_number: int = 1,
+    origin: str = "gateway_chat",
+    requester_id: str = "gateway_1",
+    requester_target: str = "gateway",
+    target_kind: str = "agent",
+    target_id: Optional[str] = None,
+    dispatch_message_id: Optional[str] = None,
+    authority_token: Optional[Mapping[str, Any]] = None,
+    schedule_id: Optional[str] = None,
+    objective_id: Optional[str] = None,
+    delivery_ref: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+    copy_expires_at: Optional[datetime] = None,
+    copy_expires_hours: Optional[int] = 1,
+    decisions_ahead_json: Optional[str] = None,
+    claim: bool = True,
+    claimant_runtime_id: str = "rt_1",
+    claimant_agent_type: str = "TeamArchitect",
+    claimant_roles: frozenset[str] = frozenset({"lead_host"}),
+    claimant_agent_types: Optional[frozenset[str]] = None,
+    claimant_session_role: str = "lead",
+    claimant_session_id: Optional[str] = None,
+    custody_window: Optional[dict[str, Any]] = None,
+    custody_window_minutes: int = 10,
+    progress_state: Optional[str] = None,
+) -> Any:
+    """Canonical ``TeamCustodyRepository`` row seeder (record request copy + optional claim)."""
+    expires = (
+        copy_expires_at
+        if copy_expires_at is not None
+        else (now + timedelta(hours=copy_expires_hours) if copy_expires_hours is not None else None)
+    )
+    req = make_new_custody_request(
+        task_id,
+        team_id=team_id,
+        root_task_id=root_task_id,
+        parent_task_id=parent_task_id,
+        request_id=request_id if request_id is not None else f"req_{root_task_id}",
+        task_number=task_number,
+        origin=origin,
+        requester_id=requester_id,
+        requester_target=requester_target,
+        target_kind=target_kind,
+        target_id=target_id if target_id is not None else holder_agent_id,
+        dispatch_message_id=dispatch_message_id if dispatch_message_id is not None else f"msg_{task_id}",
+        authority_token=authority_token,
+        person_ref=person_ref,
+        schedule_id=schedule_id,
+        objective_id=objective_id,
+        delivery_ref=delivery_ref,
+        conversation_id=conversation_id,
+        copy_expires_at=expires,
+        now=now,
+        decisions_ahead_json=decisions_ahead_json,
+    )
+    record = custody.record_task_request_copy(req)
+    if claim:
+        claim_overrides: dict[str, Any] = {}
+        if claimant_session_id is not None:
+            claim_overrides["claimant_session_id"] = claimant_session_id
+        window = (
+            custody_window
+            if custody_window is not None
+            else {
+                "started_at": now.isoformat(),
+                "ends_at": (now + timedelta(minutes=custody_window_minutes)).isoformat(),
+            }
+        )
+        record = custody.process_claim(
+            team_id=team_id,
+            task_id=task_id,
+            claimant_agent_id=holder_agent_id,
+            claimant_runtime_id=claimant_runtime_id,
+            claimant_agent_type=claimant_agent_type,
+            claimant_roles=claimant_roles,
+            claimant_agent_types=(
+                claimant_agent_types if claimant_agent_types is not None else frozenset({claimant_agent_type})
+            ),
+            claimant_session_role=claimant_session_role,
+            custody_window=window,
+            now=now,
+            **claim_overrides,
+        )
+    if progress_state is not None:
+        with custody._connect() as conn:
+            conn.begin_write()
+            conn.execute(
+                "UPDATE team_services_task_custody SET progress_state = ? WHERE team_id = ? AND task_id = ?",
+                (progress_state, team_id, task_id),
+            )
+            conn.commit()
+    return record
+
+
 async def confirm_custody(
     coord: Any,
     task_id: str,

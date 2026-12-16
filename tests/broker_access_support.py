@@ -584,3 +584,56 @@ def choose_sharing(links: AccessRepository, tool_id: str, sharing: AccountSharin
 
     tool = CatalogSource(None).current().tools[tool_id]
     team_sharing(links, team_id=team_id).choose_tool(tool, sharing, by="admin")
+
+
+def run_catalog_action(
+    action: str,
+    params: dict[str, Any],
+    context: Any,
+    *,
+    access_gate: Any = None,
+    provider: str = "credential_catalog",
+) -> Any:
+    """Invoke ``execute_credential_catalog_action`` with a ``ValidatedAction``."""
+    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
+    from secure_tools.providers import ValidatedAction
+
+    return execute_credential_catalog_action(
+        ValidatedAction(provider=provider, action=action, params=params),
+        context,
+        access_gate=access_gate,
+    )
+
+
+def catalog_field(
+    name: str,
+    *,
+    kind: str = "token",
+    visibility: str = "secret",
+    value_source: str = "user_prompt",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a credential catalog field spec dict concisely."""
+    return {"name": name, "kind": kind, "visibility": visibility, "value_source": value_source, **extra}
+
+
+def catalog_request(
+    credential_key: str,
+    fields: list[dict[str, Any]],
+    *,
+    display_name: str | None = None,
+    purpose: str | None = None,
+    store_target: str | None = "sealbox",
+    **extra: Any,
+) -> dict[str, Any]:
+    """Build a credential catalog request payload dict concisely."""
+    payload: dict[str, Any] = {"credential_key": credential_key}
+    if display_name is not None:
+        payload["display_name"] = display_name
+    if purpose is not None:
+        payload["purpose"] = purpose
+    if store_target is not None:
+        payload["store_target"] = store_target
+    payload["fields"] = fields
+    payload.update(extra)
+    return payload

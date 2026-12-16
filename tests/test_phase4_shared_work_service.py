@@ -40,6 +40,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.enums import ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord
+from hashlib import sha256
 import json
 from custom_messages.wire.authority_bindings import (
     UNVOUCHED_RUN_CONTEXT_PREFIX,
@@ -70,18 +71,9 @@ from storage.team_custody_repository import (
 from team_services.shared_work import SHARED_WORK_KINDS, SharedWorkOperations
 
 from tests.shared_work_support import (
-    sw_check,
-    sw_claim,
-    sw_count,
-    sw_extend,
-    sw_list,
-    sw_note,
-    sw_release,
-    sw_wait,
     FakePeopleDirectory as _FakePeople,
     make_grant,
     make_people_records,
-    make_shared_work_verified,
     make_team_person,
     seed_custody_task,
     sqlite_settings as _settings,
@@ -114,11 +106,51 @@ def _make_verified(
     *,
     kind: str,
     body: dict[str, Any],
+    agent_id: str = "agent_lead_1",
+    agent_type: str = "TeamArchitect",
+    cert_roles: tuple[str, ...] = ("lead_host",),
+    has_session: bool = True,
+    root_task_id: str = "root_a",
+    request_id: str = "req_a",
     person_ref: Optional[str] = ALICE_REF,
+    schedule_id: Optional[str] = None,
+    bound_type: str = "root_task",
+    has_authority: bool = True,
     team_id: str = TEAM,
-    **kwargs: Any,
 ) -> VerifiedFrame:
-    return make_shared_work_verified(kind=kind, body=body, team_id=team_id, person_ref=person_ref, **kwargs)
+    body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
+    idem_key = f"{kind}:{idem_suffix}"
+    frame = SimpleNamespace(
+        message_id="019a0000-0000-7000-8000-000000000001",
+        idempotency_key=idem_key,
+        kind=kind,
+        issued_at="2026-12-07T19:00:00.000Z",
+        expires_at="2026-12-07T19:05:00.000Z",
+        issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_1", agent=agent_id, session="sess_1"),
+        audience=SimpleNamespace(installation="inst_1", team=team_id, target="team", id=team_id),
+    )
+    cert = SimpleNamespace(roles=cert_roles, agent_types=(agent_type,)) if cert_roles else None
+    session = SimpleNamespace(agent=agent_id, agent_type=agent_type, agent_role="lead") if has_session else None
+    authority = None
+    if has_authority:
+        authority = SimpleNamespace(
+            token=SimpleNamespace(
+                bound_to=SimpleNamespace(type=bound_type, id=root_task_id, request_id=request_id),
+                person=person_ref,
+                schedule_id=schedule_id,
+            )
+        )
+    return VerifiedFrame(
+        frame=frame,  # type: ignore[arg-type]
+        body=body,
+        raw={"kind": kind, "body": body, "idempotency_key": idem_key, "body_digest": body_digest},
+        replay_key=ReplayKey(installation="inst_1", runtime="rt_1", membership_epoch=1, message_id=idem_key),
+        frame_digest="0" * 64,
+        certificate=cert,  # type: ignore[arg-type]
+        authority=authority,  # type: ignore[arg-type]
+        session=session,  # type: ignore[arg-type]
+    )
 
 
 def _answer(ops: SharedWorkOperations, kind: str, body: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -126,35 +158,44 @@ def _answer(ops: SharedWorkOperations, kind: str, body: dict[str, Any], **kwargs
 
 
 def _claim(ops: Any, task_id: str, call_id: str, resources: Any, reason: str, **kw: Any) -> dict[str, Any]:
-    return sw_claim(ops, _make_verified, task_id, call_id, resources, reason, **kw)
+    body = {"task_id": task_id, "request_id": call_id, "resources": list(resources), "reason": reason}
+    return _answer(ops, "shared_work.claim", body, **kw)
 
 
 def _wait(ops: Any, task_id: str, call_id: str, on: dict[str, Any], **kw: Any) -> dict[str, Any]:
-    return sw_wait(ops, _make_verified, task_id, call_id, on, **kw)
+    return _answer(ops, "shared_work.wait", {"task_id": task_id, "request_id": call_id, "on": on}, **kw)
 
 
 def _release(ops: Any, task_id: str, claim_id: str, call_id: str, **kw: Any) -> dict[str, Any]:
-    return sw_release(ops, _make_verified, task_id, claim_id, call_id, **kw)
+    body = {"task_id": task_id, "claim_id": claim_id, "request_id": call_id}
+    return _answer(ops, "shared_work.release", body, **kw)
 
 
 def _extend(ops: Any, task_id: str, claim_id: str, call_id: str, **kw: Any) -> dict[str, Any]:
-    return sw_extend(ops, _make_verified, task_id, claim_id, call_id, **kw)
+    body = {"task_id": task_id, "claim_id": claim_id, "request_id": call_id}
+    return _answer(ops, "shared_work.extend", body, **kw)
 
 
 def _note(ops: Any, task_id: str, resource: str, text: str, call_id: str, **kw: Any) -> dict[str, Any]:
-    return sw_note(ops, _make_verified, task_id, resource, text, call_id, **kw)
+    body = {"task_id": task_id, "resource": resource, "text": text, "request_id": call_id}
+    return _answer(ops, "shared_work.note", body, **kw)
 
 
 def _check(ops: Any, task_id: str, resources: Any, **kw: Any) -> dict[str, Any]:
-    return sw_check(ops, _make_verified, task_id, resources, **kw)
+    return _answer(ops, "shared_work.check", {"task_id": task_id, "resources": list(resources)}, **kw)
 
 
 def _count(ops: Any, task_id: str, **kw: Any) -> dict[str, Any]:
-    return sw_count(ops, _make_verified, task_id, **kw)
+    return _answer(ops, "shared_work.count", {"task_id": task_id}, **kw)
 
 
 def _list(ops: Any, task_id: str, *, offset: Any = None, limit: Any = None, **kw: Any) -> dict[str, Any]:
-    return sw_list(ops, _make_verified, task_id, offset=offset, limit=limit, **kw)
+    body: dict[str, Any] = {"task_id": task_id}
+    if offset is not None:
+        body["offset"] = offset
+    if limit is not None:
+        body["limit"] = limit
+    return _answer(ops, "shared_work.list", body, **kw)
 
 
 def _claim_custody_task(

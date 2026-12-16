@@ -79,7 +79,7 @@ from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.access_requests import TeamAccessRequestService
 from team_services.change_reviews import TeamChangeReviewService
@@ -88,7 +88,9 @@ from tests.shared_work_support import (
     StubBlobService as _StubBlobService,
     StubJetStream as _StubJetStream,
     StubStopper as _StubStopper,
+    make_custody_request,
     make_durable_delivery,
+    seed_custody_task,
     uuid7_like as _uuid7_like,
 )
 from tests.test_protocol1_trust_kernel import example_identity
@@ -367,23 +369,17 @@ def _build_team_services_stack(
 
     # Seed root task (lead-1) and delegated subtask (worker-1) for Alice
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="root-1",
             root_task_id="root-1",
-            parent_task_id=None,
             request_id="work-req-1",
-            task_number=1,
             origin="person_request",
             requester_id="edge_main",
             requester_target="edge",
-            target_kind="agent",
             target_id="lead-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref=DELIVERY_REF,
             conversation_id="conv-alice-1",
             copy_expires_at=moment + timedelta(days=7),
@@ -1318,7 +1314,7 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
     now = env["clock_box"][0]
     # Add a delegated subtask under root-1 holding an open change review!
     env["custody_repo"].record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="sub-c26",
             root_task_id="root-1",
@@ -1328,13 +1324,9 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
             origin="delegation",
             requester_id="lead-1",
             requester_target="agent",
-            target_kind="agent",
             target_id="worker-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref=DELIVERY_REF,
             conversation_id="conv-alice-1",
             copy_expires_at=now + timedelta(days=7),
@@ -1633,7 +1625,6 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from storage.team_custody_repository import NewTaskCustodyRequest
 
     env = _build_team_services_stack(tmp_path)
     now = env["clock_box"][0]
@@ -1642,20 +1633,27 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     # Also seed a sibling delegated task under the same root request.
     custody = env["change_reviews"]._custody_repository
-    custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM, task_id="sibling-1", root_task_id="root-1", parent_task_id="root-1",
-            request_id="work-req-1", task_number=2, origin="delegation", requester_id="lead-1",
-            requester_target="agent", target_kind="agent", target_id="worker-1",
-            dispatch_message_id="msg-sib-1", authority_token=None, person_ref="pref_alice",
-            schedule_id=None, objective_id=None, copy_expires_at=None, now=now,
-        )
-    )
-    custody.process_claim(
-        team_id=TEAM, task_id="sibling-1", claimant_agent_id="worker-1",
-        claimant_runtime_id="rt_worker", claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}), claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker", custody_window={"renewed_by": "host_record", "seconds": 300}, now=now,
+    seed_custody_task(
+        custody,
+        team_id=TEAM,
+        task_id="sibling-1",
+        root_task_id="root-1",
+        parent_task_id="root-1",
+        request_id="work-req-1",
+        task_number=2,
+        origin="delegation",
+        requester_id="lead-1",
+        requester_target="agent",
+        holder_agent_id="worker-1",
+        dispatch_message_id="msg-sib-1",
+        person_ref="pref_alice",
+        copy_expires_hours=None,
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
     )
     lead_session = SimpleNamespace(role="lead", agent_type="TeamLead")
     lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
@@ -1893,24 +1891,27 @@ async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
 
     # C37: Persistent stopper failure gives up after max_stop_retry_attempts, marks notified,
     # logs event=team_change_review_stop_gave_up, and enqueues person.notify(code="work_stuck")!
-    from storage.team_custody_repository import NewTaskCustodyRequest
 
     t2 = env["clock_box"][0]
     custody = env["change_reviews"]._custody_repository
-    custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM, task_id="root-2", root_task_id="root-2", parent_task_id=None,
-            request_id="work-req-2", task_number=1, origin="person_request", requester_id="edge_main",
-            requester_target="edge", target_kind="agent", target_id="lead-1",
-            dispatch_message_id="msg-root-2", authority_token=None, person_ref="pref_alice",
-            schedule_id=None, objective_id=None, copy_expires_at=None, now=t2,
-        )
-    )
-    custody.process_claim(
-        team_id=TEAM, task_id="root-2", claimant_agent_id="lead-1",
-        claimant_runtime_id="rt_lead", claimant_agent_type="TeamLead",
-        claimant_roles=frozenset({"lead_host"}), claimant_agent_types=frozenset({"TeamLead"}),
-        claimant_session_role="lead", custody_window={"renewed_by": "host_record", "seconds": 300}, now=t2,
+    seed_custody_task(
+        custody,
+        team_id=TEAM,
+        task_id="root-2",
+        root_task_id="root-2",
+        request_id="work-req-2",
+        origin="person_request",
+        requester_id="edge_main",
+        requester_target="edge",
+        holder_agent_id="lead-1",
+        dispatch_message_id="msg-root-2",
+        person_ref="pref_alice",
+        copy_expires_hours=None,
+        claimant_runtime_id="rt_lead",
+        claimant_agent_type="TeamLead",
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=t2,
     )
     case2 = _seed_conflict_case(
         env["storage"], request_id="work-req-2", root_task_id="root-2", person_id="user-alice", now=t2,

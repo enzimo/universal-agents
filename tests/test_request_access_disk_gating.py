@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.access_decision_support import folder_target, grant_by_person
 from strands.interrupt import InterruptException
 
 from access_control.account_sharing import TeamAccountSharing
@@ -278,20 +279,14 @@ def test_r1_request_access_unreadable_parent_hides_existence_and_spelling(
 
         # Case B: lead holds team-wide READ on data/reports, but task person (ALICE) lacks READ on data/reports.
         lead = AgentPrincipal("lead-r1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-r1-b")
-        service.grant_by_person(
+        grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=lead.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=None,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            for_person_id=None,
         )
         sim.stat_calls.clear()
         replies_b: list[tuple[bool, bool, bool, str]] = []
@@ -405,20 +400,14 @@ def test_r1_propose_access_change_unreadable_parent_hides_existence_and_spelling
         # Case B: TeamLead holds team-wide READ on data/reports, but task person (ALICE) lacks READ -> still 0 stats & identical replies.
         service = source.requests().service
         lead = AgentPrincipal("lead-r1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-prop-alice")
-        service.grant_by_person(
+        grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=lead.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=None,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            for_person_id=None,
         )
         alice_lead_agent = _make_agent(
             layout, storage, person=ALICE, agent_type="TeamArchitect", is_team_lead=True, task_id="t-prop-alice"
@@ -501,22 +490,16 @@ def test_c01_lead_delegable_parent_grant_no_disk_oracle(
         worker = AgentPrincipal("w-c01", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-c01")
 
         # (a) Lead holds an AUTOMATIC delegable READ grant on data/reports (for everyone), while person ALICE lacks READ.
-        auto_grant = service.grant_by_person(
+        auto_grant = grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=lead.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                delegation_depth=1,
-                delegation_mode=DelegationMode.AUTOMATIC,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=None,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.AUTOMATIC,
+            for_person_id=None,
         )
         sim.stat_calls.clear()
         assert service.can_read_folder(agent=worker, person=ALICE, folder_id="data/reports", task_id=worker.work_id) is False
@@ -555,22 +538,16 @@ def test_c01_lead_delegable_parent_grant_no_disk_oracle(
 
         # (b) Replace with an ASK_OWNER delegable READ grant on data/reports for ADMIN (person holds READ, worker lacks READ).
         service.revoke(auto_grant.grant_id, actor=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id))
-        service.grant_by_person(
+        grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=lead.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                delegation_depth=1,
-                delegation_mode=DelegationMode.ASK_OWNER,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=ADMIN.person_id,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.ASK_OWNER,
+            for_person_id=ADMIN.person_id,
         )
         sim.stat_calls.clear()
         assert service.can_read_folder(agent=worker, person=ADMIN, folder_id="data/reports", task_id=worker.work_id) is False
@@ -643,96 +620,68 @@ def test_c02_can_read_folder_matches_decide_folder(
         elif scenario == "direct_grant":
             agent = lead
             person = ADMIN
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=lead.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=ADMIN.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=lead.type_subject(),
+                target=folder_target("data/reports"),
+                level=AccessLevel.READ,
+                for_person_id=ADMIN.person_id,
             )
             probes = [("data/reports", True), ("data/reports/sub", True)]
         elif scenario == "task_grant":
             person = ADMIN
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=worker.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.TASK,
-                    task_id=work_id,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=ADMIN.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=worker.type_subject(),
+                target=folder_target("data/reports"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.TASK,
+                task_id=work_id,
+                for_person_id=ADMIN.person_id,
             )
             probes = [("data/reports", True), ("data/reports/sub", True)]
         elif scenario == "unused_one_time_grant":
             person = ADMIN
-            created = service.grant_by_person(
+            created = grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=worker.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.ONE_TIME,
-                    task_id=work_id,
-                    uses_remaining=1,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=ADMIN.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=worker.type_subject(),
+                target=folder_target("data/reports"),
+                level=AccessLevel.READ,
+                lifetime=GrantLifetime.ONE_TIME,
+                task_id=work_id,
+                uses_remaining=1,
+                for_person_id=ADMIN.person_id,
             )
             one_time_grant_id = created.grant_id
             probes = [("data/reports", True)]
         elif scenario == "shared_with":
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 BOB,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id=bob_shared),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=BOB.person_id),
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
+                target=folder_target(bob_shared),
+                level=AccessLevel.READ,
             )
             probes = [(bob_shared, True), (bob_private, False)]
         elif scenario == "automatic_lead_hand_on":
             person = ADMIN
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=lead.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    delegation_depth=1,
-                    delegation_mode=DelegationMode.AUTOMATIC,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=ADMIN.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=lead.type_subject(),
+                target=folder_target("data/reports"),
+                level=AccessLevel.READ,
+                delegation_depth=1,
+                delegation_mode=DelegationMode.AUTOMATIC,
+                for_person_id=ADMIN.person_id,
             )
             probes = [("data/reports", True), ("data/reports/sub", True)]
         elif scenario == "agent_block":
@@ -746,20 +695,14 @@ def test_c02_can_read_folder_matches_decide_folder(
         elif scenario == "person_lacking_access":
             agent = lead
             person = ALICE
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=lead.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=None,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=lead.type_subject(),
+                target=folder_target("data/reports"),
+                level=AccessLevel.READ,
+                for_person_id=None,
             )
             probes = [("data/reports", False)]
         elif scenario == "system_work":
@@ -816,22 +759,16 @@ def test_r2_parent_readable_keeps_immediate_file_and_spelling_refusals(
         lead = AgentPrincipal("lead-r2", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-r2")
 
         # Give TeamLead an AUTOMATIC delegable READ grant on data/reports for ADMIN -> both lead and worker can read data/reports.
-        service.grant_by_person(
+        grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=lead.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.UNTIL_REVOKED,
-                delegation_depth=1,
-                delegation_mode=DelegationMode.AUTOMATIC,
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=ADMIN.person_id,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=lead.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            delegation_depth=1,
+            delegation_mode=DelegationMode.AUTOMATIC,
+            for_person_id=ADMIN.person_id,
         )
 
         # Worker (reading data/reports via automatic lead hand-on) gets immediate file & spelling refusals on data/reports/*.
@@ -921,21 +858,16 @@ def test_r4_blocked_path_refused_before_disk_check_even_when_parent_readable(
         worker = AgentPrincipal("w-r4", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-r4")
 
         # Worker can read data/reports, but is blocked on data/reports/sub.
-        service.grant_by_person(
+        grant_by_person(
+            service,
             ADMIN,
-            GrantV1(
-                grant_id="new",
-                team_id=TEAM,
-                kind=GrantKind.ACCESS,
-                subject=worker.type_subject(),
-                target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
-                level=AccessLevel.READ,
-                lifetime=GrantLifetime.TASK,
-                task_id="work-r4",
-                granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                for_person_id=ADMIN.person_id,
-                created_at_utc=service.clock(),
-            ),
+            team_id=TEAM,
+            subject=worker.type_subject(),
+            target=folder_target("data/reports"),
+            level=AccessLevel.READ,
+            lifetime=GrantLifetime.TASK,
+            task_id="work-r4",
+            for_person_id=ADMIN.person_id,
         )
         requests.block(
             ADMIN,
@@ -985,38 +917,26 @@ def test_check_folder_target_error_classification(
 
         # 3. grant_by_person: authority refusal stays plain HandDownRefused; file defect raises FolderTargetRefused.
         with pytest.raises(HandDownRefused) as auth_exc:
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ALICE,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=lead.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/q1.csv"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id),
-                    for_person_id=ALICE.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=lead.type_subject(),
+                target=folder_target("data/reports/q1.csv"),
+                level=AccessLevel.READ,
+                for_person_id=ALICE.person_id,
             )
         assert not isinstance(auth_exc.value, FolderTargetRefused)
 
         with pytest.raises(FolderTargetRefused):
-            service.grant_by_person(
+            grant_by_person(
+                service,
                 ADMIN,
-                GrantV1(
-                    grant_id="new",
-                    team_id=TEAM,
-                    kind=GrantKind.ACCESS,
-                    subject=lead.type_subject(),
-                    target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports/q1.csv"),
-                    level=AccessLevel.READ,
-                    lifetime=GrantLifetime.UNTIL_REVOKED,
-                    granted_by=SubjectRefV1(kind=SubjectKind.USER, id=ADMIN.person_id),
-                    for_person_id=ADMIN.person_id,
-                    created_at_utc=service.clock(),
-                ),
+                team_id=TEAM,
+                subject=lead.type_subject(),
+                target=folder_target("data/reports/q1.csv"),
+                level=AccessLevel.READ,
+                for_person_id=ADMIN.person_id,
             )
 
         # 4. ProposalCompiler: confirmed defect -> ProposalFolderTargetRefused; EIO unverifiable -> plain ProposalRefused.
@@ -1135,71 +1055,52 @@ def _worker_active_grants(service: Any, worker: AgentPrincipal) -> list[GrantV1]
     ]
 
 
-def test_f1_lead_blocked_inside_its_folder_hands_down_nothing_that_depends_on_the_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "case_id",
+    ["lead_blocked_inside_folder", "person_only_exact_path_grants"],
+)
+def test_f1_hand_down_skipped_when_parent_folder_unreadable_without_disk_check(
+    case_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F1 (GEN-1): the worker cannot read data/reports because TeamLead is blocked inside it.
+    """F1 (GEN-1 & SEC-2): unreadable parent folder skips hand-down and disk stat.
 
-    TeamLead's automatic grant still covers each file, but an automatic
-    hand-down would be active at once and would need the disk check, so every
-    request goes to a person with the same reply and no disk access.
-    """
-
-    layout, storage, _reports = _setup_instance(tmp_path)
-    sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
-    install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
-    source = _gateway_source(layout, storage)
-    try:
-        requests = source.requests()
-        service = requests.service
-        lead = AgentPrincipal("lead-f1", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-f1")
-        worker = AgentPrincipal("w-f1", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-f1")
-        _folder_grant(service, lead.type_subject(), "data/reports", automatic_hand_on=True)
-        _folder_grant(service, lead.type_subject(), "data/reports/sub", kind=GrantKind.BLOCK)
-        assert service.can_read_folder(agent=worker, person=ADMIN, folder_id="data/reports", task_id=worker.work_id) is False
-
-        sim.stat_calls.clear()
-        replies = _submit_replies(
-            requests, worker, ADMIN, ("data/reports/q1.csv", "data/reports/missing.csv", "data/reports/Q1.csv"), "f1a"
-        )
-        assert sim.stat_calls == []
-        assert len(set(replies)) == 1
-        assert replies[0][0] is True and replies[0][1] == ()
-        assert _worker_active_grants(service, worker) == []
-    finally:
-        source.close()
-
-
-def test_f1_person_with_only_exact_path_grants_gets_no_hand_down_that_depends_on_the_disk(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """F1 (SEC-2): the person holds only exact paths inside data/reports, so the worker cannot read the folder.
-
-    One path became a file after its grant was made and the other is still
-    missing; both requests wait for a person with the same reply, no disk access
-    and no active grant stored without the folder check.
+    Covers: (1) TeamLead blocked inside data/reports; (2) person holding only exact
+    paths inside data/reports where one path became a file and one is missing.
     """
 
     layout, storage, reports = _setup_instance(tmp_path)
+    sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
+    if case_id == "lead_blocked_inside_folder":
+        install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
     source = _gateway_source(layout, storage)
     try:
         requests = source.requests()
         service = requests.service
-        lead = AgentPrincipal("lead-f1b", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id="work-f1b")
-        worker = AgentPrincipal("w-f1b", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id="work-f1b")
+        tag = "f1" if case_id == "lead_blocked_inside_folder" else "f1b"
+        lead = AgentPrincipal(f"lead-{tag}", "TeamArchitect", AGENT_ROLE_TEAM_LEAD, TEAM, work_id=f"work-{tag}")
+        worker = AgentPrincipal(f"w-{tag}", "WebResearchAgent", AGENT_ROLE_WORKER, TEAM, work_id=f"work-{tag}")
         _folder_grant(service, lead.type_subject(), "data/reports", automatic_hand_on=True)
-        alice = SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id)
-        _folder_grant(service, alice, "data/reports/later_file")
-        _folder_grant(service, alice, "data/reports/later_missing")
-        (reports / "later_file").write_text("x\n", encoding="utf-8")
-        sim = SimulatedFS(case_insensitive=True, unicode_normalizing=True)
-        install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
-        assert service.can_read_folder(agent=worker, person=ALICE, folder_id="data/reports", task_id=worker.work_id) is False
+        if case_id == "lead_blocked_inside_folder":
+            _folder_grant(service, lead.type_subject(), "data/reports/sub", kind=GrantKind.BLOCK)
+            person = ADMIN
+            probes = ("data/reports/q1.csv", "data/reports/missing.csv", "data/reports/Q1.csv")
+            label = "f1a"
+        else:
+            alice = SubjectRefV1(kind=SubjectKind.USER, id=ALICE.person_id)
+            _folder_grant(service, alice, "data/reports/later_file")
+            _folder_grant(service, alice, "data/reports/later_missing")
+            (reports / "later_file").write_text("x\n", encoding="utf-8")
+            install_simulated_fs(monkeypatch, sim, patch_safe_open=True)
+            person = ALICE
+            probes = ("data/reports/later_file", "data/reports/later_missing")
+            label = "f1b"
+        assert (
+            service.can_read_folder(agent=worker, person=person, folder_id="data/reports", task_id=worker.work_id)
+            is False
+        )
 
         sim.stat_calls.clear()
-        replies = _submit_replies(
-            requests, worker, ALICE, ("data/reports/later_file", "data/reports/later_missing"), "f1b"
-        )
+        replies = _submit_replies(requests, worker, person, probes, label)
         assert sim.stat_calls == []
         assert len(set(replies)) == 1
         assert replies[0][0] is True and replies[0][1] == ()

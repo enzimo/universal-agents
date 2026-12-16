@@ -13,6 +13,15 @@ from typing import Any
 
 import pytest
 
+from tests.protocol1_custody_support import claim_custody_record
+from tests.shared_work_support import (
+    FakePeopleDirectory,
+    StubJetStream as _StubJetStream,
+    make_custody_request,
+    make_durable_delivery,
+    uuid7_like as _uuid7_like,
+)
+
 from access_catalog.catalog import load_catalog
 from access_control.action_binding import (
     ACTION_DIGEST_RE,
@@ -175,11 +184,11 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
 
         # Wire a real TeamCustodyRepository on the bridge (C27: real API, no fake coordinator methods).
         from datetime import timedelta
-        from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+        from storage.team_custody_repository import TeamCustodyRepository
 
         custody_repo = TeamCustodyRepository(storage)
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
+            make_custody_request(
                 team_id=TEAM,
                 task_id="sub-task-1",
                 root_task_id="root-task-1",
@@ -192,27 +201,21 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
                 target_kind="pool",
                 target_id="Researcher",
                 dispatch_message_id=_uuid7_like(),
-                authority_token=None,
                 person_ref="pref_alice",
-                schedule_id=None,
-                objective_id=None,
                 delivery_ref="dr_0123456789abcdef",
                 conversation_id="c1",
                 copy_expires_at=now + timedelta(days=7),
                 now=now,
             )
         )
-        custody_repo.process_claim(
+        claim_custody_record(
+            custody_repo,
+            "sub-task-1",
+            "worker-1",
             team_id=TEAM,
-            task_id="sub-task-1",
-            claimant_agent_id="worker-1",
             claimant_runtime_id="rt_w1",
             claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
             claimant_session_id="sess_w1",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
         )
         # Re-update grant's custody_token to match real custody_token=1 from the claim.
@@ -337,17 +340,14 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             now=now + timedelta(seconds=5),
             reason="requeue",
         )
-        reclaim = custody_repo.process_claim(
+        reclaim = claim_custody_record(
+            custody_repo,
+            "sub-task-1",
+            "worker-2",
             team_id=TEAM,
-            task_id="sub-task-1",
-            claimant_agent_id="worker-2",
             claimant_runtime_id="rt_w2",
             claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
             claimant_session_id="sess_w2",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now + timedelta(seconds=10),
         )
         assert reclaim.record is not None and reclaim.record.custody_token == 2
@@ -395,13 +395,6 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
 # -- A4.2: Wire access.request -> team_services -> access.review -> Gateway Inbox C04 dedup --
 
 
-def _uuid7_like() -> str:
-    import uuid
-
-    raw = uuid.uuid4().hex
-    return f"{raw[0:8]}-{raw[8:12]}-7{raw[13:16]}-a{raw[17:20]}-{raw[20:32]}"
-
-
 def _fake_delivery(
     *,
     kind: str,
@@ -418,85 +411,38 @@ def _fake_delivery(
     message_id: str | None = None,
     now: datetime | None = None,
 ):
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
-    from storage.protocol1_replay_ledger import ReplayAdmission
-
     moment = now or datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
-    msg_id = message_id or _uuid7_like()
-    session = (
-        SimpleNamespace(agent_role=agent_role, agent_type=agent_type)
-        if agent_role is not None
-        else None
-    )
-    authority = (
-        SimpleNamespace(token=SimpleNamespace(person=person_ref, schedule_id=None))
-        if person_ref
-        else None
-    )
-    from datetime import timedelta
-    from custom_messages.wire.encoding import format_timestamp
-
-    frame = SimpleNamespace(
-        message_id=msg_id,
+    session = SimpleNamespace(agent_role=agent_role, agent_type=agent_type) if agent_role is not None else None
+    authority = SimpleNamespace(token=SimpleNamespace(person=person_ref, schedule_id=None)) if person_ref else None
+    delivery = make_durable_delivery(
+        installation="install_example",
+        team_id=TEAM,
         kind=kind,
-        issuer=SimpleNamespace(
-            installation="install_example",
-            team=TEAM,
-            runtime=issuer_runtime,
-            agent=issuer_agent,
-            session="sess_1" if issuer_agent else None,
-        ),
-        audience=SimpleNamespace(installation="install_example", team=TEAM, target=audience_target, id=audience_id),
-        causation_id=None,
-        idempotency_key=f"{kind}:{msg_id}",
-        issued_at=format_timestamp(moment),
-        expires_at=format_timestamp(moment + timedelta(hours=1)),
-    )
-    verified = SimpleNamespace(
-        frame=frame,
-        raw={"body": body, "kind": kind, "message_id": msg_id},
-        certificate=SimpleNamespace(installation="install_example", roles=cert_roles),
+        body=body,  # type: ignore[arg-type]
+        now=moment,
+        issuer_runtime=issuer_runtime,
+        cert_roles=cert_roles,
+        issuer_agent=issuer_agent,
         session=session,
         authority=authority,
-    )
-    from datetime import timedelta
-
-    admission = ReplayAdmission(
+        audience_target=audience_target,
+        audience_id=audience_id,
         receiver_scope=receiver_scope,
-        installation="install_example",
-        runtime=issuer_runtime,
-        membership_epoch=1,
-        message_id=msg_id,
-        kind=kind,
-        frame_digest="0" * 64,
-        idempotency_key=f"{kind}:{msg_id}",
-        admitted_at_utc=moment,
-        keep_until_utc=moment + timedelta(hours=1),
     )
-    return DurableDelivery(
-        verified=verified,  # type: ignore[arg-type]
-        admission=admission,
-        message=None,
-        stored_at=moment,
-        arrived_on=f"work.team.{TEAM}",
-    )
+    delivery.verified.certificate.installation = "install_example"
+    if message_id is not None:
+        delivery.verified.frame.message_id = message_id
+        delivery.verified.frame.idempotency_key = f"{kind}:{message_id}"
+        delivery.verified.raw["message_id"] = message_id
+        delivery.admission = delivery.admission.__class__(
+            **{**delivery.admission.__dict__, "message_id": message_id, "idempotency_key": f"{kind}:{message_id}"}
+        )
+    return delivery
 
 
-class _StubPeopleDirectory:
+class _StubPeopleDirectory(FakePeopleDirectory):
     def __init__(self, people: dict[str, SimpleNamespace]) -> None:
-        self._by_ref = people
-
-    def person_by_ref(self, ref: str) -> SimpleNamespace | None:
-        return self._by_ref.get(ref)
-
-
-class _StubJetStream:
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-
-    async def publish(self, subject: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-        self.published.append((subject, payload))
-        return SimpleNamespace(stream="TEST", seq=len(self.published))
+        super().__init__(TEAM, people)
 
 
 @pytest.mark.asyncio
@@ -516,7 +462,7 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     from custom_transport.protocol1.durable_receiver import DeliveryRefused
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.access_requests import TeamAccessRequestService
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -565,43 +511,37 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     from datetime import timedelta
 
     # Seed root task (lead-1) and delegated subtask (worker-1, custody_token=1)
-    root_req = NewTaskCustodyRequest(
+    root_req = make_custody_request(
         team_id=TEAM,
         task_id="root-1",
         root_task_id="root-1",
-        parent_task_id=None,
         request_id="work-req-1",
-        task_number=1,
         origin="person_request",
         requester_id="edge_main",
         requester_target="edge",
         target_kind="agent",
         target_id="lead-1",
         dispatch_message_id=_uuid7_like(),
-        authority_token=None,
         person_ref="pref_alice",
-        schedule_id=None,
-        objective_id=None,
         delivery_ref="dr_0123456789abcdef",
         conversation_id="conv-1",
         copy_expires_at=now + timedelta(days=7),
         now=now,
     )
     custody_repo.record_task_request_copy(root_req)
-    custody_repo.process_claim(
+    claim_custody_record(
+        custody_repo,
+        "root-1",
+        "lead-1",
         team_id=TEAM,
-        task_id="root-1",
-        claimant_agent_id="lead-1",
         claimant_runtime_id="rt_lead",
         claimant_agent_type="TeamArchitect",
         claimant_roles=frozenset({"lead_host"}),
-        claimant_agent_types=frozenset({"TeamArchitect"}),
         claimant_session_role="lead",
         claimant_session_id="sess_lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
-    sub_req = NewTaskCustodyRequest(
+    sub_req = make_custody_request(
         team_id=TEAM,
         task_id="sub-1",
         root_task_id="root-1",
@@ -614,27 +554,21 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
         target_kind="agent",
         target_id="worker-1",
         dispatch_message_id=_uuid7_like(),
-        authority_token=None,
         person_ref="pref_alice",
-        schedule_id=None,
-        objective_id=None,
         delivery_ref="dr_0123456789abcdef",
         conversation_id="conv-1",
         copy_expires_at=now + timedelta(days=7),
         now=now,
     )
     custody_repo.record_task_request_copy(sub_req)
-    claim = custody_repo.process_claim(
+    claim = claim_custody_record(
+        custody_repo,
+        "sub-1",
+        "worker-1",
         team_id=TEAM,
-        task_id="sub-1",
-        claimant_agent_id="worker-1",
         claimant_runtime_id="rt_worker",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
         claimant_session_id="sess_worker",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
     assert claim.record is not None and claim.record.custody_token == 1
@@ -1443,7 +1377,7 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.access_requests import TeamAccessRequestService
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -1481,7 +1415,7 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     )
 
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="sub-c30",
             root_task_id="root-A",
@@ -1494,27 +1428,21 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
             target_kind="agent",
             target_id="worker-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref="dr_0123456789abcdef",
             conversation_id="conv-A",
             copy_expires_at=now + timedelta(days=7),
             now=now,
         )
     )
-    custody_repo.process_claim(
+    claim_custody_record(
+        custody_repo,
+        "sub-c30",
+        "worker-1",
         team_id=TEAM,
-        task_id="sub-c30",
-        claimant_agent_id="worker-1",
         claimant_runtime_id="rt_w1",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
         claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
 
@@ -1617,7 +1545,7 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     # C41: Replaying another task's request_id is refused with not_allowed; WITHDRAWN preserves by='lead'
     auth_enabled[0] = True
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="sub-c41-other",
             root_task_id="root-A",
@@ -1630,27 +1558,21 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
             target_kind="agent",
             target_id="worker-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref="dr_0123456789abcdef",
             conversation_id="conv-A",
             copy_expires_at=now + timedelta(days=7),
             now=now,
         )
     )
-    custody_repo.process_claim(
+    claim_custody_record(
+        custody_repo,
+        "sub-c41-other",
+        "worker-1",
         team_id=TEAM,
-        task_id="sub-c41-other",
-        claimant_agent_id="worker-1",
         claimant_runtime_id="rt_w1",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
         claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
     js.published.clear()
@@ -1836,7 +1758,7 @@ async def test_f1_broker_and_mcp_enforce_one_time_action_digest_and_custody_toke
     )
     from secure_tool_broker.access_gate import BrokerAccessGate
     from storage.access_repository import AccessRepository
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import TeamCustodyRepository
 
     now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f1_broker.db")}})
@@ -1857,7 +1779,7 @@ async def test_f1_broker_and_mcp_enforce_one_time_action_digest_and_custody_toke
 
         # Seed task claimed by W1 on custody_token=1.
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
+            make_custody_request(
                 team_id=TEAM,
                 task_id="sub_f1",
                 root_task_id="root_f1",
@@ -1870,27 +1792,21 @@ async def test_f1_broker_and_mcp_enforce_one_time_action_digest_and_custody_toke
                 target_kind="agent",
                 target_id="worker-1",
                 dispatch_message_id=_uuid7_like(),
-                authority_token=None,
                 person_ref="pref_alice",
-                schedule_id=None,
-                objective_id=None,
                 delivery_ref="dr_0123456789abcdef",
                 conversation_id="conv_f1",
                 copy_expires_at=now + timedelta(days=7),
                 now=now,
             )
         )
-        claim_w1 = custody_repo.process_claim(
+        claim_w1 = claim_custody_record(
+            custody_repo,
+            "sub_f1",
+            "worker-1",
             team_id=TEAM,
-            task_id="sub_f1",
-            claimant_agent_id="worker-1",
             claimant_runtime_id="rt_w1",
             claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
             claimant_session_id="sess_w1",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
         )
         assert claim_w1.record is not None and claim_w1.record.custody_token == 1
@@ -2313,7 +2229,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     from storage.access_repository import AccessRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.access_decisions import TeamAccessDecisionService
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -2322,7 +2238,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     access_repo = AccessRepository(storage)
     custody_repo = TeamCustodyRepository(storage)
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="sub_f4",
             root_task_id="root_f4",
@@ -2335,10 +2251,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
             target_kind="pool",
             target_id="Researcher",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref="dr_0123456789abcdef",
             conversation_id="conv_f4",
             copy_expires_at=now + timedelta(days=7),
@@ -2357,17 +2270,14 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     assert live_custody_token_for_task(fake_w1, "sub_f4") is None
 
     # Claimed by worker-1 (token=1) -> returns 1 for worker-1, None for worker-2!
-    custody_repo.process_claim(
+    claim_custody_record(
+        custody_repo,
+        "sub_f4",
+        "worker-1",
         team_id=TEAM,
-        task_id="sub_f4",
-        claimant_agent_id="worker-1",
         claimant_runtime_id="rt_w1",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
         claimant_session_id="sess_w1",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now,
     )
     assert live_custody_token_for_task(fake_w1, "sub_f4") == 1
@@ -2391,17 +2301,14 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         now=now + timedelta(seconds=5),
         reason="lease_lost",
     )
-    claim2 = custody_repo.process_claim(
+    claim2 = claim_custody_record(
+        custody_repo,
+        "sub_f4",
+        "worker-2",
         team_id=TEAM,
-        task_id="sub_f4",
-        claimant_agent_id="worker-2",
         claimant_runtime_id="rt_w2",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
         claimant_session_id="sess_w2",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=now + timedelta(seconds=10),
     )
     assert claim2.record is not None and claim2.record.custody_token == 2
@@ -3072,7 +2979,7 @@ async def test_team_access_request_service_reuses_waiting_card_and_rewrites_term
     from storage.access_repository import AccessRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import TeamCustodyRepository
     from team_services.access_requests import TeamAccessRequestService
     from tests.test_protocol1_trust_kernel import example_identity
 
@@ -3113,44 +3020,38 @@ async def test_team_access_request_service_reuses_waiting_card_and_rewrites_term
             }
         )
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
+            make_custody_request(
                 team_id=TEAM,
                 task_id="root-c15",
                 root_task_id="root-c15",
-                parent_task_id=None,
                 request_id="work-c15-ts",
-                task_number=1,
                 origin="person_request",
                 requester_id="edge_main",
                 requester_target="edge",
                 target_kind="agent",
                 target_id="lead-1",
                 dispatch_message_id=_uuid7_like(),
-                authority_token=None,
                 person_ref="pref_alice",
-                schedule_id=None,
-                objective_id=None,
                 delivery_ref="dr_0123456789abcdef",
                 conversation_id="conv-c15",
                 copy_expires_at=now + timedelta(days=7),
                 now=now,
             )
         )
-        custody_repo.process_claim(
+        claim_custody_record(
+            custody_repo,
+            "root-c15",
+            "lead-1",
             team_id=TEAM,
-            task_id="root-c15",
-            claimant_agent_id="lead-1",
             claimant_runtime_id="rt_lead",
             claimant_agent_type="TeamArchitect",
             claimant_roles=frozenset({"lead_host"}),
-            claimant_agent_types=frozenset({"TeamArchitect"}),
             claimant_session_role="lead",
             claimant_session_id="sess_lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
         )
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
+            make_custody_request(
                 team_id=TEAM,
                 task_id="sub-c15",
                 root_task_id="root-c15",
@@ -3163,27 +3064,21 @@ async def test_team_access_request_service_reuses_waiting_card_and_rewrites_term
                 target_kind="agent",
                 target_id="worker-1",
                 dispatch_message_id=_uuid7_like(),
-                authority_token=None,
                 person_ref="pref_alice",
-                schedule_id=None,
-                objective_id=None,
                 delivery_ref="dr_0123456789abcdef",
                 conversation_id="conv-c15",
                 copy_expires_at=now + timedelta(days=7),
                 now=now,
             )
         )
-        custody_repo.process_claim(
+        claim_custody_record(
+            custody_repo,
+            "sub-c15",
+            "worker-1",
             team_id=TEAM,
-            task_id="sub-c15",
-            claimant_agent_id="worker-1",
             claimant_runtime_id="rt_worker",
             claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
             claimant_session_id="sess_worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
         )
 

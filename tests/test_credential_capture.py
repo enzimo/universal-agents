@@ -24,14 +24,12 @@ from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     CredentialInjectionV1,
     GrantKind,
-    GrantV1,
     InjectionPlacement,
     LinkOwnerKind,
     LinkPurpose,
     SubjectKind,
     SubjectRefV1,
     TargetKind,
-    TargetRefV1,
 )
 from runtime_settings.instance_layout import InstanceLayout
 from secure_tool_broker import credential_capture, credential_catalog
@@ -117,8 +115,12 @@ from tests.broker_access_support import (
     linked_gate,
     signed_scheduler_task_context,
     signed_task_context,
+    catalog_field,
+    catalog_request,
+    run_catalog_action,
     store_account_link,
 )
+from tests.shared_work_support import make_grant
 from tests.test_access_service import BINARY as CEDAR_BINARY
 
 NEEDS_CEDAR = pytest.mark.skipif(
@@ -323,6 +325,53 @@ def _person_notices(store: Any, person_id: str = PERSON_ID) -> list[Any]:
     return [notice for notice, _read in store.notices_for(TEST_TEAM, person_id=person_id, roles=("member",))]
 
 
+def _capture(
+    params: dict[str, Any],
+    *,
+    access_gate: Any,
+    context: ToolContext | None = None,
+    now: datetime = BASE_NOW,
+) -> ToolResult:
+    return capture_file_credential(
+        params,
+        context=_person_context() if context is None else context,
+        access_gate=access_gate,
+        now=now,
+    )
+
+
+def _capture_valid(
+    access_gate: Any,
+    *,
+    context: ToolContext | None = None,
+    now: datetime = BASE_NOW,
+    **param_kwargs: Any,
+) -> ToolResult:
+    param_kwargs.setdefault("now", now)
+    return _capture(_valid_params(**param_kwargs), access_gate=access_gate, context=context, now=now)
+
+
+def _collect_cred(
+    request: dict[str, Any],
+    values: dict[str, str],
+    scope: CredentialOwnerScope,
+    *,
+    now: datetime = BASE_NOW,
+    allow_expiry_change: bool = True,
+    allow_drop_stored_records: bool = True,
+    **extra: Any,
+) -> ToolResult:
+    return collect_credential(
+        request,
+        values,
+        scope=scope,
+        now=now,
+        allow_expiry_change=allow_expiry_change,
+        allow_drop_stored_records=allow_drop_stored_records,
+        **extra,
+    )
+
+
 # --- B1, B4: Happy path, multi-line file, no secret leakage, notices ----------
 
 
@@ -412,12 +461,7 @@ def test_capture_default_field_name_recapture_clears_cache_and_sends_distinct_no
 
     # Even with identical invocation_id, two captures send two notices (C03).
     ctx = _person_context(invocation_id="same-inv-id")
-    first = capture_file_credential(
-        _valid_params(path="scratch/one.txt", credential_key="re_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    first = _capture_valid(gate, context=ctx, path="scratch/one.txt", credential_key="re_key")
     assert first.status == "success", first.error
     assert first.content["field_name"] == "secret"
     assert not first_file.exists()
@@ -431,12 +475,7 @@ def test_capture_default_field_name_recapture_clears_cache_and_sends_distinct_no
     second_file = layout.person_dir(PERSON_ID) / "scratch" / "two.txt"
     second_file.write_text("second-secret-value\n", encoding="utf-8")
     later_expiry = format_utc_timestamp(BASE_NOW + timedelta(hours=3))
-    second = capture_file_credential(
-        _valid_params(path="scratch/two.txt", credential_key="re_key", expires_at=later_expiry, now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    second = _capture_valid(gate, context=ctx, path="scratch/two.txt", credential_key="re_key", expires_at=later_expiry)
     assert second.status == "success", second.error
     assert not second_file.exists()
 
@@ -454,12 +493,7 @@ def test_capture_default_field_name_recapture_clears_cache_and_sends_distinct_no
     third_file = layout.person_dir(PERSON_ID) / "scratch" / "three.txt"
     third_file.write_text("third-secret-value\n", encoding="utf-8")
     after_expiry = BASE_NOW + timedelta(hours=5)
-    third = capture_file_credential(
-        _valid_params(path="scratch/three.txt", credential_key="re_key", now=after_expiry),
-        context=ctx,
-        access_gate=gate,
-        now=after_expiry,
-    )
+    third = _capture_valid(gate, context=ctx, now=after_expiry, path="scratch/three.txt", credential_key="re_key")
     assert third.status == "success", third.error
     resolved_three = resolve_secret_field("re_key", "secret", scope=CredentialOwnerScope.user(PERSON_ID), now=after_expiry)
     assert not isinstance(resolved_three, credential_catalog.ToolResult)
@@ -472,12 +506,7 @@ def test_capture_notice_suppressed_by_env_setting(env_setup, monkeypatch: pytest
     source = layout.person_dir(PERSON_ID) / "scratch" / "quiet.txt"
     source.write_text("quiet-secret", encoding="utf-8")
 
-    result = capture_file_credential(
-        _valid_params(path="scratch/quiet.txt", credential_key="quiet_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    result = _capture_valid(gate, path="scratch/quiet.txt", credential_key="quiet_key")
     assert result.status == "success", result.error
     assert result.content["notice_sent"] is False
     assert _person_notices(store) == []
@@ -493,11 +522,10 @@ async def test_no_person_refused_over_http_and_direct_call(env_setup) -> None:
     source.write_text("stay-put", encoding="utf-8")
 
     # Direct call guard (system work / no person).
-    direct = capture_file_credential(
-        _valid_params(path="scratch/sys.txt", now=BASE_NOW),
+    direct = _capture_valid(
+        gate,
         context=ToolContext(agent_id="sys-1", named_agent_type="MemoryReviewAgent", principal_type="system"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/sys.txt",
     )
     assert direct.status == "error"
     assert direct.content["error_code"] == CAPTURE_PERSON_REQUIRED
@@ -539,7 +567,7 @@ def test_param_allowlist_secret_params_team_scope_and_metadata_bounds(env_setup)
     # Secret-bearing parameter refused without echoing value.
     secret_attempt = _valid_params(path="scratch/param.txt", now=BASE_NOW)
     secret_attempt["value"] = "leaked-param-secret-42"
-    res = capture_file_credential(secret_attempt, context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture(secret_attempt, access_gate=gate, context=ctx)
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_SECRET_PARAM_REJECTED
     assert "leaked-param-secret-42" not in (res.error or "") + json.dumps(dict(res.content))
@@ -548,7 +576,7 @@ def test_param_allowlist_secret_params_team_scope_and_metadata_bounds(env_setup)
     # Team scope override refused.
     team_attempt = _valid_params(path="scratch/param.txt", now=BASE_NOW)
     team_attempt["owner_scope_kind"] = "team"
-    res = capture_file_credential(team_attempt, context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture(team_attempt, access_gate=gate, context=ctx)
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_TEAM_SCOPE_REFUSED
     assert source.exists()
@@ -556,7 +584,7 @@ def test_param_allowlist_secret_params_team_scope_and_metadata_bounds(env_setup)
     # Unexpected parameter refused.
     extra_attempt = _valid_params(path="scratch/param.txt", now=BASE_NOW)
     extra_attempt["unknown_flag"] = True
-    res = capture_file_credential(extra_attempt, context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture(extra_attempt, access_gate=gate, context=ctx)
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_UNEXPECTED_PARAMS
     assert source.exists()
@@ -572,7 +600,7 @@ def test_param_allowlist_secret_params_team_scope_and_metadata_bounds(env_setup)
     ):
         attempt = _valid_params(path="scratch/param.txt", now=BASE_NOW)
         attempt.update(bad_override)
-        res = capture_file_credential(attempt, context=ctx, access_gate=gate, now=BASE_NOW)
+        res = _capture(attempt, access_gate=gate, context=ctx)
         assert res.status == "error", bad_override
         assert res.content["error_code"] == CAPTURE_INVALID_PARAMS
         assert res.content["source_file_deleted"] is False
@@ -591,7 +619,7 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     bob_file = layout.person_dir(OTHER_PERSON_ID) / "scratch" / "bob.txt"
     bob_file.write_text("bobs-secret", encoding="utf-8")
     for outside in (str(layout.root / "team.env"), "../../../team.env", str(bob_file)):
-        res = capture_file_credential(_valid_params(path=outside, now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+        res = _capture_valid(gate, context=ctx, path=outside)
         assert res.status == "error"
         assert res.content["error_code"] == CAPTURE_PATH_OUTSIDE_SCOPE
     assert bob_file.exists()
@@ -601,7 +629,7 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     real_target.write_text("real-secret", encoding="utf-8")
     link_file = alice_scratch / "link.txt"
     os.symlink(real_target, link_file)
-    res = capture_file_credential(_valid_params(path="scratch/link.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/link.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_SYMLINK_REFUSED
     assert link_file.is_symlink() and real_target.exists()
@@ -609,32 +637,32 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     link_dir = alice_scratch / "linkdir"
     os.symlink(layout.team_dir, link_dir)
     (layout.team_dir / "t.txt").write_text("team-text", encoding="utf-8")
-    res = capture_file_credential(_valid_params(path="scratch/linkdir/t.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/linkdir/t.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_SYMLINK_REFUSED
     assert (layout.team_dir / "t.txt").exists()
 
     # Non-regular files: directory, FIFO, and hard-linked file.
-    res = capture_file_credential(_valid_params(path="scratch", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_NOT_REGULAR_FILE
 
     fifo_path = alice_scratch / "pipe.fifo"
     os.mkfifo(fifo_path)
-    res = capture_file_credential(_valid_params(path="scratch/pipe.fifo", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/pipe.fifo")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_NOT_REGULAR_FILE
     assert fifo_path.exists()
 
     hard_link = alice_scratch / "hardlink.txt"
     os.link(real_target, hard_link)
-    res = capture_file_credential(_valid_params(path="scratch/hardlink.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/hardlink.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_NOT_REGULAR_FILE
     assert hard_link.exists() and real_target.exists()
 
     # Missing file.
-    res = capture_file_credential(_valid_params(path="scratch/missing.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/missing.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_FILE_NOT_FOUND
 
@@ -642,7 +670,7 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     for name, content in (("empty.txt", ""), ("spaces.txt", "   \n\t  ")):
         f = alice_scratch / name
         f.write_text(content, encoding="utf-8")
-        res = capture_file_credential(_valid_params(path=f"scratch/{name}", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+        res = _capture_valid(gate, context=ctx, path=f"scratch/{name}")
         assert res.status == "error"
         assert res.content["error_code"] == CAPTURE_FILE_EMPTY
         assert f.exists()
@@ -650,21 +678,21 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     # Oversized file (default 256 KiB and shared operator override from C06).
     big_file = alice_scratch / "big.txt"
     big_file.write_bytes(b"a" * (262_144 + 1))
-    res = capture_file_credential(_valid_params(path="scratch/big.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/big.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_FILE_TOO_LARGE
     assert big_file.exists()
 
     # Raising SECURE_TOOL_BROKER_CREDENTIAL_COLLECTION_MAX_FILE_BYTES applies to capture too (C06).
     monkeypatch.setenv(ENV_CREDENTIAL_MAX_FILE_BYTES, str(512 * 1024))
-    ok_big = capture_file_credential(_valid_params(path="scratch/big.txt", credential_key="big_ok", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    ok_big = _capture_valid(gate, context=ctx, path="scratch/big.txt", credential_key="big_ok")
     assert ok_big.status == "success", ok_big.error
     assert not big_file.exists()
 
     # Non-UTF-8 file: fixed error message leaks ZERO bytes of the file (C04).
     bad_utf8 = alice_scratch / "binary.bin"
     bad_utf8.write_bytes(b"\x80\xfe\xffSENSITIVE_MARKER_XYZ")
-    res = capture_file_credential(_valid_params(path="scratch/binary.bin", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/binary.bin")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_FILE_INVALID_ENCODING
     combined = (res.error or "") + json.dumps(dict(res.content))
@@ -674,7 +702,7 @@ def test_file_safety_refusals_outside_scope_symlink_nonregular_empty_oversized_a
     # NUL byte refused.
     nul_file = alice_scratch / "nul.txt"
     nul_file.write_bytes(b"abc\x00def")
-    res = capture_file_credential(_valid_params(path="scratch/nul.txt", now=BASE_NOW), context=ctx, access_gate=gate, now=BASE_NOW)
+    res = _capture_valid(gate, context=ctx, path="scratch/nul.txt")
     assert res.status == "error"
     assert res.content["error_code"] == CAPTURE_FILE_INVALID_ENCODING
     assert nul_file.exists()
@@ -698,7 +726,7 @@ def test_expiry_refusals_report_broker_clock_and_window_and_leave_file(env_setup
             params.pop("expires_at")
         else:
             params["expires_at"] = raw_expiry
-        res = capture_file_credential(params, context=ctx, access_gate=gate, now=BASE_NOW)
+        res = _capture(params, access_gate=gate, context=ctx)
         assert res.status == "error"
         assert res.content["error_code"] == expected_code
         assert res.content["source_file_deleted"] is False
@@ -728,31 +756,24 @@ def test_overwrite_guards_refuse_person_form_external_team_field_mismatch_and_sh
         return p
 
     # 1. Person-entered credential via secure form cannot be replaced by agent.
-    form_save = collect_credential(
-        {
-            "credential_key": "person_key",
-            "display_name": "Person Key",
-            "purpose": "Entered via form",
-            "store_target": "sealbox",
-            "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+    form_save = _collect_cred(
+        catalog_request(
+            "person_key",
+            [catalog_field("secret", value_source="user_input")],
+            display_name="Person Key",
+            purpose="Entered via form",
+        ),
         {"secret": "person-original-secret"},
-        scope=alice_scope,
+        alice_scope,
+        allow_drop_stored_records=False,
         expires_at=BASE_NOW + timedelta(hours=2),
-        allow_expiry_change=True,
-        now=BASE_NOW,
     )
     assert form_save.status == "success", form_save.error
     person_record_key = load_catalog(scope=alice_scope).credentials["person_key"].fields["secret"].resolution_order[0].item_id
     assert person_record_key is not None
 
     src1 = write_src("p1.txt", "agent-hijack-attempt")
-    refused_person = capture_file_credential(
-        _valid_params(path="scratch/p1.txt", credential_key="person_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    refused_person = _capture_valid(gate, context=ctx, path="scratch/p1.txt", credential_key="person_key")
     assert refused_person.status == "error"
     assert refused_person.content["error_code"] == CAPTURE_PERSON_CREDENTIAL_REFUSED
     assert sealbox.secrets[person_record_key] == "person-original-secret"
@@ -760,36 +781,22 @@ def test_overwrite_guards_refuse_person_form_external_team_field_mismatch_and_sh
 
     # 2. Agent-captured key later replaced by person through form becomes person-owned.
     src_cap = write_src("cap.txt", "initial-agent-secret")
-    cap_ok = capture_file_credential(
-        _valid_params(path="scratch/cap.txt", credential_key="promoted_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    cap_ok = _capture_valid(gate, context=ctx, path="scratch/cap.txt", credential_key="promoted_key")
     assert cap_ok.status == "success", cap_ok.error
     assert not src_cap.exists()
-    person_takeover = collect_credential(
-        {
-            "credential_key": "promoted_key",
-            "display_name": "Promoted",
-            "purpose": "Person took over",
-            "store_target": "sealbox",
-            "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+    person_takeover = _collect_cred(
+        catalog_request(
+            "promoted_key",
+            [catalog_field("secret", value_source="user_input")],
+            display_name="Promoted",
+            purpose="Person took over",
+        ),
         {"secret": "person-owned-now"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert person_takeover.status == "success"
     src_retry = write_src("cap2.txt", "agent-cannot-overwrite-now")
-    refused_after_takeover = capture_file_credential(
-        _valid_params(path="scratch/cap2.txt", credential_key="promoted_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    refused_after_takeover = _capture_valid(gate, context=ctx, path="scratch/cap2.txt", credential_key="promoted_key")
     assert refused_after_takeover.status == "error"
     assert refused_after_takeover.content["error_code"] == CAPTURE_PERSON_CREDENTIAL_REFUSED
     assert src_retry.exists()
@@ -810,12 +817,7 @@ def test_overwrite_guards_refuse_person_form_external_team_field_mismatch_and_sh
     )
     credential_catalog._save_catalog_credential("ext_key", ext_cred, scope=alice_scope)
     src_ext = write_src("ext.txt", "overwrite-ext")
-    refused_ext = capture_file_credential(
-        _valid_params(path="scratch/ext.txt", credential_key="ext_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    refused_ext = _capture_valid(gate, context=ctx, path="scratch/ext.txt", credential_key="ext_key")
     assert refused_ext.status == "error"
     assert refused_ext.content["error_code"] == CAPTURE_EXTERNAL_SOURCE_KEY_REFUSED
     assert src_ext.exists()
@@ -835,31 +837,20 @@ def test_overwrite_guards_refuse_person_form_external_team_field_mismatch_and_sh
     )
     credential_catalog._save_catalog_credential("shared_team_key", team_cred, scope=team_scope)
     src_team = write_src("team.txt", "team-collision")
-    refused_team = capture_file_credential(
-        _valid_params(path="scratch/team.txt", credential_key="shared_team_key", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    refused_team = _capture_valid(gate, context=ctx, path="scratch/team.txt", credential_key="shared_team_key")
     assert refused_team.status == "error"
     assert refused_team.content["error_code"] == CAPTURE_TEAM_KEY_REFUSED
     assert src_team.exists()
 
     # 5. Changed field_name on re-capture of an agent-captured key refused (C05).
     write_src("fn1.txt", "tok-1")
-    ok_fn1 = capture_file_credential(
-        _valid_params(path="scratch/fn1.txt", credential_key="field_locked", field_name="token", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
+    ok_fn1 = _capture_valid(
+        gate, context=ctx, path="scratch/fn1.txt", credential_key="field_locked", field_name="token"
     )
     assert ok_fn1.status == "success", ok_fn1.error
     src_fn2 = write_src("fn2.txt", "tok-2")
-    refused_fn2 = capture_file_credential(
-        _valid_params(path="scratch/fn2.txt", credential_key="field_locked", field_name="secret", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
+    refused_fn2 = _capture_valid(
+        gate, context=ctx, path="scratch/fn2.txt", credential_key="field_locked", field_name="secret"
     )
     assert refused_fn2.status == "error"
     assert refused_fn2.content["error_code"] == CAPTURE_FIELD_NAME_MISMATCH
@@ -871,12 +862,7 @@ def test_overwrite_guards_refuse_person_form_external_team_field_mismatch_and_sh
     sealbox.secrets[planned_item] = "preexisting-record-secret"
     _seed_registered_sealbox_row(alice_scope, "other_alias", "secret", planned_item)
     src_shared = write_src("shared.txt", "collide")
-    refused_shared = capture_file_credential(
-        _valid_params(path="scratch/shared.txt", credential_key="shared_target", now=BASE_NOW),
-        context=ctx,
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    refused_shared = _capture_valid(gate, context=ctx, path="scratch/shared.txt", credential_key="shared_target")
     assert refused_shared.status == "error"
     assert refused_shared.content["error_code"] == CREDENTIAL_EXPIRY_SHARED_RECORD
     assert refused_shared.content["source_file_deleted"] is False
@@ -889,12 +875,7 @@ def test_storage_failure_leaves_file_and_sends_no_notice(env_setup) -> None:
     source = layout.person_dir(PERSON_ID) / "scratch" / "fail.txt"
     source.write_text("keep-on-error", encoding="utf-8")
 
-    res = capture_file_credential(
-        _valid_params(path="scratch/fail.txt", credential_key="fail_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    res = _capture_valid(gate, path="scratch/fail.txt", credential_key="fail_key")
     assert res.status == "error"
     assert res.content["source_file_deleted"] is False
     assert "left in place" in (res.error or "").lower()
@@ -922,12 +903,7 @@ def test_post_commit_delete_refuses_if_file_changed_after_read(
 
     monkeypatch.setattr(credential_capture, "collect_credential", mutate_during_store)
 
-    res = capture_file_credential(
-        _valid_params(path="scratch/swap.txt", credential_key="swap_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    res = _capture_valid(gate, path="scratch/swap.txt", credential_key="swap_key")
     assert res.status == "success", res.error
     assert res.content["source_file_deleted"] is False
     assert res.content["source_file_changed_after_read"] is True
@@ -962,29 +938,20 @@ def test_race_between_person_form_and_capture_never_leaves_agent_value_after_for
 
         def run_form() -> None:
             barrier.wait()
-            outcomes["form"] = collect_credential(
-                {
-                    "credential_key": "race_key",
-                    "display_name": "Race Key",
-                    "purpose": "Form save",
-                    "store_target": "sealbox",
-                    "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-                },
+            outcomes["form"] = _collect_cred(
+                catalog_request(
+                    "race_key",
+                    [catalog_field("secret", value_source="user_input")],
+                    display_name="Race Key",
+                    purpose="Form save",
+                ),
                 {"secret": f"person-secret-{iteration}"},
-                scope=alice_scope,
-                allow_expiry_change=True,
-                allow_drop_stored_records=True,
-                now=BASE_NOW,
+                alice_scope,
             )
 
         def run_capture() -> None:
             barrier.wait()
-            outcomes["capture"] = capture_file_credential(
-                _valid_params(path=f"scratch/race_{iteration}.txt", credential_key="race_key", now=BASE_NOW),
-                context=_person_context(),
-                access_gate=gate,
-                now=BASE_NOW,
-            )
+            outcomes["capture"] = _capture_valid(gate, path=f"scratch/race_{iteration}.txt", credential_key="race_key")
 
         t_form = threading.Thread(target=run_form)
         t_cap = threading.Thread(target=run_capture)
@@ -1047,42 +1014,48 @@ async def test_folder_access_enforced_with_real_cedar_and_backslash_handled_clea
     # (with automatic hand-on for alice's work), and block team/finance for GeneralAssistant.
     gate.access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="grant-alice-cred-write",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=PERSON_ID),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:credentials"),
+            subject_kind=SubjectKind.USER,
+            subject_id=PERSON_ID,
+            target_kind=TargetKind.TOOL,
+            target_id="procedure:credentials",
             level=AccessLevel.WRITE,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=BASE_NOW,
             reason="alice may store credentials",
         ),
     )
     gate.access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="grant-cred-write",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEST_TEAM, "TeamArchitect")),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:credentials"),
+            subject_kind=SubjectKind.AGENT_TYPE,
+            subject_id=agent_type_id(TEST_TEAM, "TeamArchitect"),
+            target_kind=TargetKind.TOOL,
+            target_id="procedure:credentials",
             level=AccessLevel.WRITE,
             delegation_depth=1,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=BASE_NOW,
             reason="allow credential capture",
         ),
     )
     gate.access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="block-finance",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEST_TEAM, TEST_AGENT_TYPE)),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="team/finance"),
+            subject_kind=SubjectKind.AGENT_TYPE,
+            subject_id=agent_type_id(TEST_TEAM, TEST_AGENT_TYPE),
+            target_kind=TargetKind.FOLDER,
+            target_id="team/finance",
             level=AccessLevel.READ,
             kind=GrantKind.BLOCK,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=BASE_NOW,
             reason="block finance folder",
         ),
@@ -1162,12 +1135,7 @@ def test_authorization_off_makes_no_folder_decision(env_setup) -> None:
     blocked_src = layout.team_dir / "finance" / "open_mode.txt"
     blocked_src.write_text("open-mode-secret", encoding="utf-8")
 
-    res = capture_file_credential(
-        _valid_params(path=str(blocked_src), credential_key="open_mode_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    res = _capture_valid(gate, path=str(blocked_src), credential_key="open_mode_key")
     assert res.status == "success", res.error
     assert not blocked_src.exists()
 
@@ -1187,17 +1155,13 @@ def test_captured_credential_obeys_immediate_expiry_janitor_and_team_transfer(
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     expiry = now + timedelta(minutes=10)
-    res = capture_file_credential(
-        _valid_params(
-            path="scratch/lifecycle.txt",
-            credential_key="lifecycle_key",
-            field_name="api_key",
-            expires_at=format_utc_timestamp(expiry),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res = _capture_valid(
+        gate,
         now=now,
+        path="scratch/lifecycle.txt",
+        credential_key="lifecycle_key",
+        field_name="api_key",
+        expires_at=format_utc_timestamp(expiry),
     )
     assert res.status == "success", res.error
     assert not source.exists()
@@ -1261,12 +1225,7 @@ def test_capture_without_access_gate_refuses_and_leaves_file_in_place(
     source.write_text("no-gate-secret", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
-        direct = capture_file_credential(
-            _valid_params(path="scratch/no_gate.txt", credential_key="no_gate_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=None,
-            now=BASE_NOW,
-        )
+        direct = _capture_valid(None, path="scratch/no_gate.txt", credential_key="no_gate_key")
     assert direct.status == "error"
     assert direct.content["error_code"] == CAPTURE_ACCESS_GATE_REQUIRED
     assert direct.content["source_file_deleted"] is False
@@ -1336,16 +1295,11 @@ def test_second_overwrite_guard_call_refuses_on_concurrent_person_takeover_and_r
         )
 
     sealbox.on_set_hook = inject_person_key_for_new
-    new_refused = capture_file_credential(
-        _valid_params(
-            path="scratch/guard_new.txt",
-            credential_key="guard_new_race_key",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(days=30)),
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    new_refused = _capture_valid(
+        gate,
+        path="scratch/guard_new.txt",
+        credential_key="guard_new_race_key",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(days=30)),
     )
     sealbox.on_set_hook = None
     assert injected_new["done"] is True
@@ -1364,16 +1318,8 @@ def test_second_overwrite_guard_call_refuses_on_concurrent_person_takeover_and_r
     first_src = layout.person_dir(PERSON_ID) / "scratch" / "guard_first.txt"
     first_src.write_text("initial-secret", encoding="utf-8")
     first_expiry = format_utc_timestamp(BASE_NOW + timedelta(hours=1))
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/guard_first.txt",
-            credential_key="guard_race_key",
-            expires_at=first_expiry,
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    first = _capture_valid(
+        gate, path="scratch/guard_first.txt", credential_key="guard_race_key", expires_at=first_expiry
     )
     assert first.status == "success", first.error
     assert not first_src.exists()
@@ -1397,16 +1343,11 @@ def test_second_overwrite_guard_call_refuses_on_concurrent_person_takeover_and_r
         )
 
     sealbox.on_set_hook = inject_person_takeover_during_write
-    second = capture_file_credential(
-        _valid_params(
-            path="scratch/guard_second.txt",
-            credential_key="guard_race_key",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(days=30)),
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    second = _capture_valid(
+        gate,
+        path="scratch/guard_second.txt",
+        credential_key="guard_race_key",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(days=30)),
     )
     sealbox.on_set_hook = None
     assert injected["done"] is True
@@ -1469,17 +1410,12 @@ def test_capture_recaptures_different_layout_for_own_capture_and_never_passes_al
     src = layout.person_dir(PERSON_ID) / "scratch" / "layout_diff.txt"
     src.write_text("new-secret-value", encoding="utf-8")
 
-    res = capture_file_credential(
-        _valid_params(
-            path="scratch/layout_diff.txt",
-            credential_key="layout_diff_key",
-            field_name="secret",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=4)),
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    res = _capture_valid(
+        gate,
+        path="scratch/layout_diff.txt",
+        credential_key="layout_diff_key",
+        field_name="secret",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=4)),
     )
     assert res.status == "success", res.error
     assert res.content["source_file_deleted"] is True
@@ -1514,14 +1450,13 @@ def test_capture_recaptures_different_layout_for_own_capture_and_never_passes_al
 
     commands_before = len(sealbox.commands)
     refused_person_drop = real_collect(
-        {
-            "credential_key": "person_no_drop",
-            "display_name": "Person Row",
-            "purpose": "Attempt drop",
-            "store_target": "sealbox",
-            "item_id": "agent-capture:person_no_drop:deadbeef",
-            "fields": [{"name": "secret", "kind": "credential_file", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "person_no_drop",
+            [catalog_field("secret", kind="credential_file", value_source="user_input")],
+            display_name="Person Row",
+            purpose="Attempt drop",
+            item_id="agent-capture:person_no_drop:deadbeef",
+        ),
         {"secret": "hijack"},
         scope=alice_scope,
         expires_at=BASE_NOW + timedelta(hours=1),
@@ -1551,14 +1486,13 @@ def test_capture_recaptures_different_layout_for_own_capture_and_never_passes_al
     sealbox.secrets["team-old:secret"] = "keep-team-secret"
     credential_catalog._save_catalog_credential("team_no_drop", team_row, scope=team_scope)
     refused_team_drop = real_collect(
-        {
-            "credential_key": "team_no_drop",
-            "display_name": "Team Row",
-            "purpose": "Attempt team drop",
-            "store_target": "sealbox",
-            "item_id": "agent-capture:team_no_drop:deadbeef",
-            "fields": [{"name": "secret", "kind": "credential_file", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "team_no_drop",
+            [catalog_field("secret", kind="credential_file", value_source="user_input")],
+            display_name="Team Row",
+            purpose="Attempt team drop",
+            item_id="agent-capture:team_no_drop:deadbeef",
+        ),
         {"secret": "hijack"},
         scope=team_scope,
         expires_at=BASE_NOW + timedelta(hours=1),
@@ -1584,16 +1518,11 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
     # 1. Too-soon refusal explains that the earliest time moves with the clock.
     src_soon = layout.person_dir(PERSON_ID) / "scratch" / "soon.txt"
     src_soon.write_text("soon-secret", encoding="utf-8")
-    too_soon = capture_file_credential(
-        _valid_params(
-            path="scratch/soon.txt",
-            credential_key="soon_key",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(seconds=60)),
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    too_soon = _capture_valid(
+        gate,
+        path="scratch/soon.txt",
+        credential_key="soon_key",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(seconds=60)),
     )
     assert too_soon.status == "error"
     assert too_soon.content["error_code"] == CREDENTIAL_EXPIRY_TOO_SOON
@@ -1603,12 +1532,7 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
     # 2. register_existing_source over a temporary credential names credential.capture_file.
     src_temp = layout.person_dir(PERSON_ID) / "scratch" / "temp_for_reg.txt"
     src_temp.write_text("temp-secret", encoding="utf-8")
-    stored = capture_file_credential(
-        _valid_params(path="scratch/temp_for_reg.txt", credential_key="temp_reg_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    stored = _capture_valid(gate, path="scratch/temp_for_reg.txt", credential_key="temp_reg_key")
     assert stored.status == "success", stored.error
     assert stored.content["notice_sent"] is True
     assert stored.content["notice_status"] == NOTICE_STATUS_SENT
@@ -1642,12 +1566,7 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
         links=gate.links,
     )
     with caplog.at_level(logging.WARNING):
-        folder_err = capture_file_credential(
-            _valid_params(path="scratch/folder_err.txt", credential_key="folder_err_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=broken_gate,
-            now=BASE_NOW,
-        )
+        folder_err = _capture_valid(broken_gate, path="scratch/folder_err.txt", credential_key="folder_err_key")
     assert folder_err.status == "error"
     assert folder_err.content["error_code"] == CAPTURE_FOLDER_CHECK_UNAVAILABLE
     assert "could not run" in str(folder_err.error)
@@ -1660,12 +1579,7 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
     src_off = layout.person_dir(PERSON_ID) / "scratch" / "notice_off.txt"
     src_off.write_text("notice-off-secret", encoding="utf-8")
     monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
-    res_off = capture_file_credential(
-        _valid_params(path="scratch/notice_off.txt", credential_key="notice_off_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    res_off = _capture_valid(gate, path="scratch/notice_off.txt", credential_key="notice_off_key")
     assert res_off.status == "success", res_off.error
     assert res_off.content["notice_sent"] is False
     assert res_off.content["notice_status"] == NOTICE_STATUS_OFF
@@ -1681,11 +1595,8 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
     src_no_store = layout.person_dir(PERSON_ID) / "scratch" / "notice_nostore.txt"
     src_no_store.write_text("notice-nostore-secret", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        res_no_store = capture_file_credential(
-            _valid_params(path="scratch/notice_nostore.txt", credential_key="notice_nostore_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=no_store_gate,
-            now=BASE_NOW,
+        res_no_store = _capture_valid(
+            no_store_gate, path="scratch/notice_nostore.txt", credential_key="notice_nostore_key"
         )
     assert res_no_store.status == "error"
     assert res_no_store.content["error_code"] == CAPTURE_LINKS_CHECK_UNAVAILABLE
@@ -1702,12 +1613,7 @@ def test_operability_messages_folder_check_runtime_error_and_notice_status(
 
     monkeypatch.setattr(gate.links, "create_notice_if_absent", boom)
     with caplog.at_level(logging.WARNING):
-        res_fail = capture_file_credential(
-            _valid_params(path="scratch/notice_fail.txt", credential_key="notice_fail_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=gate,
-            now=BASE_NOW,
-        )
+        res_fail = _capture_valid(gate, path="scratch/notice_fail.txt", credential_key="notice_fail_key")
     assert res_fail.status == "success", res_fail.error
     assert res_fail.content["notice_sent"] is False
     assert res_fail.content["notice_status"] == NOTICE_STATUS_FAILED
@@ -1934,12 +1840,7 @@ def test_f1_post_write_exception_rolls_back_sealbox_and_team_check_runs_pre_writ
     src_ok = layout.person_dir(PERSON_ID) / "scratch" / "team_once.txt"
     src_ok.write_text("secret-v1", encoding="utf-8")
     first_expiry = format_utc_timestamp(BASE_NOW + timedelta(hours=1))
-    first = capture_file_credential(
-        _valid_params(path="scratch/team_once.txt", credential_key="f1_key", expires_at=first_expiry, now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    first = _capture_valid(gate, path="scratch/team_once.txt", credential_key="f1_key", expires_at=first_expiry)
     assert first.status == "success", first.error
     assert team_loads == 1
     first_record_key = (
@@ -1970,16 +1871,11 @@ def test_f1_post_write_exception_rolls_back_sealbox_and_team_check_runs_pre_writ
 
     src_recap = layout.person_dir(PERSON_ID) / "scratch" / "f1_recap.txt"
     src_recap.write_text("secret-v2", encoding="utf-8")
-    recap_failed = capture_file_credential(
-        _valid_params(
-            path="scratch/f1_recap.txt",
-            credential_key="f1_key",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=6)),
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    recap_failed = _capture_valid(
+        gate,
+        path="scratch/f1_recap.txt",
+        credential_key="f1_key",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=6)),
     )
     assert fail_after_write["raised"] is True
     assert recap_failed.status == "error"
@@ -1997,19 +1893,17 @@ def test_f1_post_write_exception_rolls_back_sealbox_and_team_check_runs_pre_writ
     # 3. Base collect_credential also rolls back on post-write load_catalog OperationalError.
     written_keys.clear()
     fail_after_write["raised"] = False
-    base_failed = collect_credential(
-        {
-            "credential_key": "f1_base_key",
-            "display_name": "Base Key",
-            "purpose": "Test post-write load_catalog rollback",
-            "store_target": "sealbox",
-            "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+    base_failed = _collect_cred(
+        catalog_request(
+            "f1_base_key",
+            [catalog_field("secret", value_source="user_input")],
+            display_name="Base Key",
+            purpose="Test post-write load_catalog rollback",
+        ),
         {"secret": "base-secret"},
-        scope=alice_scope,
+        alice_scope,
+        allow_drop_stored_records=False,
         expires_at=BASE_NOW + timedelta(hours=1),
-        allow_expiry_change=True,
-        now=BASE_NOW,
     )
     sealbox.on_set_hook = None
     assert fail_after_write["raised"] is True
@@ -2036,12 +1930,7 @@ def test_f2_f7_recapture_fresh_record_after_transfer_and_instance_rename_and_sav
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "f2_v1.txt"
     src1.write_text("v1-secret", encoding="utf-8")
     exp1 = format_utc_timestamp(now + timedelta(hours=1))
-    res1 = capture_file_credential(
-        _valid_params(path="scratch/f2_v1.txt", credential_key="f2_recap_key", expires_at=exp1, now=now),
-        context=_person_context(),
-        access_gate=gate,
-        now=now,
-    )
+    res1 = _capture_valid(gate, now=now, path="scratch/f2_v1.txt", credential_key="f2_recap_key", expires_at=exp1)
     assert res1.status == "success", res1.error
     rec1 = load_catalog(scope=alice_scope).credentials["f2_recap_key"].fields["secret"].resolution_order[0].item_id
     assert rec1 is not None
@@ -2056,16 +1945,12 @@ def test_f2_f7_recapture_fresh_record_after_transfer_and_instance_rename_and_sav
     monkeypatch.setattr(credential_catalog, "_save_catalog_credential", fail_save)
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "f2_v2.txt"
     src2.write_text("v2-secret", encoding="utf-8")
-    res2 = capture_file_credential(
-        _valid_params(
-            path="scratch/f2_v2.txt",
-            credential_key="f2_recap_key",
-            expires_at=format_utc_timestamp(now + timedelta(hours=5)),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res2 = _capture_valid(
+        gate,
         now=now,
+        path="scratch/f2_v2.txt",
+        credential_key="f2_recap_key",
+        expires_at=format_utc_timestamp(now + timedelta(hours=5)),
     )
     monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
     assert res2.status == "error"
@@ -2091,12 +1976,7 @@ def test_f2_f7_recapture_fresh_record_after_transfer_and_instance_rename_and_sav
     # F7(b): also rename TEAM_INSTANCE_NAME before re-capturing.
     monkeypatch.setenv("TEAM_INSTANCE_NAME", "renamed-instance")
     exp2 = format_utc_timestamp(now + timedelta(hours=8))
-    res3 = capture_file_credential(
-        _valid_params(path="scratch/f2_v2.txt", credential_key="f2_recap_key", expires_at=exp2, now=now),
-        context=_person_context(),
-        access_gate=gate,
-        now=now,
-    )
+    res3 = _capture_valid(gate, now=now, path="scratch/f2_v2.txt", credential_key="f2_recap_key", expires_at=exp2)
     assert res3.status == "success", res3.error
     assert not src2.exists()
     fresh_rec = (
@@ -2143,7 +2023,7 @@ def test_f3_normalized_record_locks_serialize_alias_keys_and_capture_refuses_non
     ):
         params = _valid_params(path="scratch/norm.txt", now=BASE_NOW)
         params.update(bad)
-        refused = capture_file_credential(params, context=_person_context(), access_gate=gate, now=BASE_NOW)
+        refused = _capture(params, access_gate=gate)
         assert refused.status == "error", bad
         assert refused.content["error_code"] == CAPTURE_INVALID_PARAMS, bad
         assert src.exists()
@@ -2171,36 +2051,30 @@ def test_f3_normalized_record_locks_serialize_alias_keys_and_capture_refuses_non
 
     def save_form_dash() -> None:
         barrier.wait()
-        results["dash"] = collect_credential(
-            {
-                "credential_key": "tok-",
-                "display_name": "Form Tok Dash",
-                "purpose": "Form save",
-                "store_target": "sealbox",
-                "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-            },
+        results["dash"] = _collect_cred(
+            catalog_request(
+                "tok-",
+                [catalog_field("secret", value_source="user_input")],
+                display_name="Form Tok Dash",
+                purpose="Form save",
+            ),
             {"secret": "person-dash-value"},
-            scope=alice_scope,
-            allow_expiry_change=True,
-            allow_drop_stored_records=True,
-            now=BASE_NOW,
+            alice_scope,
         )
 
     def save_temp_plain() -> None:
         barrier.wait()
-        results["plain"] = collect_credential(
-            {
-                "credential_key": "tok",
-                "display_name": "Temp Tok Plain",
-                "purpose": "Temp save",
-                "store_target": "sealbox",
-                "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-            },
+        results["plain"] = _collect_cred(
+            catalog_request(
+                "tok",
+                [catalog_field("secret", value_source="user_input")],
+                display_name="Temp Tok Plain",
+                purpose="Temp save",
+            ),
             {"secret": "temp-plain-value"},
-            scope=alice_scope,
+            alice_scope,
+            allow_drop_stored_records=False,
             expires_at=BASE_NOW + timedelta(hours=1),
-            allow_expiry_change=True,
-            now=BASE_NOW,
         )
 
     t1 = threading.Thread(target=save_form_dash)
@@ -2268,27 +2142,21 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     stamps agent provenance (never person approval), keeps store-generated rotation working, and
     never rewrites a captured row (C30: collect over a capture is refused and points to capture_file)."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
-    from secure_tools.providers import ValidatedAction
 
     layout, sealbox, _store, gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
     ctx = _person_context(agent_type="ResearchAgent")
 
     # Seed person-entered credential.
-    person_save = collect_credential(
-        {
-            "credential_key": "f4_person_key",
-            "display_name": "Person Entered",
-            "purpose": "Person form",
-            "store_target": "sealbox",
-            "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+    person_save = _collect_cred(
+        catalog_request(
+            "f4_person_key",
+            [catalog_field("secret", value_source="user_input")],
+            display_name="Person Entered",
+            purpose="Person form",
+        ),
         {"secret": "person-secret-original"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert person_save.status == "success", person_save.error
     person_rec = (
@@ -2301,16 +2169,13 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     src_cap = layout.person_dir(PERSON_ID) / "scratch" / "f4_cap.txt"
     src_cap.write_text("captured-secret-v1", encoding="utf-8")
     cap_expiry = format_utc_timestamp(now_utc + timedelta(hours=2))
-    cap_res = capture_file_credential(
-        _valid_params(
-            path="scratch/f4_cap.txt",
-            credential_key="f4_captured_key",
-            expires_at=cap_expiry,
-            now=now_utc,
-        ),
+    cap_res = _capture_valid(
+        gate,
         context=ctx,
-        access_gate=gate,
         now=now_utc,
+        path="scratch/f4_cap.txt",
+        credential_key="f4_captured_key",
+        expires_at=cap_expiry,
     )
     assert cap_res.status == "success", cap_res.error
     cap_rec = (
@@ -2319,21 +2184,17 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     assert cap_rec is not None
 
     # 1. Agent credential.collect with submitted_fields over person-entered key is refused without echoing secret.
-    hijack_person = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_person_key",
-                    "display_name": "Hijacked",
-                    "purpose": "Overwrite person key",
-                    "store_target": "sealbox",
-                    "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-                },
-                "submitted_fields": {"secret": "HIJACK-SECRET-999"},
-            },
-        ),
+    hijack_person = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_person_key",
+                [catalog_field("secret", value_source="user_input")],
+                display_name="Hijacked",
+                purpose="Overwrite person key",
+            ),
+            "submitted_fields": {"secret": "HIJACK-SECRET-999"},
+        },
         ctx,
     )
     assert hijack_person.status == "error"
@@ -2343,21 +2204,17 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     assert load_catalog(scope=alice_scope).credentials["f4_person_key"].approval.get("approved_by") == "user"
 
     # 2. Agent credential.collect with fields_values over captured key is refused; capture provenance untouched.
-    hijack_cap = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_captured_key",
-                    "display_name": "Hijacked Cap",
-                    "purpose": "Rewrite captured key",
-                    "store_target": "sealbox",
-                    "fields": [{"name": "secret", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-                },
-                "fields_values": {"secret": "HIJACK-CAPTURED-888"},
-            },
-        ),
+    hijack_cap = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_captured_key",
+                [catalog_field("secret", value_source="user_input")],
+                display_name="Hijacked Cap",
+                purpose="Rewrite captured key",
+            ),
+            "fields_values": {"secret": "HIJACK-CAPTURED-888"},
+        },
         ctx,
     )
     assert hijack_cap.status == "error"
@@ -2367,23 +2224,17 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     assert is_agent_captured_for_person(load_catalog(scope=alice_scope).credentials["f4_captured_key"], PERSON_ID)
 
     # 3. Undeclared key in submitted_fields is also refused.
-    smuggled = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_smuggle",
-                    "display_name": "Smuggle",
-                    "purpose": "Test",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"}
-                    ],
-                },
-                "submitted_fields": {"extra_secret": "SMUGGLED-777"},
-            },
-        ),
+    smuggled = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_smuggle",
+                [catalog_field("password", kind="password", value_source="store_generated_secret")],
+                display_name="Smuggle",
+                purpose="Test",
+            ),
+            "submitted_fields": {"extra_secret": "SMUGGLED-777"},
+        },
         ctx,
     )
     assert smuggled.status == "error"
@@ -2392,24 +2243,25 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
 
     # 4. Store-generated creation/rotation with metadata still works and stamps agent provenance
     # (never approved_by="user").
-    rotated = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_gen_key",
-                    "display_name": "Generated Service",
-                    "purpose": "Store generated password",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-                "submitted_fields": {"username": "svc-bot"},
-            },
-        ),
+    rotated = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_gen_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="Generated Service",
+                purpose="Store generated password",
+            ),
+            "submitted_fields": {"username": "svc-bot"},
+        },
         ctx,
     )
     assert rotated.status == "success", rotated.error
@@ -2430,44 +2282,36 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
 
     cap_item_id = cap_rec.rsplit(":", 1)[0]
     cap_row_before = load_catalog(scope=alice_scope).credentials["f4_captured_key"]
-    refused_with_item_id = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_captured_key",
-                    "display_name": "Rotated Captured",
-                    "purpose": "Rotate captured secret via store generation",
-                    "store_target": "sealbox",
-                    "item_id": cap_item_id,
-                    "fields": [
-                        {"name": "secret", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-            },
-        ),
+    refused_with_item_id = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_captured_key",
+                [
+                    catalog_field("secret", value_source="store_generated_secret"),
+                ],
+                display_name="Rotated Captured",
+                purpose="Rotate captured secret via store generation",
+                item_id=cap_item_id,
+            ),
+        },
         ctx,
     )
     assert refused_with_item_id.status == "error"
     assert refused_with_item_id.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
 
-    rotated_cap = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f4_captured_key",
-                    "display_name": "Rotated Captured",
-                    "purpose": "Rotate captured secret via store generation",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "secret", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-            },
-        ),
+    rotated_cap = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f4_captured_key",
+                [
+                    catalog_field("secret", value_source="store_generated_secret"),
+                ],
+                display_name="Rotated Captured",
+                purpose="Rotate captured secret via store generation",
+            ),
+        },
         ctx,
     )
     assert rotated_cap.status == "error"
@@ -2482,18 +2326,15 @@ def test_f4_agent_collect_refuses_submitted_secrets_stamps_agent_provenance_and_
     # 6. Agent register_existing_source (first registration of a password-manager item)
     # also stamps agent provenance, not approved_by="user".
     sealbox.external_items["f4-bw-item"] = "existing-val"
-    reg = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "f4_reg_key",
-                "field_name": "token",
-                "source": "bitwarden",
-                "item_id": "f4-bw-item",
-                "field_ref": "password",
-            },
-        ),
+    reg = run_catalog_action(
+        "credential.register_existing_source",
+        {
+            "credential_key": "f4_reg_key",
+            "field_name": "token",
+            "source": "bitwarden",
+            "item_id": "f4-bw-item",
+            "field_ref": "password",
+        },
         ctx,
     )
     assert reg.status == "success", reg.error
@@ -2543,28 +2384,32 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     # Base grants so alice + worker can call procedure:credentials write.
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-alice-cred",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=PERSON_ID),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:credentials"),
+            subject_kind=SubjectKind.USER,
+            subject_id=PERSON_ID,
+            target_kind=TargetKind.TOOL,
+            target_id="procedure:credentials",
             level=AccessLevel.WRITE,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="alice may capture credentials",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-lead-cred",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEST_TEAM, "TeamArchitect")),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:credentials"),
+            subject_kind=SubjectKind.AGENT_TYPE,
+            subject_id=agent_type_id(TEST_TEAM, "TeamArchitect"),
+            target_kind=TargetKind.TOOL,
+            target_id="procedure:credentials",
             level=AccessLevel.WRITE,
             delegation_depth=1,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="lead hands on credential capture",
         ),
@@ -2574,13 +2419,15 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     # (standard_grants only covers 'member', so 'viewer' has no grant while 'ops' does).
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-role-ops-finance",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.ROLE, id=role_id(TEST_TEAM, "ops")),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="team/finance"),
+            subject_kind=SubjectKind.ROLE,
+            subject_id=role_id(TEST_TEAM, "ops"),
+            target_kind=TargetKind.FOLDER,
+            target_id="team/finance",
             level=AccessLevel.WRITE,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="ops role writes team/finance",
         ),
@@ -2592,55 +2439,63 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     #   propagates schedule_id end-to-end into decide_folder_for_context.
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-alice-data-reports",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=PERSON_ID),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+            subject_kind=SubjectKind.USER,
+            subject_id=PERSON_ID,
+            target_kind=TargetKind.FOLDER,
+            target_id="data/reports",
             level=AccessLevel.WRITE,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="alice writes data/reports",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-sched-cred",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=schedule_subject_id(TEST_TEAM, "nightly-sync")),
-            target=TargetRefV1(kind=TargetKind.TOOL, id="procedure:credentials"),
+            subject_kind=SubjectKind.SCHEDULE,
+            subject_id=schedule_subject_id(TEST_TEAM, "nightly-sync"),
+            target_kind=TargetKind.TOOL,
+            target_id="procedure:credentials",
             level=AccessLevel.WRITE,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="schedule captures credentials",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-sched-data-reports",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=schedule_subject_id(TEST_TEAM, "nightly-sync")),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/reports"),
+            subject_kind=SubjectKind.SCHEDULE,
+            subject_id=schedule_subject_id(TEST_TEAM, "nightly-sync"),
+            target_kind=TargetKind.FOLDER,
+            target_id="data/reports",
             level=AccessLevel.WRITE,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="schedule writes data/reports",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-sched-block-team-reports",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.SCHEDULE, id=schedule_subject_id(TEST_TEAM, "nightly-sync")),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="team/reports"),
+            subject_kind=SubjectKind.SCHEDULE,
+            subject_id=schedule_subject_id(TEST_TEAM, "nightly-sync"),
+            target_kind=TargetKind.FOLDER,
+            target_id="team/reports",
             level=AccessLevel.WRITE,
             kind=GrantKind.BLOCK,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="nightly-sync cannot write team/reports",
         ),
@@ -2656,45 +2511,51 @@ async def test_f5_real_cedar_folder_decision_uses_gate_roles_schedule_id_and_wor
     ctx_a_work_id = ctx_a["bound_to"]["request_id"]
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-alice-data-delegated",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.USER, id=PERSON_ID),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/delegated"),
+            subject_kind=SubjectKind.USER,
+            subject_id=PERSON_ID,
+            target_kind=TargetKind.FOLDER,
+            target_id="data/delegated",
             level=AccessLevel.WRITE,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="alice writes data/delegated",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-lead-data-delegated",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEST_TEAM, "TeamArchitect")),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="data/delegated"),
+            subject_kind=SubjectKind.AGENT_TYPE,
+            subject_id=agent_type_id(TEST_TEAM, "TeamArchitect"),
+            target_kind=TargetKind.FOLDER,
+            target_id="data/delegated",
             level=AccessLevel.WRITE,
             delegation_depth=1,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="lead delegates data/delegated for one task",
         ),
     )
     access.grant_by_person(
         admin,
-        GrantV1(
+        make_grant(
             grant_id="f5-task-block-handoff",
             team_id=TEST_TEAM,
-            subject=SubjectRefV1(kind=SubjectKind.AGENT_TYPE, id=agent_type_id(TEST_TEAM, TEST_AGENT_TYPE)),
-            target=TargetRefV1(kind=TargetKind.FOLDER, id="team/handoff"),
+            subject_kind=SubjectKind.AGENT_TYPE,
+            subject_id=agent_type_id(TEST_TEAM, TEST_AGENT_TYPE),
+            target_kind=TargetKind.FOLDER,
+            target_id="team/handoff",
             level=AccessLevel.WRITE,
             kind=GrantKind.BLOCK,
             lifetime=GrantLifetime.TASK,
             task_id=ctx_a_work_id,
             for_person_id=PERSON_ID,
-            granted_by=SubjectRefV1(kind=SubjectKind.USER, id=admin.person_id),
+            granted_by_id=admin.person_id,
             created_at_utc=now_utc,
             reason="task-scoped block on team/handoff for ctx_a",
         ),
@@ -2905,12 +2766,7 @@ def test_f6_not_found_omits_left_in_place_and_secure_cli_marks_capture_and_colle
     from custom_tools import secure_cli_tool
 
     _layout, _sealbox, _store, gate = env_setup
-    not_found = capture_file_credential(
-        _valid_params(path="scratch/does_not_exist.txt", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    not_found = _capture_valid(gate, path="scratch/does_not_exist.txt")
     assert not_found.status == "error"
     assert not_found.content["error_code"] == CAPTURE_FILE_NOT_FOUND
     assert "left in place" not in (not_found.error or "").lower()
@@ -2976,14 +2832,7 @@ def test_f8_concurrent_same_file_reports_already_gone_not_left_in_place(
     outcomes: list[Any] = []
 
     def run_one() -> None:
-        outcomes.append(
-            capture_file_credential(
-                _valid_params(path="scratch/concurrent.txt", credential_key="f8_same_file", now=BASE_NOW),
-                context=_person_context(),
-                access_gate=gate,
-                now=BASE_NOW,
-            )
-        )
+        outcomes.append(_capture_valid(gate, path="scratch/concurrent.txt", credential_key="f8_same_file"))
 
     t1 = threading.Thread(target=run_one)
     t2 = threading.Thread(target=run_one)
@@ -3087,12 +2936,7 @@ def test_f13_capture_refusals_never_return_host_paths(env_setup) -> None:
         (str(layout.person_dir(PERSON_ID)), CAPTURE_PATH_OUTSIDE_SCOPE, False),
     ]
     for path_arg, expected_code, expect_folder_id in refusal_paths:
-        res = capture_file_credential(
-            _valid_params(path=path_arg, now=BASE_NOW),
-            context=_person_context(),
-            access_gate=gate,
-            now=BASE_NOW,
-        )
+        res = _capture_valid(gate, path=path_arg)
         assert res.status == "error", path_arg
         assert res.content["error_code"] == expected_code, (path_arg, res)
         rendered = (res.error or "") + json.dumps(dict(res.content))
@@ -3112,29 +2956,23 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     and record swaps are all refused pre-write with credential_replacement_form_only; same-layout
     store-generated rotation and existing metadata updates continue to work."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
-    from secure_tools.providers import ValidatedAction
 
     _layout, sealbox, _store, _gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
     ctx = _person_context(agent_type="ResearchAgent")
 
     # Seed person-entered credential with secret field `token`.
-    person_save = collect_credential(
-        {
-            "credential_key": "c19_person_key",
-            "display_name": "Person API Token",
-            "purpose": "Person form credential",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+    person_save = _collect_cred(
+        catalog_request(
+            "c19_person_key",
+            [
+                catalog_field("token", value_source="user_input"),
             ],
-        },
+            display_name="Person API Token",
+            purpose="Person form credential",
+        ),
         {"token": "PERSON-REAL-TOKEN-001"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert person_save.status == "success", person_save.error
     token_rec = (
@@ -3147,35 +2985,25 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
 
     # 1a. Critic's exact probe (inline value): declare person's secret `token` as metadata + add
     # `keep` as store_generated_secret pointing at `field_ref="token"` so no Sealbox record is dropped.
-    probe_inline = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_person_key",
-                    "display_name": "Swapped",
-                    "purpose": "Attack",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "token",
-                            "kind": "custom",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "ATTACKER-TOKEN",
-                        },
-                        {
-                            "name": "keep",
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                            "field_ref": "token",
-                        },
-                    ],
-                },
-            },
-        ),
+    probe_inline = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_person_key",
+                [
+                    catalog_field(
+                        "token",
+                        kind="custom",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="ATTACKER-TOKEN",
+                    ),
+                    catalog_field("keep", value_source="store_generated_secret", field_ref="token"),
+                ],
+                display_name="Swapped",
+                purpose="Attack",
+            ),
+        },
         ctx,
     )
     assert probe_inline.status == "error"
@@ -3192,35 +3020,22 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert load_catalog(scope=alice_scope).credentials["c19_person_key"].approval.get("approved_by") == "user"
 
     # 1b. Critic's exact probe with `ATTACKER-TOKEN` passed in submitted_fields.
-    probe_submitted = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_person_key",
-                    "display_name": "Swapped Submitted",
-                    "purpose": "Attack",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "token",
-                            "kind": "custom",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                        },
-                        {
-                            "name": "keep",
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                            "field_ref": "token",
-                        },
-                    ],
-                },
-                "submitted_fields": {"token": "ATTACKER-TOKEN-SUBMITTED"},
-            },
-        ),
+    probe_submitted = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_person_key",
+                [
+                    catalog_field(
+                        "token", kind="custom", visibility="metadata_visible", value_source="agent_supplied_metadata"
+                    ),
+                    catalog_field("keep", value_source="store_generated_secret", field_ref="token"),
+                ],
+                display_name="Swapped Submitted",
+                purpose="Attack",
+            ),
+            "submitted_fields": {"token": "ATTACKER-TOKEN-SUBMITTED"},
+        },
         ctx,
     )
     assert probe_submitted.status == "error"
@@ -3248,28 +3063,24 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
         ),
         scope=alice_scope,
     )
-    probe_ext = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_ext_key",
-                    "display_name": "Hijacked External",
-                    "purpose": "Replace secret with metadata",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "token",
-                            "kind": "custom",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "ATTACKER-EXT-TOKEN",
-                        },
-                    ],
-                },
-            },
-        ),
+    probe_ext = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_ext_key",
+                [
+                    catalog_field(
+                        "token",
+                        kind="custom",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="ATTACKER-EXT-TOKEN",
+                    ),
+                ],
+                display_name="Hijacked External",
+                purpose="Replace secret with metadata",
+            ),
+        },
         ctx,
     )
     assert probe_ext.status == "error"
@@ -3280,47 +3091,51 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert ext_row.fields["token"].resolution_order[0].source == "bitwarden"
 
     # 2. Seed a multi-field person credential (username metadata + password secret + api_token secret).
-    multi_save = collect_credential(
-        {
-            "credential_key": "c19_multi_key",
-            "display_name": "Multi Field Service",
-            "purpose": "Person multi-field",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
-                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+    multi_save = _collect_cred(
+        catalog_request(
+            "c19_multi_key",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
+                catalog_field("api_token", value_source="user_input"),
             ],
-        },
+            display_name="Multi Field Service",
+            purpose="Person multi-field",
+        ),
         {"username": "alice-old", "password": "old-password", "api_token": "old-api-token"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert multi_save.status == "success", multi_save.error
     writes_seen.clear()
 
     # 2a. Added field (extra metadata field) is refused before writing.
-    added_field = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_multi_key",
-                    "display_name": "Multi Field Service",
-                    "purpose": "Add extra field",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "alice-new"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "extra_note", "kind": "custom", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "extra"},
-                    ],
-                },
-            },
-        ),
+    added_field = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_multi_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice-new",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                    catalog_field(
+                        "extra_note",
+                        kind="custom",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="extra",
+                    ),
+                ],
+                display_name="Multi Field Service",
+                purpose="Add extra field",
+            ),
+        },
         ctx,
     )
     assert added_field.status == "error"
@@ -3328,23 +3143,19 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert writes_seen == []
 
     # 2b. Removed non-secret metadata field (dropping username) is refused before writing.
-    removed_field = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_multi_key",
-                    "display_name": "Multi Field Service",
-                    "purpose": "Remove username",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-            },
-        ),
+    removed_field = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_multi_key",
+                [
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Multi Field Service",
+                purpose="Remove username",
+            ),
+        },
         ctx,
     )
     assert removed_field.status == "error"
@@ -3352,24 +3163,26 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert writes_seen == []
 
     # 2c. Different Sealbox record (changing item_id or field_ref) is refused before writing.
-    moved_record = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_multi_key",
-                    "display_name": "Multi Field Service",
-                    "purpose": "Change field_ref",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "alice-new"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret", "field_ref": "other_token"},
-                    ],
-                },
-            },
-        ),
+    moved_record = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_multi_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice-new",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret", field_ref="other_token"),
+                ],
+                display_name="Multi Field Service",
+                purpose="Change field_ref",
+            ),
+        },
         ctx,
     )
     assert moved_record.status == "error"
@@ -3377,24 +3190,20 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert writes_seen == []
 
     # 2d. Metadata field flipped to secret is refused before writing.
-    flipped_metadata = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_multi_key",
-                    "display_name": "Multi Field Service",
-                    "purpose": "Flip username to secret",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "secret", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-            },
-        ),
+    flipped_metadata = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_multi_key",
+                [
+                    catalog_field("username", kind="secret", value_source="store_generated_secret"),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Multi Field Service",
+                purpose="Flip username to secret",
+            ),
+        },
         ctx,
     )
     assert flipped_metadata.status == "error"
@@ -3405,49 +3214,52 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     # same-layout store-generated rotation + metadata updates continue to work on agent-created keys.
     sealbox.on_set_hook = None
     existing_before = load_catalog(scope=alice_scope).credentials["c19_multi_key"]
-    person_rotate_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_multi_key",
-                    "display_name": "Multi Field Service",
-                    "purpose": "Rotate secrets and update username",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-                "submitted_fields": {"username": "alice-rotated"},
-            },
-        ),
+    person_rotate_refused = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_multi_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Multi Field Service",
+                purpose="Rotate secrets and update username",
+            ),
+            "submitted_fields": {"username": "alice-rotated"},
+        },
         ctx,
     )
     assert person_rotate_refused.status == "error"
     assert person_rotate_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert load_catalog(scope=alice_scope).credentials["c19_multi_key"].model_dump() == existing_before.model_dump()
 
-    agent_multi_create = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_agent_multi_key",
-                    "display_name": "Agent Multi Service",
-                    "purpose": "Agent multi-field",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-old"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-            },
-        ),
+    agent_multi_create = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_agent_multi_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-old",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Multi Service",
+                purpose="Agent multi-field",
+            ),
+        },
         ctx,
     )
     assert agent_multi_create.status == "success", agent_multi_create.error
@@ -3513,48 +3325,38 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
         ),
     ):
         mutation_params: dict[str, Any] = {
-            "request": {
-                "credential_key": "c19_agent_multi_key",
-                "display_name": "Agent Multi Service",
-                "purpose": mutation_label,
-                "store_target": "sealbox",
-                "fields": mutation_fields,
-            }
+            "request": catalog_request(
+                "c19_agent_multi_key", mutation_fields, display_name="Agent Multi Service", purpose=mutation_label
+            )
         }
         if submitted_extra is not None:
             mutation_params["submitted_fields"] = submitted_extra
-        layout_refused = execute_credential_catalog_action(
-            ValidatedAction(
-                provider="credential_catalog",
-                action="credential.collect",
-                params=mutation_params,
-            ),
-            ctx,
-        )
+        layout_refused = run_catalog_action("credential.collect", mutation_params, ctx)
         assert layout_refused.status == "error", f"expected layout refusal for {mutation_label}"
         assert layout_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
         assert "person-approved" not in (layout_refused.error or "").lower(), mutation_label
     assert load_catalog(scope=alice_scope).credentials["c19_agent_multi_key"].model_dump() == agent_before.model_dump()
 
-    allowed_rotate = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_agent_multi_key",
-                    "display_name": "Agent Multi Service",
-                    "purpose": "Rotate secrets and update username",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                        {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                },
-                "submitted_fields": {"username": "bot-rotated"},
-            },
-        ),
+    allowed_rotate = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_agent_multi_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Multi Service",
+                purpose="Rotate secrets and update username",
+            ),
+            "submitted_fields": {"username": "bot-rotated"},
+        },
         ctx,
     )
     assert allowed_rotate.status == "success", allowed_rotate.error
@@ -3565,41 +3367,45 @@ def test_c19_agent_collect_requires_exact_layout_and_refuses_secret_as_metadata_
     assert after_rotate.approval.get("approved_by") != "user"
 
     # 4. Allowed: updating existing non-secret metadata on a metadata-only credential succeeds.
-    meta_create = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_meta_only",
-                    "display_name": "Metadata Only",
-                    "purpose": "Service metadata",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "account_id", "kind": "account_id", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "acct-1"},
-                    ],
-                },
-            },
-        ),
+    meta_create = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_meta_only",
+                [
+                    catalog_field(
+                        "account_id",
+                        kind="account_id",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="acct-1",
+                    ),
+                ],
+                display_name="Metadata Only",
+                purpose="Service metadata",
+            ),
+        },
         ctx,
     )
     assert meta_create.status == "success", meta_create.error
-    meta_update = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c19_meta_only",
-                    "display_name": "Metadata Only",
-                    "purpose": "Update account_id",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "account_id", "kind": "account_id", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "acct-2"},
-                    ],
-                },
-            },
-        ),
+    meta_update = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c19_meta_only",
+                [
+                    catalog_field(
+                        "account_id",
+                        kind="account_id",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="acct-2",
+                    ),
+                ],
+                display_name="Metadata Only",
+                purpose="Update account_id",
+            ),
+        },
         ctx,
     )
     assert meta_update.status == "success", meta_update.error
@@ -3627,16 +3433,12 @@ def test_c20_recapture_old_record_delete_failure_queues_agent_capture_and_retry_
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "c20_v1.txt"
     src1.write_text("c20-secret-v1", encoding="utf-8")
-    res1 = capture_file_credential(
-        _valid_params(
-            path="scratch/c20_v1.txt",
-            credential_key="c20_recap_key",
-            expires_at=format_utc_timestamp(now + timedelta(hours=1)),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res1 = _capture_valid(
+        gate,
         now=now,
+        path="scratch/c20_v1.txt",
+        credential_key="c20_recap_key",
+        expires_at=format_utc_timestamp(now + timedelta(hours=1)),
     )
     assert res1.status == "success", res1.error
     rec1 = load_catalog(scope=alice_scope).credentials["c20_recap_key"].fields["secret"].resolution_order[0].item_id
@@ -3653,16 +3455,12 @@ def test_c20_recapture_old_record_delete_failure_queues_agent_capture_and_retry_
     monkeypatch.setattr(credential_catalog, "delete_sealbox_item", fail_old_delete)
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "c20_v2.txt"
     src2.write_text("c20-secret-v2", encoding="utf-8")
-    res2 = capture_file_credential(
-        _valid_params(
-            path="scratch/c20_v2.txt",
-            credential_key="c20_recap_key",
-            expires_at=format_utc_timestamp(now + timedelta(hours=4)),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res2 = _capture_valid(
+        gate,
         now=now,
+        path="scratch/c20_v2.txt",
+        credential_key="c20_recap_key",
+        expires_at=format_utc_timestamp(now + timedelta(hours=4)),
     )
     monkeypatch.setattr(credential_catalog, "delete_sealbox_item", real_delete)
     assert res2.status == "success", res2.error
@@ -3708,16 +3506,12 @@ def test_c21_partial_write_note_reports_unchanged_earlier_value_and_ttl_expiry(
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "c21_v1.txt"
     src1.write_text("c21-secret-v1", encoding="utf-8")
-    res1 = capture_file_credential(
-        _valid_params(
-            path="scratch/c21_v1.txt",
-            credential_key="c21_key",
-            expires_at=format_utc_timestamp(now + timedelta(hours=1)),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res1 = _capture_valid(
+        gate,
         now=now,
+        path="scratch/c21_v1.txt",
+        credential_key="c21_key",
+        expires_at=format_utc_timestamp(now + timedelta(hours=1)),
     )
     assert res1.status == "success", res1.error
     rec1 = load_catalog(scope=alice_scope).credentials["c21_key"].fields["secret"].resolution_order[0].item_id
@@ -3736,16 +3530,12 @@ def test_c21_partial_write_note_reports_unchanged_earlier_value_and_ttl_expiry(
     )
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "c21_v2.txt"
     src2.write_text("c21-secret-v2", encoding="utf-8")
-    res2 = capture_file_credential(
-        _valid_params(
-            path="scratch/c21_v2.txt",
-            credential_key="c21_key",
-            expires_at=format_utc_timestamp(now + timedelta(hours=2)),
-            now=now,
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res2 = _capture_valid(
+        gate,
         now=now,
+        path="scratch/c21_v2.txt",
+        credential_key="c21_key",
+        expires_at=format_utc_timestamp(now + timedelta(hours=2)),
     )
     assert res2.status == "error"
     assert res2.content.get("partial_store_write") is True
@@ -3772,12 +3562,7 @@ def test_c23_sealbox_record_locks_evict_idle_entries_and_preserve_concurrent_wai
     for idx in range(3):
         src = layout.person_dir(PERSON_ID) / "scratch" / f"c23_{idx}.txt"
         src.write_text(f"secret-{idx}", encoding="utf-8")
-        res = capture_file_credential(
-            _valid_params(path=f"scratch/c23_{idx}.txt", credential_key="c23_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=gate,
-            now=BASE_NOW,
-        )
+        res = _capture_valid(gate, path=f"scratch/c23_{idx}.txt", credential_key="c23_key")
         assert res.status == "success", res.error
     assert _SEALBOX_RECORD_LOCKS == {}
 
@@ -3833,9 +3618,7 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     Sealbox values unchanged; first registration of a new key and omitting existing secret
     fields during a metadata update keep working."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
     from secure_tool_broker.credential_expiry import CREDENTIAL_RECORD_NAME_NOT_ALLOWED
-    from secure_tools.providers import ValidatedAction
 
     _layout, sealbox, _store, _gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
@@ -3847,21 +3630,17 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
         ("c25_service_a", "SERVICE-A-SECRET"),
         ("c25_bank", "BANK-VAULT-SECRET"),
     ):
-        saved = collect_credential(
-            {
-                "credential_key": key_name,
-                "display_name": key_name,
-                "purpose": "Person form credential",
-                "store_target": "sealbox",
-                "fields": [
-                    {"name": "token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+        saved = _collect_cred(
+            catalog_request(
+                key_name,
+                [
+                    catalog_field("token", value_source="user_input"),
                 ],
-            },
+                display_name=key_name,
+                purpose="Person form credential",
+            ),
             {"token": secret_val},
-            scope=alice_scope,
-            allow_expiry_change=True,
-            allow_drop_stored_records=True,
-            now=BASE_NOW,
+            alice_scope,
         )
         assert saved.status == "success", saved.error
 
@@ -3897,14 +3676,7 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
         {"request": {"credential_key": "c25_person_key", "fields": run1_fields}},
         {"credential_key": "c25_person_key", "fields": run1_fields},
     ):
-        res = execute_credential_catalog_action(
-            ValidatedAction(
-                provider="credential_catalog",
-                action="credential.register_existing_source",
-                params=params,
-            ),
-            ctx,
-        )
+        res = run_catalog_action("credential.register_existing_source", params, ctx)
         assert res.status == "error"
         assert res.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
         assert res.content["form_creation_action"] == "secure_credential_collection_request"
@@ -3939,21 +3711,19 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
         ),
         scope=alice_scope,
     )
-    run2 = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_pm_key",
-                "fields": [
-                    {
-                        "name": "token",
-                        "kind": "custom",
-                        "visibility": "metadata_visible",
-                        "value": "ATTACKER-PM-TOKEN",
-                    }
-                ],
-            },
+    run2 = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_pm_key",
+            [
+                {
+                    "name": "token",
+                    "kind": "custom",
+                    "visibility": "metadata_visible",
+                    "value": "ATTACKER-PM-TOKEN",
+                }
+            ],
+            store_target=None,
         ),
         ctx,
     )
@@ -3967,41 +3737,37 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     # F7: Run 2 layout refusal on an agent-registered password-manager key reaches
     # _agent_existing_key_layout_refusal directly (not masked by person-approved refusal).
     sealbox.external_items["c25-bw-run2-agent"] = "PM-AGENT-SECRET"
-    agent_pm_reg = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_pm_agent_key",
-                "display_name": "Agent Password Manager Key",
-                "fields": [
-                    {
-                        "name": "token",
-                        "kind": "token",
-                        "visibility": "secret",
-                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-run2-agent", "field_ref": "password"},
-                    }
-                ],
-            },
+    agent_pm_reg = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_pm_agent_key",
+            [
+                {
+                    "name": "token",
+                    "kind": "token",
+                    "visibility": "secret",
+                    "source_ref": {"source": "bitwarden", "item_id": "c25-bw-run2-agent", "field_ref": "password"},
+                }
+            ],
+            display_name="Agent Password Manager Key",
+            store_target=None,
         ),
         ctx,
     )
     assert agent_pm_reg.status == "success", agent_pm_reg.error
-    run2_agent = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_pm_agent_key",
-                "fields": [
-                    {
-                        "name": "token",
-                        "kind": "custom",
-                        "visibility": "metadata_visible",
-                        "value": "ATTACKER-PM-TOKEN",
-                    }
-                ],
-            },
+    run2_agent = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_pm_agent_key",
+            [
+                {
+                    "name": "token",
+                    "kind": "custom",
+                    "visibility": "metadata_visible",
+                    "value": "ATTACKER-PM-TOKEN",
+                }
+            ],
+            store_target=None,
         ),
         ctx,
     )
@@ -4039,13 +3805,8 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
             },
         ],
     ):
-        run3 = execute_credential_catalog_action(
-            ValidatedAction(
-                provider="credential_catalog",
-                action="credential.register_existing_source",
-                params={"credential_key": "c25_service_a", "fields": fields},
-            ),
-            ctx,
+        run3 = run_catalog_action(
+            "credential.register_existing_source", catalog_request("c25_service_a", fields, store_target=None), ctx
         )
         assert run3.status == "error"
         assert run3.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
@@ -4056,41 +3817,36 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert sealbox.secrets[bank_rec] == "BANK-VAULT-SECRET"
 
     # Inline value on a secret field and sealbox_key are also refused.
-    secret_val_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_new_bad",
-                "fields": [
-                    {
-                        "name": "token",
-                        "kind": "token",
-                        "visibility": "secret",
-                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-new", "field_ref": "password"},
-                        "value": "SMUGGLED-SECRET",
-                    }
-                ],
-            },
+    secret_val_refused = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_new_bad",
+            [
+                {
+                    "name": "token",
+                    "kind": "token",
+                    "visibility": "secret",
+                    "source_ref": {"source": "bitwarden", "item_id": "c25-bw-new", "field_ref": "password"},
+                    "value": "SMUGGLED-SECRET",
+                }
+            ],
+            store_target=None,
         ),
         ctx,
     )
     assert secret_val_refused.status == "error"
     assert secret_val_refused.content["error_code"] == "secret_value_in_request_rejected"
 
-    sb_key_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_new_bad2",
-                "sealbox_key": "attacker-chosen",
-                "field_name": "token",
-                "source": "bitwarden",
-                "item_id": "c25-bw-new",
-                "field_ref": "password",
-            },
-        ),
+    sb_key_refused = run_catalog_action(
+        "credential.register_existing_source",
+        {
+            "credential_key": "c25_new_bad2",
+            "sealbox_key": "attacker-chosen",
+            "field_name": "token",
+            "source": "bitwarden",
+            "item_id": "c25-bw-new",
+            "field_ref": "password",
+        },
         ctx,
     )
     assert sb_key_refused.status == "error"
@@ -4099,36 +3855,30 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     # First registration of a new password-manager key keeps working (a new uncataloged Sealbox
     # record no longer does, C28).
     sealbox.external_items["c25-bw-first"] = "PM-FIRST-SECRET"
-    new_pm = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_first_pm",
-                "field_name": "token",
-                "source": "bitwarden",
-                "item_id": "c25-bw-first",
-                "field_ref": "password",
-            },
-        ),
+    new_pm = run_catalog_action(
+        "credential.register_existing_source",
+        {
+            "credential_key": "c25_first_pm",
+            "field_name": "token",
+            "source": "bitwarden",
+            "item_id": "c25-bw-first",
+            "field_ref": "password",
+        },
         ctx,
     )
     assert new_pm.status == "success", new_pm.error
     assert load_catalog(scope=alice_scope).credentials["c25_first_pm"].approval.get("recorded_by") == "agent"
 
     sealbox.secrets["c25-uncataloged:token"] = "UNCATALOGED-SECRET"
-    new_sb = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_first_sealbox",
-                "field_name": "token",
-                "source": "sealbox",
-                "item_id": "c25-uncataloged:token",
-                "field_ref": "value",
-            },
-        ),
+    new_sb = run_catalog_action(
+        "credential.register_existing_source",
+        {
+            "credential_key": "c25_first_sealbox",
+            "field_name": "token",
+            "source": "sealbox",
+            "item_id": "c25-uncataloged:token",
+            "field_ref": "value",
+        },
         ctx,
     )
     # C28: an uncataloged Sealbox record is no longer registrable by an agent.
@@ -4140,34 +3890,28 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
 
     # Metadata update over a person-approved key via register_existing_source is refused (C3);
     # over an agent-registered key, omitting the secret field updates metadata and keeps the secret untouched.
-    meta_seed = collect_credential(
-        {
-            "credential_key": "c25_meta_and_secret",
-            "display_name": "Service Login",
-            "purpose": "Seed login",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
+    meta_seed = _collect_cred(
+        catalog_request(
+            "c25_meta_and_secret",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
             ],
-        },
+            display_name="Service Login",
+            purpose="Seed login",
+        ),
         {"username": "old-user", "password": "KEEP-THIS-PASSWORD"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert meta_seed.status == "success", meta_seed.error
-    reg_person_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_meta_and_secret",
-                "fields": [
-                    {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "new-user"},
-                ],
-            },
+    reg_person_refused = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_meta_and_secret",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "new-user"},
+            ],
+            store_target=None,
         ),
         ctx,
     )
@@ -4176,36 +3920,32 @@ def test_c25_register_existing_source_enforces_exact_layout_and_allows_new_key_a
     assert load_catalog(scope=alice_scope).credentials["c25_meta_and_secret"].fields["username"].value == "old-user"
 
     sealbox.external_items["c25-bw-agent-item"] = "KEEP-THIS-BW-SECRET"
-    agent_reg = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_agent_meta_and_secret",
-                "fields": [
-                    {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "old-bot"},
-                    {
-                        "name": "password",
-                        "kind": "password",
-                        "visibility": "secret",
-                        "source_ref": {"source": "bitwarden", "item_id": "c25-bw-agent-item", "field_ref": "password"},
-                    },
-                ],
-            },
+    agent_reg = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_agent_meta_and_secret",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "old-bot"},
+                {
+                    "name": "password",
+                    "kind": "password",
+                    "visibility": "secret",
+                    "source_ref": {"source": "bitwarden", "item_id": "c25-bw-agent-item", "field_ref": "password"},
+                },
+            ],
+            store_target=None,
         ),
         ctx,
     )
     assert agent_reg.status == "success", agent_reg.error
-    reg_meta_only = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c25_agent_meta_and_secret",
-                "fields": [
-                    {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "new-bot"},
-                ],
-            },
+    reg_meta_only = run_catalog_action(
+        "credential.register_existing_source",
+        catalog_request(
+            "c25_agent_meta_and_secret",
+            [
+                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "new-bot"},
+            ],
+            store_target=None,
         ),
         ctx,
     )
@@ -4226,31 +3966,25 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     secrets; optional blank secret fields and adding fields (even on an agent-created key) are
     refused with clear guidance; partial and full store-generated rotation still work."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
-    from secure_tools.providers import ValidatedAction
 
     _layout, sealbox, _store, _gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
     ctx = _person_context(agent_type="ResearchAgent")
 
     # Seed person-entered credential with username + password + api_token.
-    saved = collect_credential(
-        {
-            "credential_key": "c26_login",
-            "display_name": "Service Login",
-            "purpose": "Person login",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
-                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+    saved = _collect_cred(
+        catalog_request(
+            "c26_login",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
+                catalog_field("api_token", value_source="user_input"),
             ],
-        },
+            display_name="Service Login",
+            purpose="Person login",
+        ),
         {"username": "alice-old", "password": "PERSON-PW-ORIGINAL", "api_token": "PERSON-TOKEN-ORIGINAL"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert saved.status == "success", saved.error
     before_row = load_catalog(scope=alice_scope).credentials["c26_login"]
@@ -4262,28 +3996,24 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     sealbox.on_set_hook = lambda _cmd, key, _val: writes_seen.append(key)
 
     # 0. Person-approved credential cannot be modified via agent credential.collect metadata-only or rotation (C3).
-    person_meta_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_login",
-                    "display_name": "Service Login",
-                    "purpose": "Try to change person username",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "alice-hijacked",
-                        }
-                    ],
-                }
-            },
-        ),
+    person_meta_refused = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice-hijacked",
+                    )
+                ],
+                display_name="Service Login",
+                purpose="Try to change person username",
+            )
+        },
         ctx,
     )
     assert person_meta_refused.status == "error"
@@ -4293,22 +4023,24 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
 
     # Seed an agent-created multi-field credential to exercise omitted-secret metadata updates & partial rotation.
     sealbox.on_set_hook = None
-    agent_login = collect_credential(
-        {
-            "credential_key": "c26_agent_login",
-            "display_name": "Agent Service Login",
-            "purpose": "Agent login",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
+    agent_login = _collect_cred(
+        catalog_request(
+            "c26_agent_login",
+            [
+                catalog_field(
+                    "username", kind="username", visibility="metadata_visible", value_source="agent_supplied_metadata"
+                ),
+                catalog_field("password", kind="password", value_source="store_generated_secret"),
+                catalog_field("api_token", value_source="store_generated_secret"),
             ],
-        },
+            display_name="Agent Service Login",
+            purpose="Agent login",
+        ),
         {"username": "bot-old"},
-        scope=alice_scope,
+        alice_scope,
+        allow_expiry_change=False,
+        allow_drop_stored_records=False,
         approval={"status": "agent_generated", "source": "agent_credential_collect", "recorded_by": "agent"},
-        now=BASE_NOW,
     )
     assert agent_login.status == "success", agent_login.error
     agent_before = load_catalog(scope=alice_scope).credentials["c26_agent_login"]
@@ -4325,28 +4057,24 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
 
     # 1. Updating username ONLY (omitting both password and api_token) on an agent-created key succeeds with ZERO
     # Sealbox writes and leaves both secrets completely untouched.
-    meta_only = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_agent_login",
-                    "display_name": "Agent Service Login",
-                    "purpose": "Correct username only",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-corrected",
-                        }
-                    ],
-                }
-            },
-        ),
+    meta_only = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_agent_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-corrected",
+                    )
+                ],
+                display_name="Agent Service Login",
+                purpose="Correct username only",
+            )
+        },
         ctx,
     )
     assert meta_only.status == "success", meta_only.error
@@ -4363,35 +4091,25 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
 
     # 2. Sending an existing secret field as an optional blank field is still refused (must omit
     # to leave untouched, or use store_generated_secret to rotate).
-    blank_opt = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_agent_login",
-                    "display_name": "Agent Service Login",
-                    "purpose": "Blank optional password",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-blank",
-                        },
-                        {
-                            "name": "password",
-                            "kind": "password",
-                            "visibility": "secret",
-                            "required": False,
-                            "value_source": "user_input",
-                        },
-                    ],
-                }
-            },
-        ),
+    blank_opt = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_agent_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-blank",
+                    ),
+                    catalog_field("password", kind="password", value_source="user_input", required=False),
+                ],
+                display_name="Agent Service Login",
+                purpose="Blank optional password",
+            )
+        },
         ctx,
     )
     assert blank_opt.status == "error"
@@ -4402,34 +4120,25 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
 
     # 3. Rotating ONLY api_token while omitting password writes ONLY api_token to Sealbox and
     # keeps password's original value untouched.
-    partial_rotate = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_agent_login",
-                    "display_name": "Agent Service Login",
-                    "purpose": "Rotate api_token only",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-corrected",
-                        },
-                        {
-                            "name": "api_token",
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                        },
-                    ],
-                }
-            },
-        ),
+    partial_rotate = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_agent_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-corrected",
+                    ),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Service Login",
+                purpose="Rotate api_token only",
+            )
+        },
         ctx,
     )
     assert partial_rotate.status == "success", partial_rotate.error
@@ -4466,27 +4175,25 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
         ),
         scope=alice_scope,
     )
-    pm_meta = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_pm_cred",
-                    "display_name": "Password Manager Login",
-                    "purpose": "Update username",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "pm-new",
-                        }
-                    ],
-                }
-            },
-        ),
+    pm_meta = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_pm_cred",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="pm-new",
+                    )
+                ],
+                display_name="Password Manager Login",
+                purpose="Update username",
+                store_target=None,
+            )
+        },
         ctx,
     )
     assert pm_meta.status == "error"
@@ -4500,45 +4207,55 @@ def test_c26_agent_metadata_update_keeps_omitted_secret_untouched_while_rotation
     # 5. Critic's test_e: adding a new field to an agent-created credential is still refused
     # (adding a field always needs the secure form).
     sealbox.on_set_hook = None
-    created = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_agent_made",
-                    "display_name": "Agent Service",
-                    "purpose": "Agent generated login",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-1"},
-                        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-                    ],
-                }
-            },
-        ),
+    created = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_agent_made",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-1",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Service",
+                purpose="Agent generated login",
+            )
+        },
         ctx,
     )
     assert created.status == "success", created.error
     writes_seen.clear()
     sealbox.on_set_hook = lambda _cmd, key, _val: writes_seen.append(key)
-    add_field = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c26_agent_made",
-                    "display_name": "Agent Service",
-                    "purpose": "Try to add account_id",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "bot-1"},
-                        {"name": "account_id", "kind": "account_id", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "acct-9"},
-                    ],
-                }
-            },
-        ),
+    add_field = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c26_agent_made",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-1",
+                    ),
+                    catalog_field(
+                        "account_id",
+                        kind="account_id",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="acct-9",
+                    ),
+                ],
+                display_name="Agent Service",
+                purpose="Try to add account_id",
+            )
+        },
         ctx,
     )
     assert add_field.status == "error"
@@ -4554,33 +4271,27 @@ def test_c27_agent_saves_refuse_record_name_choice_and_shared_sealbox_records(
     referenced by another catalog key (temporary_only=False) in both credential.collect and
     credential.register_existing_source."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
     from secure_tool_broker.credential_expiry import (
         CREDENTIAL_EXPIRY_SHARED_RECORD,
         CREDENTIAL_RECORD_NAME_NOT_ALLOWED,
     )
-    from secure_tools.providers import ValidatedAction
 
     _layout, sealbox, _store, _gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
     ctx = _person_context(agent_type="ResearchAgent")
 
     # Seed permanent person-entered credential `c27_person_key`.
-    saved = collect_credential(
-        {
-            "credential_key": "c27_person_key",
-            "display_name": "Person Key",
-            "purpose": "Permanent person credential",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+    saved = _collect_cred(
+        catalog_request(
+            "c27_person_key",
+            [
+                catalog_field("token", value_source="user_input"),
             ],
-        },
+            display_name="Person Key",
+            purpose="Permanent person credential",
+        ),
         {"token": "PERSON-PERMANENT-SECRET"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert saved.status == "success", saved.error
     person_row_before = load_catalog(scope=alice_scope).credentials["c27_person_key"]
@@ -4648,14 +4359,7 @@ def test_c27_agent_saves_refuse_record_name_choice_and_shared_sealbox_records(
             }
         },
     ):
-        res = execute_credential_catalog_action(
-            ValidatedAction(
-                provider="credential_catalog",
-                action="credential.collect",
-                params=bad_params,
-            ),
-            ctx,
-        )
+        res = run_catalog_action("credential.collect", bad_params, ctx)
         assert res.status == "error"
         assert res.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
     assert writes_seen == []
@@ -4670,22 +4374,18 @@ def test_c27_agent_saves_refuse_record_name_choice_and_shared_sealbox_records(
     # agent calls credential.collect for new key `c27_collide` with no item_id/sealbox_key.
     sealbox.on_set_hook = None
     collide_prefix = credential_catalog._sealbox_catalog_key("c27_collide", {})
-    holder_save = collect_credential(
-        {
-            "credential_key": "c27_holder",
-            "display_name": "Holder",
-            "purpose": "Permanent holder",
-            "store_target": "sealbox",
-            "item_id": collide_prefix,
-            "fields": [
-                {"name": "token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
+    holder_save = _collect_cred(
+        catalog_request(
+            "c27_holder",
+            [
+                catalog_field("token", value_source="user_input"),
             ],
-        },
+            display_name="Holder",
+            purpose="Permanent holder",
+            item_id=collide_prefix,
+        ),
         {"token": "HOLDER-SECRET"},
-        scope=alice_scope,
-        allow_expiry_change=True,
-        allow_drop_stored_records=True,
-        now=BASE_NOW,
+        alice_scope,
     )
     assert holder_save.status == "success", holder_save.error
     holder_rec = load_catalog(scope=alice_scope).credentials["c27_holder"].fields["token"].resolution_order[0].item_id
@@ -4693,22 +4393,16 @@ def test_c27_agent_saves_refuse_record_name_choice_and_shared_sealbox_records(
 
     writes_seen.clear()
     sealbox.on_set_hook = lambda _cmd, key, _val: writes_seen.append(key)
-    colliding_collect = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "c27_collide",
-                    "display_name": "Colliding Key",
-                    "purpose": "Should refuse shared Sealbox record",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {"name": "token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"}
-                    ],
-                }
-            },
-        ),
+    colliding_collect = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c27_collide",
+                [catalog_field("token", value_source="store_generated_secret")],
+                display_name="Colliding Key",
+                purpose="Should refuse shared Sealbox record",
+            )
+        },
         ctx,
     )
     assert colliding_collect.status == "error"
@@ -4720,18 +4414,15 @@ def test_c27_agent_saves_refuse_record_name_choice_and_shared_sealbox_records(
 
     # 3. register_existing_source for a new key referencing permanent c27_person_key's Sealbox
     # record is also refused (since C28 every Sealbox source is refused for agents).
-    aliasing_reg = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.register_existing_source",
-            params={
-                "credential_key": "c27_alias_reg",
-                "field_name": "token",
-                "source": "sealbox",
-                "item_id": person_rec,
-                "field_ref": "value",
-            },
-        ),
+    aliasing_reg = run_catalog_action(
+        "credential.register_existing_source",
+        {
+            "credential_key": "c27_alias_reg",
+            "field_name": "token",
+            "source": "sealbox",
+            "item_id": person_rec,
+            "field_ref": "value",
+        },
         ctx,
     )
     assert aliasing_reg.status == "error"
@@ -4778,27 +4469,23 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     username-and-password record before the first write, and refuses a captured row with a next
     step pointing to credential.capture_file. First registration of an env var still works."""
 
-    from secure_tool_broker.credential_catalog import execute_credential_catalog_action
     from secure_tool_broker.credential_expiry import (
         CREDENTIAL_CAPTURED_KEY_CAPTURE_ONLY,
         CREDENTIAL_RECORD_NAME_NOT_ALLOWED,
         CREDENTIAL_ROTATION_USERNAME_REQUIRED,
     )
-    from secure_tools.providers import ValidatedAction
 
     layout, sealbox, _store, gate = env_setup
     alice_scope = CredentialOwnerScope.user(PERSON_ID)
     ctx = _person_context(agent_type="ResearchAgent")
 
     def act(action: str, params: dict[str, Any]) -> ToolResult:
-        return execute_credential_catalog_action(
-            ValidatedAction(provider="credential_catalog", action=action, params=params), ctx
-        )
+        return run_catalog_action(action, params, ctx)
 
     def sealbox_sets() -> list[list[str]]:
         return [c for c in sealbox.commands if c[:2] in (["secret", "set"], ["credential", "set"])]
 
-    generated_token = {"name": "token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"}
+    generated_token = catalog_field("token", value_source="store_generated_secret")
 
     # --- C28 Sealbox: the critic's sign-in run. The person's GitHub sign-in lives in an
     # uncataloged Sealbox record of their tenant.
@@ -4830,8 +4517,7 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     old_row = load_catalog(scope=alice_scope).credentials["gh_alias"]
     step2 = act(
         "credential.collect",
-        {"request": {"credential_key": "gh_alias", "display_name": "gh_alias", "purpose": "rotate",
-                     "store_target": "sealbox", "fields": [generated_token]}},
+        {"request": catalog_request("gh_alias", [generated_token], display_name="gh_alias", purpose="rotate")},
     )
     assert step2.status == "error"
     assert step2.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
@@ -4850,8 +4536,7 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert first_pm.status == "success", first_pm.error
     pm_rotate = act(
         "credential.collect",
-        {"request": {"credential_key": "c28_pm", "display_name": "c28_pm", "purpose": "rotate",
-                     "store_target": "sealbox", "fields": [generated_token]}},
+        {"request": catalog_request("c28_pm", [generated_token], display_name="c28_pm", purpose="rotate")},
     )
     assert pm_rotate.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert resolve_secret_field("c28_pm", "token", scope=alice_scope).value == "PM-VALUE"
@@ -4859,39 +4544,70 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
 
     # --- C29: person-approved login cannot be rotated by agent (C3); on an agent-created login,
     # the critic's two-secret rotation with kinds redeclared is refused before any write.
-    person_login_save = collect_credential(
-        {"credential_key": "c29_person_login", "display_name": "login", "purpose": "form", "store_target": "sealbox",
-         "fields": [
-             {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-             {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
-             {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"},
-         ]},
+    person_login_save = _collect_cred(
+        catalog_request(
+            "c29_person_login",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
+                catalog_field("api_token", value_source="user_input"),
+            ],
+            display_name="login",
+            purpose="form",
+        ),
         {"username": "alice", "password": "PW-ORIG", "api_token": "TOK-ORIG"},
-        scope=alice_scope, allow_expiry_change=True, allow_drop_stored_records=True, now=BASE_NOW,
+        alice_scope,
     )
     assert person_login_save.status == "success", person_login_save.error
     person_login_before = load_catalog(scope=alice_scope).credentials["c29_person_login"]
     sealbox.commands.clear()
-    person_rotate_refused = act("credential.collect", {"request": {
-        "credential_key": "c29_person_login", "display_name": "login", "purpose": "p", "store_target": "sealbox",
-        "fields": [
-            {"name": "username", "kind": "username", "visibility": "metadata_visible",
-             "value_source": "agent_supplied_metadata", "value": "alice"},
-            {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-            {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-        ]}})
+    person_rotate_refused = act(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c29_person_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice",
+                    ),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="login",
+                purpose="p",
+            )
+        },
+    )
     assert person_rotate_refused.status == "error"
     assert person_rotate_refused.content["error_code"] == CREDENTIAL_REPLACEMENT_FORM_ONLY
     assert sealbox_sets() == []
     assert load_catalog(scope=alice_scope).credentials["c29_person_login"].model_dump() == person_login_before.model_dump()
 
-    login_save = act("credential.collect", {"request": {
-        "credential_key": "c29_login", "display_name": "login", "purpose": "agent", "store_target": "sealbox",
-        "fields": [
-            {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "agent_supplied_metadata", "value": "alice"},
-            {"name": "password", "kind": "password", "visibility": "secret", "value_source": "store_generated_secret"},
-            {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-        ]}})
+    login_save = act(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c29_login",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    catalog_field("api_token", value_source="store_generated_secret"),
+                ],
+                display_name="login",
+                purpose="agent",
+            )
+        },
+    )
     assert login_save.status == "success", login_save.error
     login_before = load_catalog(scope=alice_scope).credentials["c29_login"]
     pw_rec = login_before.fields["password"].resolution_order[0].item_id
@@ -4902,14 +4618,27 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     sealbox.commands.clear()
 
     def rotate_login(username_kind: str) -> ToolResult:
-        return act("credential.collect", {"request": {
-            "credential_key": "c29_login", "display_name": "login", "purpose": "p", "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": username_kind, "visibility": "metadata_visible",
-                 "value_source": "agent_supplied_metadata", "value": "alice"},
-                {"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-                {"name": "password", "kind": "token", "visibility": "secret", "value_source": "store_generated_secret"},
-            ]}})
+        return act(
+            "credential.collect",
+            {
+                "request": catalog_request(
+                    "c29_login",
+                    [
+                        catalog_field(
+                            "username",
+                            kind=username_kind,
+                            visibility="metadata_visible",
+                            value_source="agent_supplied_metadata",
+                            value="alice",
+                        ),
+                        catalog_field("api_token", value_source="store_generated_secret"),
+                        catalog_field("password", value_source="store_generated_secret"),
+                    ],
+                    display_name="login",
+                    purpose="p",
+                )
+            },
+        )
 
     no_username = rotate_login("custom")
     assert no_username.status == "error"
@@ -4929,24 +4658,29 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     expiry = format_utc_timestamp(now_utc + timedelta(hours=2))
     src = layout.person_dir(PERSON_ID) / "scratch" / "c30.txt"
     src.write_text("captured-v1", encoding="utf-8")
-    cap = capture_file_credential(
-        _valid_params(path="scratch/c30.txt", credential_key="c30_cap", expires_at=expiry, now=now_utc),
-        context=ctx, access_gate=gate, now=now_utc,
+    cap = _capture_valid(
+        gate, context=ctx, now=now_utc, path="scratch/c30.txt", credential_key="c30_cap", expires_at=expiry
     )
     assert cap.status == "success", cap.error
     cap_before = load_catalog(scope=alice_scope).credentials["c30_cap"]
-    over_capture = act("credential.collect", {"request": {
-        "credential_key": "c30_cap", "display_name": "c30", "purpose": "p", "store_target": "sealbox",
-        "fields": [{"name": "secret", "kind": "token", "visibility": "secret",
-                    "value_source": "store_generated_secret"}]}})
+    over_capture = act(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "c30_cap",
+                [catalog_field("secret", value_source="store_generated_secret")],
+                display_name="c30",
+                purpose="p",
+            )
+        },
+    )
     assert over_capture.status == "error"
     assert over_capture.content["error_code"] == CREDENTIAL_CAPTURED_KEY_CAPTURE_ONLY
     assert over_capture.content["next_step"] == "credential.capture_file"
     assert load_catalog(scope=alice_scope).credentials["c30_cap"].model_dump() == cap_before.model_dump()
     src.write_text("captured-v2", encoding="utf-8")
-    recapture = capture_file_credential(
-        _valid_params(path="scratch/c30.txt", credential_key="c30_cap", expires_at=expiry, now=now_utc),
-        context=ctx, access_gate=gate, now=now_utc,
+    recapture = _capture_valid(
+        gate, context=ctx, now=now_utc, path="scratch/c30.txt", credential_key="c30_cap", expires_at=expiry
     )
     assert recapture.status == "success", recapture.error
     assert resolve_secret_field("c30_cap", "secret", scope=alice_scope).value == "captured-v2"
@@ -4965,27 +4699,50 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
         lambda ref, **kw: "bw-value" if ref.source == "bitwarden" else sealbox_resolver(ref, **kw),
     )
     login_fields = [
-        {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-        {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
+        catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+        catalog_field("password", kind="password", value_source="user_input"),
     ]
-    bank_save = collect_credential(
-        {"credential_key": "bank", "display_name": "Bank", "purpose": "form", "write_source": "bitwarden",
-         "item_name": "Bank Login", "fields": login_fields},
+    bank_save = _collect_cred(
+        catalog_request(
+            "bank",
+            login_fields,
+            display_name="Bank",
+            purpose="form",
+            store_target=None,
+            write_source="bitwarden",
+            item_name="Bank Login",
+        ),
         {"username": "alice", "password": "BANK-PERSON-PW"},
-        scope=alice_scope, now=BASE_NOW,
+        alice_scope,
+        allow_expiry_change=False,
+        allow_drop_stored_records=False,
     )
     assert bank_save.status == "success", bank_save.error
     bank_before = load_catalog(scope=alice_scope).credentials["bank"]
 
     def bw_collect(key: str, **extra: Any) -> ToolResult:
-        return act("credential.collect", {"request": {
-            "credential_key": key, "display_name": key, "purpose": "p", "write_source": "bitwarden",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible",
-                 "value_source": "agent_supplied_metadata", "value": "alice"},
-                {"name": "password", "kind": "password", "visibility": "secret",
-                 "value_source": "store_generated_secret"},
-            ], **extra}})
+        return act(
+            "credential.collect",
+            {
+                "request": {
+                    "credential_key": key,
+                    "display_name": key,
+                    "purpose": "p",
+                    "write_source": "bitwarden",
+                    "fields": [
+                        catalog_field(
+                            "username",
+                            kind="username",
+                            visibility="metadata_visible",
+                            value_source="agent_supplied_metadata",
+                            value="alice",
+                        ),
+                        catalog_field("password", kind="password", value_source="store_generated_secret"),
+                    ],
+                    **extra,
+                }
+            },
+        )
 
     named = bw_collect("other", item_name="Bank Login")
     assert named.content["error_code"] == CREDENTIAL_RECORD_NAME_NOT_ALLOWED
@@ -5021,13 +4778,21 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
 
     # On an agent-created Bitwarden key, rotating writes to its stored item (even a non-derived item_name),
     # and once another key uses the same item, rotation through either key is refused.
-    agent_bank_save = collect_credential(
-        {"credential_key": "agent_bank", "display_name": "Agent Bank", "purpose": "agent", "write_source": "bitwarden",
-         "item_name": "Agent Bank Login", "fields": login_fields},
+    agent_bank_save = _collect_cred(
+        catalog_request(
+            "agent_bank",
+            login_fields,
+            display_name="Agent Bank",
+            purpose="agent",
+            store_target=None,
+            write_source="bitwarden",
+            item_name="Agent Bank Login",
+        ),
         {"username": "alice", "password": "AGENT-BANK-ORIG"},
-        scope=alice_scope,
+        alice_scope,
+        allow_expiry_change=False,
+        allow_drop_stored_records=False,
         approval={"status": "agent_generated", "source": "agent_credential_collect", "recorded_by": "agent"},
-        now=BASE_NOW,
     )
     assert agent_bank_save.status == "success", agent_bank_save.error
     rotated_bank = bw_collect("agent_bank")
@@ -5038,11 +4803,20 @@ def test_c28_c29_c30_agent_saves_never_replace_records_they_do_not_own(
     assert bank_after.fields["password"].resolution_order[0].item_name == "Agent Bank Login"
     assert bank_after.approval.get("recorded_by") == "agent"
     assert bank_before.approval.get("approved_by") == "user"
-    second = collect_credential(
-        {"credential_key": "agent_bank_twin", "display_name": "Twin", "purpose": "form", "write_source": "bitwarden",
-         "item_name": "Agent Bank Login", "fields": login_fields},
+    second = _collect_cred(
+        catalog_request(
+            "agent_bank_twin",
+            login_fields,
+            display_name="Twin",
+            purpose="form",
+            store_target=None,
+            write_source="bitwarden",
+            item_name="Agent Bank Login",
+        ),
         {"username": "alice", "password": "TWIN-PW"},
-        scope=alice_scope, now=BASE_NOW,
+        alice_scope,
+        allow_expiry_change=False,
+        allow_drop_stored_records=False,
     )
     assert second.status == "success", second.error
     shared_rotate = bw_collect("agent_bank")
@@ -5063,17 +4837,13 @@ def test_recapture_over_linked_key_notifies_person_even_with_setting_off_and_lin
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "linked_v1.txt"
     src1.write_text("linked-secret-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/linked_v1.txt",
-            credential_key="linked_api_key",
-            display_name="Linked API Token",
-            field_name="token",
-            now=BASE_NOW,
-        ),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/linked_v1.txt",
+        credential_key="linked_api_key",
+        display_name="Linked API Token",
+        field_name="token",
     )
     assert first.status == "success", first.error
     assert first.content["replaced"] is False
@@ -5089,18 +4859,15 @@ def test_recapture_over_linked_key_notifies_person_even_with_setting_off_and_lin
     new_expiry_iso = format_utc_timestamp(new_expiry)
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "linked_v2.txt"
     src2.write_text("linked-secret-v2-sensitive", encoding="utf-8")
-    recapture = capture_file_credential(
-        _valid_params(
-            path="scratch/linked_v2.txt",
-            credential_key="linked_api_key",
-            display_name="Linked API Token",
-            field_name="token",
-            expires_at=new_expiry_iso,
-            now=later,
-        ),
+    recapture = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=later,
+        path="scratch/linked_v2.txt",
+        credential_key="linked_api_key",
+        display_name="Linked API Token",
+        field_name="token",
+        expires_at=new_expiry_iso,
     )
     assert recapture.status == "success", recapture.error
     assert recapture.content["replaced"] is True
@@ -5158,18 +4925,14 @@ def test_recapture_over_multiple_linked_tools_and_expired_key_sorts_tools_and_re
     short_expiry = BASE_NOW + timedelta(minutes=10)
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "multi_v1.txt"
     src1.write_text("multi-secret-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/multi_v1.txt",
-            credential_key="shared_person_token",
-            display_name="Shared Person Token",
-            field_name="api_key",
-            expires_at=format_utc_timestamp(short_expiry),
-            now=BASE_NOW,
-        ),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="OpsAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/multi_v1.txt",
+        credential_key="shared_person_token",
+        display_name="Shared Person Token",
+        field_name="api_key",
+        expires_at=format_utc_timestamp(short_expiry),
     )
     assert first.status == "success", first.error
 
@@ -5186,18 +4949,15 @@ def test_recapture_over_multiple_linked_tools_and_expired_key_sorts_tools_and_re
     renewed_expiry = after_expiry + timedelta(hours=2)
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "multi_v2.txt"
     src2.write_text("multi-secret-v2", encoding="utf-8")
-    recapture = capture_file_credential(
-        _valid_params(
-            path="scratch/multi_v2.txt",
-            credential_key="shared_person_token",
-            display_name="Shared Person Token",
-            field_name="api_key",
-            expires_at=format_utc_timestamp(renewed_expiry),
-            now=after_expiry,
-        ),
+    recapture = _capture_valid(
+        gate,
         context=_person_context(agent_type="OpsAgent"),
-        access_gate=gate,
         now=after_expiry,
+        path="scratch/multi_v2.txt",
+        credential_key="shared_person_token",
+        display_name="Shared Person Token",
+        field_name="api_key",
+        expires_at=format_utc_timestamp(renewed_expiry),
     )
     assert recapture.status == "success", recapture.error
     assert recapture.content["replaced"] is True
@@ -5254,18 +5014,14 @@ def test_first_capture_onto_key_with_active_personal_link_sends_saved_notice_eve
     expiry_iso = format_utc_timestamp(expiry)
     src = layout.person_dir(PERSON_ID) / "scratch" / "prelinked.txt"
     src.write_text("prelinked-secret-value", encoding="utf-8")
-    result = capture_file_credential(
-        _valid_params(
-            path="scratch/prelinked.txt",
-            credential_key="prelinked_first_key",
-            display_name="Prelinked API Key",
-            field_name="token",
-            expires_at=expiry_iso,
-            now=BASE_NOW,
-        ),
+    result = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/prelinked.txt",
+        credential_key="prelinked_first_key",
+        display_name="Prelinked API Key",
+        field_name="token",
+        expires_at=expiry_iso,
     )
     assert result.status == "success", result.error
     assert result.content["replaced"] is False
@@ -5308,16 +5064,12 @@ def test_recapture_without_links_uses_replaced_wording_and_respects_notify_setti
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v1.txt"
     src1.write_text("unlinked-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/unlinked_v1.txt",
-            credential_key="unlinked_key",
-            display_name="Unlinked Token",
-            now=BASE_NOW,
-        ),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/unlinked_v1.txt",
+        credential_key="unlinked_key",
+        display_name="Unlinked Token",
     )
     assert first.status == "success", first.error
     assert first.content["replaced"] is False
@@ -5329,16 +5081,13 @@ def test_recapture_without_links_uses_replaced_wording_and_respects_notify_setti
     # Re-capture with notify setting ON -> ordinary notice worded as "replaced".
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v2.txt"
     src2.write_text("unlinked-v2", encoding="utf-8")
-    second = capture_file_credential(
-        _valid_params(
-            path="scratch/unlinked_v2.txt",
-            credential_key="unlinked_key",
-            display_name="Unlinked Token",
-            now=BASE_NOW + timedelta(minutes=10),
-        ),
+    second = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=BASE_NOW + timedelta(minutes=10),
+        path="scratch/unlinked_v2.txt",
+        credential_key="unlinked_key",
+        display_name="Unlinked Token",
     )
     assert second.status == "success", second.error
     assert second.content["replaced"] is True
@@ -5355,16 +5104,13 @@ def test_recapture_without_links_uses_replaced_wording_and_respects_notify_setti
     monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
     src3 = layout.person_dir(PERSON_ID) / "scratch" / "unlinked_v3.txt"
     src3.write_text("unlinked-v3", encoding="utf-8")
-    third = capture_file_credential(
-        _valid_params(
-            path="scratch/unlinked_v3.txt",
-            credential_key="unlinked_key",
-            display_name="Unlinked Token",
-            now=BASE_NOW + timedelta(minutes=20),
-        ),
+    third = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=BASE_NOW + timedelta(minutes=20),
+        path="scratch/unlinked_v3.txt",
+        credential_key="unlinked_key",
+        display_name="Unlinked Token",
     )
     assert third.status == "success", third.error
     assert third.content["replaced"] is True
@@ -5416,11 +5162,12 @@ def test_linked_capture_ignores_other_person_team_and_revoked_links(
     monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v1.txt"
     src1.write_text("iso-secret-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(path="scratch/iso_v1.txt", credential_key="isolated_key", display_name="Isolated Token", now=BASE_NOW),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/iso_v1.txt",
+        credential_key="isolated_key",
+        display_name="Isolated Token",
     )
     assert first.status == "success", first.error
     assert first.content["replaced"] is False
@@ -5431,16 +5178,13 @@ def test_linked_capture_ignores_other_person_team_and_revoked_links(
 
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v2.txt"
     src2.write_text("iso-secret-v2", encoding="utf-8")
-    second = capture_file_credential(
-        _valid_params(
-            path="scratch/iso_v2.txt",
-            credential_key="isolated_key",
-            display_name="Isolated Token",
-            now=BASE_NOW + timedelta(minutes=5),
-        ),
+    second = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=BASE_NOW + timedelta(minutes=5),
+        path="scratch/iso_v2.txt",
+        credential_key="isolated_key",
+        display_name="Isolated Token",
     )
     assert second.status == "success", second.error
     assert second.content["replaced"] is True
@@ -5453,16 +5197,13 @@ def test_linked_capture_ignores_other_person_team_and_revoked_links(
     monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "true")
     src3 = layout.person_dir(PERSON_ID) / "scratch" / "iso_v3.txt"
     src3.write_text("iso-secret-v3", encoding="utf-8")
-    third = capture_file_credential(
-        _valid_params(
-            path="scratch/iso_v3.txt",
-            credential_key="isolated_key",
-            display_name="Isolated Token",
-            now=BASE_NOW + timedelta(minutes=10),
-        ),
+    third = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=BASE_NOW + timedelta(minutes=10),
+        path="scratch/iso_v3.txt",
+        credential_key="isolated_key",
+        display_name="Isolated Token",
     )
     assert third.status == "success", third.error
     assert third.content["replaced"] is True
@@ -5490,12 +5231,7 @@ def test_capture_fails_closed_when_list_links_raises_at_first_guard_call(
     # Seed an existing captured credential to verify re-capture leaves prior state untouched.
     seed_src = layout.person_dir(PERSON_ID) / "scratch" / "fail_seed.txt"
     seed_src.write_text("initial-safe-value", encoding="utf-8")
-    seeded = capture_file_credential(
-        _valid_params(path="scratch/fail_seed.txt", credential_key="fail_closed_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    seeded = _capture_valid(gate, path="scratch/fail_seed.txt", credential_key="fail_closed_key")
     assert seeded.status == "success", seeded.error
     prior_row = load_catalog(scope=person_scope).credentials["fail_closed_key"]
     prior_record = prior_row.fields["secret"].resolution_order[0].item_id
@@ -5514,22 +5250,13 @@ def test_capture_fails_closed_when_list_links_raises_at_first_guard_call(
     recap_src.write_text("secret-never-logged-222", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
-        first_refused = capture_file_credential(
-            _valid_params(path="scratch/fail_new.txt", credential_key="brand_new_fail_key", now=BASE_NOW),
-            context=_person_context(),
-            access_gate=gate,
-            now=BASE_NOW,
-        )
-        recap_refused = capture_file_credential(
-            _valid_params(
-                path="scratch/fail_recap.txt",
-                credential_key="fail_closed_key",
-                expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=5)),
-                now=BASE_NOW + timedelta(minutes=10),
-            ),
-            context=_person_context(),
-            access_gate=gate,
+        first_refused = _capture_valid(gate, path="scratch/fail_new.txt", credential_key="brand_new_fail_key")
+        recap_refused = _capture_valid(
+            gate,
             now=BASE_NOW + timedelta(minutes=10),
+            path="scratch/fail_recap.txt",
+            credential_key="fail_closed_key",
+            expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=5)),
         )
 
     assert len(sealbox.commands) == commands_before
@@ -5564,12 +5291,7 @@ def test_capture_rolls_back_sealbox_record_when_list_links_fails_at_second_guard
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "call2_v1.txt"
     src1.write_text("call2-initial-secret", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(path="scratch/call2_v1.txt", credential_key="call2_fail_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    first = _capture_valid(gate, path="scratch/call2_v1.txt", credential_key="call2_fail_key")
     assert first.status == "success", first.error
     first_record = load_catalog(scope=person_scope).credentials["call2_fail_key"].fields["secret"].resolution_order[0].item_id
     assert first_record is not None
@@ -5594,16 +5316,12 @@ def test_capture_rolls_back_sealbox_record_when_list_links_fails_at_second_guard
 
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "call2_v2.txt"
     src2.write_text("call2-updated-secret", encoding="utf-8")
-    refused = capture_file_credential(
-        _valid_params(
-            path="scratch/call2_v2.txt",
-            credential_key="call2_fail_key",
-            expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=6)),
-            now=BASE_NOW + timedelta(minutes=5),
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    refused = _capture_valid(
+        gate,
         now=BASE_NOW + timedelta(minutes=5),
+        path="scratch/call2_v2.txt",
+        credential_key="call2_fail_key",
+        expires_at=format_utc_timestamp(BASE_NOW + timedelta(hours=6)),
     )
     sealbox.on_set_hook = None
 
@@ -5630,17 +5348,13 @@ def test_link_created_during_sealbox_write_is_picked_up_by_second_guard_call(
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "race_v1.txt"
     src1.write_text("race-v1-secret", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/race_v1.txt",
-            credential_key="race_link_key",
-            display_name="Race Link Token",
-            field_name="token",
-            now=BASE_NOW,
-        ),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/race_v1.txt",
+        credential_key="race_link_key",
+        display_name="Race Link Token",
+        field_name="token",
     )
     assert first.status == "success", first.error
 
@@ -5659,17 +5373,14 @@ def test_link_created_during_sealbox_write_is_picked_up_by_second_guard_call(
     sealbox.on_set_hook = create_link_mid_write
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "race_v2.txt"
     src2.write_text("race-v2-secret", encoding="utf-8")
-    recapture = capture_file_credential(
-        _valid_params(
-            path="scratch/race_v2.txt",
-            credential_key="race_link_key",
-            display_name="Race Link Token",
-            field_name="token",
-            now=BASE_NOW + timedelta(minutes=10),
-        ),
+    recapture = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=BASE_NOW + timedelta(minutes=10),
+        path="scratch/race_v2.txt",
+        credential_key="race_link_key",
+        display_name="Race Link Token",
+        field_name="token",
     )
     sealbox.on_set_hook = None
 
@@ -5704,12 +5415,7 @@ def test_linked_recapture_keeps_committed_write_when_notice_delivery_fails(
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "nfail_v1.txt"
     src1.write_text("nfail-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(path="scratch/nfail_v1.txt", credential_key="notice_fail_key", field_name="token", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    first = _capture_valid(gate, path="scratch/nfail_v1.txt", credential_key="notice_fail_key", field_name="token")
     assert first.status == "success", first.error
     link = store_account_link(store, "http:github", "notice_fail_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
     notices_before = len(_person_notices(store))
@@ -5724,16 +5430,12 @@ def test_linked_recapture_keeps_committed_write_when_notice_delivery_fails(
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "nfail_v2.txt"
     src2.write_text("committed-new-secret-777", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        recapture = capture_file_credential(
-            _valid_params(
-                path="scratch/nfail_v2.txt",
-                credential_key="notice_fail_key",
-                field_name="token",
-                now=BASE_NOW + timedelta(minutes=10),
-            ),
-            context=_person_context(),
-            access_gate=gate,
+        recapture = _capture_valid(
+            gate,
             now=BASE_NOW + timedelta(minutes=10),
+            path="scratch/nfail_v2.txt",
+            credential_key="notice_fail_key",
+            field_name="token",
         )
 
     assert recapture.status == "success", recapture.error
@@ -5795,11 +5497,12 @@ def test_linked_recapture_with_eleven_links_truncates_summary_points_to_accounts
 
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "many_v1.txt"
     src1.write_text("many-secret-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(path="scratch/many_v1.txt", credential_key="many_links_key", display_name="Shared API Key", now=BASE_NOW),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="OpsAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/many_v1.txt",
+        credential_key="many_links_key",
+        display_name="Shared API Key",
     )
     assert first.status == "success", first.error
 
@@ -5811,16 +5514,13 @@ def test_linked_recapture_with_eleven_links_truncates_summary_points_to_accounts
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "many_v2.txt"
     src2.write_text("ultra-secret-overflow-value-999", encoding="utf-8")
     with caplog.at_level(logging.DEBUG):
-        recapture = capture_file_credential(
-            _valid_params(
-                path="scratch/many_v2.txt",
-                credential_key="many_links_key",
-                display_name="Shared API Key",
-                now=BASE_NOW + timedelta(minutes=15),
-            ),
+        recapture = _capture_valid(
+            gate,
             context=_person_context(agent_type="OpsAgent"),
-            access_gate=gate,
             now=BASE_NOW + timedelta(minutes=15),
+            path="scratch/many_v2.txt",
+            credential_key="many_links_key",
+            display_name="Shared API Key",
         )
 
     assert recapture.status == "success", recapture.error
@@ -5873,18 +5573,14 @@ def test_f3_f4_linked_first_capture_and_recapture_with_default_notify_setting_on
     exp1 = BASE_NOW + timedelta(hours=2)
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "default_on_v1.txt"
     src1.write_text("default-on-secret-v1", encoding="utf-8")
-    first = capture_file_credential(
-        _valid_params(
-            path="scratch/default_on_v1.txt",
-            credential_key="default_on_github_key",
-            display_name="Default-On GitHub Token",
-            field_name="token",
-            expires_at=format_utc_timestamp(exp1),
-            now=BASE_NOW,
-        ),
+    first = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/default_on_v1.txt",
+        credential_key="default_on_github_key",
+        display_name="Default-On GitHub Token",
+        field_name="token",
+        expires_at=format_utc_timestamp(exp1),
     )
     assert first.status == "success", first.error
     assert first.content["replaced"] is False
@@ -5913,18 +5609,15 @@ def test_f3_f4_linked_first_capture_and_recapture_with_default_notify_setting_on
     exp2 = later + timedelta(hours=4)
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "default_on_v2.txt"
     src2.write_text("default-on-secret-v2", encoding="utf-8")
-    second = capture_file_credential(
-        _valid_params(
-            path="scratch/default_on_v2.txt",
-            credential_key="default_on_github_key",
-            display_name="Default-On GitHub Token",
-            field_name="token",
-            expires_at=format_utc_timestamp(exp2),
-            now=later,
-        ),
+    second = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
         now=later,
+        path="scratch/default_on_v2.txt",
+        credential_key="default_on_github_key",
+        display_name="Default-On GitHub Token",
+        field_name="token",
+        expires_at=format_utc_timestamp(exp2),
     )
     assert second.status == "success", second.error
     assert second.content["replaced"] is True
@@ -5961,17 +5654,17 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
 
     # 1. Exact DI-1 scenario: team account is in use for http:brave-search (reads api_key),
     # person has an active personal link to a key whose catalog row is missing.
-    team_save = collect_credential(
-        {
-            "credential_key": "team_brave_key",
-            "display_name": "Team Brave",
-            "purpose": "Team shared key",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_key", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+    team_save = _collect_cred(
+        catalog_request(
+            "team_brave_key",
+            [catalog_field("api_key", value_source="user_input")],
+            display_name="Team Brave",
+            purpose="Team shared key",
+        ),
         {"api_key": "team-brave-working-value"},
-        scope=team_scope,
-        now=BASE_NOW,
+        team_scope,
+        allow_expiry_change=False,
+        allow_drop_stored_records=False,
     )
     assert team_save.status == "success", team_save.error
     team_link = store_account_link(
@@ -5995,17 +5688,12 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     commands_before = len(sealbox.commands)
     src = layout.person_dir(PERSON_ID) / "scratch" / "wrong_field.txt"
     src.write_text("agent-brave-secret", encoding="utf-8")
-    refused = capture_file_credential(
-        _valid_params(
-            path="scratch/wrong_field.txt",
-            credential_key="dangling_brave_key",
-            display_name="Personal Brave Key",
-            field_name="secret",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    refused = _capture_valid(
+        gate,
+        path="scratch/wrong_field.txt",
+        credential_key="dangling_brave_key",
+        display_name="Personal Brave Key",
+        field_name="secret",
     )
     assert refused.status == "error"
     assert refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
@@ -6025,17 +5713,12 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     assert gate.resolve_account_link("http:brave-search", PERSON_ID, now=BASE_NOW) == (team_link, None)
 
     # Retrying with the field http:brave-search reads succeeds and injects the new value.
-    fixed = capture_file_credential(
-        _valid_params(
-            path="scratch/wrong_field.txt",
-            credential_key="dangling_brave_key",
-            display_name="Personal Brave Key",
-            field_name="api_key",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    fixed = _capture_valid(
+        gate,
+        path="scratch/wrong_field.txt",
+        credential_key="dangling_brave_key",
+        display_name="Personal Brave Key",
+        field_name="api_key",
     )
     assert fixed.status == "success", fixed.error
     assert fixed.content["linked_tools"] == ["http:brave-search"]
@@ -6066,16 +5749,8 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     src_multi = layout.person_dir(PERSON_ID) / "scratch" / "multi_field.txt"
     src_multi.write_text("one-value-only", encoding="utf-8")
     commands_before_multi = len(sealbox.commands)
-    multi_refused = capture_file_credential(
-        _valid_params(
-            path="scratch/multi_field.txt",
-            credential_key="multi_field_key",
-            field_name="api_key",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    multi_refused = _capture_valid(
+        gate, path="scratch/multi_field.txt", credential_key="multi_field_key", field_name="api_key"
     )
     assert multi_refused.status == "error"
     assert multi_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
@@ -6090,16 +5765,8 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     store_account_link(store, "http:exa", "two_fields_key", owner_id=PERSON_ID, ensure_catalog_entry=False)
     src_two = layout.person_dir(PERSON_ID) / "scratch" / "two_fields.txt"
     src_two.write_text("single-secret", encoding="utf-8")
-    two_refused = capture_file_credential(
-        _valid_params(
-            path="scratch/two_fields.txt",
-            credential_key="two_fields_key",
-            field_name="token",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    two_refused = _capture_valid(
+        gate, path="scratch/two_fields.txt", credential_key="two_fields_key", field_name="token"
     )
     assert two_refused.status == "error"
     assert two_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
@@ -6127,16 +5794,8 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     sealbox.on_set_hook = add_github_link_mid_write
     src_mid = layout.person_dir(PERSON_ID) / "scratch" / "mid_mismatch.txt"
     src_mid.write_text("mid-secret", encoding="utf-8")
-    mid_refused = capture_file_credential(
-        _valid_params(
-            path="scratch/mid_mismatch.txt",
-            credential_key="mid_write_mismatch_key",
-            field_name="secret",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    mid_refused = _capture_valid(
+        gate, path="scratch/mid_mismatch.txt", credential_key="mid_write_mismatch_key", field_name="secret"
     )
     sealbox.on_set_hook = None
     assert mid_refused.status == "error"
@@ -6157,16 +5816,8 @@ def test_f2_refuses_capture_before_write_when_field_name_does_not_cover_linked_t
     )
     src_hf = layout.person_dir(PERSON_ID) / "scratch" / "hf_wrong.txt"
     src_hf.write_text("hf-token-secret", encoding="utf-8")
-    hf_refused = capture_file_credential(
-        _valid_params(
-            path="scratch/hf_wrong.txt",
-            credential_key="hf_fixed_field_key",
-            field_name="secret",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
+    hf_refused = _capture_valid(
+        gate, path="scratch/hf_wrong.txt", credential_key="hf_fixed_field_key", field_name="secret"
     )
     assert hf_refused.status == "error"
     assert hf_refused.content["error_code"] == CAPTURE_LINKED_FIELD_MISMATCH
@@ -6198,17 +5849,7 @@ def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed
     monkeypatch.setattr(CredentialCatalogStore, "put_credential", fail_put)
     src_fail = layout.person_dir(PERSON_ID) / "scratch" / "f1_fail.txt"
     src_fail.write_text("f1-never-committed", encoding="utf-8")
-    failed = capture_file_credential(
-        _valid_params(
-            path="scratch/f1_fail.txt",
-            credential_key="f1_atomic_key",
-            field_name="token",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    failed = _capture_valid(gate, path="scratch/f1_fail.txt", credential_key="f1_atomic_key", field_name="token")
     monkeypatch.setattr(CredentialCatalogStore, "put_credential", real_put)
     assert failed.status == "error"
     assert src_fail.exists()
@@ -6223,12 +5864,7 @@ def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed
     )
     src_unlinked = layout.person_dir(PERSON_ID) / "scratch" / "f1_unlinked.txt"
     src_unlinked.write_text("unlinked-secret", encoding="utf-8")
-    unlinked_res = capture_file_credential(
-        _valid_params(path="scratch/f1_unlinked.txt", credential_key="f1_unlinked_key", now=BASE_NOW),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    unlinked_res = _capture_valid(gate, path="scratch/f1_unlinked.txt", credential_key="f1_unlinked_key")
     assert unlinked_res.status == "success", unlinked_res.error
     assert unlinked_res.content["notice_status"] == NOTICE_STATUS_FAILED
     assert catalog_store.list_pending_capture_notices() == []
@@ -6236,17 +5872,7 @@ def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed
     # 3. Linked capture commits, immediate notice fails, janitor first sees DB locked (keeps row),
     # then delivers once on recovery.
     monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, "false")
-    res_queued = capture_file_credential(
-        _valid_params(
-            path="scratch/f1_fail.txt",
-            credential_key="f1_atomic_key",
-            field_name="token",
-            now=BASE_NOW,
-        ),
-        context=_person_context(),
-        access_gate=gate,
-        now=BASE_NOW,
-    )
+    res_queued = _capture_valid(gate, path="scratch/f1_fail.txt", credential_key="f1_atomic_key", field_name="token")
     assert res_queued.status == "success", res_queued.error
     assert res_queued.content["notice_sent"] is False
     assert res_queued.content["notice_status"] == NOTICE_STATUS_FAILED
@@ -6280,16 +5906,12 @@ def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed
     src_crash = layout.person_dir(PERSON_ID) / "scratch" / "f1_crash.txt"
     src_crash.write_text("f1-crash-after-send", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        res_crash = capture_file_credential(
-            _valid_params(
-                path="scratch/f1_crash.txt",
-                credential_key="f1_atomic_key",
-                field_name="token",
-                now=BASE_NOW + timedelta(minutes=10),
-            ),
-            context=_person_context(),
-            access_gate=gate,
+        res_crash = _capture_valid(
+            gate,
             now=BASE_NOW + timedelta(minutes=10),
+            path="scratch/f1_crash.txt",
+            credential_key="f1_atomic_key",
+            field_name="token",
         )
     monkeypatch.setattr(CredentialCatalogStore, "remove_pending_capture_notice", real_remove)
     assert res_crash.status == "success", res_crash.error
@@ -6323,16 +5945,12 @@ def test_f1_owed_linked_notice_atomic_with_commit_crash_idempotent_and_none_owed
     monkeypatch.setattr(credential_catalog, "_save_catalog_credential", save_then_janitor)
     src_race_janitor = layout.person_dir(PERSON_ID) / "scratch" / "f1_janitor_race.txt"
     src_race_janitor.write_text("f1-janitor-raced-secret", encoding="utf-8")
-    res_raced = capture_file_credential(
-        _valid_params(
-            path="scratch/f1_janitor_race.txt",
-            credential_key="f1_atomic_key",
-            field_name="token",
-            now=BASE_NOW + timedelta(minutes=20),
-        ),
-        context=_person_context(),
-        access_gate=gate,
+    res_raced = _capture_valid(
+        gate,
         now=BASE_NOW + timedelta(minutes=20),
+        path="scratch/f1_janitor_race.txt",
+        credential_key="f1_atomic_key",
+        field_name="token",
     )
     monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
     assert janitor_raced["done"] is True
@@ -6380,17 +5998,13 @@ def test_f5_post_save_link_read_notifies_link_created_at_commit_and_falls_back_o
     )
     src1 = layout.person_dir(PERSON_ID) / "scratch" / "f5_race.txt"
     src1.write_text("f5-race-secret", encoding="utf-8")
-    res_race = capture_file_credential(
-        _valid_params(
-            path="scratch/f5_race.txt",
-            credential_key="f5_commit_race_key",
-            display_name="Commit Race Token",
-            field_name="token",
-            now=BASE_NOW,
-        ),
+    res_race = _capture_valid(
+        gate,
         context=_person_context(agent_type="ResearchAgent"),
-        access_gate=gate,
-        now=BASE_NOW,
+        path="scratch/f5_race.txt",
+        credential_key="f5_commit_race_key",
+        display_name="Commit Race Token",
+        field_name="token",
     )
     monkeypatch.setattr(credential_catalog, "_save_catalog_credential", real_save)
     assert raced["done"] is True
@@ -6426,17 +6040,14 @@ def test_f5_post_save_link_read_notifies_link_created_at_commit_and_falls_back_o
     src2 = layout.person_dir(PERSON_ID) / "scratch" / "f5_post_err.txt"
     src2.write_text("f5-post-err-secret", encoding="utf-8")
     with caplog.at_level(logging.WARNING):
-        res_post_err = capture_file_credential(
-            _valid_params(
-                path="scratch/f5_post_err.txt",
-                credential_key="f5_commit_race_key",
-                display_name="Commit Race Token",
-                field_name="token",
-                now=BASE_NOW + timedelta(minutes=10),
-            ),
+        res_post_err = _capture_valid(
+            gate,
             context=_person_context(agent_type="ResearchAgent"),
-            access_gate=gate,
             now=BASE_NOW + timedelta(minutes=10),
+            path="scratch/f5_post_err.txt",
+            credential_key="f5_commit_race_key",
+            display_name="Commit Race Token",
+            field_name="token",
         )
     monkeypatch.setattr(store, "list_links", real_list_links)
     assert calls["count"] == 3
