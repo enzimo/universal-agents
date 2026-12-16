@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 
 from custom_messages.wire.ids import TEAM_ID
-from instance_upgrades.protocol1_ids import (
+from custom_messages.wire.protocol1_id_checks import (
     IMPORT_REFUSED_EVENT,
     IdOverCap,
     agent_types_over_cap,

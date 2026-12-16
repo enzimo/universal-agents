@@ -76,9 +76,18 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Final, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Final, Sequence
 
 from custom_messages.wire.ids import AGENT_ID, AGENT_TYPE, TEAM_ID
+from custom_messages.wire.protocol1_id_checks import (
+    IdOverCap,
+    Protocol1IdCheckFailed,
+    RENAME_AGENT_TYPE_GUIDANCE,
+    agent_types_over_cap,
+    format_where,
+    roster_agent_types_from_yaml,
+    team_id_over_cap,
+)
 from runtime_settings.instance_layout import CONTROL_DIRNAME, TEAM_COMPOSITION_FILENAME
 from storage.config import StorageSettings
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
@@ -94,16 +103,6 @@ REFUSED_EVENT: Final = "protocol1_ids_over_caps"
 STARTUP_TYPES_REFUSED_EVENT: Final = "protocol1_startup_agent_types_over_cap"
 # The check could not read the settings, the catalog or a store; the start stops (both launchers).
 CHECK_FAILED_EVENT: Final = "protocol1_ids_check_failed"
-# A team export whose ids do not fit, refused before a fresh import writes anything
-# (``team_transfer.protocol1_ids``; ``import_refusal_message``).
-IMPORT_REFUSED_EVENT: Final = "team_import_ids_over_caps"
-# What renaming an agent type that does not fit takes, on an instance that runs 0.9.x.
-_RENAME_AGENT_TYPE: Final = (
-    f"rename it to at most {AGENT_TYPE.cap} letters, digits, '-' and '_' in the file that defines it and everywhere "
-    "the instance names it: gateway.startup_agents in the configuration file and the team roster "
-    f"({CONTROL_DIRNAME}/{TEAM_COMPOSITION_FILENAME}). For a specialist the team lead created, remove it and have it "
-    "created again under the shorter name."
-)
 # How a team whose id does not fit moves to this version (owner's decision 103): its id cannot change in
 # place, but an import into a fresh instance gives it a new one (team_transfer.team_ids).
 _MOVE_UNDER_A_NEW_TEAM_ID: Final = (
@@ -114,20 +113,11 @@ _MOVE_UNDER_A_NEW_TEAM_ID: Final = (
 )
 # How the other ids' lines end when the team id does not fit, so all lines lead to the same export.
 _THEN_EXPORT: Final = "Then export the team with /upgrade as described for the team id above."
-_IMPORT_UNDER_A_NEW_TEAM_ID: Final = (
-    f"Give the team a new team id of at most {TEAM_ID.cap} letters, digits, '-' and '_' as it is imported: "
-    "onboarding's Import asks for one, and on the command line assistant_cli team review (or team import --dry-run) "
-    "takes it with --new-team-id."
-)
 # The newest instance_config.yaml schema version 0.9.x reads (0.9.13): a newer saved file was
 # upgraded for this version before the check ran, and 0.9.x refuses it.
 LAST_09_CONFIG_SCHEMA_VERSION: Final = 12
 # How many over-long ids each table names at most, so the message stays readable.
 _IDS_PER_TABLE: Final = 20
-
-
-class Protocol1IdCheckFailed(RuntimeError):
-    """The check could not read the agent catalog or a store that exists; the start stops."""
 
 
 # How a launcher finds the team's store, or None when it does not exist yet. Called only when
@@ -152,17 +142,6 @@ class _RecordState(Enum):
 class _Record:
     state: _RecordState
     detail: str = ""  # the recorded team id, or why the record cannot be read
-
-
-@dataclass(frozen=True)
-class IdOverCap:
-    """One id protocol 1 cannot carry, and where it was found."""
-
-    rule_what: str
-    value: str
-    problem: str
-    # Agent types: where it is defined and started, as phrases; stored agent ids: the records that hold it.
-    found_in: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -201,80 +180,6 @@ _STORED: Final[tuple[_StoredIds, ...]] = (
         _OF_THIS_TEAM + f" AND status = '{HANDBACK_STATUS_RECEIVED}'",
     ),
 )
-
-
-def team_id_over_cap(team_id: str) -> list[IdOverCap]:
-    problem = TEAM_ID.problem(team_id)
-    return [] if problem is None else [IdOverCap(TEAM_ID.what, team_id, problem)]
-
-
-def agent_types_over_cap(
-    definitions: Iterable[tuple[str, str]],
-    startup_types: Iterable[str] = (),
-    config_path: Path | None = None,
-    roster_types: Iterable[tuple[str, str]] = (),
-) -> list[IdOverCap]:
-    """Agent types protocol 1 cannot carry, each once with where it is defined, named and started.
-
-    ``definitions`` are the catalog's ``(type, defining file)`` pairs; ``roster_types`` are
-    ``(type, roster file)`` pairs from ``control/TEAM_AGENTS.yaml``; ``startup_types``
-    the types ``gateway.startup_agents`` in ``config_path`` names that do not fit
-    (``startup_types_over_cap``).
-    """
-
-    places: dict[str, list[str]] = {}
-    for agent_type, source in sorted(definitions):
-        if not AGENT_TYPE.fits(agent_type):
-            places.setdefault(agent_type, []).extend([f"defined in {source}"] if source else [])
-    for agent_type, source in sorted(set(roster_types)):
-        if not AGENT_TYPE.fits(agent_type):
-            places.setdefault(agent_type, []).extend([f"named in {source}"] if source else [])
-    for agent_type in sorted(set(startup_types)):
-        places.setdefault(agent_type, []).append(f"started by gateway.startup_agents in {config_path}")
-    return [
-        IdOverCap(AGENT_TYPE.what, agent_type, AGENT_TYPE.problem(agent_type) or "", tuple(found_in))
-        for agent_type, found_in in sorted(places.items())
-    ]
-
-
-def roster_agent_types_from_yaml(roster_path: Path, *, label: str | None = None) -> list[tuple[str, str]]:
-    """Read agent type names referenced in ``TEAM_AGENTS.yaml`` (startup + ephemeral) without validating caps.
-
-    Used by ``protocol1_ids`` and ``team_transfer.protocol1_ids`` so an over-cap roster entry
-    is refused with the standard id-cap message BEFORE any disk mutation instead of failing
-    later in ``load_team_composition``.
-    """
-
-    if not roster_path.is_file():
-        return []
-    import yaml
-
-    try:
-        raw = yaml.safe_load(roster_path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise Protocol1IdCheckFailed(f"The team roster {roster_path} could not be read: {exc}") from exc
-    if not isinstance(raw, dict):
-        return []
-    source = label or str(roster_path)
-    names: set[str] = set()
-    startup = raw.get("startup_agents")
-    if isinstance(startup, dict):
-        agents = startup.get("agents")
-        if isinstance(agents, list):
-            for entry in agents:
-                if isinstance(entry, dict):
-                    name = str(entry.get("named_agent_type") or "").strip()
-                    if name:
-                        names.add(name)
-    ephemeral = raw.get("ephemeral_agents")
-    if isinstance(ephemeral, dict):
-        agent_types = ephemeral.get("agent_types")
-        if isinstance(agent_types, dict):
-            for key in agent_types:
-                name = str(key or "").strip()
-                if name:
-                    names.add(name)
-    return [(name, source) for name in sorted(names)]
 
 
 def _startup_entries(settings: dict[str, Any]) -> list[Any]:
@@ -503,7 +408,7 @@ def refusal_message(found: Sequence[IdOverCap], *, upgraded_note: str | None = N
             lines.append(f"- The team id {item.value!r} {item.problem}. {_MOVE_UNDER_A_NEW_TEAM_ID}")
         elif item.rule_what == AGENT_TYPE.what:
             lines.append(
-                f"- The agent type {item.value!r}{_where(item)} {item.problem}. On 0.9.x, {_RENAME_AGENT_TYPE} {then}"
+                f"- The agent type {item.value!r}{format_where(item)} {item.problem}. On 0.9.x, {RENAME_AGENT_TYPE_GUIDANCE} {then}"
             )
         else:
             lines.append(
@@ -512,35 +417,6 @@ def refusal_message(found: Sequence[IdOverCap], *, upgraded_note: str | None = N
                 f"handed back, so these records go. {then}"
             )
     return "\n".join(lines)
-
-
-def import_refusal_message(found: Sequence[IdOverCap]) -> str:
-    """Why a team export cannot be imported into this version, one sentence per id; nothing was written.
-
-    The import keeps the export's agent types (``team_transfer.protocol1_ids``), so the advice
-    for one is for the instance the export came from, which runs 0.9.x. A team id that does not
-    fit is given a new one as the team is imported (``team_transfer.team_ids``), so its advice
-    names how to ask for one. Lines carry no list marks: onboarding's Import page shows the
-    message as one paragraph.
-    """
-
-    lines = [
-        "This export's team cannot be imported into this version: protocol 1 carries these ids in message addresses, "
-        f"and they do not fit (event={IMPORT_REFUSED_EVENT}). Nothing was written."
-    ]
-    for item in found:
-        if item.rule_what == TEAM_ID.what:
-            lines.append(f"The team id {item.value!r} {item.problem}. {_IMPORT_UNDER_A_NEW_TEAM_ID}")
-        else:
-            lines.append(
-                f"The agent type {item.value!r}{_where(item)} {item.problem}. On the instance this export came from, "
-                f"{_RENAME_AGENT_TYPE} Then export the team again and import the new export."
-            )
-    return "\n".join(lines)
-
-
-def _where(item: IdOverCap) -> str:
-    return f" ({'; '.join(item.found_in)})" if item.found_in else ""
 
 
 def startup_types_refusal(startup_types: Sequence[str], config_path: Path) -> str:
@@ -718,24 +594,17 @@ def _write_record(path: Path, team_id: str) -> None:
 
 __all__ = [
     "CHECK_FAILED_EVENT",
-    "IMPORT_REFUSED_EVENT",
-    "IdOverCap",
     "LAST_09_CONFIG_SCHEMA_VERSION",
-    "Protocol1IdCheckFailed",
     "REFUSED_EVENT",
     "STARTUP_TYPES_REFUSED_EVENT",
     "StoreResolver",
-    "agent_types_over_cap",
     "catalog_definitions",
     "check_due",
     "check_ids_before_upgrade",
-    "import_refusal_message",
     "load_saved_for_check",
     "refusal_message",
-    "roster_agent_types_from_yaml",
     "startup_types_over_cap",
     "startup_types_refusal",
     "stored_agent_ids_over_cap",
-    "team_id_over_cap",
     "upgraded_file_note",
 ]

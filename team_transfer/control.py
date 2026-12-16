@@ -295,7 +295,7 @@ def defined_agent_types(reader: TransferReader) -> list[tuple[str, str]]:
     """
 
     from custom_agents.agent_catalog import load_agent_catalog
-    from instance_upgrades.protocol1_ids import roster_agent_types_from_yaml
+    from custom_messages.wire.protocol1_id_checks import roster_agent_types_from_yaml
 
     # Agent types do not depend on the team id, so the export's own records are read.
     records = read_section_records(

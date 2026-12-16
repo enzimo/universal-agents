@@ -1365,10 +1365,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 27
+MAX_TOP_LEVEL_PKG_SCC = 25
 MAX_TOP_LEVEL_PKG_TWO_CYCLES = 28
 MAX_ALL_IMPORT_PKG_SCC = 29
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 37
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 36
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -1841,14 +1841,12 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
 
 
-# Ratchet 8: instance_upgrades import boundary (permanent modules frozen shrink-only until 0.11).
+# Ratchet 8: instance_upgrades import boundary (permanent modules have zero imports).
 ALLOWED_INSTANCE_UPGRADES_IMPORTERS = frozenset(
     {
         "assistant_cli",
         "docker.launch_headless",
         "docker.run_bundle",
-        "team_transfer.control",
-        "team_transfer.protocol1_ids",
     }
 )
 

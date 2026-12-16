@@ -295,7 +295,8 @@ def protocol1_id_check_refusal(
     store that cannot be found, refuses the start as well.
     """
 
-    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, Protocol1IdCheckFailed, check_ids_before_upgrade
+    from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
+    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, check_ids_before_upgrade
     from team_transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
 
@@ -328,9 +329,9 @@ def check_protocol1_ids(
     (``docker.run_bundle``), so its record exists and this returns at once.
     """
 
+    from custom_messages.wire.protocol1_id_checks import Protocol1IdCheckFailed
     from instance_upgrades.protocol1_ids import (
         CHECK_FAILED_EVENT,
-        Protocol1IdCheckFailed,
         check_due,
         load_saved_for_check,
     )
