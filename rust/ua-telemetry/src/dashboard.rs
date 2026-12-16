@@ -117,6 +117,19 @@ pub fn render_dashboard_html(
         ""
     };
 
+    let active_scope_seq_js = if mode == DashboardMode::Admin {
+        r#"function activeScopeThroughSequence() {
+      const sel = document.getElementById("ctl-scope");
+      if (!sel || !sel.value) return null;
+      const seq = scopeWatermarks.get(sel.value);
+      if (seq !== undefined) return seq;
+      const opt = sel.selectedOptions && sel.selectedOptions[0];
+      return opt && opt.dataset && opt.dataset.throughSequence ? opt.dataset.throughSequence : null;
+    }"#
+    } else {
+        r#"function activeScopeThroughSequence() { return null; }"#
+    };
+
     let admin_scope_param_js = if mode == DashboardMode::Admin {
         r#"const scopeEl = document.getElementById("ctl-scope");
       const scopeId = scopeEl ? scopeEl.value.trim() : "";"#
@@ -142,7 +155,13 @@ pub fn render_dashboard_html(
       if (!resp.ok) return;
       const data = await resp.json();
       const scopes = data.scopes || [];
-      sel.innerHTML = `<option value="">Live window</option>` + scopes.map(s => `<option value="${escapeHtml(s.scope_id)}">${escapeHtml(s.name)} (seq <= ${escapeHtml(s.through_sequence)})</option>`).join("");
+      scopeWatermarks.clear();
+      for (const s of scopes) {
+        if (s.scope_id && s.through_sequence !== undefined && s.through_sequence !== null) {
+          scopeWatermarks.set(String(s.scope_id), String(s.through_sequence));
+        }
+      }
+      sel.innerHTML = `<option value="">Live window</option>` + scopes.map(s => `<option value="${escapeHtml(s.scope_id)}" data-through-sequence="${escapeHtml(s.through_sequence)}">${escapeHtml(s.name)} (seq <= ${escapeHtml(s.through_sequence)})</option>`).join("");
       sel.value = prev;
     }
 
@@ -356,9 +375,11 @@ pub fn render_dashboard_html(
     const ANALYTICS_COOLDOWN_MS = 10000;
 
     let cachedActions = [];
+    const scopeWatermarks = new Map();
     let lastAnalyticsFetchAt = 0;
     let analyticsTimer = null;
     let analyticsInFlight = false;
+    let analyticsPending = false;
 
     function apiUrl(path) {{
       return new URL(path, window.location.origin).toString();
@@ -657,11 +678,22 @@ pub fn render_dashboard_html(
       </table>`;
     }}
 
+    {active_scope_seq_js}
+
     async function loadTraceWaterfall(traceId) {{
       const box = document.getElementById("trace-waterfall");
       box.hidden = false;
       box.innerHTML = `<div class="muted">Loading trace <span class="mono">${{escapeHtml(traceId)}}</span>...</div>`;
-      const resp = await fetch(apiUrl(`${{telemetryPrefix}}/traces/${{encodeURIComponent(traceId)}}`));
+      // C110: Honor the active frozen scope's through_sequence watermark when inspecting a trace.
+      const seq = activeScopeThroughSequence();
+      const qs = seq !== null && seq !== "" ? `?through_sequence=${{encodeURIComponent(seq)}}` : "";
+      let resp;
+      try {{
+        resp = await fetch(apiUrl(`${{telemetryPrefix}}/traces/${{encodeURIComponent(traceId)}}${{qs}}`));
+      }} catch (_err) {{
+        box.innerHTML = `<div class="muted">Unable to load trace right now.</div>`;
+        return;
+      }}
       if (!resp.ok) {{
         box.innerHTML = `<div class="muted">Trace not available (HTTP ${{resp.status}}).</div>`;
         return;
@@ -696,8 +728,18 @@ pub fn render_dashboard_html(
       `;
     }}
 
+    function showPanelError(elementId, message) {{
+      const el = document.getElementById(elementId);
+      if (el) el.innerHTML = `<p class="muted">${{escapeHtml(message)}}</p>`;
+    }}
+
     async function renderAnalytics() {{
-      if (analyticsInFlight) return;
+      // C109: Queue a single follow-up refresh instead of dropping filter/scope changes made
+      // while another analytics fetch is in flight.
+      if (analyticsInFlight) {{
+        analyticsPending = true;
+        return;
+      }}
       analyticsInFlight = true;
       lastAnalyticsFetchAt = Date.now();
       try {{
@@ -711,15 +753,46 @@ pub fn render_dashboard_html(
           fetch(apiUrl(`${{telemetryPrefix}}/observations?${{baseQs}}`)),
           fetch(apiUrl(`${{telemetryPrefix}}/traces?${{baseQs}}`)),
         ]);
-        if (sumRes.ok && usageRes.ok) {{
-          const [summary, usage] = await Promise.all([sumRes.json(), usageRes.json()]);
-          renderUsagePanel(summary, usage);
-          if (actRes.ok) renderActionsPanel(summary, await actRes.json());
+        // C111: Show concise plain-language error feedback instead of leaving panels stuck on "Loading...".
+        let summaryData = null;
+        if (sumRes.ok) {{
+          summaryData = await sumRes.json();
         }}
-        if (obsRes.ok) renderObservationsPanel(await obsRes.json());
-        if (trRes.ok) renderTracesPanel(await trRes.json());
+        if (summaryData && usageRes.ok) {{
+          renderUsagePanel(summaryData, await usageRes.json());
+        }} else {{
+          const badStatus = !sumRes.ok ? sumRes.status : usageRes.status;
+          showPanelError("usage-table", `Unable to load token usage (HTTP ${{badStatus}}).`);
+        }}
+        if (summaryData && actRes.ok) {{
+          renderActionsPanel(summaryData, await actRes.json());
+        }} else {{
+          const badStatus = !sumRes.ok ? sumRes.status : actRes.status;
+          showPanelError("tools-summary", `Unable to load tool outcomes (HTTP ${{badStatus}}).`);
+          showPanelError("actions-table", `Unable to load correlated actions (HTTP ${{badStatus}}).`);
+        }}
+        if (obsRes.ok) {{
+          renderObservationsPanel(await obsRes.json());
+        }} else {{
+          showPanelError("observations-body", `Unable to load observations (HTTP ${{obsRes.status}}).`);
+        }}
+        if (trRes.ok) {{
+          renderTracesPanel(await trRes.json());
+        }} else {{
+          showPanelError("traces-list", `Unable to load traces (HTTP ${{trRes.status}}).`);
+        }}
+      }} catch (_err) {{
+        showPanelError("usage-table", "Unable to load token usage right now.");
+        showPanelError("tools-summary", "Unable to load tool outcomes right now.");
+        showPanelError("actions-table", "Unable to load correlated actions right now.");
+        showPanelError("observations-body", "Unable to load observations right now.");
+        showPanelError("traces-list", "Unable to load traces right now.");
       }} finally {{
         analyticsInFlight = false;
+        if (analyticsPending) {{
+          analyticsPending = false;
+          renderAnalytics();
+        }}
       }}
     }}
 
@@ -770,7 +843,12 @@ pub fn render_dashboard_html(
       statusEl.textContent = "Reconnecting live stream...";
       statusEl.className = "badge badge-warn";
     }};
-    events.onmessage = () => {{
+    events.onmessage = (ev) => {{
+      // C109: Ignore the initial `ready` handshake so page load does not duplicate fetches.
+      try {{
+        const msg = JSON.parse(ev.data);
+        if (msg && msg.type === "ready") return;
+      }} catch (_err) {{}}
       renderLive();
       scheduleCoalescedAnalyticsRefresh();
     }};
