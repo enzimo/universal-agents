@@ -72,9 +72,7 @@ def enqueue_priority_task(manager: Any, task_id: str) -> bool:
     filtered.appendleft(task_id)
     manager.task_state.task_queue = filtered
     try:
-        snap_coord = getattr(manager, "runtime_snapshot_coordinator", None)
-        if snap_coord is not None:
-            snap_coord._persist_runtime_state(task_id=task_id)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
     except Exception:
         manager.task_state.task_queue = previous
         raise

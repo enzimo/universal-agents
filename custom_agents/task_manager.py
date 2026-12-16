@@ -145,6 +145,14 @@ class TaskManager(
     how many top-level tasks it tracks at once (``max_queued_top_level_tasks``).
     """
 
+    objective_work_coordinator: ObjectiveWorkSessionCoordinator
+    plan_coordinator: PlanCoordinator
+    objective_coordinator: ObjectiveCoordinator
+    solution_variation_coordinator: SolutionVariationCoordinator
+    after_action_report_coordinator: AfterActionReportCoordinator
+    runtime_operations_coordinator: RuntimeOperationsCoordinator
+    runtime_snapshot_coordinator: RuntimeSnapshotCoordinator
+
     def __init__(
         self,
         max_queued_top_level_tasks: int = 15,

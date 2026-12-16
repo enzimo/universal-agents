@@ -805,17 +805,16 @@ def decode_task_result_body_to_envelope(
 ) -> DecodedDelegatedTaskResult:
     """Decode a validated ``task.result`` wire body into an internal ``Task(RESPONSE)`` envelope (shared with C34)."""
 
-    typed = body
-    outcome = typed.outcome
+    outcome = body.outcome
     outcome_state = str(outcome.state or "")
     progress_state = _VALID_OUTCOME_TO_PROGRESS.get(outcome_state)
     if progress_state is None:
         raise FrameRefused("invalid_body", f"unsupported task.result state {outcome_state!r}", at="/body/outcome/state")
 
-    task_id = typed.task_id
+    task_id = body.task_id
     raw_token = wire_optional(getattr(outcome, "custody_token", MISSING))
     custody_token = int(raw_token) if isinstance(raw_token, int) and not isinstance(raw_token, bool) else None
-    raw_summary = wire_optional(typed.summary)
+    raw_summary = wire_optional(body.summary)
     summary_str = raw_summary.strip() if isinstance(raw_summary, str) and raw_summary.strip() else None
     answer_text_file: Optional[dict[str, Any]] = None
     answer_text = ""
@@ -908,7 +907,7 @@ def decode_task_result_body_to_envelope(
     artifact_refs = tuple(wire_dump(item) for item in raw_artifacts) if raw_artifacts is not None else ()
     decoded_attachments = list(attachments) if attachments else decode_protocol1_attachments(artifact_refs)
 
-    raw_coordination = wire_optional(typed.coordination)
+    raw_coordination = wire_optional(body.coordination)
     decoded_coordination = tuple(wire_dump(item) for item in raw_coordination) if raw_coordination is not None else ()
     sender_id = sender_agent_id or sender_runtime_id
     timestamp = issued_at if isinstance(issued_at, str) else format_timestamp(issued_at)
@@ -935,7 +934,7 @@ def decode_task_result_body_to_envelope(
                 )
             )
 
-    raw_conv = wire_optional(typed.conversation_id)
+    raw_conv = wire_optional(body.conversation_id)
     conv_str = raw_conv.strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
     task = Task(
         task_id=task_id,
@@ -965,13 +964,13 @@ def decode_task_result_body_to_envelope(
             is_response_requested=False,
         ),
     )
-    raw_intent_ver = wire_optional(typed.intent_version)
+    raw_intent_ver = wire_optional(body.intent_version)
     decoded_intent_version = (
         int(raw_intent_ver)
         if isinstance(raw_intent_ver, int) and not isinstance(raw_intent_ver, bool) and raw_intent_ver >= 0
         else None
     )
-    raw_steer_seen = wire_optional(typed.steering_seen)
+    raw_steer_seen = wire_optional(body.steering_seen)
     return DecodedDelegatedTaskResult(
         envelope=envelope,
         task_id=task_id,

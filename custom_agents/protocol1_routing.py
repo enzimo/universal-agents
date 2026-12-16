@@ -269,6 +269,12 @@ def resolve_local_execution_task_id(
     owner = getattr(task_info_lookup, "__self__", None)
     plan_coord = getattr(owner, "plan_coordinator", None) if owner is not None else None
     if plan_coord is None:
+        if owner is not None and not isinstance(owner, dict) and hasattr(owner, "task_state"):
+            _LOGGER.warning(
+                "TaskManager is missing plan_coordinator while resolving plan/recovery root_task_id; returning task_id. "
+                "event=protocol1_routing_missing_plan_coordinator task_id=%s",
+                task_id,
+            )
         return task_id
     current = str(task_id).strip()
     seen: set[str] = set()

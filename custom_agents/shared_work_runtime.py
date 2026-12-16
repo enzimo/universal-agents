@@ -582,8 +582,19 @@ async def _release_unwanted_grant(
     meta = getattr(task_info, "meta", None)
     token = extract_authority_token_from_meta(meta, allow_schedule_permit=False) if meta is not None else None
     tm = getattr(agent, "task_manager", None)
-    ops_coord = getattr(tm, "runtime_operations_coordinator", None)
-    root_id = str(ops_coord.resolve_root_task_id(task_id) if ops_coord is not None else task_id).strip() or task_id
+    if tm is not None:
+        ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+        if ops_coord is None:
+            logger.warning(
+                "TaskManager is missing runtime_operations_coordinator while resolving root_task_id for late shared_work grant; using task_id. "
+                "event=shared_work_missing_runtime_operations_coordinator task_id=%s",
+                task_id,
+            )
+            root_id = str(task_id).strip() or task_id
+        else:
+            root_id = str(ops_coord.resolve_root_task_id(task_id)).strip() or task_id
+    else:
+        root_id = str(task_id).strip() or task_id
     matched = match_root_task_authority(token, expected_root_task_id=root_id)
     if matched is None:
         logger.warning(

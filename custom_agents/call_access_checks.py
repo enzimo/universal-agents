@@ -570,19 +570,23 @@ def _aar_review_extra_ops(
         return ()
     if agent is not None:
         tasks = getattr(agent, "task_manager", None)
-        if (
-            tasks is not None
-            and getattr(tasks, "operations_runtime", None) is not None
-            and getattr(tasks, "after_action_report_coordinator", None) is not None
-        ):
-            review, error = lookup_pending_aar_review_for_lesson(
-                agent,
-                person_id=person_id,
-                review_id=review_id,
-                report_id=report_id,
-            )
-            if error is not None or review is None or not aar_review_matches_person(review, person_id):
-                return ()
+        if tasks is not None and getattr(tasks, "operations_runtime", None) is not None:
+            if getattr(tasks, "after_action_report_coordinator", None) is None:
+                logger.warning(
+                    "TaskManager is missing after_action_report_coordinator while checking AAR review access. "
+                    "event=call_access_checks_missing_aar_coordinator review_id=%s report_id=%s",
+                    review_id,
+                    report_id,
+                )
+            else:
+                review, error = lookup_pending_aar_review_for_lesson(
+                    agent,
+                    person_id=person_id,
+                    review_id=review_id,
+                    report_id=report_id,
+                )
+                if error is not None or review is None or not aar_review_matches_person(review, person_id):
+                    return ()
     resolution = catalog.resolve_function("knowledge_write", {"page": lesson.page})
     return (OperationCheck(resolution=resolution, hand_on_for_task=True),)
 

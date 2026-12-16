@@ -368,7 +368,7 @@ class RequestLink:
     """The request a plan step, recovery task or delegated task runs for, as this agent holds it.
 
     Found by ``linked_request`` only through the task manager's plan-step,
-    recovery and delegation links (``TaskManager.resolve_root_task_id``),
+    recovery and delegation links (``TaskManager.runtime_operations_coordinator.resolve_root_task_id``),
     never from a message or a model. ``root_task_id`` is the task it runs for
     (None when the task is its own request, or its parent is not held here);
     ``info`` is that task when it may share the task's files: a request

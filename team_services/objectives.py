@@ -590,39 +590,6 @@ class _TeamObjectiveManager:
     def get_objective(self, objective_id: str) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.get_objective(objective_id)
 
-    def get_user_owned_objective(
-        self,
-        objective_id: str,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        adopt_live_custody: bool = True,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.get_user_owned_objective(
-            objective_id,
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            adopt_live_custody=adopt_live_custody,
-        )
-
-    def list_user_owned_objectives(
-        self,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        limit: int = 500,
-        include_closed: bool = False,
-    ) -> list[ObjectiveRecord]:
-        return self.objective_coordinator.list_user_owned_objectives(
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            limit=limit,
-            include_closed=include_closed,
-        )
-
-    def update_objective_status(self, *args: Any, **kwargs: Any) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.update_objective_status(*args, **kwargs)
-
 
 @dataclass(frozen=True)
 class _PreparedControl:
@@ -846,7 +813,7 @@ class ObjectiveOperations:
                 if record is None:
                     continue
                 plan = (
-                    self._manager.plan_coordinator.get_plan(record.current_plan_id)
+                    self._manager.get_plan(record.current_plan_id)
                     if record.current_plan_id
                     else None
                 )
@@ -884,7 +851,7 @@ class ObjectiveOperations:
             )
             if adopted is None:
                 continue
-            plan = self._manager.plan_coordinator.get_plan(adopted.current_plan_id) if adopted.current_plan_id else None
+            plan = self._manager.get_plan(adopted.current_plan_id) if adopted.current_plan_id else None
             policy_status = self._read_work_policy_status(adopted)
             page.append((adopted, plan, policy_status))
         return page, total

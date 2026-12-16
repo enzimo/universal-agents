@@ -1013,7 +1013,7 @@ def test_capability_attachments_and_tool_groups_are_gone() -> None:
             25,
         ),
         ("custom_agents/strands_agent.py", "UniversalAgent", 230, 1_815),
-        ("custom_agents/task_manager.py", "TaskManager", 96, 1_149),
+        ("custom_agents/task_manager.py", "TaskManager", 96, 1_156),
         (
             "secure_tool_broker/service.py",
             "SecureToolBrokerService",
@@ -2770,7 +2770,6 @@ _TASK_MANAGER_RECEIVER_NAMES: frozenset[str] = frozenset(
         "self.task_manager",
         "agent.task_manager",
         "self._task_manager",
-        "self._manager",
         "self.manager",
         "worker.task_manager",
         "lead.task_manager",
@@ -2857,6 +2856,31 @@ def test_removed_task_manager_forwarders_are_not_referenced() -> None:
     }
     reintroduced = sorted(current_methods & _REMOVED_TASK_MANAGER_FORWARDERS)
     assert not reintroduced, f"Removed TaskManager forwarders reintroduced: {reintroduced}"
+
+    # Host mixins and Protocols must not keep stale declarations for removed TaskManager forwarders.
+    stale_host_decls: list[str] = []
+    for rel_host, host_cls_name in (
+        ("custom_agents/task_manager_terminalization.py", "TaskManagerTerminalizationMixin"),
+        ("custom_agents/task_human_interaction_blockers.py", "TaskHumanInteractionBlockerHost"),
+    ):
+        host_tree = _parsed_ast(REPO_ROOT / rel_host)
+        host_cls = next(
+            (n for n in host_tree.body if isinstance(n, ast.ClassDef) and n.name == host_cls_name),
+            None,
+        )
+        assert host_cls is not None, f"{host_cls_name} not found in {rel_host}"
+        for stmt in host_cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in _REMOVED_TASK_MANAGER_FORWARDERS:
+                stale_host_decls.append(f"{rel_host}:{stmt.lineno} declares removed method {stmt.name}")
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id in _REMOVED_TASK_MANAGER_FORWARDERS
+            ):
+                stale_host_decls.append(f"{rel_host}:{stmt.lineno} annotates removed attribute {stmt.target.id}")
+    assert not stale_host_decls, "Stale TaskManager forwarder declarations on host types:\n" + "\n".join(
+        stale_host_decls
+    )
 
     prod_violations: list[str] = []
     for path in sorted(_production_module_map().values()):

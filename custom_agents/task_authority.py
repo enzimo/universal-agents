@@ -47,19 +47,26 @@ def active_bound_root_task_id(agent: Any) -> Optional[str]:
     if not current:
         return None
     tm = getattr(agent, "task_manager", None)
-    ops_coord = getattr(tm, "runtime_operations_coordinator", None)
-    if ops_coord is not None:
-        try:
-            candidate = ops_coord.resolve_root_task_id(current)
-            if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip()
-        except Exception as exc:
+    if tm is not None:
+        ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+        if ops_coord is None:
             _LOGGER.warning(
-                "Failed to resolve root_task_id for active bound turn; using bound_task_id. "
-                "event=task_authority_root_resolve_failed task_id=%s error=%s",
+                "TaskManager is missing runtime_operations_coordinator while resolving bound root_task_id; using bound_task_id. "
+                "event=task_authority_missing_runtime_operations_coordinator task_id=%s",
                 current,
-                exc,
             )
+        else:
+            try:
+                candidate = ops_coord.resolve_root_task_id(current)
+                if isinstance(candidate, str) and candidate.strip():
+                    return candidate.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Failed to resolve root_task_id for active bound turn; using bound_task_id. "
+                    "event=task_authority_root_resolve_failed task_id=%s error=%s",
+                    current,
+                    exc,
+                )
     return str(current).strip() or None
 
 

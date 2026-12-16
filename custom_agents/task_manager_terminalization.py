@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Callable, Collection, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
+    from custom_agents.task_manager_objectives import ObjectiveCoordinator
+    from custom_agents.task_manager_plans import PlanCoordinator
+    from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
+    from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
 
 from custom_agents.task_manager_ports import run_task_archive_callbacks
 from custom_agents.task_records import TaskInfo
@@ -250,18 +257,15 @@ class TaskManagerTerminalizationMixin:
     _owner_agent_id: Optional[str]
     _owner_agent_name: Optional[str]
     objective_work_coordinator: Any
+    plan_coordinator: PlanCoordinator
+    objective_coordinator: ObjectiveCoordinator
+    runtime_operations_coordinator: RuntimeOperationsCoordinator
+    runtime_snapshot_coordinator: RuntimeSnapshotCoordinator
+    after_action_report_coordinator: AfterActionReportCoordinator
     get_task_info: Callable[[str], Optional[TaskInfo]]
     is_terminal_state: Callable[[ProgressState], bool]
-    try_transition_task_state: Callable[..., bool]
     append_history_entry: Callable[..., Any]
     _emit_activity: Callable[..., Any]
-    merge_recovery_result_and_resume_original: Callable[..., Any]
-    merge_plan_step_result_and_continue: Callable[..., Any]
-    review_objective_after_task_terminal: Callable[..., Any]
-    objective_id_for_task_end: Callable[[str], Optional[str]]
-    begin_after_action_report_completion_window: Callable[
-        ..., List[AfterActionReportReviewBatchRecord]
-    ]
 
     def _remember_archived_lineage(self, task_id: str, archive_id: str) -> None:
         """Remember the archive row id of a task whose archive insert was skipped as already present."""

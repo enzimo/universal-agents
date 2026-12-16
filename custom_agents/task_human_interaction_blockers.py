@@ -157,12 +157,15 @@ def answer_held(blocker: Mapping[str, Any] | None, holder_id: str | None = None)
     return holder_id is None or blocker.get(ANSWER_HELD_BY_KEY) == holder_id
 
 
+class _RuntimeSnapshotPersistHost(Protocol):
+    def _persist_runtime_state(self) -> None: ...
+
+
 class TaskHumanInteractionBlockerHost(Protocol):
     """Minimal TaskManager state needed to maintain blocker projections."""
 
     task_state: TaskRuntimeState
-
-    def _persist_runtime_state(self) -> None: ...
+    runtime_snapshot_coordinator: _RuntimeSnapshotPersistHost
 
 
 def record_human_interaction_blocker(
