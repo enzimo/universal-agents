@@ -1,16 +1,20 @@
-"""Scoped read-only agent telemetry inspection tools (`fn:telemetry`, C04, C05, A6).
+"""Scoped read-only agent telemetry inspection tools (`fn:telemetry`, C04, C05, C112-C114, A6).
 
 Security and privacy invariants:
 - Uses ONLY ``ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN`` (never the write-only ingest token,
   shared user token, or admin token).
 - Caller identity is derived strictly from ``custom_agents.access_runtime.verified_person_id``
-  — NEVER from tool arguments or unverified gateway message fields.
+  — NEVER from tool arguments or unverified gateway message fields. Any unexpected exception
+  from identity verification fails closed immediately (C113).
 - Built-in system maintenance agents (e.g. ``InternalImprovementAgent``) ALWAYS route to
   ``/api/agent/telemetry/system/*`` (team-wide metadata aggregates and structural observations
   only) and are refused row-level actions, timelines, traces, and entity/task/agent groupings.
 - Unverified person claims (a task carrying person gateway metadata whose signed token failed
   verification) fail closed instead of falling back to system or team access.
 - ``include_debug``, ``team_id``, and ``owner`` are never accepted as model parameters.
+- All HTTP calls are non-blocking async ``aiohttp`` requests with strict response byte caps
+  and bounded span counts so large traces never block the event loop or overflow model context
+  (C114).
 """
 
 from __future__ import annotations
@@ -18,11 +22,10 @@ from __future__ import annotations
 import json
 import logging
 import os
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any, Mapping
 
+import aiohttp
 from strands import tool
 
 from custom_agents.access_runtime import verified_person_id
@@ -44,6 +47,10 @@ _PERSON_ALLOWED_USAGE_GROUPS = frozenset(
 )
 _DEFAULT_HTTP_TIMEOUT_SECONDS = 15.0
 _MAX_AGENT_RESULT_LIMIT = 200
+_MAX_AGENT_RESPONSE_BYTES = 262_144  # 256 KiB cap for standard telemetry responses (C114)
+_MAX_TRACE_FETCH_BYTES = 524_288  # 512 KiB raw fetch cap before span trimming (C114)
+_DEFAULT_TRACE_MAX_SPANS = 100
+_HARD_TRACE_MAX_SPANS = 200
 
 
 class _TelemetryAccessError(RuntimeError):
@@ -71,18 +78,20 @@ def _is_system_only_agent(agent: Any) -> bool:
 
 
 def _resolve_agent_telemetry_audience(agent: Any) -> tuple[str, str | None]:
-    """Return ``("person", verified_owner)`` or ``("system", None)``; fail closed on unverified claims."""
+    """Return ``("person", verified_owner)`` or ``("system", None)``; fail closed on errors or unverified claims."""
     if _is_system_only_agent(agent):
         return "system", None
 
     try:
         owner = verified_person_id(agent)
-    except Exception as exc:  # noqa: BLE001 - fail closed
+    except Exception as exc:  # noqa: BLE001 - C113: fail closed immediately on verification errors
         logger.warning(
             "Telemetry tool failed to verify task person identity. event=telemetry_tool_identity_error error=%s",
             exc,
         )
-        owner = None
+        raise _TelemetryAccessError(
+            "Unable to verify caller identity; telemetry inspection is refused."
+        ) from exc
 
     cleaned_owner = _clean_text(owner) if owner else ""
     if cleaned_owner:
@@ -106,16 +115,14 @@ def _resolve_agent_telemetry_audience(agent: Any) -> tuple[str, str | None]:
 
 
 def _resolve_collector_base_url(agent: Any) -> str:
-    candidates = [
-        getattr(getattr(agent, "activity_client", None), "base_url", None),
-        getattr(agent, "_activity_collector_base_url", None),
-        getattr(
-            getattr(getattr(agent, "config", None), "activity_collector", None),
-            "base_url",
-            None,
-        ),
+    """Resolve the collector base URL from real ``StrandsAgent`` attributes or env fallback (C112)."""
+    activity_client = getattr(agent, "_activity_client", None)
+    client_settings = getattr(activity_client, "settings", None)
+    candidates = (
+        getattr(agent, "activity_collector_base_url", None),
+        getattr(client_settings, "base_url", None),
         os.environ.get("ACTIVITY_COLLECTOR_BASE_URL"),
-    ]
+    )
     for raw in candidates:
         if isinstance(raw, str) and raw.strip():
             url = raw.strip().rstrip("/")
@@ -142,20 +149,31 @@ def _resolve_agent_query_token(agent: Any) -> str:
     )
 
 
-def _clamp_limit(limit: int, *, default: int = 50) -> int:
+def _clamp_limit(limit: int, *, default: int = 50, maximum: int = _MAX_AGENT_RESULT_LIMIT) -> int:
     try:
         parsed = int(limit)
     except (TypeError, ValueError):
         return default
-    return max(1, min(_MAX_AGENT_RESULT_LIMIT, parsed))
+    return max(1, min(maximum, parsed))
 
 
-def _query_collector(
+async def _read_bounded_bytes(resp: aiohttp.ClientResponse, max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most ``max_bytes`` from an aiohttp response; returns ``(data, exceeded)`` (C114)."""
+    buf = bytearray()
+    async for chunk in resp.content.iter_chunked(16_384):
+        if len(buf) + len(chunk) > max_bytes:
+            return bytes(buf), True
+        buf.extend(chunk)
+    return bytes(buf), False
+
+
+async def _fetch_collector_json(
     agent: Any,
     *,
     path: str,
     params: Mapping[str, Any] | None = None,
-) -> str:
+    max_response_bytes: int = _MAX_AGENT_RESPONSE_BYTES,
+) -> dict[str, Any]:
     base_url = _resolve_collector_base_url(agent)
     token = _resolve_agent_query_token(agent)
     clean_params: dict[str, str] = {}
@@ -163,40 +181,40 @@ def _query_collector(
         text = _clean_text(val)
         if text:
             clean_params[key] = text
-    qs = urllib.parse.urlencode(clean_params)
     url = f"{base_url}{path}"
-    if qs:
-        url = f"{url}?{qs}"
-    req = urllib.request.Request(
-        url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/json",
-        },
-    )
+    timeout = aiohttp.ClientTimeout(total=_DEFAULT_HTTP_TIMEOUT_SECONDS)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
     try:
-        with urllib.request.urlopen(req, timeout=_DEFAULT_HTTP_TIMEOUT_SECONDS) as resp:
-            raw_body = resp.read().decode("utf-8", errors="replace")
-            try:
-                parsed_json = json.loads(raw_body)
-            except json.JSONDecodeError:
-                return json.dumps({"error": "Telemetry collector returned non-JSON output."})
-            return json.dumps(parsed_json, default=str)
-    except urllib.error.HTTPError as exc:
-        detail = ""
-        try:
-            detail = exc.read().decode("utf-8", errors="replace").strip()[:300]
-        except Exception:  # noqa: BLE001
-            detail = ""
-        return json.dumps(
-            {
-                "error": detail or f"Telemetry query rejected (HTTP {exc.code}).",
-                "status": exc.code,
-            }
-        )
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url, params=clean_params, headers=headers) as resp:
+                raw_bytes, exceeded = await _read_bounded_bytes(resp, max_response_bytes)
+                if resp.status >= 400:
+                    detail = raw_bytes.decode("utf-8", errors="replace").strip()[:300]
+                    return {
+                        "error": detail or f"Telemetry query rejected (HTTP {resp.status}).",
+                        "status": resp.status,
+                    }
+                if exceeded:
+                    return {
+                        "error": (
+                            f"Telemetry response exceeded the {max_response_bytes // 1024} KiB "
+                            "agent context limit. Narrow the query with since/until, tool_name, "
+                            "task_id, or a smaller limit."
+                        ),
+                        "truncated": True,
+                    }
+                try:
+                    parsed_json = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    return {"error": "Telemetry collector returned non-JSON output."}
+                if isinstance(parsed_json, dict):
+                    return parsed_json
+                return {"result": parsed_json}
     except Exception as exc:  # noqa: BLE001
-        return json.dumps({"error": f"Unable to reach telemetry collector: {exc}"})
+        return {"error": f"Unable to reach telemetry collector: {exc}"}
 
 
 def _require_agent() -> Any:
@@ -207,7 +225,7 @@ def _require_agent() -> Any:
 
 
 @tool
-def get_telemetry_summary(
+async def get_telemetry_summary(
     since: str = "",
     until: str = "",
     named_agent_type: str = "",
@@ -234,14 +252,20 @@ def get_telemetry_summary(
         }
         if audience == "person" and owner:
             params["owner"] = owner
-            return _query_collector(agent, path="/api/agent/telemetry/person/summary", params=params)
-        return _query_collector(agent, path="/api/agent/telemetry/system/summary", params=params)
+            data = await _fetch_collector_json(
+                agent, path="/api/agent/telemetry/person/summary", params=params
+            )
+        else:
+            data = await _fetch_collector_json(
+                agent, path="/api/agent/telemetry/system/summary", params=params
+            )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def get_telemetry_usage(
+async def get_telemetry_usage(
     group_by: str = "model",
     since: str = "",
     until: str = "",
@@ -283,14 +307,20 @@ def get_telemetry_usage(
         }
         if audience == "person" and owner:
             params["owner"] = owner
-            return _query_collector(agent, path="/api/agent/telemetry/person/usage", params=params)
-        return _query_collector(agent, path="/api/agent/telemetry/system/usage", params=params)
+            data = await _fetch_collector_json(
+                agent, path="/api/agent/telemetry/person/usage", params=params
+            )
+        else:
+            data = await _fetch_collector_json(
+                agent, path="/api/agent/telemetry/system/usage", params=params
+            )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def get_telemetry_observations(
+async def get_telemetry_observations(
     since: str = "",
     until: str = "",
     named_agent_type: str = "",
@@ -315,18 +345,20 @@ def get_telemetry_observations(
         }
         if audience == "person" and owner:
             params["owner"] = owner
-            return _query_collector(
+            data = await _fetch_collector_json(
                 agent, path="/api/agent/telemetry/person/observations", params=params
             )
-        return _query_collector(
-            agent, path="/api/agent/telemetry/system/observations", params=params
-        )
+        else:
+            data = await _fetch_collector_json(
+                agent, path="/api/agent/telemetry/system/observations", params=params
+            )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def search_telemetry_actions(
+async def search_telemetry_actions(
     since: str = "",
     until: str = "",
     tool_name: str = "",
@@ -366,13 +398,16 @@ def search_telemetry_actions(
             "named_agent_type": named_agent_type,
             "limit": _clamp_limit(limit),
         }
-        return _query_collector(agent, path="/api/agent/telemetry/person/actions", params=params)
+        data = await _fetch_collector_json(
+            agent, path="/api/agent/telemetry/person/actions", params=params
+        )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def get_telemetry_timeline(
+async def get_telemetry_timeline(
     since: str = "",
     until: str = "",
     task_id: str = "",
@@ -404,13 +439,16 @@ def get_telemetry_timeline(
             "top_level_task_id": top_level_task_id,
             "limit": _clamp_limit(limit),
         }
-        return _query_collector(agent, path="/api/agent/telemetry/person/timeline", params=params)
+        data = await _fetch_collector_json(
+            agent, path="/api/agent/telemetry/person/timeline", params=params
+        )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def list_telemetry_traces(
+async def list_telemetry_traces(
     since: str = "",
     until: str = "",
     task_id: str = "",
@@ -442,16 +480,24 @@ def list_telemetry_traces(
             "top_level_task_id": top_level_task_id,
             "limit": _clamp_limit(limit, default=30),
         }
-        return _query_collector(agent, path="/api/agent/telemetry/person/traces", params=params)
+        data = await _fetch_collector_json(
+            agent, path="/api/agent/telemetry/person/traces", params=params
+        )
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 
 
 @tool
-def get_telemetry_trace(trace_id: str) -> str:
+async def get_telemetry_trace(
+    trace_id: str,
+    max_spans: int = _DEFAULT_TRACE_MAX_SPANS,
+) -> str:
     """Inspect the span tree of one local metadata-only OTLP trace visible to the verified person.
 
-    Returns 404 for another person's or unverified trace; refused on system maintenance runs.
+    Bounds the returned spans (default 100, maximum 200) and response size so large traces
+    never overflow model context. Returns 404 for another person's or unverified trace;
+    refused on system maintenance runs.
     """
     try:
         agent = _require_agent()
@@ -470,11 +516,24 @@ def get_telemetry_trace(trace_id: str) -> str:
         if not cleaned_trace:
             return json.dumps({"error": "trace_id is required."})
         encoded = urllib.parse.quote(cleaned_trace, safe="")
-        return _query_collector(
+        data = await _fetch_collector_json(
             agent,
             path=f"/api/agent/telemetry/person/traces/{encoded}",
             params={"owner": owner},
+            max_response_bytes=_MAX_TRACE_FETCH_BYTES,
         )
+        span_cap = _clamp_limit(
+            max_spans,
+            default=_DEFAULT_TRACE_MAX_SPANS,
+            maximum=_HARD_TRACE_MAX_SPANS,
+        )
+        spans = data.get("spans")
+        if isinstance(spans, list) and len(spans) > span_cap:
+            data = dict(data)
+            data["spans"] = spans[:span_cap]
+            data["truncated"] = True
+            data["returned_span_count"] = span_cap
+        return json.dumps(data, default=str)
     except _TelemetryAccessError as exc:
         return json.dumps({"error": str(exc)})
 

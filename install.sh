@@ -320,7 +320,7 @@ install_native_nats() {
 install_native() {
   warn "Native mode is experimental. The Docker bundle remains the supported and strongly recommended installation."
   command -v git >/dev/null 2>&1 || die "Experimental native mode requires git."
-  command -v cargo >/dev/null 2>&1 || die "Experimental native mode requires Rust/Cargo to build the Cedar evaluator and managed Sealbox service."
+  command -v cargo >/dev/null 2>&1 || die "Experimental native mode requires Rust/Cargo to build the Cedar evaluator, telemetry collector, and managed Sealbox service."
   python_executable="$(native_python)" || die "Experimental native mode requires Python 3.12 or 3.13."
 
   mkdir -p "$install_home" "$data_dir"
@@ -371,9 +371,10 @@ install_native() {
 
   install_native_nats "$bin_dir"
 
-  log "Building the Cedar authorization worker"
-  cargo build --locked --release --manifest-path "$app_dir/Cargo.toml" --bin ua-cedar-authorizer
+  log "Building the Cedar authorization worker and Rust telemetry collector"
+  cargo build --locked --release --manifest-path "$app_dir/Cargo.toml" --bin ua-cedar-authorizer --bin ua-telemetry
   install -m 755 "$app_dir/target/release/ua-cedar-authorizer" "$bin_dir/ua-cedar-authorizer"
+  install -m 755 "$app_dir/target/release/ua-telemetry" "$bin_dir/ua-telemetry"
 
   if [[ -d "$sealbox_dir/.git" ]]; then
     if [[ -n "$(git -C "$sealbox_dir" status --porcelain)" ]]; then

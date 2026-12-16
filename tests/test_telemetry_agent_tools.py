@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,10 @@ import pytest
 
 from access_catalog.catalog import load_catalog
 from assistant_gateway.config import GatewayInstanceConfig
+from custom_agents.activity_client import (
+    ActivityCollectorClient,
+    ActivityCollectorClientSettings,
+)
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_messages.contracts.access_v2 import AccessLevel
@@ -38,6 +43,8 @@ CEDAR_BIN = ROOT / "target" / "debug" / "ua-cedar-authorizer"
 
 
 def _make_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> GatewayInstanceConfig:
+    # C112: ensure ambient ACTIVITY_COLLECTOR_BASE_URL never masks agent attribute resolution.
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_BASE_URL", raising=False)
     monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "user-tok")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "admin-tok")
     monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "ingest-tok")
@@ -63,18 +70,32 @@ def _fake_agent(
     access_role: str | None = None,
     meta: MessageMeta | None = None,
     token_override: str | None = None,
+    url_source: str = "attribute",
 ) -> SimpleNamespace:
+    """Mirror real StrandsAgent attributes (C112): ``activity_collector_base_url`` or ``_activity_client.settings.base_url``."""
     task_info = SimpleNamespace(meta=meta) if meta is not None else None
     tm = SimpleNamespace(
         get_task_info=lambda tid: task_info if tid == "task_active" else None
     )
+    activity_collector_base_url: str | None = None
+    activity_client: ActivityCollectorClient | None = None
+    if url_source == "attribute":
+        activity_collector_base_url = base_url
+    elif url_source == "client":
+        activity_client = ActivityCollectorClient(
+            ActivityCollectorClientSettings(base_url=base_url),
+            logger=logging.getLogger(__name__),
+        )
+    else:
+        raise ValueError(f"Unsupported url_source: {url_source}")
     return SimpleNamespace(
         agent_id=f"agent_{named_agent_type}",
         team_id="team_tools",
         named_agent_type=named_agent_type,
         agent_type=named_agent_type,
         access_role=access_role,
-        activity_client=SimpleNamespace(base_url=base_url),
+        activity_collector_base_url=activity_collector_base_url,
+        _activity_client=activity_client,
         _activity_collector_agent_query_token=token_override,
         task_manager=tm,
         test_task_id="task_active" if meta is not None else None,
@@ -392,17 +413,22 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
 
         # ------------------------------------------------------------------
         # 1. Verified Person `alice` (TeamArchitect): sees Alice + team categorical ONLY
+        #    Exercises real StrandsAgent.activity_collector_base_url (C112).
         # ------------------------------------------------------------------
-        alice_agent = _fake_agent(base_url=collector.base_url, named_agent_type="TeamArchitect")
+        alice_agent = _fake_agent(
+            base_url=collector.base_url,
+            named_agent_type="TeamArchitect",
+            url_source="attribute",
+        )
         with (
             _bound_agent(alice_agent),
             patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
         ):
-            sum_alice = json.loads(telemetry_tools.get_telemetry_summary())
+            sum_alice = json.loads(await telemetry_tools.get_telemetry_summary())
             assert sum_alice["counts"]["turns"] == 2  # alice + team (NO bob, NO priv)
             assert sum_alice["usage_totals"]["total_tokens"] == 250
 
-            act_alice_raw = telemetry_tools.search_telemetry_actions()
+            act_alice_raw = await telemetry_tools.search_telemetry_actions()
             assert "ALICE_PRIVATE_PREVIEW" in act_alice_raw
             assert "act_team" in act_alice_raw
             for forbidden in (
@@ -416,12 +442,12 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             ):
                 assert forbidden not in act_alice_raw
 
-            tl_alice_raw = telemetry_tools.get_telemetry_timeline()
+            tl_alice_raw = await telemetry_tools.get_telemetry_timeline()
             assert "ALICE_TIMELINE_NOTE" in tl_alice_raw
             for forbidden in ("BOB_TIMELINE_NOTE", "TEAM_ACTIVITY_SUMMARY", "PRIVATE_THINKING_SECRET"):
                 assert forbidden not in tl_alice_raw
 
-            tr_list_alice = json.loads(telemetry_tools.list_telemetry_traces())
+            tr_list_alice = json.loads(await telemetry_tools.list_telemetry_traces())
             trace_ids = {t["trace_id"] for t in tr_list_alice["traces"]}
             assert trace_alice in trace_ids
             assert trace_team in trace_ids
@@ -429,10 +455,26 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             assert trace_priv not in trace_ids
 
             # Bob's trace returns 404; team trace strips status_message
-            bob_tr = json.loads(telemetry_tools.get_telemetry_trace(trace_bob))
+            bob_tr = json.loads(await telemetry_tools.get_telemetry_trace(trace_bob))
             assert bob_tr.get("status") == 404
-            team_tr_raw = telemetry_tools.get_telemetry_trace(trace_team)
+            team_tr_raw = await telemetry_tools.get_telemetry_trace(trace_team)
             assert "team status stripped" not in team_tr_raw
+
+        # ------------------------------------------------------------------
+        # 1b. Real StrandsAgent._activity_client.settings.base_url fallback (C112)
+        # ------------------------------------------------------------------
+        alice_client_agent = _fake_agent(
+            base_url=collector.base_url,
+            named_agent_type="TeamArchitect",
+            url_source="client",
+        )
+        with (
+            _bound_agent(alice_client_agent),
+            patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
+        ):
+            sum_via_client = json.loads(await telemetry_tools.get_telemetry_summary())
+            assert sum_via_client["counts"]["turns"] == 2
+            assert sum_via_client["usage_totals"]["total_tokens"] == 250
 
         # ------------------------------------------------------------------
         # 2. InternalImprovementAgent (System maintenance): aggregates ONLY, NEVER person previews/rows
@@ -441,27 +483,28 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             base_url=collector.base_url,
             named_agent_type="InternalImprovementAgent",
             access_role="system",
+            url_source="client",
         )
         # Even if verified_person_id returned a person, InternalImprovementAgent stays locked to /system/*
         with (
             _bound_agent(sys_agent),
             patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
         ):
-            sys_sum_raw = telemetry_tools.get_telemetry_summary()
+            sys_sum_raw = await telemetry_tools.get_telemetry_summary()
             sys_sum = json.loads(sys_sum_raw)
             assert sys_sum["counts"]["turns"] == 3  # alice + bob + team (NO priv)
             assert sys_sum["usage_totals"]["total_tokens"] == 650
 
             for allowed_gb in ("model", "provider", "agent_type", "day"):
-                res_u = json.loads(telemetry_tools.get_telemetry_usage(group_by=allowed_gb))
+                res_u = json.loads(await telemetry_tools.get_telemetry_usage(group_by=allowed_gb))
                 assert res_u["group_by"] == allowed_gb
                 assert "error" not in res_u
 
             for denied_gb in ("task", "agent", "objective", "schedule"):
-                res_bad = json.loads(telemetry_tools.get_telemetry_usage(group_by=denied_gb))
+                res_bad = json.loads(await telemetry_tools.get_telemetry_usage(group_by=denied_gb))
                 assert "error" in res_bad
 
-            sys_obs_raw = telemetry_tools.get_telemetry_observations()
+            sys_obs_raw = await telemetry_tools.get_telemetry_observations()
             for payload in (sys_sum_raw, sys_obs_raw):
                 for forbidden in (
                     "ALICE_PRIVATE_PREVIEW",
@@ -482,10 +525,10 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
 
             # Row-level tools refused on System maintenance agent
             for call_result in (
-                telemetry_tools.search_telemetry_actions(),
-                telemetry_tools.get_telemetry_timeline(),
-                telemetry_tools.list_telemetry_traces(),
-                telemetry_tools.get_telemetry_trace(trace_alice),
+                await telemetry_tools.search_telemetry_actions(),
+                await telemetry_tools.get_telemetry_timeline(),
+                await telemetry_tools.list_telemetry_traces(),
+                await telemetry_tools.get_telemetry_trace(trace_alice),
             ):
                 parsed = json.loads(call_result)
                 assert "error" in parsed
@@ -507,9 +550,76 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             _bound_agent(unverified_agent),
             patch.object(telemetry_tools, "verified_person_id", return_value=None),
         ):
-            res_unv = json.loads(telemetry_tools.get_telemetry_summary())
+            res_unv = json.loads(await telemetry_tools.get_telemetry_summary())
             assert "error" in res_unv
             assert "verify" in res_unv["error"].lower()
+
+        # ------------------------------------------------------------------
+        # 3b. Unexpected exception from verified_person_id -> FAILS CLOSED (C113)
+        #     even on a task with NO spoofed gateway metadata (never falls back to /system/*).
+        # ------------------------------------------------------------------
+        clean_agent = _fake_agent(
+            base_url=collector.base_url,
+            named_agent_type="TeamArchitect",
+            meta=None,
+        )
+        with (
+            _bound_agent(clean_agent),
+            patch.object(
+                telemetry_tools,
+                "verified_person_id",
+                side_effect=RuntimeError("authority verification failed"),
+            ),
+        ):
+            res_err = json.loads(await telemetry_tools.get_telemetry_summary())
+            assert "error" in res_err
+            assert "verify" in res_err["error"].lower()
+            assert "counts" not in res_err
+
+        # ------------------------------------------------------------------
+        # 3c. Bounded trace span trimming & HTTP response byte cap (C114)
+        # ------------------------------------------------------------------
+        big_trace = "55555555555555555555555555555555"
+        async with aiohttp.ClientSession() as session:
+            big_spans = [
+                _span(big_trace, f"55550000000000{i:02x}", "person", "alice", f"span-{i}")
+                for i in range(12)
+            ]
+            async with session.post(
+                f"{collector.base_url}/v1/traces",
+                headers=ingest_headers,
+                json={
+                    "resourceSpans": [
+                        {
+                            "resource": {
+                                "attributes": [
+                                    {"key": "service.name", "value": {"stringValue": "ua"}}
+                                ]
+                            },
+                            "scopeSpans": [{"scope": {"name": "ua.test"}, "spans": big_spans}],
+                        }
+                    ]
+                },
+            ) as resp:
+                assert resp.status == 200
+
+        with (
+            _bound_agent(alice_agent),
+            patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
+        ):
+            trimmed = json.loads(
+                await telemetry_tools.get_telemetry_trace(big_trace, max_spans=5)
+            )
+            assert trimmed["span_count"] == 12
+            assert trimmed["truncated"] is True
+            assert trimmed["returned_span_count"] == 5
+            assert len(trimmed["spans"]) == 5
+
+            with patch.object(telemetry_tools, "_MAX_TRACE_FETCH_BYTES", 512):
+                capped = json.loads(await telemetry_tools.get_telemetry_trace(big_trace))
+                assert capped.get("truncated") is True
+                assert "error" in capped
+                assert "limit" in capped["error"].lower()
 
         # ------------------------------------------------------------------
         # 4. Credential isolation: missing ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN fails closed
@@ -521,6 +631,6 @@ async def test_agent_telemetry_tools_enforce_full_visibility_and_credential_isol
             _bound_agent(alice_agent),
             patch.object(telemetry_tools, "verified_person_id", return_value="alice"),
         ):
-            res_no_tok = json.loads(telemetry_tools.get_telemetry_summary())
+            res_no_tok = json.loads(await telemetry_tools.get_telemetry_summary())
             assert "error" in res_no_tok
             assert "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN" in res_no_tok["error"]

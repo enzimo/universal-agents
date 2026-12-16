@@ -2602,12 +2602,19 @@ three full days elapse. Status displays a grace-period note
   invites (30d), and revoked/expired `gateway_user_web_tokens` (90d), while
   never touching `gateway_transcript_messages`, `gateway_requests`, or active
   unexpired tokens.
-- **Activity collector** (`storage/activity_collector_repository.py`,
-  `activity_collector/service.py`): stops writing duplicate `full_event_json`
+- **Activity collector / Rust telemetry (`rust/ua-telemetry`, launched via
+  `activity_collector/binary.py`)**: stops writing duplicate `full_event_json`
   (storing `""` while reconstructing from scalar columns + `details_json` and
-  reading legacy `full_event_json` rows seamlessly), and prunes `activity_events`
-  older than `retention.activity_events_days` (default 45d) on a 6-hourly
-  background task.
+  reading legacy 0.9/0.10 `full_event_json` rows seamlessly), and prunes
+  `activity_events`, `telemetry_turns`, `telemetry_actions` (including redacted
+  and admin debug previews), and `telemetry_spans` older than
+  `retention.activity_events_days` (default 45d) on a 6-hourly single-flight
+  background loop that respects the 3-day manager grace anchor in
+  `state/retention_run_manager.json` and writes
+  `state/retention_run_activity_collector.json` atomically. Telemetry previews
+  follow this 45-day retention schedule rather than per-person chat clean-up
+  (there is no delete-by-owner path). Declarative rules in
+  `storage/retention_rules.py` match the Rust retention tables 1-to-1.
 - **Adapter client ledger** (`assistant_gateway/adapter_host/client_state.py`,
   `runtime.py`): prunes accepted inbox rows and completed, acknowledged delivery
   rows older than 7 days on startup and once daily.
@@ -10049,21 +10056,49 @@ frames, and adds zero-turn fixed-message reminders:
   updates do not emit duplicate `WAITING_ON_AGENT` / `WAITING_ON_USER` events
   while genuine wait-kind switches and resumed delegation rounds still emit once
   (cleared on non-WAITING transitions, task release, and `_forget_task`).
-- **Activity Collector isolation and conversation-progress read (`storage/activity_collector_repository.py`, `activity_collector/service.py`):**
-  All team-wide `/api/user/*` and `/api/admin/*` activity listings exclude
-  `TaskActivityType.THINKING`, and ingests consisting solely of excluded types
-  skip dashboard SSE `_broadcast_refresh()` fan-out. A dedicated endpoint
-  `GET /api/user/conversation-progress` queries indexed `top_level_task_id`
-  rows in SQL (`list_lead_progress_events` and `summarize_root_delegations`) to
-  return TeamLead-only condensed steps (including TeamLead `DELEGATED` events
-  where `parent_task_id == root`), defensively collapsing consecutive
-  `WAITING_ON_AGENT` duplicates while preserving the earliest step id and
-  `created_at` timestamp, and direct-child delegation counts unaffected by
-  chatty worker events. **Residual collector-token boundary:** because
-  `/api/user/conversation-progress` shares `ACTIVITY_COLLECTOR_USER_TOKEN` with
-  other `/api/user/*` endpoints, any holder of that token can query it directly;
-  Web Chat browsers never receive the collector token and always read through
-  the owner-scoped gateway endpoint below.
+- **Rust Telemetry & Activity Collector (`rust/ua-telemetry`, `activity_collector/binary.py`, `custom_agents/telemetry_capture.py`, `custom_tools/providers/telemetry.py`):**
+  The standalone Rust binary `ua-telemetry` completely replaces the retired
+  Python collector with SQLite WAL + PostgreSQL (libpq-compatible DSN, TLS
+  `sslmode`, `search_path`, and advisory schema-setup lock) parity, monotonic
+  cross-table `telemetry_seq` watermarks for immutable `through_sequence`
+  analysis scopes, and in-place 0.9/0.10 upgrade compatibility (`ua-telemetry
+  schema --dialect sqlite|postgres`). Python capture hooks (`turn.py`,
+  `activity_callbacks.py`, `access_runtime.py`, `activity_client.py` with
+  isolated activity vs. telemetry buffers) emit per-turn raw token/cache/
+  reasoning/latency/failover records (explicit `usage_status`: `observed`,
+  `partial`, `missing` — no dollar pricing tables) and correlated tool-action
+  lifecycle events unified on `step_tool_call_id` (`action_id`) with
+  `SensitiveContentRules` + Rust defense-in-depth redaction (`preview_max_chars`
+  default 512 chars; admin opt-in `debug_preview` up to 4 KB). When `otel.enabled`
+  is true and no external `otel.otlp_endpoint` or
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is configured, `otel_runtime.py`
+  auto-routes traces locally to `{activity_collector.base_url}/v1/traces` with
+  gzip compression, SDK content redaction, and in-memory bearer auth (never via
+  `OTEL_EXPORTER_OTLP_HEADERS` and never sent to external endpoints); `ua-telemetry`
+  stores metadata-only spans in `telemetry_spans` with strict attribute allowlists
+  and message-event stripping. All team-wide `/api/user/*` and `/api/admin/*`
+  activity listings and upgraded dashboards exclude `TaskActivityType.THINKING`,
+  and ingests consisting solely of excluded types skip dashboard SSE
+  `_broadcast_refresh()` fan-out. Four separate bearer tokens with constant-time
+  SHA-256 verification enforce strict audience boundaries: write-only
+  `ACTIVITY_COLLECTOR_INGEST_TOKEN`, `ACTIVITY_COLLECTOR_USER_TOKEN`,
+  `ACTIVITY_COLLECTOR_ADMIN_TOKEN`, and `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN`
+  for read-only `fn:telemetry` agent tools (`/api/agent/telemetry/person/*`
+  for verified-person callers via `verified_person_id`, `/api/agent/telemetry/system/*`
+  aggregate-only for `InternalImprovementAgent`, failing closed on unverified
+  claims or verification errors). Operators inspect telemetry via `ua-telemetry`
+  or `assistant_cli telemetry` (`summary`, `timeline`, `actions`, `usage`,
+  `observations`, `traces`, `trace`, `scope`, `doctor`, `backup`). A dedicated
+  endpoint `GET /api/user/conversation-progress` queries indexed
+  `top_level_task_id` rows in SQL to return TeamLead-only condensed steps
+  (including TeamLead `DELEGATED` events where `parent_task_id == root`),
+  defensively collapsing consecutive `WAITING_ON_AGENT` duplicates while
+  preserving the earliest step id and `created_at` timestamp, and direct-child
+  delegation counts unaffected by chatty worker events. **Residual collector-token
+  boundary:** because `/api/user/conversation-progress` shares
+  `ACTIVITY_COLLECTOR_USER_TOKEN` with other `/api/user/*` endpoints, any holder
+  of that token can query it directly; Web Chat browsers never receive the
+  collector token and always read through the owner-scoped gateway endpoint below.
 - **Owner-scoped gateway endpoint (`assistant_gateway/application/web_chat_live_progress.py`, `assistant_gateway/application/task_progress.py`, `assistant_gateway/http_activity_source.py`, `assistant_gateway/interactive_apps/website_handlers/conversation.py`):**
   `GET /api/web-chat/sessions/{session_key}/live-progress` requires a signed-in
   Web Chat session (`401` otherwise), enforces canonical owner access (`404` on

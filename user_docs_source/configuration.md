@@ -533,7 +533,7 @@ is read live at the next hourly check without a restart and does not use the
 retention:
   quiet_scheduled_runs_days: 14   # Silent scheduled runs that notified nobody (0 keeps forever)
   audit_history_days: 90          # Access refusals, decided requests, AAR reviews, identity events
-  activity_events_days: 45        # Curated activity collector dashboard events
+  activity_events_days: 45        # Activity dashboard events and telemetry records (turns, tool actions/previews, local OTLP spans)
   execution_records_days: 60      # Terminal execution run attempts + unreferenced execution artifacts
 ```
 
@@ -2215,7 +2215,18 @@ The activity collector needs user and admin tokens in env. Verify:
 
 - `ACTIVITY_COLLECTOR_USER_TOKEN` is present.
 - `ACTIVITY_COLLECTOR_ADMIN_TOKEN` is present.
+- `ACTIVITY_COLLECTOR_INGEST_TOKEN` is present (write-only ingest for activity events, turns, tool actions, and local OTLP traces).
+- `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN` is present when using read-only `fn:telemetry` agent tools (generated automatically on setup and upgrades).
 - `activity_collector.base_url` is reachable by manager and spawned agents.
+
+#### Telemetry Collector (`ua-telemetry`), Local OTLP Traces, and CLI
+
+The activity and telemetry collector runs as the standalone Rust binary `ua-telemetry` (supporting both SQLite WAL and PostgreSQL via `ACTIVITY_COLLECTOR_POSTGRES_DSN` or `POSTGRES_DSN`). Alongside live activity panels on `/user` and `/admin`, it records per-turn raw token counts and usage coverage (`observed`, `partial`, or `missing` — never estimated dollar costs), correlated tool-action lifecycles (`proposed`, `allowed`, `denied`, `started`, `completed`, `failed`) with redacted previews (`preview_max_chars: 512` by default, optional admin-only `debug_preview_enabled: true` up to `4096` chars), diagnostic observations, and metadata-only local OTLP traces (`POST /v1/traces`).
+
+- **OpenTelemetry traces (`otel.otlp_endpoint`):** When `otel.enabled: true` and `otel.enable_traces: true` are set with `otel.otlp_endpoint` left empty (and `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` unset), traces auto-route locally to `{activity_collector.base_url}/v1/traces` with gzip compression, content redaction, and in-memory bearer authentication. To send traces to an external collector instead, set `otel.otlp_endpoint` explicitly (for example, the standard local external default `http://localhost:4318/v1/traces`); the collector ingest token is never sent to external endpoints. Metrics stay on their existing destination and are never sent to `ua-telemetry`.
+- **Operator CLI:** Inspect telemetry directly from the terminal with `assistant_cli telemetry` (or `ua-telemetry` directly): `summary`, `timeline`, `actions`, `usage`, `observations`, `traces`, `trace <trace_id>`, `scope create|list|show` (immutable `through_sequence` watermarked snapshots), `doctor`, and `backup <dest_path>`.
+- **Retention:** Telemetry turns, tool actions (including redacted and debug previews), and local OTLP spans follow the same `retention.activity_events_days` schedule (default 45 days) as `activity_events`.
+- **Scoped agent tools (`fn:telemetry`):** TeamLead and `InternalImprovementAgent` can request read-only `fn:telemetry` tools on demand. Person-scoped runs see only that verified person's work plus shared team metadata; `InternalImprovementAgent` sees only team-wide metadata aggregates and structural observations and never private person previews.
 - The collector process starts in logs.
 
 API clients send the matching token in an `Authorization: Bearer ...` header.

@@ -48,7 +48,7 @@ class CollectorStorageSettings(BaseModel):
 
     @field_validator("backend")
     @classmethod
-    def _validate_backend(cls, value: str) -> str:
+    def _validate_backend(_cls, value: str) -> str:
         normalized = str(value or STORAGE_DEFAULTS.backend.value).strip().lower()
         if normalized == STORAGE_BACKEND_POSTGRESQL_ALIAS:
             normalized = STORAGE_BACKEND_POSTGRES
@@ -89,7 +89,7 @@ class ActivityCollectorSettings(BaseModel):
 
     @field_validator("base_url", "otel_trace_base_url", mode="before")
     @classmethod
-    def _normalize_optional_url(cls, value: Any) -> Optional[str]:
+    def _normalize_optional_url(_cls, value: Any) -> Optional[str]:
         normalized = _normalized_optional_string(value)
         if not normalized:
             return None
@@ -97,13 +97,13 @@ class ActivityCollectorSettings(BaseModel):
 
     @field_validator("bind_host", mode="before")
     @classmethod
-    def _normalize_bind_host(cls, value: Any) -> str:
+    def _normalize_bind_host(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         return normalized or ACTIVITY_COLLECTOR_DEFAULTS.bind_host.value
 
     @field_validator("user_url_path", "admin_url_path", mode="before")
     @classmethod
-    def _normalize_url_path(cls, value: Any) -> str:
+    def _normalize_url_path(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         if not normalized:
             normalized = "/"
@@ -113,13 +113,13 @@ class ActivityCollectorSettings(BaseModel):
 
     @field_validator("ingest_token_env_var", mode="before")
     @classmethod
-    def _normalize_ingest_token_env_var(cls, value: Any) -> str:
+    def _normalize_ingest_token_env_var(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         return normalized or ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value
 
     @field_validator("bind_port", mode="before")
     @classmethod
-    def _normalize_bind_port(cls, value: Any) -> int:
+    def _normalize_bind_port(_cls, value: Any) -> int:
         try:
             parsed = int(value)
         except (TypeError, ValueError) as exc:
@@ -139,7 +139,7 @@ class ActivityCollectorSettings(BaseModel):
         mode="before",
     )
     @classmethod
-    def _normalize_float_settings(cls, value: Any, info: Any) -> float:
+    def _normalize_float_settings(_cls, value: Any, info: Any) -> float:
         try:
             parsed = float(value)
         except (TypeError, ValueError) as exc:
@@ -160,7 +160,7 @@ class ActivityCollectorSettings(BaseModel):
         mode="before",
     )
     @classmethod
-    def _normalize_int_settings(cls, value: Any, info: Any) -> int:
+    def _normalize_int_settings(_cls, value: Any, info: Any) -> int:
         try:
             parsed = int(value)
         except (TypeError, ValueError) as exc:
@@ -267,5 +267,5 @@ class OTelSettings(BaseModel):
 
     @field_validator("otlp_endpoint", "service_name", mode="before")
     @classmethod
-    def _normalize_optional_strings(cls, value: Any) -> Optional[str]:
+    def _normalize_optional_strings(_cls, value: Any) -> Optional[str]:
         return _normalized_optional_string(value)

@@ -15,7 +15,10 @@ MCP servers and specialists (`fn:capabilities`) are made available when you acti
 Other groups this skill uses wait until a step needs them: worker pools
 (`fn:worker_pools`), access workflows (`fn:access_workflows`), access proposals
 (`fn:access_proposals`), runtime settings (`fn:runtime_settings`), the
-heartbeat checklist (`fn:heartbeat`) and team skills (`fn:team_skill_plans`).
+heartbeat checklist (`fn:heartbeat`), team skills (`fn:team_skill_plans`), and
+scoped read-only telemetry inspection (`fn:telemetry`, returning verified-person
+or system-aggregate telemetry summaries, raw token usage/coverage, observations,
+and for verified people their correlated actions, timelines, and local traces).
 Call their functions through `call_tool` when they are in your tool index;
 otherwise load the group first, for example
 `use_tools(tool_ids=['fn:access_workflows'])`, and it is in your list from

@@ -19,9 +19,16 @@ every other line ``diff`` prints needs an upgrade step (a new column:
 ``storage.table_columns.ensure_column``) or a note on why the older form is
 harmless; ``diff`` then exits with status 1.
 
-Capture a release from a run that passes, with its Cedar authorizer built
-(``cargo build -p ua-cedar-authorizer``) so the access tests run:
-``scripts/run_tests.sh fast --capture-schema FILE``. A release from before the
+Capture a release from a run that passes, with its Cedar authorizer and
+telemetry collector built (``cargo build -p ua-cedar-authorizer -p ua-telemetry``)
+so the access and telemetry tests run:
+``scripts/run_tests.sh fast --capture-schema FILE``. To append the Rust
+``ua-telemetry`` SQLite schema to a capture (since ``ua-telemetry`` owns its
+tables in Rust rather than Python's ``sqlite3``), run:
+
+    scripts/upgrade_schema_fixture.py capture-telemetry FILE
+
+A release from before the
 recorder (0.9) is captured in a checkout of its tag with
 tests/upgrade_schemas.py and this script copied in:
 ``python -m pytest -p tests.upgrade_schemas -m "not live and not external"
@@ -34,12 +41,14 @@ import argparse
 import importlib
 import re
 import sqlite3
+import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from activity_collector.binary import resolve_telemetry_binary  # noqa: E402
 from storage.sqlite_vec_support import load_sqlite_vec  # noqa: E402
 
 HEADER = """-- Oldest form of every table, index and trigger the {label} releases created (SQLite),
@@ -259,6 +268,47 @@ def diff(fixture: Path, capture: Path) -> int:
     return 1 if steps else 0
 
 
+def _split_sql_statements(raw_sql: str) -> list[str]:
+    """Split multi-line SQL DDL into normalized single-line statements (C09)."""
+    statements: list[str] = []
+    buffer: list[str] = []
+    for raw_line in raw_sql.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("--"):
+            continue
+        buffer.append(stripped)
+        candidate = " ".join(buffer)
+        if sqlite3.complete_statement(candidate):
+            statements.append(re.sub(r"\s+", " ", candidate).rstrip(";").strip())
+            buffer.clear()
+    if buffer:
+        leftover = re.sub(r"\s+", " ", " ".join(buffer)).rstrip(";").strip()
+        if leftover:
+            statements.append(leftover)
+    return statements
+
+
+def capture_telemetry_schema(out: Path, *, dialect: str = "sqlite") -> int:
+    """Export canonical Rust ``ua-telemetry`` DDL as a capture file for ``merge`` / ``diff`` (C09)."""
+    binary = resolve_telemetry_binary()
+    proc = subprocess.run(
+        [str(binary), "schema", "--dialect", dialect],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"ua-telemetry schema --dialect {dialect} failed (exit {proc.returncode}): {proc.stderr.strip()}"
+        )
+    statements = _split_sql_statements(proc.stdout)
+    release = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+    lines = [f"{RELEASE}{release}\n"] + [f"{stmt};\n" for stmt in statements]
+    out.write_text("".join(lines), encoding="utf-8")
+    print(f"{out}: {len(statements)} statement(s) captured from ua-telemetry ({dialect})")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -269,10 +319,18 @@ def main(argv: list[str] | None = None) -> int:
     diff_cmd = commands.add_parser("diff", help="list what a newer capture changes in the fixture's tables")
     diff_cmd.add_argument("fixture", type=Path)
     diff_cmd.add_argument("capture", type=Path)
+    tel_cmd = commands.add_parser(
+        "capture-telemetry",
+        help="export canonical Rust ua-telemetry DDL into a schema capture file",
+    )
+    tel_cmd.add_argument("out", type=Path)
+    tel_cmd.add_argument("--dialect", choices=("sqlite", "postgres"), default="sqlite")
     args = parser.parse_args(argv)
     if args.command == "merge":
         merge(args.out, args.captures, args.label)
         return 0
+    if args.command == "capture-telemetry":
+        return capture_telemetry_schema(args.out, dialect=args.dialect)
     return diff(args.fixture, args.capture)
 
 

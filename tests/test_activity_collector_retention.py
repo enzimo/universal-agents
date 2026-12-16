@@ -327,3 +327,64 @@ def test_f13_collector_runtime_manifest_uses_instance_layout_retention_paths(
     )
     assert manifest.state_dir == str(instance.layout.state_dir)
     assert manifest.activity_events_days == int(instance.retention.activity_events_days)
+
+
+def test_python_retention_rules_and_upgrade_fixture_match_rust_collector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C09 & C13: storage/retention_rules.py matches Rust ua-telemetry 1-to-1 and upgrade fixture captures its DDL."""
+    from scripts.upgrade_schema_fixture import (
+        build as build_fixture_db,
+        capture_telemetry_schema,
+        read_statements,
+        tables as inspect_fixture_tables,
+    )
+    from storage.retention_rules import (
+        DEFAULT_ACTIVITY_EVENTS_DAYS,
+        RetentionProcess,
+        RetentionSettingGroup,
+        rules_for_owner,
+    )
+
+    py_rules = rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR)
+    py_rule_ids = [rule.rule_id for rule in py_rules]
+    assert py_rule_ids == [
+        "activity_events",
+        "telemetry_turns",
+        "telemetry_actions",
+        "telemetry_spans",
+    ]
+    for rule in py_rules:
+        assert rule.table == rule.rule_id
+        assert rule.timestamp_column == "created_at"
+        assert rule.setting_group is RetentionSettingGroup.ACTIVITY_EVENTS
+        assert rule.default_days == DEFAULT_ACTIVITY_EVENTS_DAYS
+
+    # Run ua-telemetry retention run (dry-run) and verify it reports the exact same 4 rule IDs.
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "tok_user_1234567890")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "tok_admin_1234567890")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "tok_ingest_1234567890")
+    config = _make_instance(tmp_path, days=45)
+    proc = run_telemetry_retention(config, dry_run=True)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(proc.stdout)
+    rust_rule_ids = [r["rule_id"] for r in result["outcomes"]]
+    assert rust_rule_ids == py_rule_ids
+
+    # Verify scripts/upgrade_schema_fixture.py capture-telemetry parses cleanly into SQLite tables.
+    cap_path = tmp_path / "telemetry_capture.sql"
+    assert capture_telemetry_schema(cap_path, dialect="sqlite") == 0
+    stmts = read_statements(cap_path)
+    conn = build_fixture_db(stmts)
+    try:
+        found = set(inspect_fixture_tables(conn).keys())
+        assert {
+            "activity_events",
+            "telemetry_seq",
+            "telemetry_turns",
+            "telemetry_actions",
+            "telemetry_spans",
+            "telemetry_scopes",
+        } <= found
+    finally:
+        conn.close()
