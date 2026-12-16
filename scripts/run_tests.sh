@@ -5,12 +5,14 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/run_tests.sh [fast|upgrade|live|live-nats|external|full|collect] [pytest arguments...]
+Usage: scripts/run_tests.sh [fast|upgrade|upgrade-postgres|live|live-nats|external|full|collect] [pytest arguments...]
 
 Profiles:
-  fast       Hermetic tests that do not require live or external services (default).
-  upgrade    The fast tests on databases that start with the previous minor version's
-             tables, as after an in-place upgrade (tests/upgrade_schemas.py).
+  fast              Hermetic tests that do not require live or external services (default).
+  upgrade           The fast tests on databases that start with the previous minor version's
+                    tables, as after an in-place upgrade (tests/upgrade_schemas.py).
+  upgrade-postgres  Live PostgreSQL in-place upgrade tests starting from the previous minor
+                    version's PostgreSQL schema fixture (UPGRADE_FROM_POSTGRES).
   live       Live local/service tests, excluding external providers.
   live-nats  Live tests that require NATS/JetStream.
   external   Opt-in tests that call external providers or mutate auth state.
@@ -21,6 +23,7 @@ EOF
 
 # The previous minor version's tables: releases upgrade in place from it.
 UPGRADE_FROM="tests/fixtures/upgrade/0.9-sqlite.sql"
+UPGRADE_FROM_POSTGRES="tests/fixtures/upgrade/0.9-postgres.sql"
 
 profile="${1:-fast}"
 profile_args=()
@@ -46,6 +49,9 @@ case "${profile}" in
         ;;
     upgrade)
         profile_args=(-m "not live and not external" --upgrade-from "${UPGRADE_FROM}")
+        ;;
+    upgrade-postgres)
+        profile_args=(-m "live and postgres and not external" tests/test_upgrade_schemas.py)
         ;;
     live)
         profile_args=(-m "live and not external")

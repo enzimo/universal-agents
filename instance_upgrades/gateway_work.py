@@ -2287,7 +2287,7 @@ async def _drain_legacy_work_stream_live(
     from custom_transport.nats_adapter import (
         NatsJwtCredentialSource,
         NatsTransportAdapter,
-        NatsTransportConfig,
+        nats_transport_config_from_settings,
     )
     from custom_transport.protocol1.bootstrap import read_bundle
     from custom_transport.protocol1.host_keys import load_host_keys
@@ -2329,10 +2329,10 @@ async def _drain_legacy_work_stream_live(
     )
     credential_source = NatsJwtCredentialSource(upgrade_jwt, upgrade_user_key)
 
-    cfg = NatsTransportConfig(
+    cfg = nats_transport_config_from_settings(
+        transport,
         servers=servers,
         name=f"{config.instance_name}-gateway-work-upgrade",
-        subject_prefix=transport.subject_prefix,
         jetstream_enabled=True,
         credential_source=credential_source,
         reply_inbox_runtime=upgrade_runtime,

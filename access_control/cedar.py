@@ -114,6 +114,7 @@ class CedarAccessClient:
             )
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._lock:
             self._stop()
 

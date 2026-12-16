@@ -6,7 +6,7 @@
     "minors": "any; a newer minor's unknown optional fields are ignored"
   },
   "authority_token_domain": "universal-agents/authority-token/v1",
-  "contract_sha256": "8f3c16f9d5346448035da6083534a0b413a845bb695151e29dea84debfd6c57d",
+  "contract_sha256": "d477104fa1bf5a7ab90aa93e894798bbac15774cd414577145cb93a20297e3c1",
   "kinds": [
     "access.decision",
     "access.request",
@@ -27,6 +27,19 @@
     "delivery.receipt",
     "delivery.refused",
     "dlq.notice",
+    "external_peers.decide",
+    "external_peers.list",
+    "external_peers.propose",
+    "external_peers.recommend",
+    "external_peers.revoke",
+    "federation.decide",
+    "federation.list",
+    "federation.propose",
+    "federation.recommend",
+    "federation.revoke",
+    "federation_invites.create",
+    "federation_invites.list",
+    "federation_invites.revoke",
     "heartbeat_items.add",
     "heartbeat_items.disable",
     "heartbeat_items.enable",
@@ -142,6 +155,9 @@
     "tasks.remove",
     "tasks.steer",
     "team.delete_person_data",
+    "team_links.list",
+    "team_links.revoke",
+    "team_links.set",
     "tool.setup.request",
     "tool.setup.result",
     "topics.find_threads",
@@ -149,7 +165,7 @@
     "topics.tag_thread",
     "wait.ended"
   ],
-  "protocol": "1.1",
+  "protocol": "1.3",
   "signing_domain": "universal-agents/message-frame/v1",
   "state_records": [
     "agent",
@@ -161,6 +177,7 @@
     "partition_owner",
     "placement",
     "revocations",
+    "team_link",
     "team_view"
   ],
   "state_signing_domain": "universal-agents/state-record/v1"

@@ -10,6 +10,7 @@ from aiohttp import web
 from access_control.people import is_administrator
 from assistant_gateway.host_joins_client import HostJoinsAuthorityClient
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import SignedInAccessHandlers
+from runtime_settings.protocol_features import REMOTE_HOSTS_INACTIVE_MESSAGE, remote_hosts_active
 
 LOGGER = logging.getLogger(__name__)
 ADMIN_ONLY_TEXT = "Only an administrator can review remote host joins, create invites, or retire hosts."
@@ -96,6 +97,11 @@ class WebsiteHostJoinsHandlers(SignedInAccessHandlers):
         decision = str(payload.get("decision") or "").strip()
         if decision not in {"approve", "deny"}:
             raise web.HTTPBadRequest(text="decision must be 'approve' or 'deny'.")
+        if decision == "approve" and not remote_hosts_active():
+            return self.operations._permission_json_response(
+                {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE},
+                status=403,
+            )
         approved_scope = payload.get("approved_scope")
         if approved_scope is not None and not isinstance(approved_scope, dict):
             raise web.HTTPBadRequest(text="approved_scope must be an object when provided.")
@@ -118,6 +124,11 @@ class WebsiteHostJoinsHandlers(SignedInAccessHandlers):
 
     async def create_invite(self, request: web.Request) -> web.Response:
         person_id = self._require_admin(request, write=True)
+        if not remote_hosts_active():
+            return self.operations._permission_json_response(
+                {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE},
+                status=403,
+            )
         payload = await request.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("scope"), dict):
             raise web.HTTPBadRequest(text="scope object is required.")

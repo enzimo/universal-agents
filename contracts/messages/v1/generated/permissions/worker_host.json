@@ -61,6 +61,7 @@
     "ua.v1.{team}.{self}.work.agent.*.*",
     "ua.v1.{team}.{self}.work.control.*.*",
     "ua.v1.{team}.{self}.work.edge.*",
+    "ua.v1.{team}.{self}.work.pool.*",
     "ua.v1.{team}.{self}.work.team"
   ],
   "role": "worker_host",

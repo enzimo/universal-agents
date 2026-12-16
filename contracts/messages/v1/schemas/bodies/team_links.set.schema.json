@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/team_links.set.schema.json",
+  "title": "team_links.set request",
+  "description": "Administrator creates or updates a signed same-installation team delegation link.",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "from_team": {
+      "$ref": "../common.schema.json#/$defs/team_id"
+    },
+    "to_team": {
+      "$ref": "../common.schema.json#/$defs/team_id"
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/kind"
+      },
+      "minItems": 1,
+      "maxItems": 256
+    },
+    "quotas": {
+      "$ref": "../common.schema.json#/$defs/federation_quotas"
+    },
+    "ttl_seconds": {
+      "type": "integer",
+      "minimum": 60,
+      "maximum": 31622400
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "from_team",
+    "to_team",
+    "kinds",
+    "ttl_seconds",
+    "actor_person_id"
+  ],
+  "additionalProperties": false
+}

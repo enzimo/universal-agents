@@ -469,6 +469,7 @@ def test_c04_bind_only_pull_ready_gating_partition_suffix_and_rebind_never_creat
         await js.queue.put(good_msg)
         await _wait_until(lambda: good_msg.ack_calls == 1)
         assert admitted == [signed.message_id]
+        assert receiver._verified_in_flight == {}
 
         # Exact duplicate redelivery hits fast-path ack without calling handler a second time.
         dup_msg = _FakeJetStreamMsg(
@@ -482,6 +483,7 @@ def test_c04_bind_only_pull_ready_gating_partition_suffix_and_rebind_never_creat
         await js.queue.put(dup_msg)
         await _wait_until(lambda: dup_msg.ack_calls == 1)
         assert admitted == [signed.message_id]
+        assert receiver._verified_in_flight == {}
 
         # Wrong partition token is refused as subject_mismatch and set aside in DLQ.
         wrong_part = (part + 1) % 8

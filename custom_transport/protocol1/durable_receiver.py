@@ -691,7 +691,7 @@ class Protocol1DurableReceiver:
             self._verified_in_flight.pop(next(iter(self._verified_in_flight)))
         self._verified_in_flight[msg_key] = verified
         try:
-            return await self._dispatch_with_wpi(delivery)
+            result = await self._dispatch_with_wpi(delivery)
         except Exception:
             # Keep verified in _verified_in_flight until PullRunner._deliver invokes _on_handler_error,
             # which pops it and checks whether the replay ledger already committed (F26 / C75).
@@ -702,6 +702,7 @@ class Protocol1DurableReceiver:
             raise
         else:
             self._verified_in_flight.pop(msg_key, None)
+            return result
 
     async def _verify_message(
         self,

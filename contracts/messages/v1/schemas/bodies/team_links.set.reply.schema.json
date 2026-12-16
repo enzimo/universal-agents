@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/team_links.set.reply.schema.json",
+  "title": "team_links.set reply",
+  "description": "Active team-to-team delegation link record.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "link": {
+          "$ref": "../common.schema.json#/$defs/team_link_record"
+        }
+      },
+      "required": [
+        "outcome",
+        "link"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_scope"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 {
-  "protocol": "1.1",
+  "protocol": "1.3",
   "kind": "host_invites.revoke",
   "message_id": "01928f3a-7b2c-7746-8000-000000000746",
   "idempotency_key": "host_invites.revoke:Tw9Le5Bx7rhWXZL-ZpVYXG6JR_bBkRJlV4sqptXLgTI",
@@ -28,5 +28,5 @@
     "note": "No longer needed"
   },
   "body_digest": "Of3AlfEuVqk92MRgHz83NQgV11uohKscTilcOivQfMc",
-  "signature": "ZDGpzhkCWx-muR4uquW1Tq0GN43VHRhsGFkWSaSXp4GNj474wZlwAxtUY52Em5jGsxj3nB2FTwxUFhAHSwbYBg"
+  "signature": "HBj3vNc9i1GuQ_tFVoZwaBjRTPg-TnGv2a5Z0OEC1gSUrfwR1r1b_41TzucQiZPGylGujC6dZBApuODh6JaZBw"
 }

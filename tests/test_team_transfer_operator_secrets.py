@@ -119,7 +119,7 @@ def test_operator_secrets_travel_encrypted_and_generated_keys_are_made_fresh(tmp
     assert BOT_TOKEN not in report and MODEL_KEY not in report and "codex-refresh-value" not in report
 
 
-EXTERNAL_NATS = "nats://external.example:4222"
+EXTERNAL_NATS = "tls://external.example:4222"
 LOCAL_NATS = "nats://127.0.0.1:4222"
 
 
@@ -150,7 +150,7 @@ def test_a_local_instance_exports_team_env_values_the_nats_decision_never_reads(
 
 SHELL_NATS_USER = "shell-nats-user"
 SHELL_NATS_PASSWORD = "shell-nats-password"
-SHELL_EXTERNAL_NATS = f"nats://{SHELL_NATS_USER}:{SHELL_NATS_PASSWORD}@shell-nats.example.invalid:4222"
+SHELL_EXTERNAL_NATS = f"tls://{SHELL_NATS_USER}:{SHELL_NATS_PASSWORD}@shell-nats.example.invalid:4222"
 MALFORMED_NATS = "nats://[::1"
 INSTANCE_NATS_LOGIN = "NATS_USER=nats-user-value\nNATS_PASSWORD=nats-password-value\n"
 DIFFERS, UNREADABLE = "team_transfer_nats_environment_differs", "team_transfer_nats_environment_unreadable"

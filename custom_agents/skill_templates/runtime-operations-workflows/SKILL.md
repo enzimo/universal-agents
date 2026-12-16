@@ -159,13 +159,24 @@ through its normal workflow or report the paused task to the owner. Do not resen
 the original request, create a duplicate schedule occurrence, or clear database
 rows to make work run. This guard runs independently of the model's tool budget.
 
-For remote host pairing requests, TeamLead may call `recommend_host_join`
-(`fn:runtime_control`) to post an advisory recommendation (`approve` or `deny`,
-with a brief summary and optional notes) on a pending host join. This tool is
-strictly advisory: it never approves or denies a host, creates invites, or
-retires hosts. Always direct administrators to verify the 8-character
-`review_code` and make the binding decision in **Gateway Inbox → Hosts** or via
-`assistant_cli hosts`.
+Remote host pairing (Protocol 1.1) and cross-installation federation or external
+A2A peer pairing (Protocol 1.2) are **not yet active in this release** because
+workers do not enforce remote access or custody checks yet and runtime quota
+checks and external adapters are not enabled yet. If an administrator asks about
+pairing a remote host, creating a host or federation invite, approving a remote
+host join, or pairing another installation or external A2A agent, explain
+plainly that these features are not yet active in this release (run workers on
+the same machine as the team and keep work within this installation) and will be
+refused at admission — do not call `recommend_host_join` or
+`recommend_federation_link` or instruct administrators to approve them.
+Administrators can still list earlier requests with `assistant_cli hosts
+list-joins`, `assistant_cli hosts list-invites`, `assistant_cli federation
+list`, `assistant_cli federation list-invites`, and `assistant_cli
+external-peers list`, and same-installation team links remain active from a
+signed-in administrator's Web Chat browser session (`POST /api/web-chat/team-links`
+and `POST /api/web-chat/team-links/revoke` with the browser session cookie and
+`X-UA-Permission-CSRF` from `GET /api/web-chat/session`;
+`assistant_cli team-links list` lists current links).
 A task whose turn stopped while it still showed as running is ended by the
 runtime with "This task stopped unexpectedly before it finished"
 (`event=execution_slot_orphaned`), so queued messages can run. If the person
@@ -1874,3 +1885,22 @@ and call `decide_late_work` with the subtask's short label and `late_message_id`
 Late status reports (`task.report`) from a former holder are informational only and cannot
 be adopted; use `merge` or `drop`. Late arrivals past the 7-day abandonment limit are set
 aside automatically with a notice.
+
+### Team communication topologies (`same_type_peers`, `all_peers`, `nested`)
+
+Every team defaults to `hub_and_spoke`. When an administrator enables `same_type_peers`,
+`all_peers`, or `nested` in `agent.allowed_topologies`, you may choose an allowed topology
+for a request:
+
+- Under **`same_type_peers`** and **`all_peers`**, workers on the same root request can
+  exchange direct `input` and `coordination` questions and share finding references without
+  needing a TeamLead turn. Team services emit metadata-only `colleague_exchange` ledger
+  facts (`asked`, `answered`, `closed`) so you stay aware of active peer exchanges without
+  inspecting their private contents.
+- Under **`nested`**, set explicit `delegation_limits` (`max_depth`, `max_children`, and
+  optional `allowed_agent_types`) when delegating to a sub-lead worker. Workers may only
+  narrow those limits further, never widen them, and any question requiring a person,
+  access, budget, scope, or setup decision escalates back to you (the top TeamLead).
+- Fixed boundaries hold in every topology: workers never message a person directly on
+  delegated work, sideways peer questions never ask for access, budget, or scope, and
+  cross-team or external-agent traffic still flows exclusively through TeamLead.

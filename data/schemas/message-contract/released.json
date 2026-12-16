@@ -4,5 +4,11 @@
   },
   "1.1": {
     "wire_sha256": "05c3f38c7f9f61b53fcdacf21ecf1f01b78f37696a304e35f23e197867c802b0"
+  },
+  "1.2": {
+    "wire_sha256": "785c6a960eeab223fcbff92e0b37ab75d36dbbbe3048cc945f98aa6ce7d9551c"
+  },
+  "1.3": {
+    "wire_sha256": "d1658253eb01ec9a8d651414ac80c071de9fd7f23a014c239e459a36ef3a04c5"
   }
 }

@@ -1053,3 +1053,18 @@ def workspace_scope(workspaces_dir: str | Path, canonical_user_id: str | None) -
         return WorkspaceScope(base, None, agents, (agents, team))
     home = base / USERS_DIRNAME / person_folder_name(person)
     return WorkspaceScope(base, person, home, (home, team, agents))
+
+
+def resolve_instance_path(
+    raw_path: str | None, *, instance_root_path: Path
+) -> str | None:
+    """Resolve an optional path relative to ``instance_root_path`` (expanding ``~``)."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return None
+    target_path = Path(cleaned).expanduser()
+    if not target_path.is_absolute():
+        target_path = (instance_root_path / target_path).resolve()
+    else:
+        target_path = target_path.resolve()
+    return str(target_path)

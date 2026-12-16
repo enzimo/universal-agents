@@ -17,6 +17,7 @@
         "partition_owner",
         "placement",
         "revocations",
+        "team_link",
         "team_view"
       ]
     },

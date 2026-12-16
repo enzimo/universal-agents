@@ -1575,15 +1575,15 @@ async def _enqueue_owner_run(
     gateway_context = getattr(internal_meta, "gateway_context", None)
     if getattr(gateway_context, "scheduled_job_id", None):
         scheduled_job_id = gateway_context.scheduled_job_id
-    # Each firing gets its protocol 1 identity from the schedule's standing
-    # permit or from svc.scheduler (run_context.sign). TeamLead runs on protocol 1
-    # ask svc.scheduler first for a per-run root_task token bound to task.task_id
-    # so any delegated subtask carries a real root_task authority token (C30).
+    # Each firing gets its protocol 1 identity from svc.scheduler (run_context.sign)
+    # first on protocol 1 hosts so both TeamLead and workers receive a per-run
+    # root_task authority token bound to task.task_id (needed for delegated subtasks,
+    # shared_work.*, and signed person.notify), falling back to the schedule's
+    # standing permit only when svc.scheduler is unavailable (C30).
     # A kind whose runs work for no person (system schedule table, ``system_work``)
     # is signed as system work instead.
     prefer_wire_token = bool(
-        getattr(agent, "is_team_lead", False)
-        and getattr(agent, "_protocol1_work_bridge", None) is not None
+        getattr(agent, "_protocol1_work_bridge", None) is not None
         and claim_token
         and not from_runtime_mailbox
     )

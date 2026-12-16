@@ -203,10 +203,16 @@ def _make_nats_keypair() -> tuple[bytes, str]:
 
 
 def test_tls_policy_refuses_remote_plaintext_and_builds_context(tmp_path: Path) -> None:
-    assert require_tls_for_remote_nats_endpoints(["nats://127.0.0.1:4222", "tls://hub.example.com:7422"]) == (
+    assert require_tls_for_remote_nats_endpoints(["nats://127.0.0.1:4222"]) == (
         "nats://127.0.0.1:4222",
+    )
+    assert require_tls_for_remote_nats_endpoints(["tls://hub.example.com:7422"]) == (
         "tls://hub.example.com:7422",
     )
+    with pytest.raises(ValueError, match="Mixed plaintext nats:// and tls://"):
+        require_tls_for_remote_nats_endpoints(
+            ["nats://127.0.0.1:4222", "tls://hub.example.com:7422"]
+        )
     with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
         require_tls_for_remote_nats_endpoints(["nats://10.20.30.40:4222"])
     with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
@@ -345,8 +351,15 @@ async def test_live_nats_tls_leaf_server_survives_hub_outage_and_reconnects(tmp_
 
 
 @pytest.mark.asyncio
-async def test_decision_125_host_join_paths_and_admin_inbox_handlers(tmp_path: Path) -> None:
+async def test_decision_125_host_join_paths_and_admin_inbox_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import nats
+    from runtime_settings import protocol_features
+
+    # Exercise the underlying Decision 125 engine explicitly; default-inactive refusal
+    # is verified in tests/test_phase04_protocol_features_inactive.py.
+    monkeypatch.setattr(protocol_features, "REMOTE_HOSTS_ACTIVE", True)
 
     now = datetime(2026, 12, 14, 18, 0, 0, tzinfo=timezone.utc)
     installation = "inst_d125"

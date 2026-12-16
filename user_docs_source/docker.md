@@ -423,7 +423,11 @@ other process starts.
 On the bundled server, operator mode is configured automatically with a `FULL`
 resolver and preloaded installation and system accounts, so the installation
 authority can revoke departed hosts' NATS keys immediately over `$SYS`. With an
-external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), configure the server in
+external NATS server (`TEAM_LOCAL_NATS_ENABLED=false`), enable TLS and point
+`NATS_URL` / `NATS_SERVERS` (or `transport.nats_url` / `transport.nats_servers`)
+at `tls://` endpoints (plaintext `nats://` is refused for non-loopback servers;
+set `transport.tls.ca_cert_path` or `NATS_TLS_CA_CERT` when using a private CA
+certificate). Configure the server in
 operator mode (NATS Server 2.15.1 or newer, `max_control_line: 69,632 bytes`,
 `jetstream { sync_interval: always }`), give the instance its own dedicated
 NATS account, and run:

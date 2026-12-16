@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import ssl
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Sequence
 from urllib.parse import urlsplit
 
-from runtime_settings.transport import is_local_nats_endpoint, nats_endpoint_host
+from runtime_settings.transport import validate_nats_endpoints_tls_policy
 
 
 def require_tls_for_remote_nats_endpoints(
@@ -25,28 +25,12 @@ def require_tls_for_remote_nats_endpoints(
     *,
     allow_loopback_plaintext: bool = True,
 ) -> tuple[str, ...]:
-    """Validate that every non-loopback NATS endpoint uses ``tls://``; return normalized tuple."""
+    """Validate that every non-loopback NATS endpoint uses ``tls://`` and no list mixes plaintext with TLS."""
 
-    normalized: list[str] = []
-    for raw in endpoints:
-        endpoint = str(raw or "").strip()
-        if not endpoint:
-            continue
-        parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
-        scheme = (parsed.scheme or "nats").lower()
-        local = is_local_nats_endpoint(endpoint)
-        if scheme == "tls":
-            normalized.append(endpoint)
-            continue
-        if scheme == "nats" and local and allow_loopback_plaintext:
-            normalized.append(endpoint)
-            continue
-        host = nats_endpoint_host(endpoint)
-        raise ValueError(
-            f"Plaintext NATS endpoint {endpoint!r} (host {host!r}) is refused for remote connections: "
-            "use tls:// with a verified CA certificate when connecting across machines."
-        )
-    return tuple(normalized)
+    return validate_nats_endpoints_tls_policy(
+        endpoints,
+        allow_loopback_plaintext=allow_loopback_plaintext,
+    )
 
 
 def build_nats_tls_context(
@@ -70,6 +54,53 @@ def build_nats_tls_context(
             raise ValueError("Both client_cert_path and client_key_path are required for mTLS.")
         ctx.load_cert_chain(certfile=str(client_cert_path), keyfile=str(client_key_path))
     return ctx
+
+
+def prepare_nats_tls_options(
+    endpoints: Iterable[str],
+    *,
+    ca_cert_path: Optional[Path | str] = None,
+    client_cert_path: Optional[Path | str] = None,
+    client_key_path: Optional[Path | str] = None,
+    check_hostname: bool = True,
+    allow_loopback_plaintext: bool = True,
+) -> tuple[tuple[str, ...], Optional[ssl.SSLContext]]:
+    """Enforce remote NATS TLS policy and build an SSLContext only when endpoints use ``tls://``.
+
+    ``nats-py`` treats any supplied ``tls`` context as requiring TLS for every server in the
+    pool, so loopback-only ``nats://`` connections always receive ``None`` even when
+    ``ca_cert_path`` is configured in settings.
+    """
+
+    normalized = require_tls_for_remote_nats_endpoints(
+        endpoints,
+        allow_loopback_plaintext=allow_loopback_plaintext,
+    )
+    uses_tls = any(urlsplit(ep).scheme.lower() == "tls" for ep in normalized)
+    if not uses_tls:
+        return normalized, None
+
+    ca = Path(ca_cert_path) if ca_cert_path else None
+    client_cert = Path(client_cert_path) if client_cert_path else None
+    client_key = Path(client_key_path) if client_key_path else None
+    if ca is not None:
+        return normalized, build_nats_tls_context(
+            ca_cert_path=ca,
+            client_cert_path=client_cert,
+            client_key_path=client_key,
+            check_hostname=check_hostname,
+        )
+    if client_cert is not None or client_key is not None or not check_hostname:
+        if (client_cert is None) != (client_key is None):
+            raise ValueError("Both client_cert_path and client_key_path are required for mTLS.")
+        ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.check_hostname = bool(check_hostname)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        if client_cert is not None and client_key is not None:
+            ctx.load_cert_chain(certfile=str(client_cert), keyfile=str(client_key))
+        return normalized, ctx
+    return normalized, None
 
 
 def _conf_str(value: str | Path) -> str:
@@ -179,8 +210,67 @@ def render_remote_leaf_server_config(
     )
 
 
+def render_federation_peer_export_subjects(
+    *,
+    peer_installation: str,
+    allowed_teams: Sequence[str],
+) -> tuple[str, ...]:
+    """Return the exact NATS export subjects for a federated peer installation.
+
+    Each peer installation connects into its own isolated account with sender slot
+    ``x-<peer_installation>`` and may publish only to the agreed local teams' work subjects
+    (partitioning always runs inside the receiving account, never on cross-account imports).
+    """
+
+    slot = f"x-{peer_installation}"
+    subjects: list[str] = []
+    for team in sorted(set(allowed_teams)):
+        subjects.append(f"ua.v1.{team}.{slot}.work.>")
+    return tuple(subjects)
+
+
+def render_federation_leaf_remote_block(
+    *,
+    peer_leaf_url: str,
+    ca_file: Path,
+    local_account: Optional[str] = None,
+    credentials_file: Optional[Path] = None,
+    client_cert_file: Optional[Path] = None,
+    client_key_file: Optional[Path] = None,
+    deny_imports: Sequence[str] = ("$JS.API.>", "$KV.>", "$OBJ.>", "$SYS.>"),
+    deny_exports: Sequence[str] = ("$JS.API.>", "$KV.>", "$OBJ.>", "$SYS.>"),
+) -> str:
+    """Render one TLS-enforced inter-installation ``leafnodes.remotes`` entry.
+
+    Blocks JetStream/KV/system subjects across the installation boundary so only explicit
+    Protocol 1 work subjects travel between installations.
+    """
+
+    require_tls_for_remote_nats_endpoints((peer_leaf_url,), allow_loopback_plaintext=False)
+    tls_lines = [f"      ca_file: {_conf_str(ca_file)}"]
+    if client_cert_file is not None and client_key_file is not None:
+        tls_lines.append(f"      cert_file: {_conf_str(client_cert_file)}")
+        tls_lines.append(f"      key_file: {_conf_str(client_key_file)}")
+    lines = [f"    url: {_conf_str(peer_leaf_url)}"]
+    if local_account:
+        lines.append(f"    account: {_conf_str(local_account)}")
+    if credentials_file is not None:
+        lines.append(f"    credentials: {_conf_str(credentials_file)}")
+    if deny_imports:
+        rendered_in = ", ".join(_conf_str(s) for s in deny_imports)
+        lines.append(f"    deny_imports: [{rendered_in}]")
+    if deny_exports:
+        rendered_out = ", ".join(_conf_str(s) for s in deny_exports)
+        lines.append(f"    deny_exports: [{rendered_out}]")
+    lines.append("    tls {\n" + "\n".join(tls_lines) + "\n    }")
+    return "  {\n" + "\n".join(lines) + "\n  }"
+
+
 __all__ = [
     "build_nats_tls_context",
+    "prepare_nats_tls_options",
+    "render_federation_leaf_remote_block",
+    "render_federation_peer_export_subjects",
     "render_hub_tls_leafnode_block",
     "render_remote_leaf_server_config",
     "require_tls_for_remote_nats_endpoints",

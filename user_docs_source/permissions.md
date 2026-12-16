@@ -2435,41 +2435,41 @@ variable, stops the start with a message that names it.
 
 ## Remote hosts and host pairing
 
-Worker hosts can run on separate machines — including intermittent hosts such as
+> **Not yet active in this release:** TLS for non-loopback NATS connections (`tls://`) is active today, but remote hosts (Protocol 1.1) are **not yet active** because workers do not enforce remote access or custody checks yet. Run workers on the same machine as the team. Attempts to approve remote host joins, create invites, or connect unlisted remote hosts are refused cleanly; read-only listing (`assistant_cli hosts list-joins` and `assistant_cli hosts list-invites`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/host-joins/<join_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/host-invites/<invite_id>/revoke`, and `POST /api/web-chat/hosts/<runtime>/retire`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
+
+Worker hosts are designed to run on separate machines — including intermittent hosts such as
 laptops — without giving those machines direct access to the team's databases.
 
 ### TLS and local NATS leaf servers
 
-Every connection between machines must use TLS (`tls://` or `nats+tls://`);
-plaintext `nats://` addresses are accepted only on loopback (`127.0.0.1` or
+Every connection between machines must use TLS (`tls://`);
+plaintext `nats://` addresses are accepted only on loopback (`127.0.0.1`, `localhost`, or
 `::1`). On a remote machine, you can run a local NATS leaf server that connects
 to the hub over TLS while local host processes connect to `127.0.0.1`, keeping
 local messaging working during brief network drops.
 
-### Pairing a remote host
+### Pairing a remote host (not yet active in this release)
 
-When a new remote host joins an installation for the first time, the
-installation authority holds its request in a **pending** state and prints an
+When remote hosts are enabled in a future release, a new remote host joining an
+installation for the first time will wait in a **pending** state with an
 8-character **review code** (for example `W8XE2H62`) derived from the host's
-identity and public key.
+identity and public key. In this release, approval, invite creation, and
+CLI write commands for remote hosts are unavailable:
 
-Administrators can review and manage hosts in **Gateway Inbox → Hosts** or with
-`assistant_cli hosts`:
-
-- **Approve or deny a pending host:** Match the 8-character review code shown in
-  Gateway Inbox against the remote host's startup output. Before approving, you
-  can narrow the host's allowed teams, roles, agent types, `tools`, and
-  `session_limit`.
-- **Use one-time invites:** Create an invite (`assistant_cli hosts invite` or
-  Gateway Inbox) to pre-authorize a remote host with a bounded lifetime and
-  scope, or require a final confirmation click before issuing its certificate.
-- **Retire a host:** Retiring a host (`assistant_cli hosts retire <runtime>` or
-  Gateway Inbox) immediately revokes its certificates, increments the
-  revocation epoch, and refuses future join attempts under that host name.
-- **TeamLead recommendations:** TeamLead can inspect a pending host join and
-  post a read-only recommendation (`approve` or `deny` with notes) for
-  administrators to review, but an agent can never approve, deny, create
-  invites, or retire hosts.
+- **Inspect earlier records:** Administrators can list earlier join requests and
+  invites with `assistant_cli hosts list-joins`, `assistant_cli hosts list-invites`,
+  `GET /api/web-chat/host-joins`, or `GET /api/web-chat/host-invites`.
+- **Clean up earlier records:** While signed in to Web Chat as an administrator,
+  send a same-origin browser request (using the session cookie and
+  `X-UA-Permission-CSRF` from `GET /api/web-chat/session`, as shown under
+  *Linking two teams on the same installation* below) to
+  `POST /api/web-chat/host-joins/<join_id>/decision`,
+  `POST /api/web-chat/host-invites/<invite_id>/revoke`, or
+  `POST /api/web-chat/hosts/<runtime>/retire`.
+- **TeamLead recommendations:** When remote hosts are active, TeamLead can only
+  post read-only recommendations (`approve` or `deny` with notes) and can never
+  approve, deny, create invites, or retire hosts. In this release,
+  `recommend_host_join` is refused cleanly.
 
 ### Access enforcement and custody windows on remote hosts
 
@@ -2491,3 +2491,120 @@ Remote hosts decide tool calls locally against three signed inputs:
 Remote tasks also run inside signed **custody windows** so an intermittent host
 that stays disconnected past its deadline cannot commit stale results after the
 team reassigns the work.
+
+## Federation, team links, and external agents
+
+Teams can collaborate across boundaries — with another team on the same
+installation (active today), and in a future release with another Universal Agents
+installation or an external A2A 1.0 agent — while keeping every boundary explicit,
+administrator-approved, and revocable.
+
+### Linking two teams on the same installation
+
+By default, messages stay inside their own team. An administrator can create or
+revoke a signed directional link between two teams on the same installation from
+a signed-in administrator's Web Chat browser session (these write routes require
+the browser session cookie, a same-origin `Origin`, and the `X-UA-Permission-CSRF`
+header from `GET /api/web-chat/session`; token headers are refused with HTTP 403,
+and CLI write commands are not supported yet). Read-only listing works with
+`assistant_cli team-links list` or `GET /api/web-chat/team-links`:
+
+- **Create or update a link:** Open the browser console while signed in to Web
+  Chat as an administrator and run:
+
+  ```javascript
+  const s = await (await fetch('/api/web-chat/session')).json();
+  await fetch('/api/web-chat/team-links', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-UA-Permission-CSRF': s.permission_csrf_token },
+    body: JSON.stringify({ from_team: '<source-team>', to_team: '<target-team>', kinds: ['task.request', 'task.result'], ttl_seconds: 86400 }),
+  });
+  ```
+
+- **Revoke a link:** From the same signed-in Web Chat browser console, send
+  `POST /api/web-chat/team-links/revoke` with `X-UA-Permission-CSRF: s.permission_csrf_token`
+  and JSON body `{"from_team": "<source-team>", "to_team": "<target-team>"}`.
+  Revocation immediately blocks new cross-team messages.
+- Only each team's lead (or `team_services`) can send delegated work across a
+  team link; workers never talk directly across teams.
+- Access-control messages (`access.request`, `access.decision`) never travel
+  across team links.
+
+### Pairing two Universal Agents installations (federation — not yet active in this release)
+
+> **Not yet active in this release:** Cross-installation federation pairing and cross-installation traffic (Protocol 1.2) are **not yet active** because runtime quota checks are not enabled yet. Keep work within this installation (same-installation team links above remain active). Proposals, approvals, invites, and cross-installation frames are refused cleanly; read-only listing (`assistant_cli federation list` and `assistant_cli federation list-invites`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/federation/pairings/<pairing_id>/decision` with `{"decision": "deny"}`, `POST /api/web-chat/federation/peers/<peer>/revoke`, and `POST /api/web-chat/federation/invites/<invite_id>/revoke`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
+
+Two Universal Agents installations are designed to connect over a TLS-only leaf
+link that forwards only agreed cross-installation work subjects (`x-<installation>`)
+and blocks direct access to either side's JetStream streams, KV buckets, or system
+subjects. In this release, federation proposals, approvals, invites, and CLI write
+commands are unavailable:
+
+- **Verify the 8-character matching code (when enabled):** Both installations
+  compute the same 8-character code from their installation IDs, authority public
+  keys, and pairing request to compare out of band before approval.
+- **Scope, quotas, and narrowing (when enabled):** Administrators can narrow
+  allowed local teams, peer teams, durable message kinds, expiry, and per-peer
+  quotas (`messages_per_hour`, `max_queued_bytes`, `max_dead_letter_copies`).
+- **List or clean up earlier records:** List earlier records with
+  `assistant_cli federation list` or `assistant_cli federation list-invites`, and
+  revoke or deny earlier records from a signed-in administrator's Web Chat browser
+  session using the routes in the notice above.
+- **TeamLead recommendations:** When federation is active, TeamLead can only
+  attach advisory `approve` or `deny` notes and can never approve, deny, create
+  invites, or revoke agreements. In this release, `recommend_federation_link` is
+  refused cleanly.
+
+### Connecting external A2A 1.0 agents (not yet active in this release)
+
+> **Not yet active in this release:** External A2A/ACP peer pairing and external peer traffic (Protocol 1.2) are **not yet active** because external adapters are not enabled yet. Keep work within this installation. Proposals, approvals, and inbound/outbound external peer traffic are refused cleanly; read-only listing (`assistant_cli external-peers list`) remains available, and cleanup of earlier records runs from a signed-in administrator's Web Chat browser session (`POST /api/web-chat/external-peers/<peer_id>/decision` with `{"decision": "deny"}` and `POST /api/web-chat/external-peers/<peer_id>/revoke`, sending `X-UA-Permission-CSRF` from `GET /api/web-chat/session`).
+
+External non-Universal-Agents peers are designed to connect through the **A2A 1.0**
+adapter (with the same plugin slot reserved for future coding-agent protocols).
+In this release, external peer proposals, approvals, traffic, and CLI write
+commands are unavailable:
+
+- Administrators pin the peer's HTTPS Agent Card by its SHA-256 digest and verify
+  its 8-character code; if the remote Agent Card changes later, the adapter
+  refuses traffic until an administrator re-approves the new pin.
+- Inbound external requests always arrive marked as `outside_agent`, carry no
+  local person's authority token, and reach only TeamLead — never directly to a
+  worker.
+- Earlier external peer records can be listed with `assistant_cli external-peers list`
+  or revoked from a signed-in administrator's Web Chat browser session via
+  `POST /api/web-chat/external-peers/<peer_id>/revoke` with `X-UA-Permission-CSRF`
+  from `GET /api/web-chat/session`.
+
+## Team communication topologies
+
+By default, every team uses the **`hub_and_spoke`** topology: TeamLead delegates
+subtasks to workers and talks to people, and workers only report back to
+TeamLead. Administrators can optionally enable additional topologies in
+`agent.allowed_topologies` (always keeping `hub_and_spoke` included), and
+TeamLead chooses which enabled topology applies to each request:
+
+- **`same_type_peers`**: Workers of the same agent type working on the same
+  root request can ask each other direct `input` or `coordination` questions
+  and share verified finding references without waiting for a TeamLead turn.
+  Team services record a metadata-only summary (`colleague_exchange`) so
+  TeamLead knows who coordinated with whom, while message text and finding
+  contents stay between the workers.
+- **`all_peers`**: Any two workers on the same root request (regardless of
+  agent type) can exchange direct `input` or `coordination` questions and
+  answers under the same metadata-only visibility rule.
+- **`nested`**: A worker can delegate bounded subtasks to other workers within
+  limits set by TeamLead (`max_depth`, `max_children`, and optional
+  `allowed_agent_types`). Sub-workers can tighten those limits for their own
+  children, never widen them; delegation chains are checked for cycles and
+  depth limits; and team services verify that a delegating worker holds active
+  custody on its parent task before admitting child subtasks.
+
+**Fixed safety rules in every topology:**
+
+- Workers never contact a person directly (except direct scheduled or system
+  work given to that worker). Under `nested`, any question that requires a
+  person, budget, scope, or setup decision escalates to the top TeamLead.
+- Sideways peer exchanges stay strictly inside one root request and can never
+  request access, budget, scope changes, or outside help.
+- Cross-team and external-agent traffic still passes only through TeamLead and
+  team services.

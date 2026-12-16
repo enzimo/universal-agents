@@ -30,64 +30,16 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_allowed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "invalid_request"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_request"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "sensitive_content"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_sensitive_content"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_found"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
     },
     {
       "type": "object",
@@ -172,34 +124,10 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "request_closed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_request_closed"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "runtime_error"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
     }
   ]
 }

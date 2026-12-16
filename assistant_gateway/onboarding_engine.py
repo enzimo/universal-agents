@@ -263,7 +263,9 @@ class OnboardingTemplate:
 def load_base_onboarding_template(base_config_path: str | None) -> OnboardingTemplate:
     """Read the onboarding template from a base config.yaml (defaults when None)."""
 
-    cfg = load_config(base_config_path)
+    # Onboarding templates do not use transport settings; leave container NATS_URL /
+    # NATS_SERVERS validation to onboarding's explicit team-import / setup handlers.
+    cfg = load_config(base_config_path, ignore_nats_env=True)
     raw_config = cfg.to_dict()
     default_timezone = (
         cfg.get("agent.default_request_timezone", AGENT_DEFAULTS.default_request_timezone.value)

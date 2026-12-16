@@ -579,6 +579,7 @@ def load_config(
     config_path: Optional[str] = None,
     *,
     search_default_paths: bool = True,
+    ignore_nats_env: bool = False,
 ) -> Config:
     """
     Load configuration from YAML file and environment variables.
@@ -628,7 +629,7 @@ def load_config(
         logger.info("No config file found, using defaults and environment variables")
 
     # Apply environment variable overrides
-    config_data = _apply_env_overrides(config_data)
+    config_data = _apply_env_overrides(config_data, ignore_nats_env=ignore_nats_env)
 
     return Config(config_data)
 

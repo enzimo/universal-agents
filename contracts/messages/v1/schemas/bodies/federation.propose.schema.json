@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation.propose.schema.json",
+  "title": "federation.propose request",
+  "description": "Record a federation pairing proposal (optionally redeeming a single-use invite).",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "$ref": "../common.schema.json#/$defs/record_id"
+    },
+    "peer": {
+      "$ref": "../common.schema.json#/$defs/installation_id"
+    },
+    "peer_endpoint": {
+      "$ref": "../common.schema.json#/$defs/short_text"
+    },
+    "authority_keys": {
+      "type": "array",
+      "items": {
+        "$ref": "../common.schema.json#/$defs/application_key"
+      },
+      "minItems": 1,
+      "maxItems": 4
+    },
+    "contract_sha256": {
+      "$ref": "../common.schema.json#/$defs/contract_sha256"
+    },
+    "scope": {
+      "$ref": "../common.schema.json#/$defs/federation_scope"
+    },
+    "invite": {
+      "$ref": "../common.schema.json#/$defs/host_invite_token"
+    },
+    "actor_person_id": {
+      "$ref": "../common.schema.json#/$defs/person_ref"
+    },
+    "note": {
+      "$ref": "../common.schema.json#/$defs/note_text"
+    }
+  },
+  "required": [
+    "request_id",
+    "peer",
+    "peer_endpoint",
+    "authority_keys",
+    "scope"
+  ],
+  "additionalProperties": false
+}

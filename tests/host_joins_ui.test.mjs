@@ -36,7 +36,7 @@ function makeFakeDocument() {
   return { createElement: makeNode };
 }
 
-test("renderHostJoinList renders matching code, fingerprint, recommendation, and decision buttons safely", () => {
+test("renderHostJoinList hides approve button and shows inactive notice by default while keeping deny", () => {
   const doc = makeFakeDocument();
   const container = doc.createElement("div");
   const decisions = [];
@@ -76,13 +76,54 @@ test("renderHostJoinList renders matching code, fingerprint, recommendation, and
   assert.match(card.textContent, /ABCD2345/);
   assert.match(card.textContent, /edge-k1/);
   assert.match(card.textContent, /<script>alert\(1\)<\/script>/);
+  assert.match(card.textContent, /not yet active/i);
 
   const actions = card.children.find((c) => c.className === "host-join-actions");
   assert.ok(actions);
+  assert.equal(actions.children.length, 1);
+  assert.equal(actions.children[0].textContent, "Deny");
+  actions.children[0].click();
+  assert.deepEqual(decisions, [["join_edge_1", "deny"]]);
+});
+
+test("renderHostJoinList renders approve and deny buttons when remoteHostsActive is explicitly enabled", () => {
+  const doc = makeFakeDocument();
+  const container = doc.createElement("div");
+  const decisions = [];
+
+  renderHostJoinList(
+    doc,
+    container,
+    [
+      {
+        join_id: "join_edge_2",
+        runtime: "edge-laptop-2",
+        state: "pending",
+        review_code: "EFGH6789",
+        application_key: { key_id: "edge-k2", public_key: "PUBKEY" },
+        teams: ["team_alpha"],
+        roles: ["worker_host"],
+        connection_class: "intermittent",
+        session_limit: 4,
+        tools: ["fn:files"],
+      },
+    ],
+    {
+      remoteHostsActive: true,
+      onDecide(joinId, decision) {
+        decisions.push([joinId, decision]);
+      },
+    }
+  );
+
+  const card = container.children[0];
+  const actions = card.children.find((c) => c.className === "host-join-actions");
+  assert.ok(actions);
+  assert.equal(actions.children.length, 2);
   actions.children[0].click();
   actions.children[1].click();
   assert.deepEqual(decisions, [
-    ["join_edge_1", "approve"],
-    ["join_edge_1", "deny"],
+    ["join_edge_2", "approve"],
+    ["join_edge_2", "deny"],
   ]);
 });

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/external_peers.list.schema.json",
+  "title": "external_peers.list request",
+  "description": "List pending, active, or recent external (A2A/ACP) team peer agreements.",
+  "type": "object",
+  "properties": {
+    "states": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "active",
+          "denied",
+          "revoked"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 4
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
+    }
+  },
+  "additionalProperties": false
+}

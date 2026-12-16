@@ -435,7 +435,7 @@ class TaskManagerTerminalizationMixin:
                     previous_archive_id = record.archive_id
                     record.archive_id = own_archive_id
                     try:
-                        self._persist_runtime_state()
+                        self._persist_runtime_state(task_id=task_id, single_task=True)
                     except Exception:
                         record.archive_id = previous_archive_id
                         raise
@@ -492,10 +492,14 @@ class TaskManagerTerminalizationMixin:
             self.execution_state.terminalization_records.pop(task_id, None)
 
     def _persist_terminalization_record(
-        self, record: TaskTerminalizationRecord, *, context: str
+        self,
+        record: TaskTerminalizationRecord,
+        *,
+        context: str,
+        single_task: bool = True,
     ) -> None:
         try:
-            self._persist_runtime_state()
+            self._persist_runtime_state(task_id=record.task_id, single_task=single_task)
         except RuntimeCustodyLost:
             raise
         except Exception:
@@ -1590,7 +1594,9 @@ class TaskManagerTerminalizationMixin:
             task_info = self.get_task_info(task_id)
             if task_info is None:
                 self.execution_state.terminalization_records.pop(task_id, None)
-                self._persist_terminalization_record(record, context="drop_orphan_record")
+                self._persist_terminalization_record(
+                    record, context="drop_orphan_record", single_task=False
+                )
                 continue
             if task_info.state != record.terminal_state:
                 self._logger.warning(
@@ -1601,7 +1607,9 @@ class TaskManagerTerminalizationMixin:
                     task_info.state.value,
                 )
                 self.execution_state.terminalization_records.pop(task_id, None)
-                self._persist_terminalization_record(record, context="drop_mismatched_record")
+                self._persist_terminalization_record(
+                    record, context="drop_mismatched_record", single_task=False
+                )
                 continue
             if spaced_pass:
                 anchor = spaced_retry_anchor(task_info, record, ts)

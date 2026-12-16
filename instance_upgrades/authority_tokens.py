@@ -1996,7 +1996,10 @@ def _write_marker(path: Path, *, team_id: str, counts: ConversionCounts, now: da
 
 async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> SigningIdentities:
     from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
-    from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+    from custom_transport.nats_adapter import (
+        NatsTransportAdapter,
+        nats_transport_config_from_settings,
+    )
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
     from custom_transport.protocol1.nats_operator import has_host_nats_credentials
     from team_services.process import team_services_profile
@@ -2006,10 +2009,10 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
 
     async def _join_one(runtime_name: str, profile: Any) -> HostIdentity:
-        cfg = NatsTransportConfig(
+        cfg = nats_transport_config_from_settings(
+            transport,
             servers=servers,
             name=f"{config.instance_name}-authority-upgrade-{runtime_name}",
-            subject_prefix=transport.subject_prefix,
             jetstream_enabled=False,
             reply_inbox_runtime=runtime_name,
         )

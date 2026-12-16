@@ -48,6 +48,7 @@ from assistant_gateway.interactive_apps.website_support import (
 from assistant_gateway.interactive_apps.website_handlers.off_loop import check_signed_in_person
 from assistant_gateway.interactive_apps.website_handlers import operations
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import WebsiteAccessInboxHandlers
+from assistant_gateway.interactive_apps.website_handlers.federation import WebsiteFederationHandlers
 from assistant_gateway.interactive_apps.website_handlers.host_joins import WebsiteHostJoinsHandlers
 from assistant_gateway.interactive_apps.website_handlers.access_map import WebsiteAccessMapHandlers
 from assistant_gateway.interactive_apps.website_handlers.workflows import WebsiteWorkflowHandlers
@@ -171,6 +172,7 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
         self.workflows = WebsiteWorkflowHandlers(application=application, operations=signed_in)
         self.access_inbox = WebsiteAccessInboxHandlers(application=application, operations=signed_in)
         self.host_joins = WebsiteHostJoinsHandlers(application=application, operations=signed_in)
+        self.federation = WebsiteFederationHandlers(application=application, operations=signed_in)
         self.access_map = WebsiteAccessMapHandlers(application=application, operations=signed_in)
         self.status = WebsiteStatusHandlers(application=application, operations=signed_in)
         self.accounts = WebsiteAccountsHandlers(application=application, operations=signed_in)
@@ -592,6 +594,40 @@ class InternalWebsiteInteractiveApp(BaseInteractiveApp):
                         "POST",
                         "/api/web-chat/hosts/{runtime}/retire",
                         self.host_joins.retire_host,
+                    ),
+                    ("GET", "/api/web-chat/federation/pairings", self.federation.list_pairings),
+                    ("POST", "/api/web-chat/federation/pairings", self.federation.propose_pairing),
+                    (
+                        "POST",
+                        "/api/web-chat/federation/pairings/{pairing_id}/decision",
+                        self.federation.decide_pairing,
+                    ),
+                    (
+                        "POST",
+                        "/api/web-chat/federation/peers/{peer}/revoke",
+                        self.federation.revoke_peer,
+                    ),
+                    ("GET", "/api/web-chat/federation/invites", self.federation.list_invites),
+                    ("POST", "/api/web-chat/federation/invites", self.federation.create_invite),
+                    (
+                        "POST",
+                        "/api/web-chat/federation/invites/{invite_id}/revoke",
+                        self.federation.revoke_invite,
+                    ),
+                    ("GET", "/api/web-chat/team-links", self.federation.list_team_links),
+                    ("POST", "/api/web-chat/team-links", self.federation.set_team_link),
+                    ("POST", "/api/web-chat/team-links/revoke", self.federation.revoke_team_link),
+                    ("GET", "/api/web-chat/external-peers", self.federation.list_external_peers),
+                    ("POST", "/api/web-chat/external-peers", self.federation.propose_external_peer),
+                    (
+                        "POST",
+                        "/api/web-chat/external-peers/{peer_id}/decision",
+                        self.federation.decide_external_peer,
+                    ),
+                    (
+                        "POST",
+                        "/api/web-chat/external-peers/{peer_id}/revoke",
+                        self.federation.revoke_external_peer,
                     ),
                     ("GET", "/api/web-chat/status", self.status.report),
                     # The Knowledge page (website_handlers.knowledge).

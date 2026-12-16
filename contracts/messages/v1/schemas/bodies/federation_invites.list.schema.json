@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation_invites.list.schema.json",
+  "title": "federation_invites.list request",
+  "description": "List single-use federation invites (metadata only).",
+  "type": "object",
+  "properties": {
+    "states": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "active",
+          "pending_confirm",
+          "used",
+          "revoked",
+          "expired"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 5
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 500
+    }
+  },
+  "additionalProperties": false
+}

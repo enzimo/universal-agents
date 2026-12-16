@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/team_links.revoke.reply.schema.json",
+  "title": "team_links.revoke reply",
+  "description": "Result of revoking a team delegation link.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "link": {
+          "$ref": "../common.schema.json#/$defs/team_link_record"
+        }
+      },
+      "required": [
+        "outcome",
+        "link"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

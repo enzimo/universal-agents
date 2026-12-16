@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation.revoke.reply.schema.json",
+  "title": "federation.revoke reply",
+  "description": "Result of revoking a federation agreement.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "peer": {
+          "$ref": "../common.schema.json#/$defs/installation_id"
+        },
+        "revoked_at": {
+          "$ref": "../common.schema.json#/$defs/timestamp"
+        }
+      },
+      "required": [
+        "outcome",
+        "peer",
+        "revoked_at"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

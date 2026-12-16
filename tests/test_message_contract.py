@@ -230,7 +230,7 @@ def test_the_compatibility_record_names_the_contract_by_its_digest() -> None:
         digest.update(path.relative_to(CONTRACT).as_posix().encode("utf-8") + b"\0" + str(len(data)).encode() + b"\0" + data)
     record = json.loads((CONTRACT / "generated" / "compatibility.json").read_text(encoding="utf-8"))
     assert record["contract_sha256"] == digest.hexdigest()
-    assert record["protocol"] == "1.1"
+    assert record["protocol"] == "1.3"
     assert record["accepts"]["label"] is None
     assert "informational" in record["accepts"]["contract_sha256"]
     assert "-pre" in record["accepts"]["contract_sha256"]
@@ -276,8 +276,8 @@ def test_released_digest_ledger_guards_released_labels(tmp_path: Path) -> None:
     # Pre-release labels are exempt; unrecorded released labels fail --check until recorded.
     EXPORT.check_released_digest("1.0-pre", mutated_wire, path=ledger)
     with pytest.raises(EXPORT.ContractError, match="not recorded"):
-        EXPORT.check_released_digest("1.1", mutated_wire, path=ledger)
-    EXPORT.check_released_digest("1.1", mutated_wire, path=ledger, allow_unrecorded=True)
+        EXPORT.check_released_digest("1.3", mutated_wire, path=ledger)
+    EXPORT.check_released_digest("1.3", mutated_wire, path=ledger, allow_unrecorded=True)
 
 
 def test_export_refuses_a_retry_key_based_on_an_optional_field() -> None:
@@ -1496,10 +1496,21 @@ def test_the_generator_refuses_records_and_notices_that_break_the_contract(chang
 
 
 def reply_variant(schemas: dict, kind: str, outcome: str) -> dict:
-    """The alternative of a kind's reply schema with this outcome."""
+    """The alternative of a kind's reply schema with this outcome.
 
-    reply = schemas[REGISTRY["kinds"][kind]["reply"]["body"]]
-    return next(variant for variant in reply["oneOf"] if variant["properties"]["outcome"]["const"] == outcome)
+    If the alternative is a shared ``$ref``, materializes a deep copy inline in
+    ``reply["oneOf"]`` so test mutations stay local to ``kind`` and ``oneOf.remove(...)`` works.
+    """
+
+    reply_file = REGISTRY["kinds"][kind]["reply"]["body"]
+    reply = schemas[reply_file]
+    resolver = EXPORT.ModelWriter(schemas)
+    for index, (_vfile, resolved) in enumerate(EXPORT.alternatives(resolver, reply_file, reply)):
+        if resolved["properties"]["outcome"]["const"] == outcome:
+            if "$ref" in reply["oneOf"][index]:
+                reply["oneOf"][index] = copy.deepcopy(resolved)
+            return reply["oneOf"][index]
+    raise StopIteration(f"{kind} reply has no outcome {outcome!r}")
 
 
 def drop_reply_outcome(registry: dict, schemas: dict, kind: str, outcome: str) -> None:
@@ -1836,7 +1847,7 @@ def test_key_value_grants_let_a_host_write_only_its_own_records() -> None:
     # The authority writes its own installation's trust records; the edge adapter only peers' copies.
     authority = {subject for subject in expanded("installation_authority") if subject.startswith("$KV.UA1_CERTS.")}
     assert authority == {"$KV.UA1_CERTS.host.install_example.>", "$KV.UA1_CERTS.revocations.install_example",
-                         "$KV.UA1_CERTS.agreement.*"}
+                         "$KV.UA1_CERTS.agreement.*", "$KV.UA1_CERTS.team_link.*.*"}
     edge = {subject for subject in expanded("edge_adapter") if subject.startswith("$KV.UA1_CERTS.")}
     assert edge == {"$KV.UA1_CERTS.host.install_peer.>", "$KV.UA1_CERTS.revocations.install_peer",
                     "$KV.UA1_CERTS.session.install_peer.>"}
@@ -2377,10 +2388,11 @@ def variant_values(file: str, node: dict, path: str, found: dict, depth: int = 0
     if depth > 32:
         raise AssertionError(f"{file}{path}: schema nesting exceeds the frame limit; example coverage cannot skip it")
     if "oneOf" in node:
-        key = EXPORT.discriminator(file, "", node)
-        found.setdefault(f"{path}.{key}", set()).update(variant["properties"][key]["const"] for variant in node["oneOf"])
-        for variant in node["oneOf"]:
-            variant_values(file, variant, path, found, depth + 1)
+        key = EXPORT.discriminator(file, "", node, resolver=RESOLVER)
+        resolved = EXPORT.alternatives(RESOLVER, file, node)
+        found.setdefault(f"{path}.{key}", set()).update(variant["properties"][key]["const"] for _vf, variant in resolved)
+        for vfile, variant in resolved:
+            variant_values(vfile, variant, path, found, depth + 1)
     if node.get("type") == "array":
         variant_values(file, node["items"], path + "[]", found, depth + 1)
     for name, child in node.get("properties", {}).items():
@@ -2444,8 +2456,9 @@ def fixed_values(file: str, node: dict, path: str, found: dict, depth: int = 0) 
         found.setdefault(path, set()).update(node["enum"])
     if node.get("type") == "boolean":
         found.setdefault(path, set()).update({True, False})
-    for variant in node.get("oneOf", []):
-        fixed_values(file, variant, path, found, depth + 1)
+    if "oneOf" in node:
+        for vfile, variant in EXPORT.alternatives(RESOLVER, file, node):
+            fixed_values(vfile, variant, path, found, depth + 1)
     if node.get("type") == "array":
         fixed_values(file, node["items"], path + "[]", found, depth + 1)
     for name, child in node.get("properties", {}).items():
@@ -2676,7 +2689,7 @@ def test_a_host_record_of_another_contract_still_names_the_host_that_signed_it(
 def test_a_released_label_reads_every_host_record_strictly() -> None:
     """A released label (1.0) compares only the label and its minor, so the digest no longer decides how a record is read."""
 
-    assert wire_trust.PROTOCOL == "1.1"
+    assert wire_trust.PROTOCOL == "1.3"
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(host_record_of_another_contract()))
     assert refused.value.code == "invalid_body"
@@ -2685,7 +2698,7 @@ def test_a_released_label_reads_every_host_record_strictly() -> None:
 def test_a_released_label_accepts_valid_host_record_with_another_contract_digest() -> None:
     """Under Protocol 1.0, a valid host record carrying another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.1"
+    assert wire_trust.PROTOCOL == "1.3"
     document = state_example("host/lead-host.json")
     document["body"]["contract_sha256"] = OTHER_CONTRACT
     record = fixtures.verify_state(signed_state(document))
@@ -2743,7 +2756,7 @@ def test_a_join_or_renewal_of_this_contract_is_still_read_strictly(kind: str, pr
 
 @pytest.mark.parametrize("kind", ["host.join", "host.renew"])
 def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> None:
-    assert wire_trust.PROTOCOL == "1.1"
+    assert wire_trust.PROTOCOL == "1.3"
     frame = join_or_renewal_of_another_contract(kind)
     assert refusal(fixtures.resign(frame), frame).code == "wrong_issuer"
 
@@ -2752,7 +2765,7 @@ def test_a_released_label_reads_every_join_and_renewal_strictly(kind: str) -> No
 def test_a_released_label_accepts_valid_join_and_renewal_with_another_contract_digest(kind: str) -> None:
     """Under Protocol 1.0, a valid join or renewal with another contract_sha256 is accepted normally."""
 
-    assert wire_trust.PROTOCOL == "1.1"
+    assert wire_trust.PROTOCOL == "1.3"
     frame = fixtures.example_frame(kind, "full")
     frame["body"]["contract_sha256"] = OTHER_CONTRACT
     verified = fixtures.verify(fixtures.resign(frame), frame)
@@ -2895,7 +2908,7 @@ def test_a_newer_minors_record_loses_unknown_optional_fields_and_the_same_minors
     with pytest.raises(FrameRefused) as refused:
         fixtures.verify_state(signed_state(document))
     assert refused.value.code == "malformed"
-    document["protocol"] = "1.2"
+    document["protocol"] = "1.4"
     verified = fixtures.verify_state(signed_state(document))
     assert not hasattr(verified.body, "future_detail") and verified.body.agent == "lead"
     del document["future_note"]
@@ -2945,7 +2958,7 @@ def test_a_notice_names_a_refusal_up_to_the_last_field_the_schema_knows() -> Non
     assert (refused.code, refused.known_at) == ("malformed", "")
     # A newer minor's reply whose certificate, labelled with this minor, holds a field it does not know.
     reply = fixtures.example_frame("host.join.reply", "ok")
-    reply["protocol"] = "1.2"
+    reply["protocol"] = "1.4"
     reply["body"]["certificate"][name] = 1
     refused = refusal(fixtures.resign(reply), reply)
     assert (refused.code, refused.at, refused.known_at) == ("invalid_body", f"/body/certificate/{name}", "/body/certificate")
@@ -3093,7 +3106,7 @@ def test_renewal_rotation_signing_vector() -> None:
 
 def test_rotation_proof_covers_a_newer_minors_unknown_fields() -> None:
     document = fixtures.example_frame("host.renew", "rotate")
-    document["protocol"] = "1.2"
+    document["protocol"] = "1.4"
     document["body"]["application_key_rotation"]["future_option"] = "original"
     document = sign_frame(wire_frame.sign_renew_key_proof(document, fixtures.private_key("test-lead-key-2")),
                           fixtures.private_key("test-lead-key-1"))
@@ -3512,7 +3525,11 @@ def test_neighbouring_checks_each_have_a_two_defect_example() -> None:
 # writer and what it places; README, "Agent sessions").
 RECEIVER_CHECKED = re.compile(r"/body/certificate/(signature|expires_at|body/[a-z_]+)|/body/connection/expires_at"
                               r"|/body/application_key_rotation/(key/key_id|key/public_key|proof)"
-                              r"|/body/session/(signature|writer(/runtime)?|body/[a-z_]+)")
+                              r"|/body/session/(signature|writer(/runtime)?|body/[a-z_]+)"
+                              r"|/body/work/delegation_limits(/allowed_agent_types)?"
+                              r"|/body/work/nested_chain(/\d+/(agent_role|task_id|agent_id))?"
+                              r"|/body/peer_edge(/(target_agent_type|finding_refs))?"
+                              r"|/body/can_answer|/body/purpose/type")
 ROTATION_PROOF_AT = "/body/application_key_rotation/proof"
 
 
@@ -4337,3 +4354,185 @@ def test_delivery_advisories_contract_rules_and_permissions() -> None:
     dlq_schema = json.loads((CONTRACT / "schemas/bodies/dlq.notice.schema.json").read_text())
     assert "pattern" in dlq_schema["properties"]["original"]["properties"]["subject"]
     assert "pattern" in dlq_schema["properties"]["release"]
+
+
+def test_reply_error_refs_inline_to_valid_closed_error_objects() -> None:
+    """D3 + C07 + C42: enforce the reply-error deduplication invariants across all reply schemas:
+    (a) every shared reply_error_* $def in common.schema.json is a closed error object with no
+        downward references outside common.schema.json and is used by at least 2 reply schemas;
+    (b) no inline reply variant duplicates a shared reply_error_* $def;
+    (c) every reply schema's resolved outcome set matches KINDS[kind].reply_errors.
+    (Exact inline-expansion equivalence with 953a290c was proven once during the Phase 1.1 cutover.)"""
+
+    schemas = EXPORT.load_schemas()
+    common = schemas["common.schema.json"]
+    reply_error_defs = {
+        name: spec
+        for name, spec in common["$defs"].items()
+        if name.startswith("reply_error_")
+    }
+    assert len(reply_error_defs) >= 30
+
+    def _walk_refs(node: object) -> list[str]:
+        found: list[str] = []
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str):
+                found.append(ref)
+            for value in node.values():
+                found.extend(_walk_refs(value))
+        elif isinstance(node, list):
+            for item in node:
+                found.extend(_walk_refs(item))
+        return found
+
+    def _rewrite_local_refs(node: object) -> object:
+        if isinstance(node, dict):
+            out = {}
+            for key, value in node.items():
+                if key == "$ref" and isinstance(value, str) and value.startswith("#/$defs/"):
+                    out[key] = "../common.schema.json" + value
+                else:
+                    out[key] = _rewrite_local_refs(value)
+            return out
+        if isinstance(node, list):
+            return [_rewrite_local_refs(item) for item in node]
+        return node
+
+    canonical_shared: dict[str, str] = {}
+    for def_name, spec in reply_error_defs.items():
+        assert spec.get("type") == "object", def_name
+        assert spec.get("additionalProperties") is False, def_name
+        assert "outcome" in spec.get("required", []), def_name
+        assert isinstance(spec["properties"]["outcome"].get("const"), str), def_name
+        for ref in _walk_refs(spec):
+            assert ref.startswith("#/$defs/"), f"{def_name} must not point outside common.schema.json: {ref}"
+        canon = json.dumps(_rewrite_local_refs(spec), sort_keys=True)
+        assert canon not in canonical_shared, f"{def_name} duplicates {canonical_shared[canon]}"
+        canonical_shared[canon] = def_name
+
+    def_use_counts: dict[str, int] = {name: 0 for name in reply_error_defs}
+    inlined_ref_count = 0
+    for kind_name, entry in REGISTRY["kinds"].items():
+        if "reply" not in entry:
+            continue
+        reply_file = entry["reply"]["body"]
+        reply_doc = schemas[reply_file]
+        inlined_variants = []
+        for variant in reply_doc["oneOf"]:
+            ref = variant.get("$ref")
+            if isinstance(ref, str) and ref.startswith("../common.schema.json#/$defs/reply_error_"):
+                def_name = ref.rsplit("/", 1)[-1]
+                assert def_name in reply_error_defs
+                def_use_counts[def_name] += 1
+                inlined_variants.append(copy.deepcopy(reply_error_defs[def_name]))
+                inlined_ref_count += 1
+            else:
+                inline_canon = json.dumps(variant, sort_keys=True)
+                assert inline_canon not in canonical_shared, (
+                    f"{reply_file}: inline variant duplicates shared common.schema.json#/$defs/"
+                    f"{canonical_shared[inline_canon]}; use $ref instead"
+                )
+                inlined_variants.append(variant)
+        outcomes = [v["properties"]["outcome"]["const"] for v in inlined_variants]
+        assert len(outcomes) == len(set(outcomes)), f"{kind_name}: duplicate outcome after inlining"
+        assert set(outcomes) - {"ok"} == set(kinds.KINDS[kind_name].reply_errors)
+    assert inlined_ref_count >= 550
+    underused = {name: count for name, count in def_use_counts.items() if count < 2}
+    assert underused == {}, f"Shared reply_error_* defs must be used by at least 2 reply schemas: {underused}"
+
+
+def test_every_generated_wire_model_and_adapter_rebuilds_cleanly() -> None:
+    """Phase 1.1 + C08 + C41 + C42 + C43: every WireModel subclass uses defer_build without a
+    custom __init__ slowdown, every adapter in KINDS and STATE_RECORDS is a LazyTypeAdapter
+    satisfying WireValidator (and safe under copy/deepcopy), and every model and adapter builds."""
+
+    from custom_messages.wire.spec import WireValidator
+
+    assert models.Frame.__pydantic_custom_init__ is False
+    assert models.ReplyErrorNotAllowed.__pydantic_custom_init__ is False
+    # C43: copying a KindSpec or LazyTypeAdapter must not recurse via __getattr__.
+    assert copy.copy(kinds.KINDS["task.request"].body_model) is not None
+    assert copy.deepcopy(kinds.KINDS["task.request"]) is not None
+
+    def _all_subclasses(cls: type) -> list[type]:
+        seen: list[type] = []
+        for sub in cls.__subclasses__():
+            seen.append(sub)
+            seen.extend(_all_subclasses(sub))
+        return seen
+
+    subclasses = _all_subclasses(models.WireModel)
+    assert len(subclasses) >= 700
+    for sub in subclasses:
+        assert sub.__pydantic_custom_init__ is False, f"{sub.__name__} must not enable custom __init__"
+        sub.model_rebuild(force=True)
+        assert sub.__pydantic_complete__, f"{sub.__name__} failed to complete model_rebuild"
+
+    for name, spec in kinds.KINDS.items():
+        assert isinstance(spec.body_model, models.LazyTypeAdapter), name
+        assert isinstance(spec.body_model, WireValidator), name
+        assert spec.body_model.build().pydantic_complete, f"{name} body adapter did not compile"
+        if spec.reply_model is not None:
+            assert isinstance(spec.reply_model, models.LazyTypeAdapter), name
+            assert isinstance(spec.reply_model, WireValidator), name
+            assert spec.reply_model.build().pydantic_complete, f"{name} reply adapter did not compile"
+    for name, state_spec in kinds.STATE_RECORDS.items():
+        assert isinstance(state_spec.body_model, models.LazyTypeAdapter), name
+        assert isinstance(state_spec.body_model, WireValidator), name
+        assert state_spec.body_model.build().pydantic_complete, f"{name} state adapter did not compile"
+
+
+def test_concurrent_first_use_of_lazy_adapter_and_deferred_model_in_fresh_interpreter() -> None:
+    """Phase 1.1 + C08 + C41 + C42: in a fresh interpreter, models start deferred (not built at
+    import), and concurrent first-use validation across 12 threads succeeds cleanly for both a
+    LazyTypeAdapter and directly validated WireModel classes."""
+
+    import subprocess
+    import sys
+
+    script = r"""
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
+from custom_messages.wire import models
+from custom_messages.wire.kinds import KINDS
+
+assert not models.Frame.__pydantic_complete__, "Frame should be deferred at import time"
+assert not models.ReplyErrorNotAllowed.__pydantic_complete__, "ReplyErrorNotAllowed should be deferred at import time"
+assert models.Frame.__pydantic_custom_init__ is False
+assert isinstance(KINDS["task.request"].body_model, models.LazyTypeAdapter)
+
+sample_frame = json.load(open("contracts/messages/v1/examples/valid/task.request/for-person.json", encoding="utf-8"))
+sample_reply = json.load(open("contracts/messages/v1/examples/valid/memory.replace.reply/not_allowed.json", encoding="utf-8"))
+
+barrier = Barrier(12)
+
+def worker(_idx: int) -> tuple[str, str, str, bool]:
+    barrier.wait()
+    frame = models.Frame.model_validate(sample_frame)
+    body = KINDS["task.request"].body_model.validate_python(sample_frame["body"])
+    reply = KINDS["memory.replace"].reply_model.validate_python(sample_reply["body"])
+    return frame.kind, body.task_id, reply.outcome, isinstance(reply, models.ReplyErrorNotAllowed)
+
+with ThreadPoolExecutor(max_workers=12) as pool:
+    results = list(pool.map(worker, range(12)))
+
+assert len(results) == 12
+assert len(set(results)) == 1
+assert results[0][0] == "task.request"
+assert results[0][2] == "not_allowed"
+assert results[0][3] is True
+assert models.Frame.__pydantic_complete__
+assert KINDS["task.request"].body_model._adapter is not None
+assert KINDS["memory.replace"].reply_model._adapter is not None
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(Path(__file__).resolve().parents[1]),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

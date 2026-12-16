@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation_invites.revoke.reply.schema.json",
+  "title": "federation_invites.revoke reply",
+  "description": "Result of revoking a federation invite.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "invite": {
+          "$ref": "../common.schema.json#/$defs/federation_invite_record"
+        }
+      },
+      "required": [
+        "outcome",
+        "invite"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_already_used"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

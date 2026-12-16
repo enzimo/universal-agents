@@ -69,17 +69,21 @@ def effective_step2_topology(
     logger: Optional[logging.Logger] = None,
     task_id: Optional[str] = None,
 ) -> str:
-    """Return the active Step 2 topology enforced by Layer 1-3 guards (C11).
+    """Return the active topology enforced by Layer 1-3 guards (11A.2, 13F).
 
-    Non-goal 2 validates Phase 7 topology names in configuration while keeping
-    ``hub_and_spoke`` as the only active enforcement topology until Phase 7.
+    All four contract topologies (``hub_and_spoke``, ``same_type_peers``, ``all_peers``,
+    ``nested``) are active. Only an unknown or empty topology falls back safely to
+    ``hub_and_spoke`` with a warning.
     """
 
-    if topology == DEFAULT_THREAD_TOPOLOGY:
-        return DEFAULT_THREAD_TOPOLOGY
+    from custom_messages.wire.kinds import TOPOLOGIES
+
+    cleaned = str(topology or "").strip()
+    if cleaned in TOPOLOGIES:
+        return cleaned
     (logger or _LOGGER).warning(
-        "Thread record requested Phase 7 topology %r; enforcing %r until Phase 7 peer routing is active. "
-        "event=step2_topology_clamped_to_hub_and_spoke task_id=%s requested_topology=%s",
+        "Thread record carried unknown topology %r; falling back to %r. "
+        "event=unknown_topology_fallback_to_hub_and_spoke task_id=%s requested_topology=%s",
         topology,
         DEFAULT_THREAD_TOPOLOGY,
         task_id or "-",
@@ -301,7 +305,19 @@ def _resolve_request_topology(
             requested_topology=requested,
             allowed_topologies=allowed,
         )
-    if requested != DEFAULT_THREAD_TOPOLOGY and requester_role not in _TOPOLOGY_AUTHOR_ROLES:
+    nested_worker_ok = False
+    if requested == "nested" and requester_role == "worker":
+        raw_chain = work.get("nested_chain")
+        if (
+            isinstance(raw_chain, list)
+            and raw_chain
+            and isinstance(raw_chain[0], Mapping)
+            and raw_chain[0].get("agent_role") == "lead"
+            and isinstance(raw_chain[-1], Mapping)
+            and str(raw_chain[-1].get("agent_id") or "").strip() == sender
+        ):
+            nested_worker_ok = True
+    if requested != DEFAULT_THREAD_TOPOLOGY and requester_role not in _TOPOLOGY_AUTHOR_ROLES and not nested_worker_ok:
         raise DisallowedTopologyError(
             f"Request {task_id!r} from unauthorized sender role {requester_role!r} cannot select topology {requested!r}.",
             task_id=task_id,
@@ -756,6 +772,27 @@ class ThreadRecordStore:
             )
             for row in rows
         ]
+
+    def find_by_root_task_id(self, root_task_id: str) -> Optional[TaskThreadRecordRow]:
+        """Return the owner's thread record row sharing ``root_task_id`` (active preferred)."""
+
+        target = str(root_task_id or "").strip()
+        if not target:
+            return None
+        rows = self._store.list_task_thread_records(
+            team_id=self._team_id,
+            owner_agent_id=self._owner_agent_id,
+            status=None,
+        )
+        fallback: Optional[TaskThreadRecordRow] = None
+        for row in rows:
+            if not isinstance(row, TaskThreadRecordRow) or row.root_task_id != target:
+                continue
+            if row.status in {"open", "active"}:
+                return row
+            if fallback is None:
+                fallback = row
+        return fallback
 
     def get_delegation_by_child(self, child_task_id: str) -> Optional[TaskThreadDelegationRow]:
         row = self._store.get_task_thread_delegation_by_child(

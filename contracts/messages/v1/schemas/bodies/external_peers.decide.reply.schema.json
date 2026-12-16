@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/external_peers.decide.reply.schema.json",
+  "title": "external_peers.decide reply",
+  "description": "Result of deciding a pending external peer agreement.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "peer": {
+          "$ref": "../common.schema.json#/$defs/external_peer_record"
+        }
+      },
+      "required": [
+        "outcome",
+        "peer"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_already_decided"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_scope"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}

@@ -35,6 +35,11 @@ import storage.sqlite_connection as _sqlite_connection  # noqa: E402
 # process; child processes the tests start keep the product's setting.
 _sqlite_connection.SQLITE_SYNCHRONOUS = "NORMAL"
 
+# Cross-check every single-task runtime snapshot write against a full snapshot
+# capture during pytest runs so any overlooked header/non-task mutation fails
+# immediately instead of drifting silently (Phase 1.5 / C02).
+os.environ.setdefault("UA_VERIFY_SINGLE_TASK_SAVES", "1")
+
 
 _CHECKOUT_ENTRIES_AT_START: set[str] = set()
 
@@ -122,6 +127,35 @@ def isolate_rtk_tracking_between_tests(monkeypatch: pytest.MonkeyPatch, rtk_hist
     """
 
     monkeypatch.setenv("RTK_DB_PATH", str(rtk_history_dir / f"{next(_RTK_HISTORY_NUMBERS)}.db"))
+
+
+@pytest.fixture(autouse=True)
+def assert_no_single_task_save_verification_failures() -> Generator[None, None, None]:
+    """Fail the test if any single-task save verification failed, even if swallowed by a caller (C51)."""
+    mod = sys.modules.get("custom_agents.task_manager_runtime_snapshots")
+    if mod is not None:
+        mod.consume_single_task_verify_failures()
+    try:
+        yield
+    finally:
+        mod = sys.modules.get("custom_agents.task_manager_runtime_snapshots")
+        if mod is not None:
+            failures = mod.consume_single_task_verify_failures()
+            if failures:
+                pytest.fail(
+                    "Single-task save verification recorded mismatch(es):\n" + "\n".join(failures)
+                )
+
+
+@pytest.fixture(autouse=True)
+def close_postgres_pools_between_tests() -> Generator[None, None, None]:
+    """Close any idle pooled PostgreSQL connections after each test (Phase 1.6b / C09)."""
+    try:
+        yield
+    finally:
+        mod = sys.modules.get("storage.postgres_connection")
+        if mod is not None:
+            mod.close_postgres_pools()
 
 
 @pytest.fixture(autouse=True)

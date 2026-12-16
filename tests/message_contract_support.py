@@ -31,7 +31,7 @@ TRUST = EXAMPLES / "trust"
 KEYS: dict[str, dict[str, str]] = json.loads((EXAMPLES / "keys.json").read_text(encoding="utf-8"))["keys"]
 NOW = datetime(2026, 10, 22, 4, 30, 1, tzinfo=timezone.utc)
 # Signers must be known before the records they sign.
-RECORD_ORDER = ("agreement", "certificate", "revocations", "agent_session")
+RECORD_ORDER = ("agreement", "team_link", "certificate", "revocations", "agent_session")
 # The receiving host when a frame's audience names none.
 RECEIVING_HOST = "receiving-host"
 # The fixed digest the examples' joins, renewals and host records carry (README, "Examples"):

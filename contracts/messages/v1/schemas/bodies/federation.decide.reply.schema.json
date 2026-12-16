@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://universal-agents.local/contracts/messages/v1/schemas/bodies/federation.decide.reply.schema.json",
+  "title": "federation.decide reply",
+  "description": "Result of deciding a pending federation pairing.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "outcome": {
+          "const": "ok"
+        },
+        "pairing": {
+          "$ref": "../common.schema.json#/$defs/federation_pairing_record"
+        }
+      },
+      "required": [
+        "outcome",
+        "pairing"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_found"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_already_decided"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_invalid_scope"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
+    },
+    {
+      "$ref": "../common.schema.json#/$defs/reply_error_runtime_error"
+    }
+  ]
+}
