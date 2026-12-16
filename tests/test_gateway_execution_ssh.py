@@ -54,7 +54,7 @@ from runtime_hosting.execution_contracts import (
     enrolled_ssh_target_digest,
     ssh_interaction_resource_digest,
 )
-from secure_tool_broker.defaults import EXECUTION_SSH_ROUTE_PREFIX
+from ua_kernel.broker_defaults import EXECUTION_SSH_ROUTE_PREFIX
 from secure_tool_broker.execution_ssh import register_execution_ssh_app
 from storage.execution_control_repository import (
     ExecutionControlRepository,

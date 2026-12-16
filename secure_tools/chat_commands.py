@@ -11,13 +11,6 @@ from __future__ import annotations
 
 from custom_messages.contracts.access_v2 import LinkOwnerKind, LinkPurpose
 from custom_messages.contracts.model_keys_v1 import MODEL_KEY_AUTH_PROVIDER
-from ua_kernel.chat_commands import (
-    ACCOUNTS_COMMAND,
-    ACCOUNTS_MODEL_SUBJECT,
-    ACCOUNTS_PRIVATE,
-    ACCOUNTS_SHARE,
-    accounts_command,
-)
 
 # Sign in to a tool, or choose which stored credential it uses (``/link <tool_id> [me|team|gate]``).
 LINK_COMMAND = "/link"
@@ -44,15 +37,10 @@ def link_command(
 
 
 __all__ = [
-    "ACCOUNTS_COMMAND",
-    "ACCOUNTS_MODEL_SUBJECT",
-    "ACCOUNTS_PRIVATE",
-    "ACCOUNTS_SHARE",
     "LINK_COMMAND",
     "MODEL_KEY_COMMAND",
     "OWN_MODEL_COMMAND",
     "SETUP_COMMAND",
     "UPGRADE_COMMAND",
-    "accounts_command",
     "link_command",
 ]

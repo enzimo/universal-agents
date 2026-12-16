@@ -21,7 +21,7 @@ from custom_agents.durable_owner_scope import MANAGER_SCOPE_PREFIX
 from custom_messages.records.objectives import ObjectiveRecord, ObjectiveWorkCheckpoint, ObjectiveWorkInstalledProfile, ObjectiveWorkPolicy, ObjectiveWorkProfileProposal, ObjectiveWorkSession
 from custom_messages.records.plans import PlanRecord
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import connect_postgres, validate_postgres_connection
 from .runtime import describe_storage_capabilities, require_repository_backend

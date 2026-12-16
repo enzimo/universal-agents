@@ -1977,7 +1977,7 @@ def _marker_matches_team(path: Path, team_id: str) -> bool:
 
 
 def _write_marker(path: Path, *, team_id: str, counts: ConversionCounts, now: datetime) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
     from release_version import release_version
 
     body = {

@@ -33,7 +33,8 @@ from custom_transport.protocol1.joining import JoinRefused
 from custom_transport.protocol1.live import LiveHost, RequestRefused
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from ua_kernel.instance_layout import InstanceLayout
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests import message_contract_support as fixtures
 from tests.test_live_team_services import (  # noqa: F401 - broker is a fixture
     TEAM,

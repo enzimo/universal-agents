@@ -33,7 +33,7 @@ from ua_kernel.gateway_domain.message_types import LINK_RESULT_MESSAGE_TYPE
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.runtime_ports import SystemGatewayClock
 from secure_tool_broker.service import SecureToolBrokerService
-from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
+from ua_kernel.broker_defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
 from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,

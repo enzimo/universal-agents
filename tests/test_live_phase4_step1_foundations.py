@@ -147,7 +147,8 @@ from custom_agents.runtime_state_store import RuntimeStateStore
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.team_view import TeamViewWriter
 from tests.test_nats_operator_auth_and_rotation import (
     _start_operator_nats,

@@ -19,7 +19,6 @@ from runtime_settings.instance_secrets import (
     ensure_internal_credential_env_file,
     missing_secrets,
 )
-from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
 from assistant_gateway.onboarding_reconciliation import (
     OnboardingReport,
     diff_config_paths,
@@ -60,14 +59,11 @@ from internal_credentials import (
     parse_env_file,
 )
 from ua_kernel.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import (
-    SECRETS_SOURCE_ENV_FILE,
-    SECRETS_SOURCE_ENVIRONMENT,
-    normalize_secrets_source,
-)
-from secure_tool_broker.defaults import DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL
+from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
+from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.broker_defaults import DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
@@ -940,6 +936,8 @@ def write_onboarded_instance(
         )
         if generated_env not in created_paths:
             created_paths.append(generated_env)
+        from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
+
         _append_new_paths(
             created_paths,
             ensure_instance_sealbox_material(
@@ -996,6 +994,8 @@ def _write_instance_with_environment_secrets(
     created_paths = _bootstrap_onboarded_instance(
         config, answers, source_env_file_path=None, expected_config_revision=expected_config_revision
     )
+    from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
+
     _append_new_paths(created_paths, ensure_instance_sealbox_material(config))
     env = environment_secret_values()
     seed_default_gateway_user(config, env=env)

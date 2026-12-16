@@ -32,7 +32,8 @@ from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.relays import AGENT_UNAVAILABLE_TEXT, Relays
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
 from tests.queue_limits_support import TEST_QUEUE_LIMITS

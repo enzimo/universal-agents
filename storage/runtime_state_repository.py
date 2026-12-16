@@ -42,7 +42,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Collection, List, Optional, Protocol, Sequence
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from .config import StorageSettings
 from .postgres_connection import (

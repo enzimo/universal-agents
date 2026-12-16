@@ -102,7 +102,8 @@ from storage.config import SqliteStorageSettings, StorageSettings
 from team_services.lock import SingleInstanceLock
 from team_services.partitions import PartitionService
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server

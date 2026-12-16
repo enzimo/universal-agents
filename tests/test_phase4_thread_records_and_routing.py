@@ -55,7 +55,7 @@ from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from storage import sqlite_connection as sqlite_conn_mod
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import (

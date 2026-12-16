@@ -10,7 +10,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, List, Optional, Protocol, Sequence
 
-from .backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from default_values import STORAGE_DEFAULTS

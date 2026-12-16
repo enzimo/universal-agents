@@ -90,7 +90,7 @@ def broker_endpoint(config: Any, layout: Any) -> BrokerEndpoint:
     """The broker address and an operator token, from the instance's own settings and secrets."""
 
     from internal_credentials import parse_env_file
-    from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+    from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 
     environment: Mapping[str, str]
     if config.launch.secrets_from_environment:
@@ -112,7 +112,7 @@ def supervisor_broker_endpoint(environment: Mapping[str, str]) -> BrokerEndpoint
     its export processes do.
     """
 
-    from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+    from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 
     return _operator_endpoint(
         environment, environment.get(_BASE_URL_ENV) or resolve_secure_tool_broker_internal_base_url(None)
@@ -171,7 +171,7 @@ class BrokerCredentialsSection:
     record_model: ClassVar[type[BaseModel]] = _record_model()
 
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-        from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE
+        from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE
 
         reply = call_broker(
             broker_endpoint(source.config, source.layout),
@@ -340,7 +340,7 @@ def import_credential_bundle(
 def _import_with_config(
     bundle: CredentialBundle, config: Any, team_ids: TeamIds, *, selected_keys: list[str] | None, dry_run: bool
 ) -> CredentialImportReport:
-    from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_IMPORT_ROUTE
+    from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_IMPORT_ROUTE
 
     manifest = bundle.manifest
     reply = call_broker(

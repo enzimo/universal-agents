@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_CREDENTIAL_STATE_FALLBACK_TO_FILES,
     DEFAULT_CREDENTIAL_STATE_MODE,
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,

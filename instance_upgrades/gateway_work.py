@@ -2475,7 +2475,7 @@ def _write_pending_report(
     issues: Sequence[GatewayWorkUpgradeIssue],
     now: datetime,
 ) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
 
     body = {
         "team_id": team_id,
@@ -2538,7 +2538,7 @@ def _write_marker(
     now: datetime,
     nats_checked: bool = True,
 ) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
     from release_version import release_version
 
     body = {

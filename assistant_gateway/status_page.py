@@ -208,7 +208,7 @@ class PreviousProblems:
         return self._ids
 
     def save(self, ids: frozenset[str]) -> None:
-        from custom_agents.governance.authorized_operations import atomic_write_bytes
+        from ua_kernel.atomic_io import atomic_write_bytes
 
         self._ids = ids
         content = _PreviousProblemsFile(finding_ids=sorted(ids)).model_dump_json(indent=2) + "\n"

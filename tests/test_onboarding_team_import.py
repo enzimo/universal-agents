@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
-from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from custom_agents.schedule_store import ScheduleStore
 from internal_credentials import parse_env_file

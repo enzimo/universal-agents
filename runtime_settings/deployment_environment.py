@@ -26,8 +26,8 @@ from runtime_settings.transport import (
     NATS_TLS_CLIENT_KEY_ENV,
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
-    validate_nats_endpoints_tls_policy,
 )
+from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
 
 if TYPE_CHECKING:
     from runtime_settings.instance_config import GatewayInstanceConfig

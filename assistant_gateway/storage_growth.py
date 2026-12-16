@@ -49,7 +49,7 @@ from knowledge_base.milestones import public_page_label
 from knowledge_base.records import KnowledgeBaseStats
 from knowledge_base.vocabulary import LOWEST_REVISION_MILESTONE
 from ua_kernel.instance_layout import EXPORTS_DIRNAME, IMPORT_DIRNAME, InstanceLayout
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.postgres_connection import connect_postgres, redact_postgres_dsn

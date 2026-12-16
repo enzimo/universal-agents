@@ -6,12 +6,15 @@ import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, MutableMapping
+from typing import TYPE_CHECKING, Mapping, MutableMapping
+
+if TYPE_CHECKING:
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_SEALBOX_API_VERSION,
     DEFAULT_SEALBOX_AUTO_INITIALIZE,
     DEFAULT_SEALBOX_BIND_HOST,
@@ -295,7 +298,7 @@ def ensure_managed_sealbox_material(
 
 
 def ensure_instance_sealbox_material(
-    config: Any, *, rotate_token: bool = False
+    config: GatewayInstanceConfig, *, rotate_token: bool = False
 ) -> tuple[Path, ...]:
     """Create the broker's own Sealbox store material when the broker manages and initializes Sealbox."""
 

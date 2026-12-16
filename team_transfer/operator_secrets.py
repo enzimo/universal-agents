@@ -77,8 +77,8 @@ def _generated_names(
     config: Any = None, environment: Mapping[str, str] | None = None
 ) -> frozenset[str]:
     from internal_credentials import INTERNAL_ENV_KEYS
-    from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 
     del config, environment
     return frozenset(set(INTERNAL_ENV_KEYS) | set(REMOVED_SIGNING_KEY_ENV_VARS) | set(REMOVED_NATS_AUTH_ENV_VARS))
@@ -452,7 +452,7 @@ def _unreadable_nats_names(config: Any, environment: Mapping[str, str]) -> list[
 def _generated_reason(name: str, where: str) -> str:
     """Why the import refuses a carried value the new instance generates or removed."""
 
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 
     del where
     if name not in REMOVED_NATS_AUTH_ENV_VARS:

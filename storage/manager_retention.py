@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
     DELIVERY_STATE_SUPPRESSED,
 )

@@ -13,7 +13,7 @@ import aiohttp
 from assistant_gateway.application.ports import GatewaySecureBrokerRefusal
 from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.network import compose_secure_tool_broker_public_base_url, rewrite_url_to_public_base
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     EXECUTION_SSH_REVOKE_SESSION_ROUTE,
     EXECUTION_SSH_REVOKE_TARGET_ROUTE,
     MODEL_KEY_STATUS_ROUTE,

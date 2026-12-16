@@ -18,7 +18,7 @@ from uuid import uuid4
 import pytest
 
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal, ObjectiveStatus
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger import (
     CHANGE_REQUESTS_TABLE,
     ChangeRefused,

@@ -33,7 +33,7 @@ from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
+from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
 from runtime_hosting.execution_contracts import (
     AutomationJobV2,
     AutomationScheduleKind,

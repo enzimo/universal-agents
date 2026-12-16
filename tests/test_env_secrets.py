@@ -128,7 +128,7 @@ def test_environment_for_routes_a_configured_name_like_the_name_it_replaces() ->
 def test_environment_for_withholds_removed_signing_keys_from_every_process() -> None:
     """C41: removed 0.9 signing-key variables and their _FILE forms reach no runtime process."""
 
-    from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
 
     env = {"PATH": "/usr/bin"}
     for name in REMOVED_SIGNING_KEY_ENV_VARS:
@@ -143,7 +143,7 @@ def test_environment_for_withholds_removed_signing_keys_from_every_process() -> 
 def test_environment_for_withholds_removed_nats_auth_vars_from_every_process() -> None:
     """C09: removed shared NATS_USER/NATS_PASSWORD variables and their _FILE forms reach no process."""
 
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 
     env = {"PATH": "/usr/bin"}
     for name in REMOVED_NATS_AUTH_ENV_VARS:

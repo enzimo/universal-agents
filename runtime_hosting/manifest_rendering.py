@@ -13,9 +13,9 @@ from runtime_settings.instance_config import (
     resolve_activity_collector_runtime_base_url,
 )
 from secure_tool_broker.mcp_config import BrokerMCPConfig
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
-from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 from runtime_hosting.manifests import (
     ActivityCollectorRuntimeManifestV1,
     AdapterHostRuntimeManifestV1,

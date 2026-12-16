@@ -27,7 +27,8 @@ from custom_transport.protocol1.live import RequestRefused
 from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.relays import Relays
 from team_services.sessions import SessionService
 from tests.test_live_agent_hosts import DEFINITION, PERSON, _agent, _has_session, _until

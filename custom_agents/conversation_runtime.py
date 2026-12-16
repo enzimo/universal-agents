@@ -48,7 +48,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from access_control.ownership import conversation_continuation
 from custom_agents.conversation_attachments import AdmittedRequestFiles
 from custom_agents.conversation_compaction.synopsis import MAX_SYNOPSIS_LIST_ENTRIES
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
     DELIVERY_STATE_PENDING_GATEWAY,
 )

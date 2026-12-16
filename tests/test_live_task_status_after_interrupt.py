@@ -51,7 +51,8 @@ from team_services.process import (
     serve_team,
     team_operations,
 )
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import (
     DEFAULT_PARTITION_COUNT,
     TEAM,

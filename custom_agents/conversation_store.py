@@ -10,7 +10,7 @@ from datetime import datetime
 
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from default_values import STORAGE_DEFAULTS
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.operation_outcomes import CommandOutcome, StoredOutcome
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus

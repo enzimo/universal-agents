@@ -11,7 +11,7 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 
 from default_values import STORAGE_DEFAULTS
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import (

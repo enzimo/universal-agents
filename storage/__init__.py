@@ -8,7 +8,7 @@ from typing import Any
 
 _LAZY_EXPORTS = {
     "DEFAULT_SQLITE_STORAGE_PATH": ("storage.config", "DEFAULT_SQLITE_STORAGE_PATH"),
-    "SUPPORTED_STORAGE_BACKENDS": ("storage.backends", "SUPPORTED_STORAGE_BACKENDS"),
+    "SUPPORTED_STORAGE_BACKENDS": ("ua_kernel.storage_backends", "SUPPORTED_STORAGE_BACKENDS"),
     "PostgresStorageSettings": ("storage.config", "PostgresStorageSettings"),
     "SqliteStorageSettings": ("storage.config", "SqliteStorageSettings"),
     "StorageSettings": ("storage.config", "StorageSettings"),

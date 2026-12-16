@@ -74,7 +74,7 @@ from model_providers.endpoints import (
     WELL_KNOWN_PROVIDERS,
     display_host,
 )
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     LITELLM_API_MODE_RESPONSES,
 )

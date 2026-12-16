@@ -127,7 +127,7 @@ from storage.operation_outcomes import (
 )
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,

@@ -1360,10 +1360,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 21
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 20
-MAX_ALL_IMPORT_PKG_SCC = 24
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 30
+MAX_TOP_LEVEL_PKG_SCC = 17
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 17
+MAX_ALL_IMPORT_PKG_SCC = 20
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 26
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2045,12 +2045,26 @@ def _find_package_edge_violations(
     forbidden_prefix: str | None = None,
     allowed_prefix: str | None = None,
 ) -> list[tuple[str, str]]:
-    """Find edges out of ``src_prefix`` matching ``forbidden_prefix`` or outside ``allowed_prefix``."""
+    """Find edges out of ``src_prefix`` matching ``forbidden_prefix`` or outside ``allowed_prefix``.
+
+    Fails closed (raises AssertionError) if ``src_prefix`` or ``forbidden_prefix`` matches zero
+    modules in ``graph``, preventing silent green tests after a rename (C14).
+    """
+    src_mods = [
+        mod
+        for mod in sorted(graph)
+        if mod == src_prefix or mod.startswith(src_prefix + ".")
+    ]
+    assert src_mods, f"No modules in graph match src_prefix={src_prefix!r}"
+    if forbidden_prefix is not None:
+        all_mods = set(graph) | {dst for targets in graph.values() for dst in targets}
+        assert any(
+            mod == forbidden_prefix or mod.startswith(forbidden_prefix + ".")
+            for mod in all_mods
+        ), f"No modules in graph match forbidden_prefix={forbidden_prefix!r}"
     violations: list[tuple[str, str]] = []
-    for mod, targets in sorted(graph.items()):
-        if mod != src_prefix and not mod.startswith(src_prefix + "."):
-            continue
-        for dst in sorted(targets):
+    for mod in src_mods:
+        for dst in sorted(graph[mod]):
             if forbidden_prefix is not None and (
                 dst == forbidden_prefix or dst.startswith(forbidden_prefix + ".")
             ):
@@ -2067,12 +2081,75 @@ def _find_non_root_importers(
     target_module: str,
     allowed_roots: frozenset[str],
 ) -> list[str]:
-    """Find non-root production modules importing ``target_module``."""
+    """Find non-root production modules importing ``target_module`` (fails closed if missing)."""
+    all_mods = set(graph) | {dst for targets in graph.values() for dst in targets}
+    assert target_module in all_mods, f"Target module {target_module!r} not found in graph"
     return sorted(
         mod
         for mod, targets in graph.items()
         if mod != target_module and mod not in allowed_roots and target_module in targets
     )
+
+
+# C12: Canonical owner for every symbol extracted out of a higher layer into a lower-layer
+# module. No other project module may be used as a re-export shim for these symbols.
+_CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
+    "ACCOUNTS_COMMAND": "ua_kernel.chat_commands",
+    "ACCOUNTS_MODEL_SUBJECT": "ua_kernel.chat_commands",
+    "ACCOUNTS_PRIVATE": "ua_kernel.chat_commands",
+    "ACCOUNTS_SHARE": "ua_kernel.chat_commands",
+    "accounts_command": "ua_kernel.chat_commands",
+    "atomic_write_bytes": "ua_kernel.atomic_io",
+    "sha256_bytes": "ua_kernel.atomic_io",
+    "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
+    "REMOVED_SIGNING_KEY_ENV_VARS": "ua_kernel.env_constants",
+    "REMOVED_NATS_AUTH_ENV_VARS": "ua_kernel.env_constants",
+    "SECRETS_SOURCE_ENV_FILE": "ua_kernel.env_constants",
+    "FACT_SUMMARY_MIN_CHARS_KEY": "ua_kernel.env_constants",
+    "FACT_SUMMARY_MAX_CHARS_KEY": "ua_kernel.env_constants",
+    "DEFAULT_FACT_SUMMARY_MIN_CHARS": "ua_kernel.env_constants",
+    "DEFAULT_FACT_SUMMARY_MAX_CHARS": "ua_kernel.env_constants",
+    "nats_endpoint_host": "ua_kernel.nats_endpoints",
+    "is_local_nats_endpoint": "ua_kernel.nats_endpoints",
+    "validate_nats_endpoints_tls_policy": "ua_kernel.nats_endpoints",
+    "argv_from_params": "ua_kernel.cli_argv",
+}
+
+
+def _find_moved_symbol_reimport_violations(
+    trees_by_rel: dict[str, ast.AST],
+    canonical_owners: dict[str, str],
+) -> list[str]:
+    """Fail if any file imports a moved symbol from a non-owner project module (no shims)."""
+    offenders: list[str] = []
+    for relative, tree in sorted(trees_by_rel.items()):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+                continue
+            for alias in node.names:
+                owner = canonical_owners.get(alias.name)
+                if owner is not None and node.module != owner:
+                    offenders.append(
+                        f"{relative}:{node.lineno} imports {alias.name} from {node.module} (owner: {owner})"
+                    )
+    return offenders
+
+
+def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
+    trees = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in _security_scoped_python_files()
+    }
+    offenders = _find_moved_symbol_reimport_violations(trees, _CANONICAL_MOVED_SYMBOL_OWNERS)
+    assert offenders == [], f"Moved symbol(s) imported via non-owner shim: {offenders}"
+
+
+def test_custom_transport_does_not_import_runtime_settings() -> None:
+    """DT < DP9c invariant: custom_transport/ must have zero runtime imports from runtime_settings."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "custom_transport", forbidden_prefix="runtime_settings"
+    )
+    assert violations == [], f"custom_transport imports runtime_settings: {violations}"
 
 
 def test_ua_kernel_has_zero_upward_project_imports() -> None:
@@ -2212,3 +2289,19 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert _find_non_root_importers(
         planted_layers, "team_services.process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS
     ) == ["docker.launch_headless"]
+
+    # 11. Layer-boundary helpers fail closed on missing src_prefix, forbidden_prefix, or target_module (C14)
+    with pytest.raises(AssertionError, match="src_prefix"):
+        _find_package_edge_violations(planted_layers, "renamed_pkg", forbidden_prefix="storage")
+    with pytest.raises(AssertionError, match="forbidden_prefix"):
+        _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="renamed_dst")
+    with pytest.raises(AssertionError, match="not found in graph"):
+        _find_non_root_importers(planted_layers, "team_services.renamed_process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS)
+
+    # 12. Moved-symbol canonical-owner guard catches non-owner shim imports (C12)
+    shim_trees = {
+        "custom_agents/sneaky.py": ast.parse("from secure_tools.chat_commands import ACCOUNTS_SHARE\n"),
+    }
+    assert _find_moved_symbol_reimport_violations(shim_trees, _CANONICAL_MOVED_SYMBOL_OWNERS) == [
+        "custom_agents/sneaky.py:1 imports ACCOUNTS_SHARE from secure_tools.chat_commands (owner: ua_kernel.chat_commands)"
+    ]

@@ -14,7 +14,7 @@ Who does what:
    (for the operator token) and every operator secret the export carries.
 4. That process collects the passphrase from the broker once, through an
    operator-only transfer route (``TEAM_EXPORT_PASSPHRASE_ROUTE`` in
-   ``secure_tool_broker.defaults``), with a token for that one collection,
+   ``ua_kernel.broker_defaults``), with a token for that one collection,
    writes the archive into ``exports/`` and reports the result with the same
    token (``TEAM_EXPORT_RESULT_ROUTE``); the page and the gateway's chat
    message show it. When the process ends with an error without reporting

@@ -77,7 +77,7 @@ from runtime_hosting.ssh_operations import MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BY
 from runtime_settings.execution import ExecutionSSHSettings
 from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import BrokerAccessGate
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     EXECUTION_SSH_REVOKE_SESSION_ROUTE,
     EXECUTION_SSH_REVOKE_TARGET_ROUTE,
 )

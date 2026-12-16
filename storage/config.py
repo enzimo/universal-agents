@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from .backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,

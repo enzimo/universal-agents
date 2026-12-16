@@ -58,7 +58,7 @@ from custom_messages.enums import (
     RequesterType,
     TaskSteeringType,
 )
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 
 NOW_ISO = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc).isoformat()

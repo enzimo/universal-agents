@@ -59,7 +59,8 @@ from instance_upgrades.authority_tokens import _acquire_signing_identities_async
 from instance_upgrades.gateway_work import _drain_legacy_work_stream_live
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings, TransportSettings
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
 
 TEAM = "team_cp4"

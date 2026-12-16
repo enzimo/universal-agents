@@ -54,8 +54,8 @@ from instance_upgrades.nats_auth_cleanup import (
 from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
-    validate_nats_endpoints_tls_policy,
 )
+from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
 from instance_upgrades.protocol1_ids import (
     CHECK_FAILED_EVENT,
     check_due,

@@ -31,7 +31,7 @@ from access_control.caller_tokens import CALLER_GATEWAY, CALLER_MANAGER, CALLER_
 from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker import team_export_page
 from secure_tool_broker.auth_flows import BrokerAuthSession
-from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
+from ua_kernel.broker_defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
 from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,

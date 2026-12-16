@@ -111,7 +111,7 @@ def test_quota_tracker_and_peer_person_validation() -> None:
 async def test_live_federation_pairing_invites_team_links_and_external_peers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from runtime_settings import protocol_features
+    from ua_kernel import protocol_features
 
     # Exercise the underlying Protocol 1.2 engine explicitly; default-inactive refusal
     # is verified in tests/test_phase04_protocol_features_inactive.py.

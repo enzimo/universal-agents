@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from runtime_settings.transport import NatsAccountSettings, TransportSettings
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services import process
 from team_services import profile as ts_profile
 from team_services.lock import LockConnectionClosed, LockLost
@@ -93,7 +94,7 @@ async def test_losing_the_lock_ends_the_process_with_exit_code_1(monkeypatch, ca
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)
-    boot_path = host_bootstrap_nats_path(layout, ts_profile.TEAM_SERVICES_RUNTIME)
+    boot_path = host_bootstrap_nats_path(layout, TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
     transport = TransportSettings(
@@ -739,7 +740,7 @@ async def test_a_nats_connection_closed_for_good_stops_the_services_with_exit_co
     from custom_transport.protocol1.nats_operator import host_bootstrap_nats_path
 
     layout = InstanceLayout.at(tmp_path)
-    boot_path = host_bootstrap_nats_path(layout, ts_profile.TEAM_SERVICES_RUNTIME)
+    boot_path = host_bootstrap_nats_path(layout, TEAM_SERVICES_RUNTIME)
     boot_path.parent.mkdir(parents=True, exist_ok=True)
     boot_path.write_text("{}", encoding="utf-8")
     transport = TransportSettings(

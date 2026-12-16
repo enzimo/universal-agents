@@ -88,10 +88,10 @@ from runtime_settings.transport import (
     NATS_TLS_CHECK_HOSTNAME_ENV,
     NATS_TLS_CLIENT_CERT_ENV,
     NATS_TLS_CLIENT_KEY_ENV,
-    REMOVED_NATS_AUTH_ENV_VARS,
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
+from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -135,7 +135,8 @@ from env_secrets import (
     withheld_names,
 )
 from runtime_settings.secret_names import configured_secret_names
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from custom_agents.agent_host import (
     LEAD_HOST_RUNTIME,
@@ -146,7 +147,7 @@ from custom_agents.agent_host import (
 )
 from installation_authority.expected_hosts import ExpectedHost
 from runtime_settings.security import resolve_broker_credentials_dir
-from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 from secure_tool_broker.sealbox_runtime import (
     SealboxRuntimeConfig,
     apply_sealbox_cli_env,

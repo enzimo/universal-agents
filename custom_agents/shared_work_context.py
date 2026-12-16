@@ -43,7 +43,7 @@ from custom_agents.shared_work_text import SHARED_WORK_WAIT_ENDED_EVENT
 from custom_agents.task_authority import extract_authority_token_from_meta, match_root_task_authority
 from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 from id_generation import new_id
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.coordination_repository import (
     CLAIM_MAX_EXTENSIONS,

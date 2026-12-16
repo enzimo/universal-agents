@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     from custom_transport.protocol1.nats_jwt import NatsSigningKey
     from custom_transport.protocol1.nats_operator import HostBootstrapNatsCredential
+    from runtime_settings.transport import TransportSettings
 
 from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.jetstream_account import reported_bytes, request_account_info
@@ -28,8 +29,7 @@ from custom_transport.unexpected_close import (
     UnexpectedCloseHandler,
     format_error_summary,
 )
-from runtime_settings.transport import (
-    TransportSettings,
+from ua_kernel.nats_endpoints import (
     is_local_nats_endpoint,
     nats_endpoint_host,
 )
@@ -714,7 +714,34 @@ def nats_transport_config_from_settings(
         "initial_connect_max_reconnect_attempts": initial_connect_max_reconnect_attempts,
         "reconnect_time_wait_seconds": reconnect_time_wait_seconds,
     }
-    if isinstance(transport, TransportSettings):
+    if isinstance(transport, NatsTlsOptions):
+        tls = transport
+        if servers is None:
+            raise ValueError(
+                "servers must be passed explicitly when building NatsTransportConfig from NatsTlsOptions."
+            )
+        kwargs["servers"] = list(servers)
+        optional_overrides = {
+            "name": name,
+            "subject_prefix": subject_prefix,
+            "jetstream_enabled": jetstream_enabled,
+            "storage": storage,
+            "replicas": replicas,
+            "ack_wait_seconds": ack_wait_seconds,
+            "max_deliver": max_deliver,
+            "duplicate_window_seconds": duplicate_window_seconds,
+            "work_max_age_seconds": work_max_age_seconds,
+            "process_consumer_inactive_threshold_seconds": (
+                process_consumer_inactive_threshold_seconds
+            ),
+        }
+        for key, value in optional_overrides.items():
+            if value is not None:
+                kwargs[key] = value
+    elif all(
+        hasattr(transport, attr)
+        for attr in ("nats_servers", "nats_url", "nats_name", "subject_prefix", "tls")
+    ):
         tls = NatsTlsOptions.from_transport_settings(transport)
         kwargs["servers"] = (
             list(servers)
@@ -754,30 +781,6 @@ def nats_transport_config_from_settings(
             if process_consumer_inactive_threshold_seconds is None
             else process_consumer_inactive_threshold_seconds
         )
-    elif isinstance(transport, NatsTlsOptions):
-        tls = transport
-        if servers is None:
-            raise ValueError(
-                "servers must be passed explicitly when building NatsTransportConfig from NatsTlsOptions."
-            )
-        kwargs["servers"] = list(servers)
-        optional_overrides = {
-            "name": name,
-            "subject_prefix": subject_prefix,
-            "jetstream_enabled": jetstream_enabled,
-            "storage": storage,
-            "replicas": replicas,
-            "ack_wait_seconds": ack_wait_seconds,
-            "max_deliver": max_deliver,
-            "duplicate_window_seconds": duplicate_window_seconds,
-            "work_max_age_seconds": work_max_age_seconds,
-            "process_consumer_inactive_threshold_seconds": (
-                process_consumer_inactive_threshold_seconds
-            ),
-        }
-        for key, value in optional_overrides.items():
-            if value is not None:
-                kwargs[key] = value
     else:
         raise TypeError(
             "nats_transport_config_from_settings expects TransportSettings or NatsTlsOptions, "

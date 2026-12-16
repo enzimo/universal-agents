@@ -76,7 +76,7 @@ import yaml
 from pydantic import BaseModel, Field, JsonValue
 
 from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkOwnerKind, LinkPurpose, SubjectKind
-from secure_tools.chat_commands import ACCOUNTS_SHARE, accounts_command
+from ua_kernel.chat_commands import ACCOUNTS_SHARE, accounts_command
 from team_transfer.format import TransferModel
 from team_transfer.errors import TransferError
 from team_transfer.sections import (

@@ -11,7 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 from config_backup_retention import prune_config_backups
 from config_file_updates import config_revision, replace_config_file
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,

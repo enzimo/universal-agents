@@ -39,7 +39,7 @@ from custom_agents.agent_instructions import strip_access_prompt
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.access_runtime import authorization_enabled
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )

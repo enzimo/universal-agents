@@ -317,7 +317,7 @@ def test_apply_with_missing_or_corrupt_member_leaves_existing_skills_unchanged(
 ) -> None:
     """H2: direct apply() with a missing or mismatched member never deletes the existing skill."""
 
-    import custom_agents.governance.authorized_operations as authorized_operations
+    import ua_kernel.atomic_io as atomic_io
     from custom_agents.skill_installation import verify_managed_skill_attestation_paths
 
     target = tmp_path / "instance"
@@ -438,7 +438,7 @@ def test_apply_with_missing_or_corrupt_member_leaves_existing_skills_unchanged(
     with monkeypatch.context() as patch:
         patch.setattr(os, "rename", forbid_before_digest_check)
         patch.setattr(os, "replace", forbid_before_digest_check)
-        patch.setattr(authorized_operations, "atomic_write_bytes", forbid_before_digest_check)
+        patch.setattr(atomic_io, "atomic_write_bytes", forbid_before_digest_check)
         with pytest.raises(PermissionError, match="changed after their reviewed installation"):
             section.apply([bad_digest_record], inst_plan, _context(target, inst_members))
     assert _snapshot_tree(layout.installed_skills_dir) == original_inst_snapshot
@@ -977,7 +977,7 @@ def test_apply_installed_skill_rolls_back_folder_and_attestation_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import custom_agents.governance.authorized_operations as authorized_operations
+    import ua_kernel.atomic_io as atomic_io
     import custom_agents.skill_installation as skill_installation
 
     target = tmp_path / "instance"
@@ -1021,7 +1021,7 @@ def test_apply_installed_skill_rolls_back_folder_and_attestation_on_failure(
     # Case B: attestation write fails after directory swap.
     with monkeypatch.context() as patch:
         patch.setattr(
-            authorized_operations,
+            atomic_io,
             "atomic_write_bytes",
             lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")),
         )
@@ -1359,7 +1359,7 @@ def test_a_failed_attestation_rollback_logs_the_attestation_path(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    import custom_agents.governance.authorized_operations as authorized_operations
+    import ua_kernel.atomic_io as atomic_io
     import custom_agents.skill_installation as skill_installation
 
     layout, records, plan, context = _v2_install_over_existing(tmp_path)
@@ -1368,7 +1368,7 @@ def test_a_failed_attestation_rollback_logs_the_attestation_path(
         "verify_managed_skill_attestation_paths",
         lambda **_kwargs: (_ for _ in ()).throw(PermissionError("final check failed")),
     )
-    real_write = authorized_operations.atomic_write_bytes
+    real_write = atomic_io.atomic_write_bytes
     writes: list[Path] = []
 
     def write_once(path: Path, data: bytes, **kwargs: Any) -> Any:
@@ -1377,7 +1377,7 @@ def test_a_failed_attestation_rollback_logs_the_attestation_path(
             raise OSError("restore failed")
         return real_write(path, data, **kwargs)
 
-    monkeypatch.setattr(authorized_operations, "atomic_write_bytes", write_once)
+    monkeypatch.setattr(atomic_io, "atomic_write_bytes", write_once)
 
     with caplog.at_level(logging.WARNING, logger="team_transfer.skills"):
         with pytest.raises(PermissionError, match="final check failed"):

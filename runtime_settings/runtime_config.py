@@ -15,7 +15,7 @@ from runtime_settings.instance_config import (
 from runtime_settings.network import reject_removed_public_url_env_vars
 from config_loader import Config, load_config
 from runtime_settings.environment import _apply_env_overrides
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )

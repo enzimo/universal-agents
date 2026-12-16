@@ -54,7 +54,7 @@ from custom_messages.wire.authority_bindings import (
 from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from storage.access_repository import AccessRepository
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.change_ledger import RequestState, open_request
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.coordination_repository import (
@@ -1529,7 +1529,7 @@ def test_cp5_extend_checks_live_access_and_release_handles_expired_claim(tmp_pat
 def test_cp4_cp5_handlers_on_postgres() -> None:
     import os
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,
@@ -2290,7 +2290,7 @@ def test_cp6_postgres_close_request_and_concurrency_races_c10_c19_c27_c29() -> N
     import os
     import threading
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,
@@ -3364,7 +3364,7 @@ def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None
     import threading
     import time
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings, StorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,

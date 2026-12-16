@@ -23,7 +23,7 @@ from runtime_settings.common import (
     TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY,
     TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING,
 )
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODES,
     REASONING_SUMMARY_VALUES,
     normalize_litellm_api_mode,
@@ -56,9 +56,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "BrokerMCPConfig": ("secure_tool_broker.mcp_config", "BrokerMCPConfig"),
     "ChannelBridge": ("assistant_gateway.channel_bridge", "ChannelBridge"),
     "ChannelInboundMessage": ("assistant_gateway.translation", "ChannelInboundMessage"),
-    "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("secure_tool_broker.defaults", "DEFAULT_BIND_PORT"),
+    "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("ua_kernel.broker_defaults", "DEFAULT_BIND_PORT"),
     "DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL": (
-        "secure_tool_broker.defaults",
+        "ua_kernel.broker_defaults",
         "DEFAULT_INTERNAL_BASE_URL",
     ),
     "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS": (
@@ -184,7 +184,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "resolve_sealbox_runtime_config",
     ),
     "resolve_secure_tool_broker_internal_base_url": (
-        "secure_tool_broker.defaults",
+        "ua_kernel.broker_defaults",
         "resolve_secure_tool_broker_internal_base_url",
     ),
     "run_activity_collector": ("activity_collector.service", "run_activity_collector"),
@@ -6046,7 +6046,7 @@ def _storage_compact(args: argparse.Namespace) -> None:
     """Compact configured SQLite instance databases safely from the operator CLI."""
 
     from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
-    from storage.backends import STORAGE_BACKEND_SQLITE
+    from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
     from storage.sqlite_connection import compact_sqlite_database
 
     config_path = _ensure_instance_config_ready(args.config)
@@ -6254,7 +6254,7 @@ def _hosts_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         REMOTE_HOSTS_INACTIVE_MESSAGE,
         remote_hosts_active,
     )
@@ -6293,7 +6293,7 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         FEDERATION_INACTIVE_MESSAGE,
         federation_active,
     )

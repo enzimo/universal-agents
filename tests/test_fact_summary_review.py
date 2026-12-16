@@ -19,7 +19,7 @@ from custom_agents.context_engine.thread_renderer import (
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
 from custom_agents.conversation_compaction.noop_compactor import NoOpConversationCompactor
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
 )
 from custom_agents.conversation_runtime import (

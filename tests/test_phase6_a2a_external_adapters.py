@@ -146,7 +146,7 @@ def test_outside_agent_boundary_enforced_by_wire_verifier() -> None:
 async def test_live_bidirectional_a2a_http_pinning_auth_and_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from runtime_settings import protocol_features
+    from ua_kernel import protocol_features
 
     # Exercise the underlying A2A adapter explicitly; default-inactive refusal
     # is verified in tests/test_phase04_protocol_features_inactive.py.

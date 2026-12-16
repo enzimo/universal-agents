@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from access_catalog.cli_commands import argv_from_params
+from ua_kernel.cli_argv import argv_from_params
 from access_control.decisions import REASON_ACCESS_DENIED
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
 from id_generation import new_id

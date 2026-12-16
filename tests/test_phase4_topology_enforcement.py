@@ -65,7 +65,7 @@ from protocol1_durable.durable_receiver import (
     DurableDelivery,
 )
 from custom_transport.protocol1.live import build_frame, request_subject
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus

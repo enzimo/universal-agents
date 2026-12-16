@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from default_values import AGENT_DEFAULTS
 
-from custom_agents.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIVERY_STATES
+from ua_kernel.conversation_delivery_states import MODEL_VISIBLE_TIMER_DELIVERY_STATES
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_agents.prompt_context_sanitization import extract_display_request_text
 from custom_agents.verified_sender import render_fenced_message_content

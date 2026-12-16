@@ -46,10 +46,10 @@ from instance_upgrades.authority_tokens import (
 )
 from internal_credentials import InternalCredentialRequest, generate_internal_credentials, internal_credential_names
 from runtime_settings.security import (
-    REMOVED_SIGNING_KEY_ENV_VARS,
     reject_removed_signing_key_env_vars,
     removed_signing_key_env_problems,
 )
+from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
 from storage.access_repository import AccessRepository
 from storage.change_ledger import RequestState
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
@@ -2827,7 +2827,8 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost
     from docker.launch_headless import terminate_process
-    from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+    from team_services.profile import team_services_profile
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
     from team_services.serving import serving_process
 
     config = _make_config(tmp_path)

@@ -111,7 +111,10 @@ def test_fact_summary_defaults_are_consistent_across_schemas_and_example(tmp_pat
     from runtime_settings.instance_config import GatewayInstanceConfig, dump_instance_config_yaml
     from custom_agents.memory_plugins.config import DEFAULT_MEMORY_CONFIG
     from default_values import AGENT_DEFAULTS
-    from runtime_settings.memory import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
+    from ua_kernel.env_constants import (
+        DEFAULT_FACT_SUMMARY_MAX_CHARS,
+        DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    )
 
     assert AGENT_DEFAULTS.memory.value["review"]["fact_summary_min_chars"] == DEFAULT_FACT_SUMMARY_MIN_CHARS == 400
     assert AGENT_DEFAULTS.memory.value["review"]["fact_summary_max_chars"] == DEFAULT_FACT_SUMMARY_MAX_CHARS == 240

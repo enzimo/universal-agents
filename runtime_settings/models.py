@@ -5,7 +5,7 @@ import copy
 from typing import Any, Dict, Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     is_reasoning_summary_responses_transport,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,

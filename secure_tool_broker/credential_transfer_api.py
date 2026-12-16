@@ -25,7 +25,7 @@ from secure_tool_broker.credential_transfer import (
     renamed_credential_owners,
     upgrade_v2_to_v3,
 )
-from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
+from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
 from team_transfer.sections import SECTION_UPGRADES
 
 BROKER_CREDENTIALS_SECTION = "broker_credentials"

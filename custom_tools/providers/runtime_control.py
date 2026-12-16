@@ -76,7 +76,7 @@ def recommend_host_join(
     altering the host's keys, endpoints, or scope.
     """
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         REMOTE_HOSTS_INACTIVE_MESSAGE,
         remote_hosts_active,
     )
@@ -137,7 +137,7 @@ def recommend_federation_link(
     deny, or revoke links; this tool never modifies keys, endpoints, or scope.
     """
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         FEDERATION_INACTIVE_MESSAGE,
         federation_active,
     )

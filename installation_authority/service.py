@@ -169,7 +169,7 @@ from installation_authority.refusals import AuthorityStartRefused
 from installation_authority.revocation import LifetimeWaitRevoker, NatsRevoker, RevocationOutcome
 from release_version import release_version
 from ua_kernel.instance_layout import InstanceLayout
-from runtime_settings.protocol_features import (
+from ua_kernel.protocol_features import (
     FEDERATION_INACTIVE_MESSAGE,
     REMOTE_HOSTS_INACTIVE_MESSAGE,
     federation_active,

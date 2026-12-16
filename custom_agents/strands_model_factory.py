@@ -25,7 +25,7 @@ from model_providers.endpoints import (
     well_known_endpoint,
 )
 from default_values import LLM_DEFAULTS
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODE_RESPONSES,
     is_reasoning_summary_responses_transport,
     normalize_litellm_api_mode,

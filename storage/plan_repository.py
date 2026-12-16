@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import List, Optional, Protocol
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.records.plans import PlanRecord
 

@@ -8,15 +8,15 @@ from typing import Any, Generic, Optional, TypeVar
 from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
 )
-from runtime_settings.memory import (
+from ua_kernel.env_constants import (
     DEFAULT_FACT_SUMMARY_MAX_CHARS,
     DEFAULT_FACT_SUMMARY_MIN_CHARS,
     FACT_SUMMARY_MAX_CHARS_KEY,
     FACT_SUMMARY_MIN_CHARS_KEY,
 )
-from runtime_settings.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
+from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from ua_kernel.schedule_worker_defaults import (
     SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
     SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
@@ -31,7 +31,7 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
     TRANSPORT_NATS,
 )
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_API_REQUEST_USER_AGENT,
     DEFAULT_BIND_HOST,
     DEFAULT_BIND_PORT,

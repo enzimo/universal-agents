@@ -306,7 +306,7 @@ def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
 
     from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
     import team_transfer.registry as registry
     from team_transfer.operator_secrets import OperatorSecretsSection
 

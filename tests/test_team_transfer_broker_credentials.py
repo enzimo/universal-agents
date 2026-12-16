@@ -19,7 +19,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.caller_tokens import CALLER_GATEWAY, CALLER_MANAGER, CALLER_OPERATOR, agent_caller_label
-from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
+from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
 from team_transfer.crypto import new_key_derivation, derive_keys
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, caller_token, open_gate

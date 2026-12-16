@@ -5,7 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
+from typing import Final
 import uuid
+
+# Matches id_generation.RANDOM_ID_SUFFIX_LENGTH (12 hex characters).
+_TEMP_SUFFIX_HEX_LENGTH: Final[int] = 12
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -18,7 +22,7 @@ def atomic_write_bytes(path: Path, content: bytes, *, immutable: bool = False) -
     """Atomically replace one file, optionally making the completed artifact read-only."""
 
     path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:_TEMP_SUFFIX_HEX_LENGTH]}.tmp")
     try:
         temporary.write_bytes(content)
         if immutable:

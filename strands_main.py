@@ -41,7 +41,7 @@ from runtime_settings.runtime_config import (
     is_instance_config_document,
     non_empty_env as _non_empty_env,
 )
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )

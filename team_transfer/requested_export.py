@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from access_control.people import TEAM_EXPORT_OWNER_REQUIRED
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     TEAM_EXPORT_ENDED_ROUTE,
     TEAM_EXPORT_PASSPHRASE_ROUTE,
     TEAM_EXPORT_RESULT_ROUTE,

@@ -52,7 +52,7 @@ from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.postgres_connection import DatabaseRow, UNREADABLE_POSTGRES_DSN

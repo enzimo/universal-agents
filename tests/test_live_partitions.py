@@ -50,7 +50,8 @@ from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthor
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.partitions import PartitionService
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.service import TeamServices
 from team_services.sessions import SessionService
 from tests.live_nats_support import flush_fully

@@ -50,7 +50,7 @@ from ua_kernel.gateway_domain.repositories import (
     TranscriptUnitOfWork,
 )
 from default_values import STORAGE_DEFAULTS
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import (
     GatewayStateRepository,

@@ -100,7 +100,7 @@ from secure_tool_broker.credential_catalog_store import (
     CredentialCatalogStore,
     resolve_catalog_db_path,
 )
-from secure_tool_broker.defaults import ENV_CREDENTIAL_MAX_FILE_BYTES, ENV_NOTIFY_ON_AGENT_CAPTURE
+from ua_kernel.broker_defaults import ENV_CREDENTIAL_MAX_FILE_BYTES, ENV_NOTIFY_ON_AGENT_CAPTURE
 from secure_tool_broker.janitor import clean_expired_credentials, retry_pending_capture_notices
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.providers import ToolContext, ToolResult
@@ -1817,7 +1817,7 @@ def test_notify_on_agent_capture_env_warns_on_unrecognized_value(
 ) -> None:
     """C13: invalid env spellings log a warning naming the variable instead of silently falling back."""
 
-    from secure_tool_broker.defaults import notify_on_agent_capture_enabled
+    from ua_kernel.broker_defaults import notify_on_agent_capture_enabled
 
     for truthy in ("1", "true", "YES", "on"):
         monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, truthy)
@@ -1829,7 +1829,7 @@ def test_notify_on_agent_capture_env_warns_on_unrecognized_value(
     for invalid in ("disabled", "none", "n", "f"):
         caplog.clear()
         monkeypatch.setenv(ENV_NOTIFY_ON_AGENT_CAPTURE, invalid)
-        with caplog.at_level(logging.WARNING, logger="secure_tool_broker.defaults"):
+        with caplog.at_level(logging.WARNING, logger="ua_kernel.broker_defaults"):
             assert notify_on_agent_capture_enabled() is True
         assert any(
             ENV_NOTIFY_ON_AGENT_CAPTURE in rec.getMessage() and invalid in rec.getMessage()

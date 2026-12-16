@@ -6,7 +6,7 @@ types a passphrase twice. This page keeps it in the broker's memory only and
 leaves an export request for the supervisor (``team_transfer.export_requests``;
 the request holds no secret). The supervisor's export process collects the
 passphrase once through ``TEAM_EXPORT_PASSPHRASE_ROUTE`` (operator caller
-only, ``secure_tool_broker.defaults``) with a token for that collection,
+only, ``ua_kernel.broker_defaults``) with a token for that collection,
 writes the archive into ``exports/`` and reports through
 ``TEAM_EXPORT_RESULT_ROUTE`` with the same token, so no other process can end
 the export. When the process exits with an error without reporting, the
@@ -71,7 +71,7 @@ from secure_tool_broker.auth_pages import (
     render_broker_auth_page,
     render_credential_input,
 )
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     TEAM_EXPORT_ENDED_ROUTE,
     TEAM_EXPORT_PASSPHRASE_ROUTE,
     TEAM_EXPORT_RESULT_ROUTE,

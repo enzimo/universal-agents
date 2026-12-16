@@ -11,6 +11,7 @@ from runtime_settings.code_sandbox_contract import CODE_SANDBOX_MODES, CODE_SAND
 from default_values import SECURITY_LAYER_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
 from runtime_settings.values import parse_bool_env_value
+from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
 
 
 class CodeExecutionSecuritySettings(BaseModel):
@@ -403,13 +404,6 @@ def reject_removed_tool_credential_env_vars(env: Mapping[str, str] | None = None
 # protocol 1 authority tokens (gateway for people's requests, team services as
 # scheduler for scheduled runs and permits), and verifiers read host
 # certificates and revocations from UA1_CERTS.
-REMOVED_SIGNING_KEY_ENV_VARS: tuple[str, ...] = (
-    "ACCESS_GATEWAY_SIGNING_KEY",
-    "ACCESS_SCHEDULER_SIGNING_KEY",
-    "ACCESS_CONTEXT_VERIFY_KEYS",
-)
-
-
 def removed_signing_key_env_names() -> tuple[str, ...]:
     """All 6 removed task-context signing-key variable names (base and ``_FILE`` forms)."""
 
@@ -778,7 +772,7 @@ def resolve_broker_credentials_dir(
         if instance_root
         else Path.cwd().resolve()
     )
-    default_dir = str(SECURITY_LAYER_DEFAULTS.broker_credentials_dir.value or "broker_credentials")
+    default_dir = str(SECURITY_LAYER_DEFAULTS.broker_credentials_dir.value)
     raw = str(raw_path or default_dir).strip()
     target = Path(raw).expanduser()
     if not target.is_absolute():

@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 from custom_agents.change_writers import verified_work_for_meta
 from custom_messages.enums import ChangeRecordKind
 from knowledge_base.sensitive_content import SensitiveContentRules
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_ledger import (
     UnnoticedChange,
     advance_noticed_positions,

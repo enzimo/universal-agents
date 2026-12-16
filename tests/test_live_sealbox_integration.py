@@ -1298,7 +1298,7 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
     from secure_tool_broker.credential_capture import NOTICE_STATUS_SENT
     from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
     from secure_tool_broker.credential_expiry import format_utc_timestamp
-    from secure_tool_broker.defaults import ENV_NOTIFY_ON_AGENT_CAPTURE
+    from ua_kernel.broker_defaults import ENV_NOTIFY_ON_AGENT_CAPTURE
     from secure_tool_broker.sealbox_cli import first_json_value
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings

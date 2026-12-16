@@ -36,11 +36,10 @@ from custom_agents.default_tools import builtin_tool_catalog
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
-    atomic_write_bytes,
     canonical_json_sha256,
     model_digest,
-    sha256_bytes,
 )
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1, OwnerScope, summary_line
 from custom_messages.contracts.runtime_v1 import (

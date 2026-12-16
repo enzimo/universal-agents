@@ -83,7 +83,7 @@ from custom_agents.pinned_memory_runtime import (
     normalize_bank_tags,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (

@@ -42,7 +42,7 @@ from storage.db_locks import (
     release_sqlite_lease,
 )
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import ChangeRefusal, ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord, objective_version

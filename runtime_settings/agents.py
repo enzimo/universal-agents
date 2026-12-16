@@ -7,13 +7,12 @@ from typing import Any, Dict, Literal, Optional, TypeAlias, cast, get_args
 from pydantic import BaseModel, Field, field_validator, model_validator
 from runtime_settings.knowledge import KnowledgeSettings
 from runtime_settings.memory import (
-    DEFAULT_FACT_SUMMARY_MAX_CHARS,
-    DEFAULT_FACT_SUMMARY_MIN_CHARS,
     MAX_FACT_SUMMARY_MAX_CHARS,
     MIN_FACT_SUMMARY_MAX_CHARS,
     MIN_FACT_SUMMARY_MIN_CHARS,
     MemoryConfig,
 )
+from ua_kernel.env_constants import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from runtime_settings.review_cleanup import ReviewCleanupSettings

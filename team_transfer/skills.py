@@ -232,7 +232,7 @@ def _rollback_swap(destination: Path, backup: Path | None) -> None:
 def _rollback_attestation(attestation_path: Path, previous_bytes: bytes | None) -> None:
     """Restore the prior attestation bytes, or remove a newly written one when none existed."""
 
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
 
     try:
         if previous_bytes is not None:
@@ -518,7 +518,7 @@ class SkillsSection:
         installed: Path,
         attestations: Path,
     ) -> None:
-        from custom_agents.governance.authorized_operations import atomic_write_bytes
+        from ua_kernel.atomic_io import atomic_write_bytes
         from custom_agents.skill_installation import (
             verify_managed_skill_attestation_digest,
             verify_managed_skill_attestation_paths,

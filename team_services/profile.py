@@ -24,6 +24,5 @@ def team_services_profile(team: str) -> HostProfile:
 
 __all__ = [
     "TEAM_SERVICES_ROLES",
-    "TEAM_SERVICES_RUNTIME",
     "team_services_profile",
 ]

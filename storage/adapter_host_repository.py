@@ -21,7 +21,7 @@ from ua_kernel.adapter_host.domain import (
     AdapterUploadRecord,
 )
 from ua_kernel.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (
     PostgresConnection,

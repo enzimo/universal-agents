@@ -13,7 +13,7 @@ import pytest
 
 from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
 from internal_credentials import parse_env_file
-from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 from team_transfer.container import TransferReader
 from team_transfer.crypto import new_key_derivation
 from team_transfer.errors import TransferError

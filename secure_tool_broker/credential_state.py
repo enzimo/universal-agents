@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Iterator, Mapping, MutableMapping
 
 from ua_kernel import safe_open
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_CREDENTIAL_STATE_FALLBACK_TO_FILES,
     DEFAULT_CREDENTIAL_STATE_MODE,
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,

@@ -75,7 +75,7 @@ from default_values import STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from ua_kernel.instance_layout import LEGACY_WORKSPACE_DIRNAME
 from runtime_settings.values import deep_merge_dicts
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,

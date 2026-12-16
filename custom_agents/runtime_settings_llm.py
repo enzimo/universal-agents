@@ -23,10 +23,7 @@ from custom_agents.runtime_setting_registry import (
     WORKSPACE_DEFAULT_LLM_PATH_PREFIX,
 )
 from config_backup_retention import prune_config_backups
-from custom_agents.governance.authorized_operations import (
-    atomic_write_bytes,
-    sha256_bytes,
-)
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.model_keys import process_model_keys
 from custom_agents.model_runtime_profile import (

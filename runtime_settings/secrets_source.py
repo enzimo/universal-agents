@@ -17,7 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Literal
 
-SECRETS_SOURCE_ENV_FILE = "env_file"
+from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+
 SECRETS_SOURCE_ENVIRONMENT = "environment"
 SECRETS_SOURCES: tuple[str, ...] = (SECRETS_SOURCE_ENV_FILE, SECRETS_SOURCE_ENVIRONMENT)
 

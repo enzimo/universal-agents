@@ -38,7 +38,7 @@ from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from storage.task_custody_repository import TaskCustodyFinished
 
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.conversation_attachments import sent_file_lines
 from custom_agents.prompt_context_sanitization import (

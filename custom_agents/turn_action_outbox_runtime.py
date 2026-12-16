@@ -25,7 +25,7 @@ from custom_agents.schedule_installation import (
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.task_records import TaskInfo, task_answer_text
 from custom_agents.worker_result_reports import is_worker_result_report, prepare_worker_result_report
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOTIFICATION_QUEUED,
     DELIVERY_STATE_SUPPRESSED,
 )

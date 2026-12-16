@@ -48,11 +48,10 @@ from custom_agents.endpoint_switch import (
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
-    atomic_write_bytes,
     canonical_json_sha256,
     model_digest,
-    sha256_bytes,
 )
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_agents.runtime_settings_summary import summarize_runtime_settings
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1

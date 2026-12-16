@@ -8,10 +8,10 @@ from pydantic import BaseModel
 
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
-    atomic_write_bytes,
     canonical_json,
     model_digest,
 )
+from ua_kernel.atomic_io import atomic_write_bytes
 
 
 class _Plan(BaseModel):

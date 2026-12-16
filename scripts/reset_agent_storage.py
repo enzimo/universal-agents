@@ -24,7 +24,7 @@ except ImportError:  # pragma: no cover - optional dependency
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import load_config, resolve_agent_type_settings
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )

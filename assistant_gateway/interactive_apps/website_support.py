@@ -13,7 +13,8 @@ from assistant_gateway.interactive_apps.host_ports import (
 )
 from id_generation import new_id
 from secure_tools.broker_pages import policy_origin
-from secure_tools.chat_commands import ACCOUNTS_COMMAND, LINK_COMMAND, SETUP_COMMAND, UPGRADE_COMMAND
+from secure_tools.chat_commands import LINK_COMMAND, SETUP_COMMAND, UPGRADE_COMMAND
+from ua_kernel.chat_commands import ACCOUNTS_COMMAND
 from user_docs.published_sites import PublishedSiteStore
 
 """Local website host for generated single-page assistant artifacts."""

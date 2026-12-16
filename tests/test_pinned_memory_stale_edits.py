@@ -633,7 +633,7 @@ def test_replace_undo_and_attempt_decline_tracking_on_summaries(storage, bank: s
 @pytest.mark.own_database
 def test_ensure_column_upgrades_existing_table_without_summary_columns(storage) -> None:
     """Opening the repository on an older 23-column table adds the 6 summary columns cleanly."""
-    from storage.backends import STORAGE_BACKEND_SQLITE
+    from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
     from storage.postgres_connection import connect_postgres
     from storage.sqlite_connection import connect_sqlite
 

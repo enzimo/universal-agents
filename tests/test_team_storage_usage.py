@@ -34,7 +34,7 @@ from knowledge_base.vocabulary import ActorKind
 from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from storage.backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.memory_graph_repository import create_memory_graph_repository

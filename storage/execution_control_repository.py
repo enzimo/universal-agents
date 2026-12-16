@@ -37,7 +37,7 @@ from runtime_hosting.execution_contracts import (
     TERMINAL_INTERACTIVE_SESSION_STATUSES,
     TERMINAL_RUN_ATTEMPT_STATUSES,
 )
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.postgres_connection import (
     PostgresConnection,

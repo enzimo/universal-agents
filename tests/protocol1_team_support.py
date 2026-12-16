@@ -31,7 +31,8 @@ from custom_transport.protocol1.bucket_reads import list_keys
 from custom_transport.protocol1.host_runtime import MessageHost
 from ua_kernel.instance_layout import InstanceLayout
 from team_services.process import serve_team
-from team_services.profile import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 
 # Through the tests package, as tests/conftest.py imports it: the recorder state lives in that
 # module object, and a path-based import would load a second copy with none.
