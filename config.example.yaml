@@ -107,9 +107,9 @@ transport:
   nats:                                         # NATS operator-mode account and user credential settings.
     credential_lifetime_seconds: 900            # Lifetime in seconds of every issued NATS user JWT, including bootstrap users (60 to 86400). Hosts renew before expiry; on external servers without operator revocation, handovers and retired hosts wait out this lifetime plus clock skew.
   tls:                                          # TLS certificate settings for external tls:// NATS servers (ignored on loopback-only nats://).
-    ca_cert_path: null                          # Optional path to a PEM CA certificate bundle for verifying a private-CA external NATS server (or set NATS_TLS_CA_CERT).
-    client_cert_path: null                      # Optional path to a PEM client certificate for mTLS with an external NATS server (requires client_key_path; or set NATS_TLS_CLIENT_CERT).
-    client_key_path: null                       # Optional path to a PEM client private key for mTLS with an external NATS server (requires client_cert_path; or set NATS_TLS_CLIENT_KEY).
+    ca_cert_path: null                          # Optional path to a PEM CA certificate bundle for verifying a private-CA external NATS server (or set NATS_TLS_CA_CERT). Relative paths are resolved from the instance folder.
+    client_cert_path: null                      # Optional path to a PEM client certificate for mTLS with an external NATS server (requires client_key_path; or set NATS_TLS_CLIENT_CERT). Relative paths are resolved from the instance folder.
+    client_key_path: null                       # Optional path to a PEM client private key for mTLS with an external NATS server (requires client_cert_path; or set NATS_TLS_CLIENT_KEY). Relative paths are resolved from the instance folder.
     check_hostname: true                        # Verify the external NATS server's certificate hostname (true by default; or set NATS_TLS_CHECK_HOSTNAME).
   queues:                                       # Every team's protocol 1 work and dead-letter streams plus the installation-wide blob store stream. NATS sets each stream's whole byte limit aside when it creates the stream: a team reserves partitions x partition plus the other four team limits (2.125 GiB at these defaults), plus max_bytes.blobs (512 MiB) once for the installation.
     max_bytes:                                  # Byte limit of each stream, by kind (1 MiB = 1,048,576 bytes; at least 1 MiB). Lowering one drops nothing: a stream above it refuses new messages until it drains.

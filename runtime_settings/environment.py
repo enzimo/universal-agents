@@ -226,10 +226,13 @@ def _apply_env_overrides(
         (NATS_TLS_CLIENT_KEY_ENV, "client_key_path"),
     ):
         if env_value := os.getenv(env_name):
-            cleaned = env_value.strip()
-            if instance_root_path is not None:
-                cleaned = resolve_instance_path(cleaned, instance_root_path=instance_root_path) or cleaned
-            tls_cfg[field_name] = cleaned
+            tls_cfg[field_name] = env_value.strip()
+        if instance_root_path is not None and tls_cfg.get(field_name):
+            resolved = resolve_instance_path(
+                str(tls_cfg[field_name]), instance_root_path=instance_root_path
+            )
+            if resolved is not None:
+                tls_cfg[field_name] = resolved
     if env_value := os.getenv(NATS_TLS_CHECK_HOSTNAME_ENV):
         tls_cfg["check_hostname"] = parse_bool_env_value(
             NATS_TLS_CHECK_HOSTNAME_ENV,

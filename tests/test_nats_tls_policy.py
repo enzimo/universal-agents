@@ -1021,6 +1021,36 @@ def test_relative_tls_paths_in_config_and_env_resolve_against_instance_root_rega
     assert agent_cfg["transport"]["tls"]["client_cert_path"] == str(client_cert.resolve())
     assert agent_cfg["transport"]["tls"]["client_key_path"] == str(client_key.resolve())
 
+    # C67: Config-file relative transport.tls.* values (without NATS_TLS_* env vars) also resolve against instance_root.
+    monkeypatch.delenv("NATS_TLS_CA_CERT", raising=False)
+    monkeypatch.delenv("NATS_TLS_CLIENT_CERT", raising=False)
+    monkeypatch.delenv("NATS_TLS_CLIENT_KEY", raising=False)
+    monkeypatch.delenv("TEAM_INSTANCE_ROOT", raising=False)
+    agent_yaml_cfg = _apply_env_overrides(
+        {
+            "transport": {
+                "nats_url": "tls://nats.example.test:4222",
+                "tls": {
+                    "ca_cert_path": "certs/ca.pem",
+                    "client_cert_path": "certs/client.pem",
+                    "client_key_path": "certs/client.key",
+                },
+            },
+            "agent": {"instance_root": str(inst_root)},
+            "llm": {},
+            "gateway": {},
+            "storage": {},
+            "web_services": {},
+            "retention": {},
+            "tool_policy": {},
+            "execution_control": {},
+            "authorization": {},
+        }
+    )
+    assert agent_yaml_cfg["transport"]["tls"]["ca_cert_path"] == str(ca_file.resolve())
+    assert agent_yaml_cfg["transport"]["tls"]["client_cert_path"] == str(client_cert.resolve())
+    assert agent_yaml_cfg["transport"]["tls"]["client_key_path"] == str(client_key.resolve())
+
 
 def test_unsupported_non_nats_scheme_reports_unsupported_scheme_not_plaintext() -> None:
     """F11: Non-nats schemes like wss:// or http:// report Unsupported scheme, not Plaintext."""

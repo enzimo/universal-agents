@@ -1220,7 +1220,8 @@ JetStream-backed delivery where configured. Verify:
   certificate, set `transport.tls.ca_cert_path` (or `NATS_TLS_CA_CERT`) to the
   PEM CA bundle; for mTLS also set `transport.tls.client_cert_path` and
   `transport.tls.client_key_path` (or `NATS_TLS_CLIENT_CERT` /
-  `NATS_TLS_CLIENT_KEY`). If processes connect over plaintext loopback
+  `NATS_TLS_CLIENT_KEY`). Relative certificate paths are resolved from the
+  instance folder. If processes connect over plaintext loopback
   (`nats://127.0.0.1:4222`) to a member of a NATS cluster, set
   `no_advertise: true` in that server's cluster block (or switch every server
   to `tls://`), because the runtime closes plaintext loopback connections if
