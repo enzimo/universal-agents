@@ -71,7 +71,7 @@ from access_control.people import team_work_owner
 from access_control.people_directory import PeopleDirectory, PersonNow
 from ua_kernel.safe_open import UnsafePath
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

@@ -32,7 +32,7 @@ from typing import Any, Optional
 
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_agents.access_runtime import send_runtime_notice_once
-from custom_messages.schedule_permits import effective_system_schedule_kind
+from storage.schedule_permits import effective_system_schedule_kind
 from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.schedule_v1 import ScheduledMessage

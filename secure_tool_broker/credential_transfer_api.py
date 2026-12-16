@@ -1,7 +1,7 @@
 """Requests and replies of the broker's team transfer routes (operator caller only).
 
 The operator's command sends the transfer's encryption subkey (derived from
-the passphrase, ``team_transfer.crypto``), never the passphrase itself. The
+the passphrase, ``ua_kernel.transfer.crypto``), never the passphrase itself. The
 broker encrypts the records as a ``SectionDocumentV1`` of the
 ``broker_credentials`` section, so the transfer file stays uniform, and
 decrypts them again on import. Replies carry ciphertext, counts and record

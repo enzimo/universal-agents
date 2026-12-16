@@ -2165,7 +2165,7 @@ def refresh_external_skills_before_launch(
 class TeamExportRunner:
     """Runs the exports owners ask for with ``/upgrade``, one at a time.
 
-    The broker's export page leaves a request (``team_transfer.export_requests``,
+    The broker's export page leaves a request (``ua_kernel.transfer.export_requests``,
     no secret in it); on each pass of the supervisor's loop this takes the
     oldest one and starts ``assistant_cli team export-requested`` with the
     supervisor's full environment, because the export carries every operator

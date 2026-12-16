@@ -17,6 +17,11 @@ Who may issue a permit, by authority mode:
 
 User-owned schedules need no permit; their tools are decided per call and by
 the owner check. A permit is evidence for one exact transition, never a grant.
+
+This module lives in ``storage`` because the schedule store is the enforcement
+point for control-state mutations, keeping ``custom_messages`` focused purely
+on wire/data contracts and records while preventing upward imports from
+``storage`` into ``custom_agents``.
 """
 
 from __future__ import annotations
@@ -31,7 +36,9 @@ from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.enums import ScheduleManagementClass, SystemScheduleKind
 from id_generation import new_id
 
-logger = logging.getLogger(__name__)
+# Keep the existing logger name so operator log filters for
+# event=system_schedule_change_permitted remain unchanged.
+logger = logging.getLogger("custom_agents.schedule_management")
 
 
 class ScheduleMutationOperation(StrEnum):

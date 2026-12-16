@@ -42,7 +42,7 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     SystemScheduleMutationDenied,

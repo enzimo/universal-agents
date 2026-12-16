@@ -796,7 +796,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
     from custom_agents.schedule_execution_identity import execution_digest
-    from custom_messages.schedule_permits import (
+    from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,

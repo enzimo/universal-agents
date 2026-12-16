@@ -4056,23 +4056,34 @@ def test_person_notify_uses_notice_id_not_active_request_correlation_id() -> Non
         owner_canonical_user_id="alice",
         request_record=None,
     )
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import PersonNotifyBody
+
     body = {
         "notice_id": "notice_progress_1",
         "recipient": {"type": "person", "delivery_ref": dref},
         "task_id": "task_active_1",
         "text": "Working on your request with a specialist...",
-        "reason": {"source": "code", "code": "delegation_progress"},
+        "urgency": "normal",
+        "reason": {"source": "code", "code": "delegated_work_progress"},
     }
-    verified = SimpleNamespace(
-        raw={"body": body, "id": "p1_msg_notify_1"},
-        frame=SimpleNamespace(
+    verified = VerifiedFrame(
+        frame=SimpleNamespace(  # type: ignore[arg-type]
+            kind="person.notify",
             message_id="p1_msg_notify_1",
             idempotency_key="notice_progress_1",
             issuer=SimpleNamespace(agent="lead", runtime="lead-host-1"),
         ),
+        body=PersonNotifyBody.model_validate(body),
+        certificate=None,
+        session=None,
+        authority=None,
+        replay_key=ReplayKey("inst_1", "lead-host-1", 1, "p1_msg_notify_1"),
+        frame_digest="d",
+        raw={"body": body, "id": "p1_msg_notify_1"},
     )
     env = decode_person_notify_envelope(
-        verified,  # type: ignore[arg-type]
+        verified,
         resolved=resolved,
     )
     assert env.msg_meta.msg_correlation_id == "notice_progress_1"

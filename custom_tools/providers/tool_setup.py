@@ -7,7 +7,7 @@ are where the person agrees. Trusted code does the whole routine:
 
 1. checks each tool, and the tools its catalog ``setup`` data names as
    prerequisites (``custom_tools.tool_setup_check``);
-2. plans the pieces (``custom_agents.tool_setup_runs``); a piece only an
+2. plans the pieces (``custom_messages.records.tool_setup_runs``); a piece only an
    administrator can do, for a person who is not one, ends the call with a
    plain explanation before anything is asked;
 3. publishes one access workflow when there are two or more pieces (or an

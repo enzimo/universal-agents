@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE
-from custom_messages.schedule_permits import ScheduleMutationOperation, is_system_managed_schedule
+from storage.schedule_permits import ScheduleMutationOperation, is_system_managed_schedule
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,

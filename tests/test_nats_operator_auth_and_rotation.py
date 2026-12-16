@@ -1197,6 +1197,21 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     monkeypatch.setattr(authority, "_ensure_pool_consumers", lambda *_a, **_kw: _async_val(None))
     monkeypatch.setattr(authority, "_write_nats_revocations_signal", lambda _now: None)
 
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import HostJoinBody
+
+    def _join_vf(req: dict[str, Any]) -> VerifiedFrame:
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind="host.join", idempotency_key=req["idempotency_key"]),  # type: ignore[arg-type]
+            body=HostJoinBody.model_validate(req["body"]),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey(authority_keys.installation, "gateway", 1, req["message_id"]),
+            frame_digest="d",
+            raw=req,
+        )
+
     join_req = sign_join(
         gw_keys, authority_keys.installation, gw_profile, join_id="join-f5-1", issued=now
     )
@@ -1204,7 +1219,7 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     deferred_steady: list[Any] = []
     token_steady = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.steady")
     try:
-        resp_steady = await authority.answer_join(SimpleNamespace(raw=join_req), deferred=deferred_steady)  # type: ignore[arg-type]
+        resp_steady = await authority.answer_join(_join_vf(join_req), deferred=deferred_steady)
         assert resp_steady["outcome"] == "ok"
     finally:
         _CURRENT_REPLY_SUBJECT.reset(token_steady)
@@ -1219,7 +1234,7 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     deferred_boot: list[Any] = []
     token_boot = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.join.1")
     try:
-        resp_boot = await authority.answer_join(SimpleNamespace(raw=join_req2), deferred=deferred_boot)  # type: ignore[arg-type]
+        resp_boot = await authority.answer_join(_join_vf(join_req2), deferred=deferred_boot)
         assert resp_boot["outcome"] == "ok"
     finally:
         _CURRENT_REPLY_SUBJECT.reset(token_boot)

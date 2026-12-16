@@ -1,7 +1,7 @@
 """Tool setup pages on access workflow steps (owner's decision 2026-09-28).
 
 When a request needs several setup pieces, ``set_up_tools`` publishes one
-access workflow with a step per piece (``custom_agents.tool_setup_runs``). A
+access workflow with a step per piece (``custom_messages.records.tool_setup_runs``). A
 step names the setup pages it expects in ``tool_setup`` (tool id, setup kind,
 owner, and for an external step its catalog ``step_id``; checked against the
 tool catalog when the plan is published). This module keeps those steps up

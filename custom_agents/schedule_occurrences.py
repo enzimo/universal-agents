@@ -6,7 +6,7 @@ import hashlib
 from typing import Any
 
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_messages.schedule_permits import effective_system_schedule_kind
+from storage.schedule_permits import effective_system_schedule_kind
 from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 from custom_messages.contracts.schedule_v1 import is_recurring_schedule
 from custom_messages.contracts.schedule_worker_v1 import (

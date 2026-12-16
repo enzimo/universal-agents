@@ -43,12 +43,25 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional
 
 import rfc8785
 from nats.errors import NoRespondersError, TimeoutError as NatsTimeoutError
+from pydantic import MISSING
 
 from custom_messages.wire.encoding import b64url
-from custom_messages.wire.frame import Receiver, reply_audience, sign_frame, verify_frame
+from custom_messages.wire.frame import (
+    Receiver,
+    reply_audience,
+    sign_frame,
+    verify_frame,
+    wire_dump,
+    wire_optional,
+)
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import CONTRACT_SHA256, INSTALLATION_SCOPE, PROTOCOL
-from custom_messages.wire.models import Frame
+from custom_messages.wire.models import (
+    Frame,
+    HostJoinReplyOk,
+    HostJoinReplyPending,
+    ReplyErrorProtocolMismatchDetails,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import HostCertificate
 from custom_transport.protocol1.host_keys import HostKeys
@@ -221,27 +234,36 @@ async def join(nc: Any, keys: HostKeys, trust: PersistentTrustStore, profile: Ho
         request = Frame.model_validate(frame)
         now = clock()
         reply = await _verified_reply(message, request, trust, now, replay, fetch_trust)
-        body = reply.raw["body"]
-        outcome = body["outcome"]
-        if outcome == "ok":
-            trust.add(json.dumps(body["certificate"]).encode(), now=now)
-            certificate_body = body["certificate"]["body"]
-            certificate = trust.store.host_certificate(installation, profile.runtime, int(certificate_body["membership_epoch"]))
+        body = reply.body
+        if isinstance(body, HostJoinReplyOk):
+            trust.add(json.dumps(reply.signed_body_member("certificate")).encode(), now=now)
+            certificate = trust.store.host_certificate(
+                installation, profile.runtime, int(body.certificate.body.membership_epoch)
+            )
             assert certificate is not None  # verify_frame checked the certificate and add() kept it
-            if on_connection is not None and isinstance(body.get("connection"), Mapping):
-                on_connection(body["connection"])
+            if on_connection is not None and body.connection is not MISSING:
+                on_connection(wire_dump(body.connection))
             logger.info("Joined the installation. event=protocol1_joined runtime=%s membership_epoch=%s expires_at=%s",
                         profile.runtime, certificate.membership_epoch, certificate.expires_at.isoformat())
             return certificate
-        if outcome == "pending":
-            wait = float(body.get("retry_after_seconds", 5))
+        if isinstance(body, HostJoinReplyPending):
+            wait = float(body.retry_after_seconds)
             if loop.time() + wait > give_up:
-                raise JoinRefused("pending", str(body.get("message", "the join waits for an administrator's approval")))
+                msg = str(wire_optional(body.message, "the join waits for an administrator's approval"))
+                raise JoinRefused("pending", msg)
             logger.warning("The join waits for approval. event=protocol1_join_pending runtime=%s review_code=%s",
-                           profile.runtime, body.get("review_code"))
+                           profile.runtime, body.review_code)
             await sleep(wait)
             continue
-        raise JoinRefused(outcome, str(body.get("message", "")), body.get("accepted_contract_sha256"))
+        assert body is not None
+        outcome = str(getattr(body, "outcome", ""))
+        err_message = str(wire_optional(getattr(body, "message", MISSING), ""))
+        accepted_sha = (
+            body.accepted_contract_sha256
+            if isinstance(body, ReplyErrorProtocolMismatchDetails)
+            else None
+        )
+        raise JoinRefused(outcome, err_message, accepted_sha)
 
 
 async def _verified_reply(message: Any, request: Frame, trust: PersistentTrustStore, now: datetime,

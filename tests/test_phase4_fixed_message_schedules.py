@@ -430,12 +430,18 @@ async def test_gateway_b13_fixed_reminder_routing_and_sender_enforcement(tmp_pat
             issued_at=format_timestamp(now),
             expires_at=format_timestamp(now + timedelta(hours=1)),
         )
-        verified = SimpleNamespace(
-            frame=frame,
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import PersonNotifyBody
+
+        verified = VerifiedFrame(
+            frame=frame,  # type: ignore[arg-type]
+            body=PersonNotifyBody.model_validate(body),
             raw={"body": body, "kind": "person.notify", "message_id": msg_id},
-            certificate=SimpleNamespace(installation=INSTALL_EX, roles=cert_roles),
-            session=SimpleNamespace(agent_role=agent_role, agent_type="Researcher") if agent_role else None,
+            certificate=SimpleNamespace(installation=INSTALL_EX, roles=cert_roles),  # type: ignore[arg-type]
+            session=SimpleNamespace(agent_role=agent_role, agent_type="Researcher") if agent_role else None,  # type: ignore[arg-type]
             authority=None,
+            replay_key=ReplayKey(INSTALL_EX, frame.issuer.runtime, 1, msg_id),
+            frame_digest="0" * 64,
         )
         admission = ReplayAdmission(
             receiver_scope="gateway:edge_main",
@@ -1236,12 +1242,18 @@ async def test_c38_crash_before_update_after_fire_deduplicates_at_gateway_by_not
             issued_at=format_timestamp(now),
             expires_at=format_timestamp(now + timedelta(hours=1)),
         )
-        verified = SimpleNamespace(
-            frame=frame,
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import PersonNotifyBody
+
+        verified = VerifiedFrame(
+            frame=frame,  # type: ignore[arg-type]
+            body=PersonNotifyBody.model_validate(raw_frame["body"]),
             raw=raw_frame,
-            certificate=SimpleNamespace(installation=INSTALL_EX, roles=("team_services",)),
+            certificate=SimpleNamespace(installation=INSTALL_EX, roles=("team_services",)),  # type: ignore[arg-type]
             session=None,
             authority=None,
+            replay_key=ReplayKey(INSTALL_EX, "rt_ts", 1, mid),
+            frame_digest="0" * 64,
         )
         admission = ReplayAdmission(
             receiver_scope="gateway:c38_edge",

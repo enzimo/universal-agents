@@ -136,15 +136,33 @@ def _verified_frame(
     idempotency_key: str = "idem-1",
     certificate: Any = None,
 ) -> Any:
+    from pydantic import ValidationError
+
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
+    from custom_messages.wire.models import ApplicationKey
+
     cert = certificate or SimpleNamespace(runtime=runtime, roles=roles)
-    return SimpleNamespace(
-        frame=SimpleNamespace(
+    adapter, _ = body_model(kind)
+    try:
+        typed = adapter.validate_python(body)
+    except ValidationError:
+        full = dict(body)
+        if kind == "host.join" and isinstance(full.get("application_key"), dict):
+            full["application_key"] = ApplicationKey.model_construct(**full["application_key"])
+        typed = adapter._factory().model_construct(**full)
+    return VerifiedFrame(
+        frame=SimpleNamespace(  # type: ignore[arg-type]
             kind=kind,
             idempotency_key=idempotency_key,
             issuer=SimpleNamespace(runtime=runtime),
         ),
+        body=typed,
         raw={"body": body},
         certificate=cert,
+        session=None,
+        authority=None,
+        replay_key=ReplayKey("inst", runtime, 1, idempotency_key),
+        frame_digest="d",
     )
 
 

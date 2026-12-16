@@ -5,7 +5,7 @@ delivery) and the lead's local ``WorkLedger`` (display-only ``other_request_form
 tracking) compute the dedupe key from a credential form request:
 
 - Deletion flows (``CREDENTIAL_DELETION_FLOWS``) are never deduplicated.
-- Sign-in tools in ``secure_tools.auth_methods.SIGN_IN_TOOLS`` (GitHub, Google, X) are
+- Sign-in tools in ``ua_kernel.auth_methods.SIGN_IN_TOOLS`` (GitHub, Google, X) are
   **always personal** — even if ``team_shared=True`` is passed — because personal
   OAuth/web sign-in belongs to each person individually.
 - Team shared accounts deduplicate per ``(team_id, credential_key)`` **only** when trusted

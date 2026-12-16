@@ -1699,7 +1699,7 @@ knowledge base), plus task history:
   changes, which stay private to that person until reviewed (pending
   contributions); credentials and identity numbers are never stored, and contact
   details or text from the person's own memories are flagged for review
-  (`knowledge_base/sensitive_content.py`). The service scans page names and tags
+  (`ua_kernel/knowledge/sensitive_content.py`). The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
   and decision reasons, so metadata cannot bypass these rules. A new page the
   person publishes keeps its proposed name, which the Knowledge page shows beside
@@ -4244,7 +4244,7 @@ a person's own account or a block.
 tool it starts the person's own sign-in in the broker; for a linked-credential
 tool it opens the link form; for a tool with no account the broker replies that
 there is nothing to link. The sign-in tools are listed in
-`secure_tools/auth_methods.py` (`SIGN_IN_TOOLS`: `cli:github`, `cli:google`,
+`ua_kernel/auth_methods.py` (`SIGN_IN_TOOLS`: `cli:github`, `cli:google`,
 `cli:x`, each with its sign-in methods and whether it also takes a team link).
 Rationale: the list sits next to the broker's sign-in method names rather than
 in the tool catalog because the broker needs code for each sign-in
@@ -4352,7 +4352,7 @@ person which command to run or asking whether to start:
    `procedure:tool_setup`, reached only through `fn:tool_setup`), the person's
    sign-in with the account name, their own and the team's links, and the
    team's sign-in app. The person always comes from the signed task context.
-3. The plan (`custom_agents/tool_setup_runs.py`) turns the gaps and the tool's
+3. The plan (`custom_messages/records/tool_setup_runs.py`) turns the gaps and the tool's
    catalog `setup` data into pieces with no per-tool code: access requests,
    the worker's access, sign-ins, account links, the team's sign-in app, and
    steps done outside Universal Agents (`ToolSetupSpecV1.external_steps`),
@@ -5204,7 +5204,7 @@ page, the gateway, agents and models still never see what is typed.
   success page, built by the same functions as the submission's answer, so the
   card shrinks to its note instead of showing an error until it expires. A
   failed token form opened again says the page did not finish and names the
-  command that opens a new one (`secure_tools.auth_methods.page_command`). A
+  command that opens a new one (`ua_kernel.auth_methods.page_command`). A
   form whose body was still arriving when the other view finished gets that
   ending too. Closing `/upgrade` after a plain failed export reads as declined;
   after a success, or an outcome the broker does not know, as finished.
@@ -7719,7 +7719,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   (`secure_tool_broker.team_export_page`); the gateway never sees the
   passphrase. The page keeps the passphrase in broker memory and writes a
   request without any secret under `InstanceLayout.team_export_requests_dir`
-  (`team_transfer.export_requests`). The supervisor
+  (`ua_kernel.transfer.export_requests`). The supervisor
   (`docker/launch_headless.py`, `TeamExportRunner`) takes it and starts
   `team export-requested` with its full environment, because only the
   supervisor holds the broker root (for the `operator` token) and every
@@ -7768,7 +7768,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   for an export copied into
   `InstanceLayout.import_dir`) both run `team_transfer.review_session`: the
   same selection, edits, schedule confirmation, validated digest and import,
-  with readable record names from `team_transfer.titles`. Each page decides who
+  with readable record names from `ua_kernel.transfer.titles`. Each page decides who
   may call it: the loopback page by host and printed token, onboarding by the
   export's passphrase, which gives one browser tab a token sent only as a
   header. Onboarding also asks where secrets come from
@@ -10100,7 +10100,7 @@ frames, and adds zero-turn fixed-message reminders:
   snippet (flushing on whitespace-terminated sentence/paragraph boundaries or
   forced message/tool boundaries), caps snippets at `180` characters, and
   sanitizes every chunk with a rolling raw look-back window through
-  `knowledge_base.sensitive_content.SensitiveContentRules` (dropping and
+  `ua_kernel.knowledge.sensitive_content.SensitiveContentRules` (dropping and
   suppressing the remainder of the model message on any blocked secret or
   sensitive finding without logging raw text). After scanning and look-back
   updates, `_truncate_thinking_text` normalizes excessive ellipsis punctuation

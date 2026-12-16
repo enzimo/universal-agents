@@ -2010,8 +2010,11 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
             follows_task_id=call_kw.get("follows_task_id"),
             delivery_mode=call_kw["delivery_mode"],
         )
+        from custom_messages.wire.frame import body_model as _wire_body_model
+
         verified = VerifiedFrame(
             frame=SimpleNamespace(
+                kind="task.request",
                 message_id=f"01928f3a-7b2c-7000-8000-00000000000{idx}",
                 idempotency_key=f"task.request:p1_{idx}",
                 issuer=SimpleNamespace(
@@ -2025,7 +2028,7 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
                 ),
             ),
             raw={"body": body},
-            body=body,
+            body=_wire_body_model("task.request")[0].validate_python(body),
             replay_key=f"rk_{idx}",
             frame_digest=f"fd_{idx}",
             certificate=None,

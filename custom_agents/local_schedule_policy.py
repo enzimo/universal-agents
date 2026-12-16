@@ -19,7 +19,7 @@ from custom_agents.schedule_definition_identity import (
     build_definition_record,
 )
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     build_schedule_mutation_permit,
     schedule_control_state_digest,

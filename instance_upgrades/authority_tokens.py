@@ -66,7 +66,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ua_kernel.person_roles import PERSON_ROLE_ADMIN
-from custom_messages.schedule_permits import effective_system_schedule_kind
+from storage.schedule_permits import effective_system_schedule_kind
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,

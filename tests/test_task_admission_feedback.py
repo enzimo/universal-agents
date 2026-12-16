@@ -100,11 +100,13 @@ def _protocol1_task_request_delivery(
         issued_at=now,
     )
     raw = json.loads(signed.frame_bytes.decode("utf-8"))
+    from custom_messages.wire.frame import body_model
+
     frame = Frame.model_validate(raw)
     parsed_token = AuthorityToken.model_validate(token_dict)
     verified = VerifiedFrame(
         frame=frame,
-        body=raw["body"],
+        body=body_model(frame.kind)[0].validate_python(raw["body"]),
         certificate=gw_identity.certificate,
         session=None,
         authority=VerifiedAuthority(

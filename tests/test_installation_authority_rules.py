@@ -25,7 +25,8 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from nats.js.errors import KeyNotFoundError, NotFoundError
 
 from custom_messages.wire.encoding import b64url, format_timestamp
-from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS
+from custom_messages.wire.frame import VerifiedFrame as _VerifiedFrame, body_model as _wire_body_model, wire_dump as _wire_dump
+from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS, CONTRACT_SHA256
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import kept_for
 from custom_messages.wire.values import parse_timestamp
@@ -63,6 +64,71 @@ def join_body(**changes: Any) -> dict[str, Any]:
                             "session_limit": 4, "connection_class": "connected", "deployment": "local"}
     body.update(changes)
     return body
+
+
+def _make_join_verified(
+    body: dict[str, Any],
+    *,
+    idempotency_key: str = "join-1",
+    replay_key: Any = "rk-join",
+    frame_digest: str = "fd-join",
+) -> _VerifiedFrame:
+    from custom_messages.wire.models import ApplicationKey, HostJoinBody
+
+    full = dict(body)
+    full.setdefault("join_id", f"join-{replay_key}")
+    full.setdefault("installation", "install_one")
+    full.setdefault("protocol", "1.0")
+    full.setdefault("contract_sha256", CONTRACT_SHA256)
+    if "application_key" in full and isinstance(full["application_key"], dict):
+        full["application_key"] = ApplicationKey.model_construct(**full["application_key"])
+    typed = HostJoinBody.model_construct(**full)
+    return _VerifiedFrame(
+        frame=SimpleNamespace(idempotency_key=idempotency_key, kind="host.join"),  # type: ignore[arg-type]
+        body=typed,
+        raw={"body": dict(body)},
+        certificate=None,
+        session=None,
+        authority=None,
+        replay_key=replay_key,
+        frame_digest=frame_digest,
+    )
+
+
+def _make_renew_verified(
+    cert: Any,
+    body: dict[str, Any],
+    *,
+    idempotency_key: str,
+    replay_key: Any = "rk",
+    frame_digest: str = "fd",
+) -> _VerifiedFrame:
+    from custom_messages.wire.models import HostRenewBody
+
+    full = dict(body)
+    full.setdefault("renew_id", f"renew-{replay_key}")
+    full.setdefault("certificate_id", cert.certificate_id)
+    full.setdefault("membership_epoch", int(cert.membership_epoch))
+    full.setdefault("contract_sha256", CONTRACT_SHA256)
+    if "application_key_rotation" in full and "proof" not in full["application_key_rotation"]:
+        full["application_key_rotation"] = {
+            **full["application_key_rotation"],
+            "proof": "A" * 86,
+        }
+    if full.get("profile_sha256") == "":
+        typed = HostRenewBody.model_construct(**full)
+    else:
+        typed = _wire_body_model("host.renew")[0].validate_python(full)
+    return _VerifiedFrame(
+        frame=SimpleNamespace(idempotency_key=idempotency_key, kind="host.renew"),  # type: ignore[arg-type]
+        body=typed,
+        raw={"body": _wire_dump(typed)},
+        certificate=cert,
+        session=None,
+        authority=None,
+        replay_key=replay_key,
+        frame_digest=frame_digest,
+    )
 
 
 @pytest.mark.parametrize(("changes", "reason"), [
@@ -436,9 +502,9 @@ def test_a_join_whose_certificate_listing_fails_gets_no_certificate(tmp_path: Pa
     failing_listings(monkeypatch)
     issued = issued_by(authority)
     valid_nats_key = NatsSigningKey.generate("user").public_key
-    verified = SimpleNamespace(raw={"body": join_body(nats_public_key=valid_nats_key, profile_sha256="")})
+    verified = _make_join_verified(join_body(nats_public_key=valid_nats_key, profile_sha256=""))
     with pytest.raises(BucketReadTimedOut):
-        asyncio.run(authority.answer_join(verified))  # type: ignore[arg-type]
+        asyncio.run(authority.answer_join(verified))
     assert issued == []
 
 
@@ -454,10 +520,9 @@ def test_a_renewal_whose_certificate_listing_fails_gets_no_certificate(tmp_path:
     valid_nats_key = NatsSigningKey.generate("user").public_key
     held = certificate(key_id=listed.key_id, public_key=public_key, certificate_id="certificate-1", membership_epoch=1,
                        nats_public_key=valid_nats_key)
-    verified = SimpleNamespace(certificate=held, frame=SimpleNamespace(idempotency_key="renew-1"),
-                               raw={"body": {"profile_sha256": ""}})
+    verified = _make_renew_verified(held, {"profile_sha256": ""}, idempotency_key="renew-1")
     with pytest.raises(BucketReadTimedOut):
-        asyncio.run(authority.answer_renew(verified))  # type: ignore[arg-type]
+        asyncio.run(authority.answer_renew(verified))
     assert issued == []
 
 
@@ -1108,7 +1173,6 @@ async def test_retire_host_validation_max_expires_and_upkeep_revocation_reconcil
 async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_path: Path) -> None:
     """C15: gateway/team_services renewals do not scan UA1_PLACEMENT."""
 
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.bootstrap import BootstrapBundle, write_bundle
     from custom_transport.protocol1.joining import HostProfile
     from custom_transport.protocol1.trust_state import PersistentTrustStore
@@ -1180,17 +1244,7 @@ async def test_renew_skips_placement_scan_for_non_partition_owning_roles(tmp_pat
         "profile_sha256": gw_profile.digest(),
         "contract_sha256": authority.contract_sha256,
     }
-    fake_frame = type("Frame", (), {"idempotency_key": "gateway-1|renew-gw-1", "kind": "host.renew"})()
-    verified = VerifiedFrame(
-        frame=fake_frame,  # type: ignore[arg-type]
-        body=body,
-        raw={"body": body},
-        certificate=gw_cert,
-        session=None,
-        authority=None,
-        replay_key="rk",
-        frame_digest="fd",
-    )
+    verified = _make_renew_verified(gw_cert, body, idempotency_key="gateway-1|renew-gw-1")
 
     reply = await authority._renew(verified, give_up=False)
     assert reply["outcome"] == "ok"
@@ -1301,9 +1355,9 @@ async def test_f7_invalid_nkey_checksum_refused_and_corrupt_entries_skipped(tmp_
 
     authority = authority_at(tmp_path)
     write_expected_hosts(authority.layout.trust_expected_hosts_path, {LISTED.runtime: LISTED})
-    verified_join = SimpleNamespace(raw={"body": join_body(nats_public_key=bad_nkey, profile_sha256="")})
+    verified_join = _make_join_verified(join_body(nats_public_key=bad_nkey, profile_sha256=""))
     with pytest.raises(FrameRefused) as bad_join:
-        await authority.answer_join(verified_join)  # type: ignore[arg-type]
+        await authority.answer_join(verified_join)
     assert bad_join.value.code == "invalid_body" and bad_join.value.at == "/body/nats_public_key"
 
     public_key = Ed25519PrivateKey.generate().public_key()
@@ -1315,13 +1369,13 @@ async def test_f7_invalid_nkey_checksum_refused_and_corrupt_entries_skipped(tmp_
         membership_epoch=1,
         nats_public_key=NatsSigningKey.generate("user").public_key,
     )
-    verified_renew = SimpleNamespace(
-        certificate=held,
-        frame=SimpleNamespace(idempotency_key="renew-bad-nkey"),
-        raw={"body": {"profile_sha256": "", "new_nats_public_key": bad_nkey}},
+    verified_renew = _make_renew_verified(
+        held,
+        {"profile_sha256": "", "new_nats_public_key": bad_nkey},
+        idempotency_key="renew-bad-nkey",
     )
     with pytest.raises(FrameRefused) as bad_renew:
-        await authority.answer_renew(verified_renew)  # type: ignore[arg-type]
+        await authority.answer_renew(verified_renew)
     assert bad_renew.value.code == "invalid_body" and bad_renew.value.at == "/body/new_nats_public_key"
 
     # OperatorModeRevoker skips legacy corrupt keys in all_revocations instead of failing all future revocations.
@@ -1402,19 +1456,17 @@ async def test_f10_cross_host_bootstrap_key_banned_and_forget_verifies_records(t
     authority._trust = PersistentTrustStore.open(bundle, layout.host_trust_dir(AUTHORITY_RUNTIME), now)
 
     # host-a presents host-b's bootstrap key before host-b ever joins -> refused and persisted in issued.json!
-    verified_join = SimpleNamespace(
-        raw={
-            "body": join_body(
-                runtime="host-a",
-                application_key={"key_id": host_a_keys.key_id, "public_key": host_a_keys.public_key_text},
-                teams=["team_a"],
-                nats_public_key=boot_b,
-                profile_sha256="",
-            )
-        }
+    verified_join = _make_join_verified(
+        join_body(
+            runtime="host-a",
+            application_key={"key_id": host_a_keys.key_id, "public_key": host_a_keys.public_key_text},
+            teams=["team_a"],
+            nats_public_key=boot_b,
+            profile_sha256="",
+        )
     )
     with pytest.raises(FrameRefused) as refused:
-        await authority.answer_join(verified_join)  # type: ignore[arg-type]
+        await authority.answer_join(verified_join)
     assert refused.value.code == "invalid_body" and refused.value.at == "/body/nats_public_key"
     reopened = IssueLedger.open(layout.host_trust_dir(AUTHORITY_RUNTIME), "install-f10")
     assert reopened.is_bootstrap_nats_key(boot_b)
@@ -1552,7 +1604,6 @@ async def test_f4_authority_dekker_revokes_and_refuses_when_partition_released_d
     """F4/CR-1/DI-5/SEC-03: If UA1_PLACEMENT releases a partition while _issue() is in flight,
     the post-issue Dekker re-read revokes the minted NATS key immediately and returns not_allowed."""
 
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
     from custom_transport.protocol1.trust_state import PersistentTrustStore
     from installation_authority.service import CertificateRequest
@@ -1635,16 +1686,7 @@ async def test_f4_authority_dekker_revokes_and_refuses_when_partition_released_d
     authority._revoke_nats_key = track_revoke  # type: ignore[method-assign]
 
     body = {"profile_sha256": str(rec["body"]["profile_sha256"]), "partitions": [0], "new_nats_public_key": k2}
-    verified = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-f4", kind="host.renew"),  # type: ignore[arg-type]
-        body=body,
-        raw={"body": body},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk",
-        frame_digest="fd",
-    )
+    verified = _make_renew_verified(cert, body, idempotency_key="worker-1|renew-f4")
     reply = await authority._renew(verified, give_up=False)
     assert isinstance(reply, dict) and reply["outcome"] == "not_allowed"
     assert k2 in revoked_keys
@@ -1656,7 +1698,6 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
     """C31/F4: retire_host holds _issue_lock across cert discovery, revocations publish, and ledger updates
     so a concurrent key-rotating renew cannot slip an unrevoked NATS key past retirement."""
 
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
     from custom_transport.protocol1.trust_state import PersistentTrustStore
     from installation_authority.service import CertificateRequest
@@ -1745,15 +1786,8 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
 
     auth1._revoke_nats_key = track_a  # type: ignore[method-assign]
     body_a = {"profile_sha256": str(rec1["body"]["profile_sha256"]), "new_nats_public_key": k2_a}
-    verified_a = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c31-a", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_a,
-        raw={"body": body_a},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk-a",
-        frame_digest="fd-a",
+    verified_a = _make_renew_verified(
+        cert1, body_a, idempotency_key="worker-1|renew-c31-a", replay_key="rk-a", frame_digest="fd-a"
     )
 
     retire_task = asyncio.create_task(auth1.retire_host("worker-1", now=now1))
@@ -1792,15 +1826,8 @@ async def test_c31_retire_host_serializes_with_concurrent_key_rotating_renew(tmp
 
     auth2._revoke_nats_key = track_b  # type: ignore[method-assign]
     body_b = {"profile_sha256": str(rec2["body"]["profile_sha256"]), "new_nats_public_key": k2_b}
-    verified_b = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c31-b", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_b,
-        raw={"body": body_b},
-        certificate=cert2,
-        session=None,
-        authority=None,
-        replay_key="rk-b",
-        frame_digest="fd-b",
+    verified_b = _make_renew_verified(
+        cert2, body_b, idempotency_key="worker-1|renew-c31-b", replay_key="rk-b", frame_digest="fd-b"
     )
 
     renew_task_b = asyncio.create_task(auth2._renew(verified_b, give_up=False))
@@ -1830,7 +1857,6 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
     - Key-rotating renew racing with connected handover revokes ONLY K2 immediately and keeps K1 alive;
     - Same-key renew racing with host_lost or partition move defers K1 post-flush instead of immediate revoke."""
 
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
     from custom_transport.protocol1.trust_state import PersistentTrustStore
     from installation_authority.service import CertificateRequest
@@ -1916,15 +1942,8 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
 
     auth1._revoke_nats_key = track1  # type: ignore[method-assign]
     body1 = {"profile_sha256": str(rec1["body"]["profile_sha256"]), "partitions": [0]}
-    vf1 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=body1,
-        raw={"body": body1},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk1",
-        frame_digest="fd1",
+    vf1 = _make_renew_verified(
+        cert1, body1, idempotency_key="worker-1|renew-c32-1", replay_key="rk1", frame_digest="fd1"
     )
     deferred1: list[Any] = []
     reply1 = await auth1._renew(vf1, give_up=False, deferred=deferred1)
@@ -1962,15 +1981,8 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
 
     auth2._revoke_nats_key = track2  # type: ignore[method-assign]
     body2 = {"profile_sha256": str(rec2["body"]["profile_sha256"]), "partitions": [0], "new_nats_public_key": k2_2}
-    vf2 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-2", kind="host.renew"),  # type: ignore[arg-type]
-        body=body2,
-        raw={"body": body2},
-        certificate=cert2,
-        session=None,
-        authority=None,
-        replay_key="rk2",
-        frame_digest="fd2",
+    vf2 = _make_renew_verified(
+        cert2, body2, idempotency_key="worker-1|renew-c32-2", replay_key="rk2", frame_digest="fd2"
     )
     deferred2: list[Any] = []
     reply2 = await auth2._renew(vf2, give_up=False, deferred=deferred2)
@@ -2002,15 +2014,8 @@ async def test_c32_dekker_abort_preserves_live_key_for_connected_handover_and_dr
 
     auth3._revoke_nats_key = track3  # type: ignore[method-assign]
     body3 = {"profile_sha256": str(rec3["body"]["profile_sha256"]), "partitions": [0]}
-    vf3 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c32-3", kind="host.renew"),  # type: ignore[arg-type]
-        body=body3,
-        raw={"body": body3},
-        certificate=cert3,
-        session=None,
-        authority=None,
-        replay_key="rk3",
-        frame_digest="fd3",
+    vf3 = _make_renew_verified(
+        cert3, body3, idempotency_key="worker-1|renew-c32-3", replay_key="rk3", frame_digest="fd3"
     )
     deferred3: list[Any] = []
     reply3 = await auth3._renew(vf3, give_up=False, deferred=deferred3)
@@ -2030,7 +2035,6 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
     application_key_rotation and new_nats_public_key=K2 must rotate to K2 (and return connection),
     and a same-key retry must never receive the aborted certificate."""
 
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
     from custom_transport.protocol1.trust_state import PersistentTrustStore
     from installation_authority.ledger import IssueLedger
@@ -2125,15 +2129,8 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
         "partitions": [0],
         "application_key_rotation": rotation_payload,
     }
-    vf_aborted = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_aborted,
-        raw={"body": body_aborted},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk-c35-1",
-        frame_digest="fd-c35-1",
+    vf_aborted = _make_renew_verified(
+        cert, body_aborted, idempotency_key="worker-1|renew-c35-1", replay_key="rk-c35-1", frame_digest="fd-c35-1"
     )
     reply1 = await authority._renew(vf_aborted, give_up=False, deferred=[])
     assert reply1["outcome"] == "not_allowed"
@@ -2143,23 +2140,14 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
     assert reopened.is_aborted_certificate("cert.worker-1.2")
 
     # Same-key retry with same application_key_rotation (new renew_id) must NOT get aborted cert back.
-    vf_same_key_retry = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-same", kind="host.renew"),  # type: ignore[arg-type]
-        body={
+    vf_same_key_retry = _make_renew_verified(
+        cert,
+        {
             "profile_sha256": str(rec["body"]["profile_sha256"]),
             "partitions": [],
             "application_key_rotation": rotation_payload,
         },
-        raw={
-            "body": {
-                "profile_sha256": str(rec["body"]["profile_sha256"]),
-                "partitions": [],
-                "application_key_rotation": rotation_payload,
-            }
-        },
-        certificate=cert,
-        session=None,
-        authority=None,
+        idempotency_key="worker-1|renew-c35-same",
         replay_key="rk-c35-same",
         frame_digest="fd-c35-same",
     )
@@ -2175,15 +2163,8 @@ async def test_c35_rotation_already_issued_skips_same_key_dekker_aborted_cert(tm
         "new_nats_public_key": k2,
         "application_key_rotation": rotation_payload,
     }
-    vf_step3 = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-c35-step3", kind="host.renew"),  # type: ignore[arg-type]
-        body=body_step3,
-        raw={"body": body_step3},
-        certificate=cert,
-        session=None,
-        authority=None,
-        replay_key="rk-c35-step3",
-        frame_digest="fd-c35-step3",
+    vf_step3 = _make_renew_verified(
+        cert, body_step3, idempotency_key="worker-1|renew-c35-step3", replay_key="rk-c35-step3", frame_digest="fd-c35-step3"
     )
     deferred_step3: list[Any] = []
     reply_step3 = await authority._renew(vf_step3, give_up=False, deferred=deferred_step3)
@@ -2642,7 +2623,6 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
     """Real join and renew JWTs record exp >= iat, and 1-second wall-clock ticks never re-push confirmed keys."""
 
     from custom_messages.wire.encoding import b64url_decode
-    from custom_messages.wire.frame import VerifiedFrame
     from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
     from custom_transport.protocol1.joining import HostProfile
     from custom_transport.protocol1.trust_state import PersistentTrustStore
@@ -2744,7 +2724,7 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
         "profile_sha256": profile.digest(),
         "contract_sha256": authority.contract_sha256,
     }
-    join_reply = await authority.answer_join(SimpleNamespace(raw={"body": join_req}))  # type: ignore[arg-type]
+    join_reply = await authority.answer_join(_make_join_verified(join_req))
     assert join_reply["outcome"] == "ok"
     join_claims = _decode_jwt_claims(join_reply["connection"]["jwt"])
     assert authority._ledger.nats_key_jwt_expiry(k_join) == int(join_claims["exp"])
@@ -2762,15 +2742,8 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
         "profile_sha256": profile.digest(),
         "contract_sha256": authority.contract_sha256,
     }
-    verified_renew = VerifiedFrame(
-        frame=SimpleNamespace(idempotency_key="worker-1|renew-active-1", kind="host.renew"),  # type: ignore[arg-type]
-        body=renew_body,
-        raw={"body": renew_body},
-        certificate=cert1,
-        session=None,
-        authority=None,
-        replay_key="rk-1",
-        frame_digest="fd-1",
+    verified_renew = _make_renew_verified(
+        cert1, renew_body, idempotency_key="worker-1|renew-active-1", replay_key="rk-1", frame_digest="fd-1"
     )
     renew_reply = await authority._renew(verified_renew, give_up=False)
     assert renew_reply["outcome"] == "ok"
@@ -2819,23 +2792,23 @@ async def test_host_lost_revocation_covers_minted_jwt_iat_and_deduplicates_acros
     )
     clock_now = t0 + timedelta(seconds=200)
     join2_reply = await authority.answer_join(
-        SimpleNamespace(
-            raw={
-                "body": {
-                    "runtime": "worker-2",
-                    "teams": ["team_a"],
-                    "roles": ["worker_host"],
-                    "agent_types": ["researcher"],
-                    "session_limit": 4,
-                    "connection_class": "connected",
-                    "deployment": "local",
-                    "application_key": {"key_id": w2_keys.key_id, "public_key": w2_keys.public_key_text},
-                    "nats_public_key": k_exp,
-                    "profile_sha256": profile2.digest(),
-                    "contract_sha256": authority.contract_sha256,
-                }
-            }
-        )  # type: ignore[arg-type]
+        _make_join_verified(
+            {
+                "runtime": "worker-2",
+                "teams": ["team_a"],
+                "roles": ["worker_host"],
+                "agent_types": ["researcher"],
+                "session_limit": 4,
+                "connection_class": "connected",
+                "deployment": "local",
+                "application_key": {"key_id": w2_keys.key_id, "public_key": w2_keys.public_key_text},
+                "nats_public_key": k_exp,
+                "profile_sha256": profile2.digest(),
+                "contract_sha256": authority.contract_sha256,
+            },
+            idempotency_key="join-2",
+            replay_key="rk-join-2",
+        )
     )
     assert join2_reply["outcome"] == "ok"
     exp_claims = _decode_jwt_claims(join2_reply["connection"]["jwt"])

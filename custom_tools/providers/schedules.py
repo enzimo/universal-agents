@@ -52,7 +52,7 @@ from custom_agents.schedule_fields import (
 )
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE, system_work_schedule_access
 from custom_agents.access_runtime import agent_principal, verified_task_context
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     SystemScheduleMutationDenied,
     is_system_managed_schedule,
 )

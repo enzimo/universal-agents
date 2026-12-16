@@ -26,7 +26,7 @@ For each request it:
    shares the service (``access_control.account_sharing``; a private
    service never uses the team's account). Links choose the credential; they
    never grant access. A tool a person signs in to that also takes the team's
-   account (X, ``secure_tools.auth_methods``) gets only the team's link here,
+   account (X, ``ua_kernel.auth_methods``) gets only the team's link here,
    and only while shared: the executor uses the person's own sign-in first.
 
 The person and their roles come only from the signed context, never from

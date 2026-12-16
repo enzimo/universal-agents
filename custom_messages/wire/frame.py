@@ -27,7 +27,7 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, TypeVar, overload
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
@@ -60,7 +60,7 @@ from custom_messages.wire.kinds import (
     SINGLE_TEAM_ROLES,
     SUBJECT_PREFIX,
 )
-from custom_messages.wire.models import AuthorityToken, Frame
+from custom_messages.wire.models import AuthorityToken, Frame, WireModel
 from custom_messages.wire.refusals import FrameRefused, refused_by
 from custom_messages.wire.spec import KindSpec, newer_minor, prune
 from custom_messages.wire.trust import (
@@ -78,7 +78,7 @@ __all__ = [
     "FrameRefused", "Receiver", "ReplayKey", "ReplayLookup", "VerifiedAuthority", "VerifiedFrame",
     "answer_subject", "b64url", "b64url_decode", "body_digest", "body_model", "expected_idempotency_key", "format_timestamp",
     "frame_digest", "idempotency_key", "renew_key_proof_bytes", "sign_authority_token", "sign_frame",
-    "sign_renew_key_proof", "signing_bytes", "verify_authority_token", "verify_frame",
+    "sign_renew_key_proof", "signing_bytes", "verify_authority_token", "verify_frame", "wire_dump", "wire_optional",
 ]
 
 REPLY_SUFFIX = ".reply"
@@ -280,6 +280,26 @@ class VerifiedAuthority:
                                at="/authority/bound_to")
 
 
+TBody = TypeVar("TBody", bound=WireModel)
+
+
+def wire_optional(value: Any, default: Any = None) -> Any:
+    """Return ``default`` when an optional ``WireModel`` field is ``pydantic.MISSING``, else ``value``.
+
+    Use only for non-nullable fields where an omitted field and ``default`` mean the
+    same thing. When presence vs absence matters (for example an explicitly provided
+    empty string or ``None``), check ``value is not MISSING`` directly.
+    """
+
+    return default if value is MISSING else value
+
+
+def wire_dump(model: WireModel) -> dict[str, Any]:
+    """Serialize a validated ``WireModel`` to a plain JSON-compatible dict using wire field names."""
+
+    return model.model_dump(mode="json", by_alias=True)
+
+
 @dataclass(frozen=True)
 class VerifiedFrame:
     """A frame that passed the receiver's checks.
@@ -290,7 +310,7 @@ class VerifiedFrame:
     """
 
     frame: Frame
-    body: Any
+    body: Optional[WireModel]
     certificate: Optional[HostCertificate]  # None for a join, signed by the key it presents
     session: Optional[AgentSession]
     authority: Optional[VerifiedAuthority]
@@ -299,6 +319,52 @@ class VerifiedFrame:
     raw: dict[str, Any] = field(repr=False)
     other_contract: bool = False
     their_contract_sha256: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        if self.other_contract:
+            if self.body is not None:
+                raise TypeError(
+                    f"VerifiedFrame with other_contract=True must have body=None, got {type(self.body).__name__}"
+                )
+        elif not isinstance(self.body, WireModel):
+            raise TypeError(
+                f"VerifiedFrame.body must be a WireModel instance, got {type(self.body).__name__}"
+            )
+
+    @overload
+    def require_body(self, expected: type[TBody]) -> TBody: ...
+
+    @overload
+    def require_body(self, expected: tuple[type[TBody], ...]) -> TBody: ...
+
+    def require_body(self, expected: type[TBody] | tuple[type[TBody], ...]) -> TBody:
+        """Return the typed ``WireModel`` body after verifying it matches ``expected``."""
+
+        if not isinstance(self.body, expected):
+            names = (
+                ", ".join(cls.__name__ for cls in expected)
+                if isinstance(expected, tuple)
+                else expected.__name__
+            )
+            raise TypeError(
+                f"Expected verified body of type {names} for kind {self.frame.kind!r}, "
+                f"got {type(self.body).__name__}"
+            )
+        return self.body
+
+    def signed_body_member(self, name: str) -> dict[str, Any]:
+        """Return an embedded signed document (such as ``certificate`` or ``session``) as received.
+
+        Embedded signed records carry their own Ed25519 signature over the exact received
+        JSON, including any optional fields added by a newer minor contract version that
+        pruning removed from ``self.body``. Use this only when passing an embedded signed
+        record to ``TrustStore`` / signature verification; read typed fields from ``self.body``.
+        """
+
+        raw_body = self.raw.get("body")
+        if not isinstance(raw_body, Mapping) or not isinstance(raw_body.get(name), Mapping):
+            raise KeyError(f"Verified frame {self.frame.kind!r} has no mapping body member {name!r}")
+        return dict(raw_body[name])
 
 
 def _newer_minor(raw: Mapping[str, Any]) -> bool:

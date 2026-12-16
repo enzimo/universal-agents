@@ -2410,11 +2410,13 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
             authority=token_dict,
             issued_at=answer_stored_at,
         )
+        from custom_messages.wire.frame import body_model as _ans_body_model
+
         ans_raw = json.loads(answer_signed.frame_bytes.decode("utf-8"))
         ans_frame = Frame.model_validate(ans_raw)
         ans_verified = VerifiedFrame(
             frame=ans_frame,
-            body=ans_raw["body"],
+            body=_ans_body_model(ans_frame.kind)[0].validate_python(ans_raw["body"]),
             certificate=gw_identity.certificate,
             session=None,
             authority=VerifiedAuthority(token=AuthorityToken.model_validate(token_dict), certificate=gw_identity.certificate),

@@ -23,7 +23,7 @@ from custom_agents.schedule_changes import (
     ScheduleUpdateV1,
     prepare_schedule_change,
 )
-from custom_messages.schedule_permits import SystemScheduleMutationDenied
+from storage.schedule_permits import SystemScheduleMutationDenied
 from custom_agents.schedule_store import (
     SCHEDULE_CHANGED,
     SCHEDULE_OWNER_CHANGED,

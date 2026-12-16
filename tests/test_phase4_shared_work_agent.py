@@ -298,9 +298,11 @@ def _make_wait_ended_delivery(
         issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_ts", agent=None, session=None),
         audience=SimpleNamespace(installation="inst_1", team=team_id, target="agent", id=audience_agent_id),
     )
+    from custom_messages.wire.frame import body_model
+
     vf = VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=body,
+        body=body_model("wait.ended")[0].validate_python(body),
         raw={"body": body},
         replay_key=ReplayKey(installation="inst_1", runtime="rt_ts", membership_epoch=1, message_id=msg_id),
         frame_digest="d" * 64,

@@ -2109,20 +2109,20 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "DEFAULT_CONTEXT_LIFETIME": "ua_kernel.identity_defaults",
     "ISSUER_GATEWAY": "ua_kernel.identity_defaults",
     "ISSUER_SCHEDULER": "ua_kernel.identity_defaults",
-    "ScheduleMutationOperation": "custom_messages.schedule_permits",
-    "ScheduleMutationAuthorityMode": "custom_messages.schedule_permits",
-    "authority_mode_for_approval": "custom_messages.schedule_permits",
-    "SystemScheduleMutationDenied": "custom_messages.schedule_permits",
-    "is_system_managed_schedule": "custom_messages.schedule_permits",
-    "effective_system_schedule_kind": "custom_messages.schedule_permits",
-    "schedule_control_state_payload": "custom_messages.schedule_permits",
-    "schedule_control_state_digest": "custom_messages.schedule_permits",
-    "schedule_reviewed_state_digest": "custom_messages.schedule_permits",
-    "schedule_reviewed_change_digest": "custom_messages.schedule_permits",
-    "schedule_mutation_digest": "custom_messages.schedule_permits",
-    "ScheduleMutationPermit": "custom_messages.schedule_permits",
-    "build_schedule_mutation_permit": "custom_messages.schedule_permits",
-    "require_schedule_mutation_permit": "custom_messages.schedule_permits",
+    "ScheduleMutationOperation": "storage.schedule_permits",
+    "ScheduleMutationAuthorityMode": "storage.schedule_permits",
+    "authority_mode_for_approval": "storage.schedule_permits",
+    "SystemScheduleMutationDenied": "storage.schedule_permits",
+    "is_system_managed_schedule": "storage.schedule_permits",
+    "effective_system_schedule_kind": "storage.schedule_permits",
+    "schedule_control_state_payload": "storage.schedule_permits",
+    "schedule_control_state_digest": "storage.schedule_permits",
+    "schedule_reviewed_state_digest": "storage.schedule_permits",
+    "schedule_reviewed_change_digest": "storage.schedule_permits",
+    "schedule_mutation_digest": "storage.schedule_permits",
+    "ScheduleMutationPermit": "storage.schedule_permits",
+    "build_schedule_mutation_permit": "storage.schedule_permits",
+    "require_schedule_mutation_permit": "storage.schedule_permits",
     "encrypted_member": "ua_kernel.transfer.format",
     "default_adapter_registry": "external_adapters",
     "CHANGE_LEDGER_TABLE": "storage.change_ledger_schema",
@@ -2224,6 +2224,42 @@ def test_storage_does_not_import_runtime_hosting() -> None:
         _runtime_module_graph(), "storage", forbidden_prefix="runtime_hosting"
     )
     assert violations == [], f"storage imports runtime_hosting: {violations}"
+
+
+# Remaining storage imports into access_control, runtime_settings, and custom_transport
+# (frozen shrink-only). storage.change_ledger -> access_control.authority_verifier uses the
+# process-wide verifier and stays pinned until Phase 3 injects a verifier port.
+_FROZEN_STORAGE_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("storage.agent_launch_repository", "runtime_settings.schedule_workers"),
+        ("storage.agent_launch_repository", "runtime_settings.worker_pools"),
+        ("storage.change_ledger", "access_control.authority_verifier"),
+        ("storage.protocol1_replay_ledger", "custom_transport.protocol1.replay"),
+    }
+)
+_STORAGE_PINNED_UPWARD_PREFIXES: tuple[str, ...] = (
+    "access_control",
+    "runtime_settings",
+    "custom_transport",
+)
+
+
+def _find_storage_pinned_upward_edges(
+    graph: dict[str, set[str]],
+) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for prefix in _STORAGE_PINNED_UPWARD_PREFIXES:
+        found.update(_find_package_edge_violations(graph, "storage", forbidden_prefix=prefix))
+    return found
+
+
+def test_storage_remaining_upward_imports_are_pinned_shrink_only() -> None:
+    """Pin storage's remaining imports from access_control, runtime_settings, and custom_transport."""
+    seen = _find_storage_pinned_upward_edges(_runtime_module_graph())
+    unexpected = sorted(seen - _FROZEN_STORAGE_UPWARD_IMPORTS)
+    assert unexpected == [], f"New storage upward import(s) outside frozen pin: {unexpected}"
+    stale = sorted(_FROZEN_STORAGE_UPWARD_IMPORTS - seen)
+    assert stale == [], f"Stale _FROZEN_STORAGE_UPWARD_IMPORTS entries — remove: {stale}"
 
 
 def test_custom_transport_does_not_import_storage() -> None:
@@ -2372,3 +2408,20 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert _find_moved_symbol_reimport_violations(shim_trees, _CANONICAL_MOVED_SYMBOL_OWNERS) == [
         "custom_agents/sneaky.py:1 imports ACCOUNTS_SHARE from secure_tools.chat_commands (owner: ua_kernel.chat_commands)"
     ]
+
+    # 13. Storage pinned upward-import guard catches new access_control/runtime_settings/custom_transport edges
+    planted_storage_upward = {
+        "storage.sneaky": {
+            "access_control.people",
+            "runtime_settings.knowledge",
+            "custom_transport.nats_adapter",
+        },
+        "access_control.people": set(),
+        "runtime_settings.knowledge": set(),
+        "custom_transport.nats_adapter": set(),
+    }
+    assert _find_storage_pinned_upward_edges(planted_storage_upward) == {
+        ("storage.sneaky", "access_control.people"),
+        ("storage.sneaky", "runtime_settings.knowledge"),
+        ("storage.sneaky", "custom_transport.nats_adapter"),
+    }

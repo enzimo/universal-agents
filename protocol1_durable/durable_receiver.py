@@ -49,7 +49,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Final, Literal, Optional
 
+from pydantic import MISSING
+
 from custom_messages.wire.frame import Receiver, ReplayLookup, VerifiedFrame
+from custom_messages.wire.models import TaskRequestBody
 from custom_messages.wire.partitions import signed_subject_of
 from custom_messages.wire.queues import QueueConsumer
 from custom_messages.wire.refusals import FrameRefused
@@ -897,16 +900,14 @@ class Protocol1DurableReceiver:
             # failed task.result. Pre-decode TaskRequestBindingError frames (crafted
             # agent-sent person_request frames) leave notify_team_services=False so they
             # are reported only back to their sender.
-            raw_body = verified.raw.get("body")
-            work = raw_body.get("work") if isinstance(raw_body, dict) else None
+            task_body = verified.body if isinstance(verified.body, TaskRequestBody) else None
             is_top_level_task_request = (
                 refused.notify_team_services
-                and verified.frame.kind == "task.request"
+                and task_body is not None
                 and refused.reason == "edge_not_allowed"
                 and bool(refused.task_id)
                 and audience.get("target") != "team_services"
-                and isinstance(work, dict)
-                and not work.get("parent_task_id")
+                and task_body.work.parent_task_id is MISSING
             )
             if is_top_level_task_request and self._replay_lookup(delivery.admission.replay_key) is None:
                 await self._outbox.enqueue_and_publish(

@@ -3,7 +3,7 @@
 ``/link <tool_id>`` does what the tool needs:
 
 - a tool a person signs in to (``cli:github``, ``cli:google``, ``cli:x``;
-  ``secure_tools.auth_methods.SIGN_IN_TOOLS``) opens that tool's sign-in page
+  ``ua_kernel.auth_methods.SIGN_IN_TOOLS``) opens that tool's sign-in page
   in the secure broker for the person who typed it. A third word picks another
   way to sign in where the tool has one (``/link cli:github web``,
   ``/link cli:google json_token``).

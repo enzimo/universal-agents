@@ -64,7 +64,7 @@ from custom_agents.schedule_changes import (
     WorkerConfigurationRequestV1,
     prepare_schedule_change,
 )
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationOperation,
     authority_mode_for_approval,
     build_schedule_mutation_permit,

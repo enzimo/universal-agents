@@ -39,7 +39,7 @@ from access_control.authority_verifier import AuthorityTokenVerifier
 from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     effective_system_schedule_kind,
     is_system_managed_schedule,
 )

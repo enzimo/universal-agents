@@ -133,7 +133,7 @@ async def test_default_revoked_during_start_cannot_become_ready(lead):
 
 
 def test_system_worker_binding_cannot_bypass_exact_schedule_permission(lead):
-    from custom_messages.schedule_permits import schedule_control_state_digest
+    from storage.schedule_permits import schedule_control_state_digest
     from storage.schedule_worker_repository import ScheduleWorkerConflict
 
     memory_timer(lead)

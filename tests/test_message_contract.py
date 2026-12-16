@@ -4536,3 +4536,118 @@ assert KINDS["memory.replace"].reply_model._adapter is not None
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_verified_frame_body_type_guard_and_helpers() -> None:
+    """VerifiedFrame enforces WireModel bodies, preserves other_contract=True body=None, and handles MISSING safely."""
+
+    from types import SimpleNamespace
+    from pydantic import MISSING
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame, wire_dump, wire_optional
+
+    raw = fixtures.example_frame("task.result", "completed")
+    frame = models.Frame.model_validate(raw)
+    typed_body = kinds.KINDS["task.result"].body_model.validate_python(raw["body"])
+    rk = ReplayKey("inst", "rt", 1, frame.message_id)
+
+    # 1. Non-other_contract rejects raw dicts and None.
+    with pytest.raises(TypeError, match="WireModel"):
+        VerifiedFrame(
+            frame=frame, body=raw["body"], certificate=None, session=None, authority=None,
+            replay_key=rk, frame_digest="d", raw=raw,
+        )
+    with pytest.raises(TypeError, match="WireModel"):
+        VerifiedFrame(
+            frame=frame, body=None, certificate=None, session=None, authority=None,
+            replay_key=rk, frame_digest="d", raw=raw,
+        )
+
+    # 2. other_contract=True requires body=None and refuses a WireModel body.
+    other = VerifiedFrame(
+        frame=frame, body=None, certificate=None, session=None, authority=None,
+        replay_key=rk, frame_digest="d", raw=raw, other_contract=True, their_contract_sha256="a" * 64,
+    )
+    assert other.body is None
+    with pytest.raises(TypeError, match="other_contract=True must have body=None"):
+        VerifiedFrame(
+            frame=frame, body=typed_body, certificate=None, session=None, authority=None,
+            replay_key=rk, frame_digest="d", raw=raw, other_contract=True, their_contract_sha256="a" * 64,
+        )
+
+    # 3. require_body returns narrowed WireModel or raises TypeError.
+    vf = VerifiedFrame(
+        frame=frame, body=typed_body, certificate=None, session=None, authority=None,
+        replay_key=rk, frame_digest="d", raw=raw,
+    )
+    assert vf.require_body(models.TaskResultBody) is typed_body
+    assert vf.require_body((models.TaskQuestionBody, models.TaskResultBody)) is typed_body
+    with pytest.raises(TypeError, match="Expected verified body of type TaskQuestionBody"):
+        vf.require_body(models.TaskQuestionBody)
+    with pytest.raises(TypeError, match="Expected verified body of type TaskResultBody"):
+        other.require_body(models.TaskResultBody)
+
+    # 4. wire_optional maps only MISSING to default; preserves "", 0, False, None.
+    assert wire_optional(MISSING) is None
+    assert wire_optional(MISSING, "fallback") == "fallback"
+    assert wire_optional("", "fallback") == ""
+    assert wire_optional(0, 99) == 0
+    assert wire_optional(False, True) is False
+    assert wire_optional(None, "fallback") is None
+
+    # 5. wire_dump omits MISSING fields and uses wire aliases (e.g. from_ -> "from").
+    passed_on = models.TaskAnswerBodyPassedOn.model_validate(
+        {"from": "lead", "original_message_id": "019a0000-0000-7000-8000-000000000001"}
+    )
+    dumped = wire_dump(passed_on)
+    assert dumped == {"from": "lead", "original_message_id": "019a0000-0000-7000-8000-000000000001"}
+
+    # 6. Handler decode handles omitted optional fields (MISSING) without falling for bool(MISSING) == True.
+    from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
+    from assistant_gateway.protocol1_work import decode_person_notify_envelope
+
+    notify_raw = {
+        "notice_id": "n_missing_task",
+        "recipient": {"type": "person", "delivery_ref": "dr_0123456789abcdef"},
+        "text": "Hello without task_id",
+        "urgency": "normal",
+        "reason": {"source": "agent", "note": "check"},
+    }
+    notify_body = models.PersonNotifyBody.model_validate(notify_raw)
+    assert notify_body.task_id is MISSING
+    notify_vf = VerifiedFrame(
+        frame=SimpleNamespace(
+            kind="person.notify",
+            message_id="01928f3a-7b2c-7000-8000-000000000099",
+            idempotency_key="person.notify:n_missing_task",
+            issuer=SimpleNamespace(agent="lead_1", runtime="lead-host"),
+        ),  # type: ignore[arg-type]
+        body=notify_body,
+        certificate=None,
+        session=None,
+        authority=None,
+        replay_key=rk,
+        frame_digest="d",
+        raw={"body": notify_raw},
+    )
+    resolved = ResolvedProtocol1Delivery(
+        session_key="web:chat_1",
+        session=SimpleNamespace(
+            session_key="web:chat_1",
+            conversation_id="conv_1",
+            owner_canonical_user_id="alice",
+            adapter_name="web",
+            channel_id="c1",
+            user_id="u1",
+            thread_id=None,
+        ),  # type: ignore[arg-type]
+        delivery_ref="dr_0123456789abcdef",
+        conversation_id="conv_1",
+        owner_canonical_user_id="alice",
+        correlation_id="corr_1",
+        scheduled_job_id=None,
+        original_message_id=None,
+        request_record=None,
+    )
+    env = decode_person_notify_envelope(notify_vf, resolved=resolved)
+    assert env.msg_content.source_task_id is None
+    assert env.msg_content.text == "Hello without task_id"

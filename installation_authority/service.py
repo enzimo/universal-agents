@@ -81,10 +81,17 @@ from typing import Any, Awaitable, Callable, Iterable, Mapping, Optional, Sequen
 import rfc8785
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from nats.js.errors import KeyNotFoundError
-from pydantic import ValidationError
+from pydantic import MISSING, ValidationError
 
 from custom_messages.wire.encoding import b64url, format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, expected_idempotency_key
+from custom_messages.wire.frame import (
+    Receiver,
+    VerifiedFrame,
+    body_model,
+    expected_idempotency_key,
+    wire_dump,
+    wire_optional,
+)
 from custom_messages.wire.kinds import (
     CLOCK_SKEW_SECONDS,
     CONTRACT_SHA256,
@@ -92,6 +99,33 @@ from custom_messages.wire.kinds import (
     KINDS,
     PROTOCOL,
     SINGLE_TEAM_ROLES,
+)
+from custom_messages.wire.models import (
+    ExternalPeersDecideBody,
+    ExternalPeersListBody,
+    ExternalPeersProposeBody,
+    ExternalPeersRecommendBody,
+    ExternalPeersRevokeBody,
+    FederationDecideBody,
+    FederationInvitesCreateBody,
+    FederationInvitesListBody,
+    FederationInvitesRevokeBody,
+    FederationListBody,
+    FederationProposeBody,
+    FederationRecommendBody,
+    FederationRevokeBody,
+    HostInvitesCreateBody,
+    HostInvitesListBody,
+    HostInvitesRevokeBody,
+    HostJoinBody,
+    HostJoinsDecideBody,
+    HostJoinsListBody,
+    HostJoinsRecommendBody,
+    HostRenewBody,
+    HostsRetireBody,
+    TeamLinksListBody,
+    TeamLinksRevokeBody,
+    TeamLinksSetBody,
 )
 from custom_messages.wire.partitions import OWNED, RELEASED, check_partition_count
 from custom_messages.wire.permissions import HostPlacement, roles_permissions
@@ -2165,13 +2199,13 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
-        body = verified.raw["body"]
-        states = body.get("states")
-        limit = body.get("limit")
+        body = verified.require_body(HostJoinsListBody)
+        states = None if body.states is MISSING else tuple(str(s) for s in body.states)
+        limit = None if body.limit is MISSING else int(body.limit)
         async with self._issue_lock:
             joins = self._joins.list_joins(
-                states=tuple(str(s) for s in states) if states else None,
-                limit=int(limit) if limit is not None else None,
+                states=states or None,
+                limit=limit,
                 now=self.clock(),
             )
         return {"outcome": "ok", "joins": joins}
@@ -2180,23 +2214,24 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
-        body = verified.raw["body"]
-        if str(body["decision"]) == "approve" and not remote_hosts_active():
+        body = verified.require_body(HostJoinsDecideBody)
+        if body.decision == "approve" and not remote_hosts_active():
             self.logger.warning(
                 "Refusing host_joins.decide(approve) while Protocol 1.1 remote hosts are inactive. "
                 "event=remote_host_admission_inactive join_id=%s",
-                body["join_id"],
+                body.join_id,
             )
             return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
+        approved_scope = None if body.approved_scope is MISSING else wire_dump(body.approved_scope)
         async with self._issue_lock:
             outcome, join_record, message = self._joins.decide_join(
-                str(body["join_id"]),
-                decision=str(body["decision"]),
-                actor_person_id=str(body["actor_person_id"]),
+                body.join_id,
+                decision=body.decision,
+                actor_person_id=body.actor_person_id,
                 known_teams=self._known_teams(),
                 now=self.clock(),
-                approved_scope=body.get("approved_scope"),
-                note=body.get("note"),
+                approved_scope=approved_scope,
+                note=wire_optional(body.note),
             )
         if outcome == "ok" and join_record is not None:
             return {"outcome": "ok", "join": join_record}
@@ -2208,14 +2243,14 @@ class InstallationAuthority:
             return refused
         if not remote_hosts_active():
             return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
-        body = verified.raw["body"]
+        body = verified.require_body(HostJoinsRecommendBody)
         async with self._issue_lock:
             outcome, join_record, message = self._joins.recommend_join(
-                str(body["join_id"]),
-                suggested_decision=str(body["suggested_decision"]),
+                body.join_id,
+                suggested_decision=body.suggested_decision,
                 recommended_by_runtime=verified.frame.issuer.runtime,
-                summary=str(body["summary"]),
-                notes=body.get("notes"),
+                summary=body.summary,
+                notes=wire_optional(body.notes),
                 now=self.clock(),
             )
         if outcome == "ok" and join_record is not None:
@@ -2232,19 +2267,19 @@ class InstallationAuthority:
                 "event=remote_host_admission_inactive"
             )
             return {"outcome": "not_allowed", "message": REMOTE_HOSTS_INACTIVE_MESSAGE}
-        body = verified.raw["body"]
-        scope = body["scope"]
+        body = verified.require_body(HostInvitesCreateBody)
+        scope = wire_dump(body.scope)
         scope_err = validate_scope_bounds(scope, known_teams=self._known_teams())
         if scope_err is not None:
             return {"outcome": "invalid_scope", "message": scope_err}
         async with self._issue_lock:
             invite_record, secret = self._joins.create_invite(
                 scope=scope,
-                ttl_seconds=int(body["ttl_seconds"]),
-                actor_person_id=str(body["actor_person_id"]),
+                ttl_seconds=int(body.ttl_seconds),
+                actor_person_id=body.actor_person_id,
                 now=self.clock(),
-                pinned_public_key_sha256=body.get("pinned_public_key_sha256"),
-                note=body.get("note"),
+                pinned_public_key_sha256=wire_optional(body.pinned_public_key_sha256),
+                note=wire_optional(body.note),
             )
         return {"outcome": "ok", "invite": invite_record, "secret": secret}
 
@@ -2252,13 +2287,13 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
-        body = verified.raw["body"]
-        states = body.get("states")
-        limit = body.get("limit")
+        body = verified.require_body(HostInvitesListBody)
+        states = None if body.states is MISSING else tuple(str(s) for s in body.states)
+        limit = None if body.limit is MISSING else int(body.limit)
         async with self._issue_lock:
             invites = self._joins.list_invites(
-                states=tuple(str(s) for s in states) if states else None,
-                limit=int(limit) if limit is not None else None,
+                states=states or None,
+                limit=limit,
                 now=self.clock(),
             )
         return {"outcome": "ok", "invites": invites}
@@ -2267,29 +2302,29 @@ class InstallationAuthority:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
-        body = verified.raw["body"]
+        body = verified.require_body(HostInvitesRevokeBody)
         async with self._issue_lock:
             outcome, invite_record = self._joins.revoke_invite(
-                str(body["invite_id"]),
-                actor_person_id=str(body["actor_person_id"]),
+                body.invite_id,
+                actor_person_id=body.actor_person_id,
                 now=self.clock(),
-                note=body.get("note"),
+                note=wire_optional(body.note),
             )
         if outcome == "ok" and invite_record is not None:
             return {"outcome": "ok", "invite": invite_record}
         if outcome == "already_used":
             return {"outcome": "already_used", "message": "This invite has already been used."}
-        return {"outcome": "not_found", "message": f"Host invite {body['invite_id']!r} was not found."}
+        return {"outcome": "not_found", "message": f"Host invite {body.invite_id!r} was not found."}
 
     async def answer_hosts_retire(self, verified: VerifiedFrame) -> dict[str, Any]:
         refused = self._require_sender_role(verified, "gateway")
         if refused is not None:
             return refused
-        body = verified.raw["body"]
-        runtime = str(body["runtime"])
-        raw_reason = str(body.get("reason") or "decommissioned").strip()
+        body = verified.require_body(HostsRetireBody)
+        runtime = body.runtime
+        raw_reason = str(wire_optional(body.reason, "") or "decommissioned").strip()
         revocation_reason = raw_reason if raw_reason in _REVOCATION_REASONS else "decommissioned"
-        actor = str(body["actor_person_id"])
+        actor = body.actor_person_id
         now = self.clock()
         async with self._issue_lock:
             if self._joins.is_retired(runtime):
@@ -2423,17 +2458,17 @@ class InstallationAuthority:
 
     async def _handle_phase6_admin(self, verified: VerifiedFrame) -> dict[str, Any]:
         kind = verified.frame.kind
-        body = verified.raw["body"]
         now = self.clock()
 
         if kind == "federation.list":
             refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
             if refused is not None:
                 return refused
+            fed_list = verified.require_body(FederationListBody)
             async with self._issue_lock:
                 pairings = self._federation.list_pairings(
-                    states=body.get("states"),
-                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    states=wire_optional(fed_list.states),
+                    limit=None if fed_list.limit is MISSING else int(fed_list.limit),
                 )
             return {"outcome": "ok", "pairings": pairings}
 
@@ -2441,25 +2476,26 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            fed_prop = verified.require_body(FederationProposeBody)
             if not federation_active():
                 self.logger.warning(
                     "Refusing federation.propose while Protocol 1.2 federation is inactive. "
                     "event=federation_admission_inactive peer=%s",
-                    body.get("peer", ""),
+                    fed_prop.peer,
                 )
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.propose_pairing(
-                    peer=str(body["peer"]),
-                    peer_endpoint=str(body["peer_endpoint"]),
-                    authority_keys=body["authority_keys"],
-                    scope=body["scope"],
+                    peer=fed_prop.peer,
+                    peer_endpoint=fed_prop.peer_endpoint,
+                    authority_keys=[wire_dump(k) for k in fed_prop.authority_keys],
+                    scope=wire_dump(fed_prop.scope),
                     now=now,
                     known_teams=self._known_teams(),
-                    contract_sha256=body.get("contract_sha256"),
-                    invite=body.get("invite"),
-                    actor_person_id=body.get("actor_person_id"),
-                    note=body.get("note"),
+                    contract_sha256=wire_optional(fed_prop.contract_sha256),
+                    invite=None if fed_prop.invite is MISSING else wire_dump(fed_prop.invite),
+                    actor_person_id=wire_optional(fed_prop.actor_person_id),
+                    note=wire_optional(fed_prop.note),
                 )
             if outcome == "ok" and pairing is not None:
                 if pairing["state"] == "active":
@@ -2471,22 +2507,23 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
-            if str(body["decision"]) == "approve" and not federation_active():
+            fed_dec = verified.require_body(FederationDecideBody)
+            if fed_dec.decision == "approve" and not federation_active():
                 self.logger.warning(
                     "Refusing federation.decide(approve) while Protocol 1.2 federation is inactive. "
                     "event=federation_admission_inactive pairing_id=%s",
-                    body["pairing_id"],
+                    fed_dec.pairing_id,
                 )
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.decide_pairing(
-                    str(body["pairing_id"]),
-                    decision=str(body["decision"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    fed_dec.pairing_id,
+                    decision=fed_dec.decision,
+                    actor_person_id=fed_dec.actor_person_id,
                     now=now,
                     known_teams=self._known_teams(),
-                    approved_scope=body.get("approved_scope"),
-                    note=body.get("note"),
+                    approved_scope=None if fed_dec.approved_scope is MISSING else wire_dump(fed_dec.approved_scope),
+                    note=wire_optional(fed_dec.note),
                 )
             if outcome == "ok" and pairing is not None:
                 if pairing["state"] == "active":
@@ -2500,14 +2537,15 @@ class InstallationAuthority:
                 return refused
             if not federation_active():
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
+            fed_rec = verified.require_body(FederationRecommendBody)
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.recommend_pairing(
-                    str(body["pairing_id"]),
-                    suggested_decision=str(body["suggested_decision"]),
+                    fed_rec.pairing_id,
+                    suggested_decision=fed_rec.suggested_decision,
                     recommended_by_runtime=verified.frame.issuer.runtime,
-                    summary=str(body["summary"]),
+                    summary=fed_rec.summary,
                     now=now,
-                    notes=body.get("notes"),
+                    notes=wire_optional(fed_rec.notes),
                 )
             if outcome == "ok" and pairing is not None:
                 return {"outcome": "ok", "pairing": pairing}
@@ -2517,13 +2555,14 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
-            peer = str(body["peer"])
+            fed_rev = verified.require_body(FederationRevokeBody)
+            peer = fed_rev.peer
             async with self._issue_lock:
                 outcome, pairing, msg = self._federation.revoke_peer(
                     peer,
-                    actor_person_id=str(body["actor_person_id"]),
+                    actor_person_id=fed_rev.actor_person_id,
                     now=now,
-                    reason=body.get("reason"),
+                    reason=wire_optional(fed_rev.reason),
                 )
             if outcome == "ok" and pairing is not None:
                 await self._publish_signed_agreement(pairing, now=now, revoked=True)
@@ -2540,17 +2579,19 @@ class InstallationAuthority:
                     "event=federation_admission_inactive"
                 )
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
-            scope_err = validate_federation_scope(body["scope"], known_teams=self._known_teams())
+            finv_create = verified.require_body(FederationInvitesCreateBody)
+            scope = wire_dump(finv_create.scope)
+            scope_err = validate_federation_scope(scope, known_teams=self._known_teams())
             if scope_err is not None:
                 return {"outcome": "invalid_scope", "message": scope_err}
             async with self._issue_lock:
                 inv, secret = self._federation.create_invite(
-                    scope=body["scope"],
-                    ttl_seconds=int(body["ttl_seconds"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    scope=scope,
+                    ttl_seconds=int(finv_create.ttl_seconds),
+                    actor_person_id=finv_create.actor_person_id,
                     now=now,
-                    pinned_public_key_sha256=body.get("pinned_public_key_sha256"),
-                    note=body.get("note"),
+                    pinned_public_key_sha256=wire_optional(finv_create.pinned_public_key_sha256),
+                    note=wire_optional(finv_create.note),
                 )
             return {"outcome": "ok", "invite": inv, "secret": secret}
 
@@ -2558,10 +2599,11 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            finv_list = verified.require_body(FederationInvitesListBody)
             async with self._issue_lock:
                 invites = self._federation.list_invites(
-                    states=body.get("states"),
-                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    states=wire_optional(finv_list.states),
+                    limit=None if finv_list.limit is MISSING else int(finv_list.limit),
                     now=now,
                 )
             return {"outcome": "ok", "invites": invites}
@@ -2570,12 +2612,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            finv_rev = verified.require_body(FederationInvitesRevokeBody)
             async with self._issue_lock:
                 outcome, inv, msg = self._federation.revoke_invite(
-                    str(body["invite_id"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    finv_rev.invite_id,
+                    actor_person_id=finv_rev.actor_person_id,
                     now=now,
-                    note=body.get("note"),
+                    note=wire_optional(finv_rev.note),
                 )
             if outcome == "ok" and inv is not None:
                 return {"outcome": "ok", "invite": inv}
@@ -2585,17 +2628,18 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            tl_set = verified.require_body(TeamLinksSetBody)
             async with self._issue_lock:
                 outcome, link, msg = self._federation.set_team_link(
-                    from_team=str(body["from_team"]),
-                    to_team=str(body["to_team"]),
-                    kinds=body["kinds"],
-                    ttl_seconds=int(body["ttl_seconds"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    from_team=tl_set.from_team,
+                    to_team=tl_set.to_team,
+                    kinds=list(tl_set.kinds),
+                    ttl_seconds=int(tl_set.ttl_seconds),
+                    actor_person_id=tl_set.actor_person_id,
                     now=now,
-                    quotas=body.get("quotas"),
+                    quotas=None if tl_set.quotas is MISSING else wire_dump(tl_set.quotas),
                     known_teams=self._known_teams(),
-                    note=body.get("note"),
+                    note=wire_optional(tl_set.note),
                 )
             if outcome == "ok" and link is not None:
                 await self._publish_signed_team_link(link, now=now)
@@ -2606,10 +2650,11 @@ class InstallationAuthority:
             refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
             if refused is not None:
                 return refused
+            tl_list = verified.require_body(TeamLinksListBody)
             async with self._issue_lock:
                 links = self._federation.list_team_links(
-                    states=body.get("states"),
-                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    states=wire_optional(tl_list.states),
+                    limit=None if tl_list.limit is MISSING else int(tl_list.limit),
                     now=now,
                 )
             return {"outcome": "ok", "links": links}
@@ -2618,13 +2663,14 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            tl_rev = verified.require_body(TeamLinksRevokeBody)
             async with self._issue_lock:
                 outcome, link, msg = self._federation.revoke_team_link(
-                    from_team=str(body["from_team"]),
-                    to_team=str(body["to_team"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    from_team=tl_rev.from_team,
+                    to_team=tl_rev.to_team,
+                    actor_person_id=tl_rev.actor_person_id,
                     now=now,
-                    note=body.get("note"),
+                    note=wire_optional(tl_rev.note),
                 )
             if outcome == "ok" and link is not None:
                 await self._publish_signed_team_link(link, now=now, revoked=True)
@@ -2635,10 +2681,11 @@ class InstallationAuthority:
             refused = self._require_any_sender_role(verified, ("gateway", "lead_host"))
             if refused is not None:
                 return refused
+            ep_list = verified.require_body(ExternalPeersListBody)
             async with self._issue_lock:
                 peers = self._federation.list_external_peers(
-                    states=body.get("states"),
-                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                    states=wire_optional(ep_list.states),
+                    limit=None if ep_list.limit is MISSING else int(ep_list.limit),
                 )
             return {"outcome": "ok", "peers": peers}
 
@@ -2646,26 +2693,27 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            ep_prop = verified.require_body(ExternalPeersProposeBody)
             if not federation_active():
                 self.logger.warning(
                     "Refusing external_peers.propose while Protocol 1.2 federation is inactive. "
                     "event=federation_admission_inactive adapter_id=%s",
-                    body.get("adapter_id", ""),
+                    ep_prop.adapter_id,
                 )
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.propose_external_peer(
-                    adapter_id=str(body["adapter_id"]),
-                    protocol=str(body["protocol"]),
-                    display_name=str(body["display_name"]),
-                    agent_card_url=str(body["agent_card_url"]),
-                    agent_card_sha256=str(body["agent_card_sha256"]),
-                    direction=str(body["direction"]),
-                    teams=body["teams"],
+                    adapter_id=ep_prop.adapter_id,
+                    protocol=ep_prop.protocol,
+                    display_name=ep_prop.display_name,
+                    agent_card_url=ep_prop.agent_card_url,
+                    agent_card_sha256=ep_prop.agent_card_sha256,
+                    direction=ep_prop.direction,
+                    teams=list(ep_prop.teams),
                     now=now,
-                    standing_tools=body.get("standing_tools"),
+                    standing_tools=wire_optional(ep_prop.standing_tools),
                     known_teams=self._known_teams(),
-                    note=body.get("note"),
+                    note=wire_optional(ep_prop.note),
                 )
             if outcome == "ok" and peer is not None:
                 return {"outcome": "ok", "peer": peer}
@@ -2675,22 +2723,23 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
-            if str(body["decision"]) == "approve" and not federation_active():
+            ep_dec = verified.require_body(ExternalPeersDecideBody)
+            if ep_dec.decision == "approve" and not federation_active():
                 self.logger.warning(
                     "Refusing external_peers.decide(approve) while Protocol 1.2 federation is inactive. "
                     "event=federation_admission_inactive peer_id=%s",
-                    body["peer_id"],
+                    ep_dec.peer_id,
                 )
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.decide_external_peer(
-                    str(body["peer_id"]),
-                    decision=str(body["decision"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    ep_dec.peer_id,
+                    decision=ep_dec.decision,
+                    actor_person_id=ep_dec.actor_person_id,
                     now=now,
-                    teams=body.get("teams"),
-                    standing_tools=body.get("standing_tools"),
-                    note=body.get("note"),
+                    teams=wire_optional(ep_dec.teams),
+                    standing_tools=wire_optional(ep_dec.standing_tools),
+                    note=wire_optional(ep_dec.note),
                 )
             if outcome == "ok" and peer is not None:
                 return {"outcome": "ok", "peer": peer}
@@ -2702,14 +2751,15 @@ class InstallationAuthority:
                 return refused
             if not federation_active():
                 return {"outcome": "not_allowed", "message": FEDERATION_INACTIVE_MESSAGE}
+            ep_rec = verified.require_body(ExternalPeersRecommendBody)
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.recommend_external_peer(
-                    str(body["peer_id"]),
-                    suggested_decision=str(body["suggested_decision"]),
+                    ep_rec.peer_id,
+                    suggested_decision=ep_rec.suggested_decision,
                     recommended_by_runtime=verified.frame.issuer.runtime,
-                    summary=str(body["summary"]),
+                    summary=ep_rec.summary,
                     now=now,
-                    notes=body.get("notes"),
+                    notes=wire_optional(ep_rec.notes),
                 )
             if outcome == "ok" and peer is not None:
                 return {"outcome": "ok", "peer": peer}
@@ -2719,12 +2769,13 @@ class InstallationAuthority:
             refused = self._require_sender_role(verified, "gateway")
             if refused is not None:
                 return refused
+            ep_rev = verified.require_body(ExternalPeersRevokeBody)
             async with self._issue_lock:
                 outcome, peer, msg = self._federation.revoke_external_peer(
-                    str(body["peer_id"]),
-                    actor_person_id=str(body["actor_person_id"]),
+                    ep_rev.peer_id,
+                    actor_person_id=ep_rev.actor_person_id,
                     now=now,
-                    note=body.get("note"),
+                    note=wire_optional(ep_rev.note),
                 )
             if outcome == "ok" and peer is not None:
                 return {"outcome": "ok", "peer": peer}
@@ -2748,47 +2799,52 @@ class InstallationAuthority:
         """A join or renewal from a host on another contract: ``protocol_mismatch``, unless it is a full or partial give-up (A5, C05)."""
 
         runtime = verified.frame.issuer.runtime
-        if verified.frame.kind == "host.renew" and self._readable_give_up(verified):
-            return await self._renew(verified, give_up=False, other_contract=True, deferred=deferred)
+        if verified.frame.kind == "host.renew":
+            parsed_renew = self._parse_readable_give_up(verified)
+            if parsed_renew is not None:
+                return await self._renew(
+                    verified,
+                    parsed_body=parsed_renew,
+                    give_up=False,
+                    other_contract=True,
+                    deferred=deferred,
+                )
         self.logger.warning("A host on another contract was turned away. event=host_protocol_mismatch runtime=%s kind=%s "
                             "their_contract_sha256=%s contract_sha256=%s", runtime, verified.frame.kind,
                             verified.their_contract_sha256, self.contract_sha256)
         return self._protocol_mismatch()
 
-    def _readable_give_up(self, verified: VerifiedFrame) -> bool:
-        """Whether a renewal of another contract is readable and a full or partial give-up candidate (A5, C05).
-
-        Its body was not read when it was verified, so it is read here: it fits this
-        contract's renewal (schema and retry key), names the certificate that signs it,
-        does not rotate the application key, and either:
-        - asks for no partitions and the profile that gives up every agent (full give-up), OR
-        - belongs to a partition-owning host keeping its current profile to drop previously
-          granted/released partitions (partial give-up, further verified against ownership
-          and recorded partitions under ``self._issue_lock``).
-        """
+    def _parse_readable_give_up(self, verified: VerifiedFrame) -> Optional[HostRenewBody]:
+        """Validate an ``other_contract`` renewal body if it is a readable full or partial give-up candidate."""
 
         certificate = verified.certificate
         assert certificate is not None  # a renewal is signed by the certificate it renews
-        body = verified.raw["body"]
+        raw_body = verified.raw.get("body")
         try:
-            body_model("host.renew")[0].validate_python(body)
+            parsed = body_model("host.renew")[0].validate_python(raw_body)
         except ValidationError:
-            return False
+            return None
+        if not isinstance(parsed, HostRenewBody):
+            return None
+        body_dict = wire_dump(parsed)
         if not (
             verified.frame.idempotency_key == expected_idempotency_key(verified.raw, KINDS["host.renew"], False, None)
-            and body["certificate_id"] == certificate.certificate_id
-            and body["membership_epoch"] == certificate.membership_epoch
-            and "application_key_rotation" not in body
+            and parsed.certificate_id == certificate.certificate_id
+            and parsed.membership_epoch == certificate.membership_epoch
+            and parsed.application_key_rotation is MISSING
         ):
-            return False
-        if not body.get("partitions") and _gives_up(certificate, body):
-            return True
+            return None
+        if not wire_optional(parsed.partitions, ()) and _gives_up(certificate, body_dict):
+            return parsed
         if (
             certificate.roles & _PARTITION_OWNING_ROLES
-            and body.get("profile_sha256") == _granted_profile(certificate).digest()
+            and parsed.profile_sha256 == _granted_profile(certificate).digest()
         ):
-            return True
-        return False
+            return parsed
+        return None
+
+    def _readable_give_up(self, verified: VerifiedFrame) -> bool:
+        return self._parse_readable_give_up(verified) is not None
 
     async def answer_join(
         self,
@@ -2796,9 +2852,11 @@ class InstallationAuthority:
         *,
         deferred: Optional[list[Callable[[], Awaitable[None]]]] = None,
     ) -> dict[str, Any]:
-        body = verified.raw["body"]
-        runtime, key = str(body["runtime"]), body["application_key"]
-        join_nats_key = _require_valid_nats_user_key(str(body["nats_public_key"]), at="/body/nats_public_key")
+        join_body = verified.require_body(HostJoinBody)
+        body = wire_dump(join_body)
+        runtime = join_body.runtime
+        key = wire_dump(join_body.application_key)
+        join_nats_key = _require_valid_nats_user_key(join_body.nats_public_key, at="/body/nats_public_key")
         now = self.clock()
         immediate_revocations: list[tuple[str, int]] = []
         async with self._issue_lock:
@@ -3175,7 +3233,13 @@ class InstallationAuthority:
     ) -> dict[str, Any]:
         certificate = verified.certificate
         assert certificate is not None  # a renewal is signed by the certificate it renews
-        return await self._renew(verified, give_up=_gives_up(certificate, verified.raw["body"]), deferred=deferred)
+        renew_body = verified.require_body(HostRenewBody)
+        return await self._renew(
+            verified,
+            parsed_body=renew_body,
+            give_up=_gives_up(certificate, wire_dump(renew_body)),
+            deferred=deferred,
+        )
 
     async def _answer_stored_renewal(
         self,
@@ -3346,18 +3410,19 @@ class InstallationAuthority:
         verified: VerifiedFrame,
         *,
         give_up: bool,
+        parsed_body: Optional[HostRenewBody] = None,
         other_contract: bool = False,
         deferred: Optional[list[Callable[[], Awaitable[None]]]] = None,
     ) -> dict[str, Any]:
         """The renewed certificate: the grants of the one that signed the renewal, or none of its agents when it gives
         them up; the stored answer when the renewal was already carried out."""
 
-        body = verified.raw["body"]
+        renew_body = parsed_body if parsed_body is not None else verified.require_body(HostRenewBody)
+        body = wire_dump(renew_body)
         certificate = verified.certificate
         assert certificate is not None and self.live is not None  # a renewal is signed by the certificate it renews
-        supplied_new_nats = body.get("new_nats_public_key")
-        if supplied_new_nats is not None:
-            _require_valid_nats_user_key(str(supplied_new_nats), at="/body/new_nats_public_key")
+        if renew_body.new_nats_public_key is not MISSING:
+            _require_valid_nats_user_key(renew_body.new_nats_public_key, at="/body/new_nats_public_key")
         now = self.clock()
         immediate_revocations: list[tuple[str, int]] = []
 

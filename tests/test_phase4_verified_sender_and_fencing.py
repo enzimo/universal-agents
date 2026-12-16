@@ -643,7 +643,7 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
     """C23: Verified sender derives strictly from verified thread records, issuer roles, and roster — never literal id lists."""
 
     from custom_agents.protocol1_work import decode_task_request_envelope
-    from custom_messages.wire.frame import VerifiedFrame
+    from custom_messages.wire.frame import VerifiedFrame, body_model
 
     roster_reader = SimpleNamespace(
         roster_agent=lambda aid: {
@@ -671,9 +671,11 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
             "delivery_ref": "dr_0123456789abcdef",
             "conversation_id": "conv_gw",
             "reply_to": {"target": "edge", "id": "gw-prod-eu1"},
+            "topology": "hub_and_spoke",
         },
     }
     gw_frame = SimpleNamespace(
+        kind="task.request",
         message_id="msg_gw_1",
         idempotency_key="ik_gw_1",
         issuer=SimpleNamespace(agent=None, runtime="gw-prod-eu1"),
@@ -690,7 +692,7 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
     )
     gw_verified = VerifiedFrame(
         frame=gw_frame,  # type: ignore[arg-type]
-        body=gw_body,
+        body=body_model("task.request")[0].validate_python(gw_body),
         certificate=SimpleNamespace(roles=("gateway",)),  # type: ignore[arg-type]
         session=SimpleNamespace(),  # type: ignore[arg-type]
         authority=gw_authority,  # type: ignore[arg-type]
@@ -780,9 +782,11 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
             "delivery_ref": "dr_sched_1234567890",
             "conversation_id": "conv_sched",
             "reply_to": {"target": "edge", "id": "gw-prod-eu1"},
+            "topology": "hub_and_spoke",
         },
     }
     sched_frame = SimpleNamespace(
+        kind="task.request",
         message_id="msg_sched_1",
         idempotency_key="ik_sched_1",
         issuer=SimpleNamespace(agent="lead_1", runtime="host-lead-1"),
@@ -790,7 +794,7 @@ def test_c23_verified_sender_from_real_protocol1_and_schedule_headers() -> None:
     )
     sched_verified = VerifiedFrame(
         frame=sched_frame,  # type: ignore[arg-type]
-        body=sched_body,
+        body=body_model("task.request")[0].validate_python(sched_body),
         certificate=SimpleNamespace(roles=("lead_host",)),  # type: ignore[arg-type]
         session=SimpleNamespace(),  # type: ignore[arg-type]
         authority=None,
@@ -1190,17 +1194,21 @@ def test_c25_system_work_subtask_names_lead_and_stored_schedule_fires_as_schedul
             "origin": "system_work",
             "delivery_mode": "memory_review",
             "reply_to": {"target": "agent", "id": "lead_1"},
+            "topology": "hub_and_spoke",
         },
     }
     sub_frame = SimpleNamespace(
+        kind="task.request",
         message_id="msg_sub_sys_1",
         idempotency_key="ik_sub_sys_1",
         issuer=SimpleNamespace(agent="lead_1", runtime="host-lead-1"),
         body=sub_body,
     )
+    from custom_messages.wire.frame import body_model as _sub_body_model
+
     sub_verified = VerifiedFrame(
         frame=sub_frame,  # type: ignore[arg-type]
-        body=sub_body,
+        body=_sub_body_model("task.request")[0].validate_python(sub_body),
         certificate=SimpleNamespace(roles=("lead_host",)),  # type: ignore[arg-type]
         session=SimpleNamespace(),  # type: ignore[arg-type]
         authority=None,

@@ -20,7 +20,7 @@ verified active hook call's ``call_operation_id``
 claiming any matching hook-held one-time ``procedure:tool_setup`` use at most
 once. The person
 is always the one in the task's signed context, never an argument. Each gap
-comes with its fix and who can do it; ``custom_agents.tool_setup_runs`` turns
+comes with its fix and who can do it; ``custom_messages.records.tool_setup_runs`` turns
 the gaps into the pieces of a setup run. The check also refreshes the
 person's stored last known setup states (``access_control.tool_setup_states``).
 """

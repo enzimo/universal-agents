@@ -62,12 +62,17 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 import rfc8785
 from nats.errors import ConnectionClosedError, ConnectionDrainingError
-from pydantic import ValidationError
+from pydantic import MISSING, ValidationError
 
 from custom_messages.wire.authority_bindings import token_issuer_lookup_bytes
 from custom_messages.wire.encoding import b64url, format_timestamp
+from custom_messages.wire.frame import wire_dump, wire_optional
 from custom_messages.wire.kinds import CONTRACT_SHA256, INSTALLATION_SCOPE, PROTOCOL
-from custom_messages.wire.models import HostStateComponentsItem
+from custom_messages.wire.models import (
+    HostRenewReplyOk,
+    HostStateComponentsItem,
+    ReplyErrorProtocolMismatchDetails,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import HostCertificate
 from custom_messages.wire.values import parse_timestamp
@@ -967,22 +972,26 @@ class MessageHost:
                 else:
                     raise
 
-            body = reply.raw["body"]
-            outcome = str(body["outcome"])
-            message = str(body.get("message") or "")
+            body = reply.body
+            assert body is not None
+            outcome = str(getattr(body, "outcome", ""))
+            message = str(wire_optional(getattr(body, "message", MISSING), "") or "")
             if self.state == "drained":
                 self._give_up_answered = True
-            if outcome == "protocol_mismatch":
-                self.learned_other_contract(body.get("accepted_contract_sha256"), "renewal")
+            if isinstance(body, ReplyErrorProtocolMismatchDetails):
+                self.learned_other_contract(body.accepted_contract_sha256, "renewal")
                 return RenewalOutcome(ok=False, outcome=outcome, message=message)
-            if outcome != "ok":
+            if not isinstance(body, HostRenewReplyOk):
                 too_large = outcome == "not_allowed" and "max_credential_bytes" in message.lower()
                 self.logger.error("The certificate could not be renewed. event=protocol1_renew_refused runtime=%s outcome=%s "
                                   "message=%s", certificate.runtime, outcome, message)
                 return RenewalOutcome(ok=False, outcome=outcome, message=message, credential_too_large=too_large)
-            self.live.trust.add(json.dumps(body["certificate"]).encode(), now=self.clock())
-            renewed = self.live.trust.store.host_certificate(certificate.installation, certificate.runtime,
-                                                             int(body["certificate"]["body"]["membership_epoch"]))
+            self.live.trust.add(json.dumps(reply.signed_body_member("certificate")).encode(), now=self.clock())
+            renewed = self.live.trust.store.host_certificate(
+                certificate.installation,
+                certificate.runtime,
+                int(body.certificate.body.membership_epoch),
+            )
             assert renewed is not None
             if new_nats_public_key is not None:
                 self._promote_nats_key_if_needed(
@@ -991,8 +1000,8 @@ class MessageHost:
                 )
             self.live.identity = self.live.identity.with_certificate(renewed)
             conn: Optional[dict[str, Any]] = None
-            if isinstance(body.get("connection"), Mapping):
-                conn = dict(body["connection"])
+            if body.connection is not MISSING:
+                conn = wire_dump(body.connection)
                 self.connection = conn
                 self._connection_issued_at = self.clock()
                 self.credentials_issued = True

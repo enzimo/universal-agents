@@ -11,7 +11,7 @@ the file is given to the data folder's owner when the export runs as root; an
 instance on an external NATS server gets the export's ``NATS:`` line on the
 result, the page, the chat message and in the log (also when the archive's
 parts could not be read afterwards), and notices past the result's bound stay
-in the log; and the request and result helpers (``team_transfer.export_requests``).
+in the log; and the request and result helpers (``ua_kernel.transfer.export_requests``).
 """
 
 from __future__ import annotations

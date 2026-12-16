@@ -124,13 +124,31 @@ from custom_messages.enums import (
     TaskQueryDecision,
     TaskQueryReason,
 )
+from pydantic import MISSING
+
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
+from custom_messages.wire.frame import (
+    Receiver,
+    VerifiedFrame,
+    body_model,
+    idempotency_key,
+    wire_dump,
+    wire_optional,
+)
 from custom_messages.wire.models import (
     AccessResolvedBody,
+    AccessReviewBody,
     CredentialFieldKind,
+    CredentialFormRequestBody,
     CredentialVisibleKind,
     DeliveryReceiptBody,
+    PersonNotifyBody,
+    PersonNotifyBodyReasonCode,
+    RecipientAdministrators,
+    RecipientPerson,
+    TaskQuestionBody,
+    TaskResultBody,
+    ToolSetupRequestBody,
 )
 from custom_messages.wire.queues import edge_consumer
 from custom_messages.wire.refusals import FrameRefused
@@ -625,16 +643,14 @@ def decode_task_result_envelope(
     ``requester_type`` and ``delivery_mode`` also come strictly from gateway records (C26).
     """
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.result frame body must be a mapping")
-    task_id = str(body["task_id"])
+    body = verified.require_body(TaskResultBody)
+    task_id = body.task_id
     rendered_text, progress_state, error_text = render_task_result_outcome(
-        body,
+        wire_dump(body),
         answer_text_override=answer_text_override,
     )
 
-    issued_at_iso = str(verified.raw.get("issued_at") or format_timestamp(utc_now()))
+    issued_at_iso = str(verified.frame.issued_at or format_timestamp(utc_now()))
     staged_attachments = list(attachments)
     task = Task(
         task_id=task_id,
@@ -742,20 +758,15 @@ def decode_task_question_envelope(
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``task.question`` frame into a gateway-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.question frame body must be a mapping")
-    purpose = body.get("purpose")
-    if not isinstance(purpose, Mapping):
-        raise ValueError("task.question body must include purpose")
+    body = verified.require_body(TaskQuestionBody)
     query_reason, allowed_decisions, pause_trigger, choice_mode, choices, allow_free_text = (
-        _decode_question_purpose(purpose)
+        _decode_question_purpose(wire_dump(body.purpose))
     )
     query = TaskQuery(
-        task_query_id=str(body["question_id"]),
+        task_query_id=body.question_id,
         query_type=MessageMetaType.REQUEST,
-        message=str(body["text"]),
-        parent_task_id=str(body["task_id"]),
+        message=body.text,
+        parent_task_id=body.task_id,
         query_reason=query_reason,
         allowed_decisions=allowed_decisions,
         recoverable_pause_trigger=pause_trigger,
@@ -810,19 +821,16 @@ def decode_person_notify_envelope(
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``person.notify`` frame into a gateway-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("person.notify frame body must be a mapping")
+    body = verified.require_body(PersonNotifyBody)
     sender_id = _sender_id_from_frame(verified)
-    raw_urgency = str(body.get("urgency") or "normal")
-    urgency: Literal["normal", "urgent"] = "urgent" if raw_urgency == "urgent" else "normal"
-    task_id = str(body["task_id"]) if isinstance(body.get("task_id"), str) and body["task_id"] else None
+    urgency: Literal["normal", "urgent"] = "urgent" if body.urgency == "urgent" else "normal"
+    task_id = body.task_id if body.task_id is not MISSING and body.task_id else None
     notification = UserNotification(
-        notification_id=str(body["notice_id"]),
-        text=str(body["text"]),
+        notification_id=body.notice_id,
+        text=body.text,
         urgency=urgency,
         attachments=list(attachments),
-        reason=_decode_notify_reason(body.get("reason")),
+        reason=_decode_notify_reason(wire_dump(body.reason)),
         source_task_id=task_id,
         source_agent_id=sender_id,
         source_agent_name=sender_id,
@@ -866,7 +874,7 @@ def decode_person_notify_envelope(
             from_agent_name=sender_id,
             # Notifications are unsolicited; reusing the active request's correlation_id
             # would prematurely satisfy an in-flight synchronous send_user_message wait.
-            msg_correlation_id=str(body["notice_id"]),
+            msg_correlation_id=body.notice_id,
             conversation_id=effective_resolved.conversation_id,
             requester_type=requester_type,
             is_response_requested=False,
@@ -1301,10 +1309,10 @@ def decode_credential_form_request_envelope(
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``credential.form.request`` into a gateway-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("credential.form.request frame body must be a mapping")
-    request_content = _decode_credential_form_body(body, template_variant_template=template_variant_template)
+    body = verified.require_body(CredentialFormRequestBody)
+    request_content = _decode_credential_form_body(
+        wire_dump(body), template_variant_template=template_variant_template
+    )
     requester_type, delivery_mode = _resolve_envelope_origin(resolved)
     gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
     sender_id = _sender_id_from_frame(verified)
@@ -1338,20 +1346,17 @@ def decode_tool_setup_request_envelope(
 ) -> MessageEnvelope:
     """Translate a verified protocol 1 ``tool.setup.request`` into a gateway-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("tool.setup.request frame body must be a mapping")
-    setup = body.get("setup")
-    if not isinstance(setup, Mapping):
-        raise ValueError("tool.setup.request body must include setup")
+    body = verified.require_body(ToolSetupRequestBody)
+    raw_step_id = wire_optional(getattr(body.setup, "step_id", MISSING))
+    step_id = str(raw_step_id).strip() or None if isinstance(raw_step_id, str) else None
     request_content = ToolSetupRequestV1(
-        setup_request_id=str(body["setup_request_id"]),
-        parent_task_id=str(body["task_id"]),
-        tool_id=str(body["tool_id"]),
-        kind=setup["type"],
-        owner=setup["owner"],
-        reason=str(body["reason"]),
-        step_id=_optional_nonempty_str(setup, "step_id"),
+        setup_request_id=body.setup_request_id,
+        parent_task_id=body.task_id,
+        tool_id=body.tool_id,
+        kind=body.setup.type,
+        owner=body.setup.owner,
+        reason=body.reason,
+        step_id=step_id,
     )
     requester_type, delivery_mode = _resolve_envelope_origin(resolved)
     gateway_context = _gateway_context_for_resolved(resolved, delivery_mode=delivery_mode)
@@ -2340,8 +2345,8 @@ class GatewayProtocol1WorkBridge:
         from custom_agents.protocol1_routing import enforce_inbound_topology_on_gateway
 
         kind = delivery.verified.frame.kind
-        body = delivery.verified.raw.get("body")
-        body_task_id = str(body.get("task_id") or "").strip() if isinstance(body, Mapping) else ""
+        raw_tid = wire_optional(getattr(delivery.verified.body, "task_id", MISSING), "")
+        body_task_id = str(raw_tid or "").strip()
         if kind in {"task.result", "task.question", "person.notify", "credential.form.request", "tool.setup.request"}:
             await enforce_inbound_topology_on_gateway(
                 verified=delivery.verified,
@@ -2806,12 +2811,16 @@ class GatewayProtocol1WorkBridge:
 
     async def _handle_task_result(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskResultBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        raw_delivery_ref = body.get("delivery_ref")
-        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        typed_body = verified.body
+        body = wire_dump(typed_body)
+        task_id = typed_body.task_id
+        delivery_ref = (
+            typed_body.delivery_ref
+            if typed_body.delivery_ref is not MISSING and typed_body.delivery_ref
+            else None
+        )
         async with self._task_result_locks.lock(task_id):
             if self._delivery_key(delivery) in self._delivered_unrecorded:
                 return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
@@ -2828,9 +2837,8 @@ class GatewayProtocol1WorkBridge:
                     verified.frame.issuer.agent or "-",
                 )
                 raise DeliveryRefused("not_holder", task_id=task_id or None)
-            outcome = body.get("outcome")
-            outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
-            raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
+            outcome_state = typed_body.outcome.state
+            raw_token = wire_optional(getattr(typed_body.outcome, "custody_token", MISSING))
             outcome_token = int(raw_token) if isinstance(raw_token, int) else None
             view_entry = await self._enforce_team_view_holder(
                 verified=verified,
@@ -2846,8 +2854,11 @@ class GatewayProtocol1WorkBridge:
             else:
                 scheduled_targets_only = not (is_lead or is_team_services)
 
-            raw_conv = body.get("conversation_id")
-            conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+            conversation_id = (
+                typed_body.conversation_id
+                if typed_body.conversation_id is not MISSING and typed_body.conversation_id
+                else None
+            )
             resolved = self._resolve_delivery_or_refuse(
                 kind="task.result",
                 delivery_ref=delivery_ref,
@@ -2960,12 +2971,15 @@ class GatewayProtocol1WorkBridge:
 
     async def _handle_task_question(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskQuestionBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        raw_delivery_ref = body.get("delivery_ref")
-        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        typed_body = verified.body
+        task_id = typed_body.task_id
+        delivery_ref = (
+            typed_body.delivery_ref
+            if typed_body.delivery_ref is not MISSING and typed_body.delivery_ref
+            else None
+        )
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
@@ -2982,8 +2996,11 @@ class GatewayProtocol1WorkBridge:
             )
             raise DeliveryRefused("not_holder", task_id=task_id or None)
 
-        raw_conv = body.get("conversation_id")
-        conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+        conversation_id = (
+            typed_body.conversation_id
+            if typed_body.conversation_id is not MISSING and typed_body.conversation_id
+            else None
+        )
         _, auth_root_task_id = self._authority_context(
             verified,
             kind="task.question",
@@ -3121,19 +3138,19 @@ class GatewayProtocol1WorkBridge:
 
     async def _handle_person_notify(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, PersonNotifyBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        recipient = body.get("recipient")
-        if not isinstance(recipient, Mapping):
-            raise DeliveryRefused("task_unknown", task_id=task_id or None)
-        raw_delivery_ref = recipient.get("delivery_ref")
-        delivery_ref = str(raw_delivery_ref) if isinstance(raw_delivery_ref, str) and raw_delivery_ref else None
+        typed_body = verified.body
+        body = wire_dump(typed_body)
+        task_id = typed_body.task_id if typed_body.task_id is not MISSING else ""
+        delivery_ref = (
+            typed_body.recipient.delivery_ref
+            if isinstance(typed_body.recipient, RecipientPerson) and typed_body.recipient.delivery_ref
+            else None
+        )
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
-        raw_notice_id = body.get("notice_id")
-        notice_id = str(raw_notice_id).strip() if isinstance(raw_notice_id, str) and raw_notice_id.strip() else ""
+        notice_id = typed_body.notice_id.strip()
         notice_admission: Optional[ReplayAdmission] = None
         if notice_id:
             # C38: Deduplicate person.notify by deterministic notice_id across retried frames
@@ -3160,11 +3177,9 @@ class GatewayProtocol1WorkBridge:
                 self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
                 return ReplayStatus.DUPLICATE
         is_lead, is_team_services, _ = _sender_role_flags(verified)
-        reason_obj = body.get("reason")
         if (
-            isinstance(reason_obj, Mapping)
-            and reason_obj.get("source") == "code"
-            and reason_obj.get("code") == "fixed_reminder"
+            isinstance(typed_body.reason, PersonNotifyBodyReasonCode)
+            and typed_body.reason.code == "fixed_reminder"
         ):
             # A5 / C12 (B13): Only team_services may send code-generated fixed_reminder notifications.
             if not is_team_services:
@@ -3178,7 +3193,7 @@ class GatewayProtocol1WorkBridge:
                 raise DeliveryRefused("edge_not_allowed", task_id=task_id or None)
             if not delivery_ref:
                 raise DeliveryRefused("task_unknown", task_id=task_id or None)
-        if str(recipient.get("type") or "") == "administrators":
+        if isinstance(typed_body.recipient, RecipientAdministrators):
             if not (is_team_services or is_lead):
                 self._logger.warning(
                     "Gateway refused administrator person.notify from unauthorized sender role. "
@@ -3419,12 +3434,17 @@ class GatewayProtocol1WorkBridge:
 
     async def _handle_credential_form_request(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, CredentialFormRequestBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "").strip()
-        root_task_id = str(body.get("root_task_id") or "").strip()
-        delivery_ref = _optional_nonempty_str(body, "delivery_ref")
+        typed_body = verified.body
+        body = wire_dump(typed_body)
+        task_id = typed_body.task_id.strip()
+        root_task_id = typed_body.root_task_id.strip()
+        delivery_ref = (
+            typed_body.delivery_ref.strip() or None
+            if typed_body.delivery_ref is not MISSING
+            else None
+        )
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 
@@ -3589,25 +3609,29 @@ class GatewayProtocol1WorkBridge:
                 verified.frame.message_id,
             )
             raise DeliveryRefused("edge_not_allowed")
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, AccessReviewBody):
             raise DeliveryRefused("edge_not_allowed")
-        state = body.get("state")
-        task_id = str(state.get("task_id") or "").strip() if isinstance(state, Mapping) else ""
+        typed_body = verified.body
+        raw_tid = wire_optional(getattr(typed_body.state, "task_id", MISSING), "")
+        task_id = str(raw_tid or "").strip()
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
         if self._on_access_review is not None:
-            await self._on_access_review(body)
+            await self._on_access_review(wire_dump(typed_body))
         return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=None)
 
     async def _handle_tool_setup_request(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, ToolSetupRequestBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "").strip()
-        root_task_id = str(body.get("root_task_id") or "").strip()
-        delivery_ref = _optional_nonempty_str(body, "delivery_ref")
+        typed_body = verified.body
+        task_id = typed_body.task_id.strip()
+        root_task_id = typed_body.root_task_id.strip()
+        delivery_ref = (
+            typed_body.delivery_ref.strip() or None
+            if typed_body.delivery_ref is not MISSING
+            else None
+        )
         if self._delivery_key(delivery) in self._delivered_unrecorded:
             return self._record_delivered_replay(delivery, task_id=task_id, delivery_ref=delivery_ref)
 

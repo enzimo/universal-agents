@@ -1,6 +1,6 @@
 """The transfer file's manifest and the shapes every section shares.
 
-A transfer file is a ZIP archive (written by ``team_transfer.container``):
+A transfer file is a ZIP archive (written by ``ua_kernel.transfer.container``):
 
 - ``manifest.json``: this module's ``TransferManifestV1``;
 - ``sections/<name>.json``: one ``SectionDocumentV1`` per section;
@@ -47,7 +47,7 @@ class TransferModel(BaseModel):
 
 
 class KeyDerivationV1(TransferModel):
-    """How the transfer passphrase becomes keys (``team_transfer.crypto``)."""
+    """How the transfer passphrase becomes keys (``ua_kernel.transfer.crypto``)."""
 
     algorithm: Literal["argon2id"] = "argon2id"
     salt_b64: str = Field(min_length=1, max_length=64)

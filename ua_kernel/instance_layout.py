@@ -163,7 +163,7 @@ AUTHORITY_TOKENS_PENDING_REPORT_FILENAME = "authority-tokens-pending-report.json
 GATEWAY_WORK_UPGRADE_FILENAME = "gateway-work.json"
 GATEWAY_WORK_PENDING_REPORT_FILENAME = "gateway-work-pending-report.json"
 # /upgrade: team exports the supervisor wrote, and the requests it reads
-# (team_transfer.export_requests).
+# (ua_kernel.transfer.export_requests).
 EXPORTS_DIRNAME = "exports"
 TEAM_EXPORT_DIRNAME = "team-export"
 TEAM_EXPORT_REQUESTS_DIRNAME = "requests"
@@ -370,7 +370,7 @@ class InstanceLayout:
         """Team exports an owner asked for with ``/upgrade``.
 
         The supervisor's export process writes each archive here (0600, never
-        overwritten; ``team_transfer.export_requests``), and the operator
+        overwritten; ``ua_kernel.transfer.export_requests``), and the operator
         copies it into the new instance's ``import/``. Outside
         ``workspaces/``, so no agent can reach it."""
 
@@ -625,7 +625,7 @@ class InstanceLayout:
     # Team export (/upgrade)
     @property
     def team_export_requests_dir(self) -> Path:
-        """Export requests waiting for the supervisor (``team_transfer.export_requests``).
+        """Export requests waiting for the supervisor (``ua_kernel.transfer.export_requests``).
 
         The broker's export page writes one when an owner submits a
         passphrase; the request holds no secret, only which page and owner it

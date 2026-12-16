@@ -3,7 +3,7 @@
 Two chat commands open these pages, and both go through ``GatewayBrokerSignIns``:
 
 - ``/link <tool>`` for a tool a person signs in to (``cli:github``,
-  ``cli:google``, ``cli:x``; ``secure_tools.auth_methods.SIGN_IN_TOOLS``);
+  ``cli:google``, ``cli:x``; ``ua_kernel.auth_methods.SIGN_IN_TOOLS``);
 - ``/auth`` for what is not a tool's account: the team's sign-in apps
   (``/auth google team_client``, ``/auth x team_client``) and the password
   managers the broker reads saved credentials from (``/auth bitwarden``).

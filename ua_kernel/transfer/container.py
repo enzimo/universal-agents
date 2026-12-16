@@ -3,7 +3,7 @@
 Writing: members go into a ZIP created next to the destination with mode
 0600, then the finished file is published with ``os.link``, which never
 replaces an existing file. The manifest is written last, after every member's
-size and SHA-256 is known, and carries the MAC (``team_transfer.crypto``).
+size and SHA-256 is known, and carries the MAC (``ua_kernel.transfer.crypto``).
 
 Reading checks the whole file before anything is used:
 

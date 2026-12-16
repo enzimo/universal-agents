@@ -16,7 +16,7 @@ The service decides:
    note or archive without review flags is applied at once, with a fixed
    history entry (``PUBLISHED_WITH_ADVANCE_APPROVAL``). System work and people
    editing in the gateway change the team space directly.
-3. **What is never stored** (``knowledge_base.sensitive_content``): blocked
+3. **What is never stored** (``ua_kernel.knowledge.sensitive_content``): blocked
    content is refused everywhere; contact details, birth dates and text
    copied from the person's own memories are flagged for review on team-bound
    changes. System work cannot publish flagged content; a person must confirm

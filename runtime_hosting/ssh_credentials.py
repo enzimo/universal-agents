@@ -282,7 +282,7 @@ class SessionSecretScrubber:
     """Tracks exact Sealbox secrets touched by one SSH session and scrubs all outputs.
 
     Combines exact longest-first matching (with streaming prefix holdback via
-    ``StreamSecretScrubber``) and ``secure_tool_broker.redaction.redact_text``.
+    ``StreamSecretScrubber``) and ``ua_kernel.redaction.redact_text``.
     """
 
     def __init__(

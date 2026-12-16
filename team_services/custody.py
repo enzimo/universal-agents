@@ -1723,7 +1723,7 @@ class TeamCustodyService:
         get_schedule = getattr(self._schedule_store, "get_scheduled_message", None)
         schedule = get_schedule(occurrence.schedule_id) if callable(get_schedule) else None
         if schedule is not None:
-            from custom_messages.schedule_permits import effective_system_schedule_kind
+            from storage.schedule_permits import effective_system_schedule_kind
             from custom_messages.system_schedules import is_system_work_kind
 
             if is_system_work_kind(effective_system_schedule_kind(schedule)):

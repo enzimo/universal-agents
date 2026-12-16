@@ -61,11 +61,11 @@ from ua_kernel.size_presentation import size_words
 from ua_kernel.transfer.format import (
     TransferManifestV1,
     TransferModel,
+    encrypted_member,
     section_files_prefix,
     section_member,
 )
 from ua_kernel.transfer.private_files import write_private_json
-from ua_kernel.transfer.format import encrypted_member
 
 logger = logging.getLogger(__name__)
 

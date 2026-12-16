@@ -153,6 +153,7 @@ def _make_verified(
     bound_type: str = "root_task",
     has_authority: bool = True,
     team_id: str = TEAM,
+    validate_body: bool = True,
 ) -> VerifiedFrame:
     body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
@@ -177,9 +178,17 @@ def _make_verified(
                 schedule_id=schedule_id,
             )
         )
+    from custom_messages.wire.frame import body_model
+
+    adapter = body_model(kind)[0]
+    typed_body = (
+        adapter.validate_python(body)
+        if validate_body
+        else adapter._factory().model_construct(**body)
+    )
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=body,
+        body=typed_body,
         raw={"kind": kind, "body": body, "idempotency_key": idem_key, "body_digest": body_digest},
         replay_key=ReplayKey(
             installation="inst_1",
@@ -806,7 +815,13 @@ def test_cp4_check_access_first_and_real_cedar_folder_and_private_record_denials
         ops = SharedWorkOperations(coord, _people(), custody, access_service=access_service, clock=lambda: NOW)
 
         # 1. Invalid and duplicate resource keys -> invalid_request.
-        bad = ops.answer(_make_verified(kind="shared_work.check", body={"task_id": "task_a", "resources": ["bad_key"]}))
+        bad = ops.answer(
+            _make_verified(
+                kind="shared_work.check",
+                body={"task_id": "task_a", "resources": ["bad_key"]},
+                validate_body=False,
+            )
+        )
         assert bad["outcome"] == "invalid_request"
         dup = ops.answer(
             _make_verified(
@@ -2897,7 +2912,12 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
             "task.result",
             {
                 "task_id": "task_a_child",
-                "outcome": {"state": "completed", "custody_token": child_row.custody_token},
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": child_row.custody_token,
+                    "answer": {"form": "text", "text": "Child done"},
+                },
                 "summary": "Child done",
             },
             agent_id="agent_a_w1",
@@ -2943,7 +2963,9 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
                 "handback_id": "hb_c31_1",
                 "custody_token": c_row.custody_token,
                 "disposition": "not_started",
+                "launch_id": "launch_c31_1",
                 "reason": "Shutting down cleanly",
+                "actions": [],
             },
             agent_id="agent_c1",
             msg_id="019a0000-0000-7000-8000-00000000c312",
@@ -2992,7 +3014,12 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
             "task.result",
             {
                 "task_id": "root_a",
-                "outcome": {"state": "completed", "custody_token": a_row.custody_token},
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": a_row.custody_token,
+                    "answer": {"form": "text", "text": "Root A done"},
+                },
                 "summary": "Root A done",
             },
             agent_id="agent_a1",
@@ -3638,7 +3665,12 @@ async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_ca
     def _result_delivery(task_id: str, agent_id: str, state: str, msg_id: str) -> DurableDelivery:
         row = custody_repo.get(TEAM, task_id)
         assert row is not None
-        body = {"task_id": task_id, "outcome": {"state": state, "custody_token": row.custody_token}, "summary": state}
+        outcome: dict[str, Any] = {"state": state, "custody_token": row.custody_token}
+        if state == "completed":
+            outcome["answer"] = {"form": "text", "text": state}
+        elif state == "cancelled":
+            outcome["reason"] = "stopped"
+        body = {"task_id": task_id, "sequence": 1, "outcome": outcome, "summary": state}
         vf = _make_verified(
             kind="task.result", body=body, agent_id=agent_id, root_task_id="root_b", request_id="req_b", person_ref=BOB_REF
         )
@@ -3931,7 +3963,7 @@ def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
     lst = ops.answer(
         _make_verified(
             kind="shared_work.list",
-            body={"task_id": "task_a"},
+            body={"task_id": "task_a", "offset": 0, "limit": 50},
             agent_id="ag_a",
             root_task_id="root_a",
             request_id="root_a",

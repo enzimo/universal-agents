@@ -102,7 +102,7 @@ from custom_messages.wire.sizes import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from id_generation import new_id
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

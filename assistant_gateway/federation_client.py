@@ -9,6 +9,7 @@ from __future__ import annotations
 import secrets
 from typing import Any, Mapping, Optional, Sequence
 
+from custom_messages.wire.frame import wire_dump
 from custom_messages.wire.kinds import INSTALLATION_SCOPE
 from custom_transport.protocol1.joining import AUTHORITY_SERVICE_ID
 from custom_transport.protocol1.live import LiveHost
@@ -36,7 +37,8 @@ class FederationAuthorityClient:
             body=dict(body),
             timeout=self._timeout,
         )
-        return dict(verified.raw.get("body") or {})
+        assert verified.body is not None
+        return wire_dump(verified.body)
 
     # -- Federation pairings ---------------------------------------------------------------------
 

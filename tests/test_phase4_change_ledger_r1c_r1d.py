@@ -986,7 +986,8 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
 def test_c12_postgres_dialect_drops_only_exact_legacy_unique_and_uses_single_query_unnoticed() -> None:
     """C12 & C14: PG migration scopes constraint drop to to_regclass('change_cases') + exact 5 columns; unnoticed_changes runs 1 query."""
 
-    from storage.change_ledger import _drop_legacy_cases_position_unique, unnoticed_changes
+    from storage.change_ledger import unnoticed_changes
+    from storage.change_ledger_schema import _drop_legacy_cases_position_unique
     from storage.sql_dialect import POSTGRES
 
     executed: list[tuple[str, tuple[object, ...]]] = []

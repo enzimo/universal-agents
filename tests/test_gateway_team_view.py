@@ -21,6 +21,8 @@ from assistant_gateway.application.manager_client import GatewayManagerClient, G
 from assistant_gateway.application.reply_leftovers import ArrivalRoute
 from assistant_gateway.team_view import GatewayTeamView, TeamLeadFollower
 from custom_messages.contracts.control_v1 import AgentStatus
+from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+from custom_messages.wire.models import AgentStatusReplyOk, ReplyErrorNotAllowed
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.live import ServiceUnavailable
 from custom_transport.protocol1.team_agents import READER_STOPPED, TeamAgent
@@ -133,7 +135,22 @@ class Host:
             await asyncio.Event().wait()
         if isinstance(answer, BaseException):
             raise answer
-        return SimpleNamespace(raw={"body": answer})
+        if isinstance(answer, dict) and answer.get("outcome") == "ok":
+            typed_body = AgentStatusReplyOk.model_construct(
+                **{"outcome": "ok", "has_capacity": None, **answer}
+            )
+        else:
+            typed_body = ReplyErrorNotAllowed.model_construct(**(answer if isinstance(answer, dict) else {}))
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=typed_body,
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_test", "host_1", 1, f"status-{agent_id}"),
+            frame_digest="d",
+            raw={"body": answer},
+        )
 
 
 async def until(condition: Callable[[], bool], timeout: float = 2.0) -> None:

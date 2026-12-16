@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
     is_system_managed_schedule,

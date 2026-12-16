@@ -353,7 +353,7 @@ class ScheduleWorkerRepository:
         system_request_binding: dict[str, Any] | None = None,
         definition_record: WorkerDefinitionRecordV1 | None = None,
     ) -> bool:
-        from custom_messages.schedule_permits import schedule_control_state_digest
+        from storage.schedule_permits import schedule_control_state_digest
 
         p = self.dialect.bind
         suffix = " FOR UPDATE" if self.dialect == POSTGRES else ""
@@ -377,7 +377,7 @@ class ScheduleWorkerRepository:
                 != expected_control_digest
             ):
                 raise ScheduleWorkerConflict("schedule_revision_conflict")
-            from custom_messages.schedule_permits import require_schedule_mutation_permit
+            from storage.schedule_permits import require_schedule_mutation_permit
 
             require_schedule_mutation_permit(
                 schedule_from_row(row), operation="update",

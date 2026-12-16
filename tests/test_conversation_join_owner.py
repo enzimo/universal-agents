@@ -46,7 +46,7 @@ from custom_agents.person_departure_runtime import (
     _ScheduleMoves,
 )
 from custom_agents.task_context_runtime import people_directory
-from custom_messages.schedule_permits import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

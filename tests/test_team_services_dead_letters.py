@@ -299,10 +299,12 @@ def _verified_command(
         if actor_person_ref is not None
         else None
     )
+    from custom_messages.wire.frame import body_model
+
     frame = SimpleNamespace(kind=kind, issuer=SimpleNamespace(runtime="caller-1"))
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=SimpleNamespace(**body),
+        body=body_model(kind)[0].validate_python(body),
         certificate=cert,  # type: ignore[arg-type]
         session=None,
         authority=authority,

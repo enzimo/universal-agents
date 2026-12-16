@@ -16,7 +16,7 @@ as absent (a missing plan is no plan).
 Why these choices:
 
 - Objectives are the team lead's lasting records: their owner is the team
-  lead's durable scope (``custom_agents.durable_owner_scope``), derived from
+  lead's durable scope (``ua_kernel.durable_owner_scope``), derived from
   the team id and the lead's agent type. The import writes them under the new
   instance's scope, which is the same unless the carried settings changed the
   lead's agent type. Records that belong to an agent incarnation instead (an
