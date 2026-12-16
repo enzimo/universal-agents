@@ -244,7 +244,7 @@ class _Export:
 
     def schedules(self) -> list[str]:
         from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
-        from team_transfer.errors import TransferError
+        from ua_kernel.transfer.errors import TransferError
 
         store = _schedule_store(self.source.config)
         ids = []
@@ -771,7 +771,7 @@ def _plan_heartbeat_item(record: ScheduleTransferRecordV2, known: _Known) -> _Ou
 
 def _plan_binding(record: ScheduleTransferRecordV2, known: _Known) -> _Outcome:
     from custom_agents.schedule_execution_identity import execution_digest
-    from custom_agents.schedule_management import is_system_managed_schedule
+    from custom_messages.schedule_permits import is_system_managed_schedule
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
     from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 
@@ -859,7 +859,7 @@ def _in_plan_order(records: SectionRecords) -> list[ScheduleTransferRecordV2]:
 
 
 def _missing_schedule_setup(schedule, known, source):
-    from custom_agents.schedule_management import is_system_managed_schedule
+    from custom_messages.schedule_permits import is_system_managed_schedule
 
     required = [ScheduleRecordKind.SCHEDULED_TARGET]
     if not is_system_managed_schedule(schedule):

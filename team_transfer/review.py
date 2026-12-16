@@ -33,16 +33,16 @@ from pydantic import Field
 
 from ua_kernel import safe_open
 from team_transfer.editable_yaml import load_editable_yaml
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import read_section_records, renamed_records
 from team_transfer.selection import keyed_records
 from team_transfer.team_id_choice import new_team_ids, target_team_ids
 from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from team_transfer.container import TransferReader
-    from team_transfer.format import TransferManifestV1
+    from ua_kernel.transfer.container import TransferReader
+    from ua_kernel.transfer.format import TransferManifestV1
 
 LOGGER = logging.getLogger(__name__)
 

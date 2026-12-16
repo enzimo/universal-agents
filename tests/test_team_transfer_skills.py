@@ -17,10 +17,10 @@ import pytest
 from pydantic import ValidationError
 
 from ua_kernel.instance_layout import InstanceLayout
-from team_transfer.container import TransferFileError, TransferReader, TransferWriter
+from ua_kernel.transfer.container import TransferFileError, TransferReader, TransferWriter
 from team_transfer.control import ControlSection
-from team_transfer.crypto import derive_keys, new_key_derivation
-from team_transfer.format import (
+from ua_kernel.transfer.crypto import derive_keys, new_key_derivation
+from ua_kernel.transfer.format import (
     ExporterV1,
     SectionDocumentV1,
     SectionEntryV1,
@@ -1211,7 +1211,7 @@ def test_reviewed_skill_with_a_case_differing_file_and_folder_transfers(tmp_path
 def test_later_batch_names_a_destination_skill_entry_a_transfer_cannot_carry(tmp_path: Path) -> None:
     """The destination snapshot meets an operator skill named with ':' and stops with a TransferError naming it."""
 
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
 
     config_path = _old_instance(tmp_path)
     out = tmp_path / "team.uatransfer"

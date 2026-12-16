@@ -48,8 +48,8 @@ from secure_tool_broker.credential_state_store import (
     read_credential_state,
     write_credential_state,
 )
-from secure_tool_broker.redaction import redact_text
-from secure_tools.auth_methods import SIGN_IN_TOOLS, team_client_command
+from ua_kernel.redaction import redact_text
+from ua_kernel.auth_methods import SIGN_IN_TOOLS, team_client_command
 from secure_tools.providers import ToolResult
 
 LOGGER = logging.getLogger(__name__)

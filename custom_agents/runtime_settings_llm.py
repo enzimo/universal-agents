@@ -34,7 +34,7 @@ from custom_agents.model_runtime_profile import (
     runtime_llm_profile_from_agent,
     stale_model_fields,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 
 
 LOGGER = logging.getLogger(__name__)

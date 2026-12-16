@@ -2306,7 +2306,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from access_control.people import PERSON_ROLE_ADMIN
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import GatewayMessageHost
@@ -2672,7 +2672,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
     from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import GatewayMessageHost

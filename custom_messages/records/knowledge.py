@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from custom_messages.enums import ChangeRefusal
-from knowledge_base.vocabulary import (
+from ua_kernel.knowledge.vocabulary import (
     ActorKind,
     ChangeKind,
     ContributionKind,

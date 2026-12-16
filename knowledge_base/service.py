@@ -44,7 +44,7 @@ from access_control.ownership import (
     private_access,
 )
 from id_generation import new_id
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     ConfirmedChange,
     ActivityReport,
     PageProblems,
@@ -73,11 +73,11 @@ from knowledge_base.records import (
     SearchHit,
 )
 from knowledge_base.milestones import NoticeSender, notify_revision_milestone_if_needed
-from knowledge_base.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from knowledge_base.text import link_targets, overlaps, query_terms, slugify, text_fingerprint, written_links
 from storage.operation_outcomes import CommandOutcome
 from storage.knowledge_repository import utc_text
-from knowledge_base.vocabulary import (
+from ua_kernel.knowledge.vocabulary import (
     CONTRIBUTION_ID_PREFIX,
     DEFAULT_PAGE_TYPE,
     ChangeKind,
@@ -89,7 +89,8 @@ from knowledge_base.vocabulary import (
     PageType,
     WriteAction,
 )
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
 
 if TYPE_CHECKING:
     from storage.knowledge_repository import KnowledgeRepository

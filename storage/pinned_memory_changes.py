@@ -26,7 +26,14 @@ from typing import Any, Mapping
 
 from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.enums import ChangeRecordKind
-from storage.change_ledger import ALL_FIELDS, ChangeType, ChangeWriter, ChangeWriterKind, PlannedChange, RecordRef
+from storage.change_ledger_schema import ALL_FIELDS
+from storage.change_ledger import (
+    ChangeType,
+    ChangeWriter,
+    ChangeWriterKind,
+    PlannedChange,
+    RecordRef,
+)
 
 # A fact's fields as the ledger and briefs name them, and the stored column of each.
 FACT_FIELD_COLUMNS = {

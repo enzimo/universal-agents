@@ -62,7 +62,7 @@ from assistant_gateway.application.transient_presentation import (
     GatewayTransientAction,
 )
 from id_generation import new_id
-from secure_tools.auth_methods import ToolSignIn, sign_in_instead_text, tool_sign_in
+from ua_kernel.auth_methods import ToolSignIn, sign_in_instead_text, tool_sign_in
 
 LOGGER = logging.getLogger(__name__)
 

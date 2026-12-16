@@ -542,7 +542,7 @@ class ToolLimitHook(HookProvider):
             self._report(count, limit, provider, model_id)
 
     def _report(self, count: int, limit: int, provider: str, model_id: str) -> None:
-        from access_control.people import PERSON_ROLE_ADMIN
+        from ua_kernel.person_roles import PERSON_ROLE_ADMIN
         from custom_agents.access_runtime import send_runtime_notice_once
         from custom_messages.contracts.access_v2 import AccessNoticeKind
 

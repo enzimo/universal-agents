@@ -47,7 +47,7 @@ from secure_tool_broker.credential_sources import (
     get_credential_source,
     normalize_credential_source_name,
 )
-from secure_tool_broker.redaction import parse_and_redact_stdout, redact_text
+from ua_kernel.redaction import parse_and_redact_stdout, redact_text
 from secure_tool_broker.google_workspace import (
     ERROR_SIGN_IN_REQUIRED as GOOGLE_SIGN_IN_REQUIRED,
     GoogleNotReady,
@@ -57,7 +57,7 @@ from secure_tool_broker.google_workspace import (
     signed_in_google,
 )
 from secure_tool_broker.x_sign_in import x_auth_status
-from secure_tools.auth_methods import SIGN_IN_TOOLS, X_SIGN_IN_PROVIDER
+from ua_kernel.auth_methods import SIGN_IN_TOOLS, X_SIGN_IN_PROVIDER
 from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 
 

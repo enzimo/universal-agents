@@ -35,10 +35,10 @@ from storage.change_ledger import (
     ChangeRefused,
     PlannedChange,
     check_change,
-    ensure_ledger_tables,
     record_change,
     save_review,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.coordination_repository import on_record_removed
 from storage.heartbeat_changes import (
     HeartbeatWriter,

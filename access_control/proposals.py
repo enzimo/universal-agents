@@ -115,7 +115,7 @@ from access_control.folders import (
 )
 from access_control.grant_entries import GrantPlan
 from access_control.mcp_servers import default_proposal_grants
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.requests import ACCESS_PROPOSAL_CHANGE, LEVEL_WORDS, AccessRequests
 from access_control.stale_blocks import active_operation_blocks_for_tool, report_stale_blocks
 from custom_messages.contracts.access_v2 import (

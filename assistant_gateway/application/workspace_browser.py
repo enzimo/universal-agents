@@ -30,7 +30,7 @@ from assistant_gateway.application.workspace_text_presentation import (
     present_workspace_text,
 )
 from ua_kernel import safe_open
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ
 from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import is_sensitive_path

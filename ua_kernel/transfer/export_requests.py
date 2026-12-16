@@ -57,15 +57,15 @@ from typing import Annotated, Callable, Final, Literal, Mapping
 
 from pydantic import ConfigDict, Field, ValidationError
 
-from size_presentation import size_words
-from team_transfer.format import (
+from ua_kernel.size_presentation import size_words
+from ua_kernel.transfer.format import (
     TransferManifestV1,
     TransferModel,
     section_files_prefix,
     section_member,
 )
-from team_transfer.private_files import write_private_json
-from team_transfer.sections import encrypted_member
+from ua_kernel.transfer.private_files import write_private_json
+from ua_kernel.transfer.format import encrypted_member
 
 logger = logging.getLogger(__name__)
 
@@ -273,7 +273,7 @@ def export_file_name(instance_name: str, when: datetime) -> str:
 def section_lines(result: TeamExportResultV1) -> tuple[str, ...]:
     """One readable line per part: ``People: 3 records, 4 KB (encrypted)``."""
 
-    from team_transfer.titles import section_title
+    from ua_kernel.transfer.titles import section_title
 
     lines = []
     for section in result.sections:

@@ -24,7 +24,7 @@ from strands.interrupt import InterruptException
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

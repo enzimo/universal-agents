@@ -51,7 +51,7 @@ from custom_messages.contracts.runtime_v1 import (
 )
 from id_generation import new_id
 from runtime_hosting.authorization import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     EnrolledSSHTargetV1,

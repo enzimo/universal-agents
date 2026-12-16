@@ -66,7 +66,7 @@ from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import UNCONFINED_EXECUTION_TOOL_ID, AccessService, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_role_resolver
-from access_control.people import effective_roles, is_administrator
+from ua_kernel.person_roles import effective_roles, is_administrator
 from access_control.tool_removals import parse_tool_removal_row_target
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import (

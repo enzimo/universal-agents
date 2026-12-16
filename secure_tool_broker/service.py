@@ -156,7 +156,7 @@ from secure_tool_broker.google_workspace import (
     login_google_with_token_json,
     store_team_client,
 )
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from runtime_settings.security import (
     reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
@@ -167,8 +167,8 @@ from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker.janitor import run_broker_janitor
 from secure_tool_broker.tool_setup_status import TOOL_SETUP_PROVIDER, tool_setup_status
 from secure_tool_broker.tool_setup_tracking import note_broker_result
-from secure_tool_broker.redaction import redact_json, redact_text
-from secure_tools.auth_methods import (
+from ua_kernel.redaction import redact_json, redact_text
+from ua_kernel.auth_methods import (
     DEFAULT_AUTH_METHODS,
     GOOGLE_AUTH_METHODS,
     GOOGLE_TEAM_CLIENT_METHOD,

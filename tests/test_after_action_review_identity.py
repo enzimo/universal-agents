@@ -601,7 +601,7 @@ def _save(**fields) -> dict:
 
 @needs_cedar
 def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> None:
-    from knowledge_base.vocabulary import ContributionStatus
+    from ua_kernel.knowledge.vocabulary import ContributionStatus
 
     world.fired = set()
     agent = _knowledge_agent(world, _review_task(world, "aar_ann", _person_meta(ANN)))

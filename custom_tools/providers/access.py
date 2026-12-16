@@ -786,15 +786,11 @@ def withdraw_access_request(request_id: str, reason: str = "") -> str:
 
 
 ACCESS_TOOLS = (list_my_access, request_access, restrict_access, revoke_access, withdraw_access_request)
-ACCESS_TOOL_NAMES = frozenset(
-    ("list_my_access", "request_access", "restrict_access", "revoke_access", "withdraw_access_request")
-)
 PROVIDER = ToolProvider("access", ACCESS_TOOLS)
 
 __all__ = [
     "ACCESS_REQUEST_INTERRUPT_NAME",
     "ACCESS_TOOLS",
-    "ACCESS_TOOL_NAMES",
     "PROVIDER",
     "withdraw_access_request",
 ]

@@ -67,7 +67,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from ua_kernel.instance_layout import person_folder_name
-from size_presentation import size_words
+from ua_kernel.size_presentation import size_words
 from storage.access_repository import AccessStoreConflict, DecisionClaim, DecisionRecovery
 
 logger = logging.getLogger(__name__)

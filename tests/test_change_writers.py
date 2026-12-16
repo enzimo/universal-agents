@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from access_control.identity import ISSUER_GATEWAY
+from ua_kernel.identity_defaults import ISSUER_GATEWAY
 from custom_agents import access_runtime
 from custom_agents.change_writers import agent_change_writer, verified_work
 from storage.change_ledger import ChangeWriter, ChangeWriterKind

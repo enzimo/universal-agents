@@ -22,9 +22,9 @@ import asyncio
 from collections import Counter
 from pathlib import Path
 
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.format import TransferManifestV1
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.format import TransferManifestV1
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import (
     ImportPlan,
@@ -93,7 +93,7 @@ def _export(args: argparse.Namespace) -> None:
 
 
 def _export_requested(args: argparse.Namespace) -> None:
-    from team_transfer.export_requests import section_lines
+    from ua_kernel.transfer.export_requests import section_lines
     from team_transfer.requested_export import run_requested_export, stop_on_signal
 
     stop_on_signal()

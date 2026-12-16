@@ -26,8 +26,8 @@ from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
 from ua_kernel.instance_layout import person_folder_name
 from storage.access_repository import AccessRepository
 from team_transfer.access import AccessSection
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
@@ -108,7 +108,7 @@ def test_export_waits_for_unconfirmed_external_effects_to_be_reconciled(tmp_path
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
     from storage.access_repository import DecisionClaim, DecisionRecovery
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
 
     config_path, _datasets = _old_instance(tmp_path)
     store = AccessRepository(GatewayInstanceConfig.load(config_path).manager_storage_settings)

@@ -991,7 +991,7 @@ async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> s
 def tell_administrators_of_row_retention_grace_period(agent: Any, result: RetentionPassResult) -> None:
     """One silent administrator Inbox notice per database row-retention grace window."""
 
-    from access_control.people import PERSON_ROLE_ADMIN
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from custom_agents.access_runtime import send_runtime_notice_once
     from custom_messages.contracts.access_v2 import AccessNoticeKind
 
@@ -1015,7 +1015,7 @@ def tell_administrators_of_grace_period(agent: Any, result: OutputRetentionResul
     administrators get, so they can change the period before anything goes.
     """
 
-    from access_control.people import PERSON_ROLE_ADMIN
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from custom_agents.access_runtime import send_runtime_notice_once
     from custom_messages.contracts.access_v2 import AccessNoticeKind
 

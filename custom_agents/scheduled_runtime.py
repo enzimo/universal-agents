@@ -75,7 +75,7 @@ from custom_agents.schedule_store import (
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
-from custom_agents.schedule_management import is_system_managed_schedule
+from custom_messages.schedule_permits import is_system_managed_schedule
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta

@@ -41,7 +41,7 @@ from secure_tool_broker.credential_state import (
     credential_owner_context,
     write_private_broker_file,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     redacted_completed_content as sealbox_redacted_completed_content,
 )

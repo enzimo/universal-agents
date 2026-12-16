@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 from runtime_settings.memory import validate_merged_memory_config
-from ua_kernel.env_constants import (
+from ua_kernel.memory_defaults import (
     DEFAULT_FACT_SUMMARY_MAX_CHARS,
     DEFAULT_FACT_SUMMARY_MIN_CHARS,
     FACT_SUMMARY_MAX_CHARS_KEY,

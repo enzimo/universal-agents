@@ -12,9 +12,10 @@ from concurrent.futures import ProcessPoolExecutor
 
 import pytest
 
-from knowledge_base.records import CODE_CONFLICT, CODE_LIMIT, KnowledgeError
+from custom_messages.records.knowledge import CODE_CONFLICT, CODE_LIMIT, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from tests.knowledge_support import BACKENDS, agent, knowledge_storage

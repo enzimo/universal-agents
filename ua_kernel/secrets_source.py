@@ -8,8 +8,8 @@ onboarding writes no ``team.env`` and generates no values, and the launcher
 reads no env file. A second source of the same secrets would drift from the
 real ones, so the two modes never mix.
 
-This module has no project imports so ``default_values`` and every settings
-model can use it.
+This module lives in ``ua_kernel`` with no upward project imports so
+``default_values`` and every settings model can use it.
 """
 
 from __future__ import annotations
@@ -17,8 +17,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable, Literal
 
-from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
-
+SECRETS_SOURCE_ENV_FILE = "env_file"
 SECRETS_SOURCE_ENVIRONMENT = "environment"
 SECRETS_SOURCES: tuple[str, ...] = (SECRETS_SOURCE_ENV_FILE, SECRETS_SOURCE_ENVIRONMENT)
 

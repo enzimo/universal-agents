@@ -66,7 +66,7 @@ from assistant_gateway.store import GatewayStateStore
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.memory_review_runtime import memory_review_schedule_kind
 from custom_agents.memory_review_store import MemoryReviewStore
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

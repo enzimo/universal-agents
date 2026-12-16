@@ -85,7 +85,7 @@ from runtime_settings.agents import (
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
 from team_services.team_view import UNREACHABLE_ROSTER_AVAILABILITIES
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 from tests.task_work_support import TurnHost, bind_task

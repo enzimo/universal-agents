@@ -59,8 +59,11 @@ from internal_credentials import (
     parse_env_file,
 )
 from ua_kernel.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
-from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.secrets_source import (
+    SECRETS_SOURCE_ENVIRONMENT,
+    SECRETS_SOURCE_ENV_FILE,
+    normalize_secrets_source,
+)
 from ua_kernel.broker_defaults import DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from ua_kernel.model_request_options import (

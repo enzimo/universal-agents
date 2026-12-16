@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from ua_kernel import safe_open
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,

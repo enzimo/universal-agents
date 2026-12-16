@@ -21,7 +21,7 @@ from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
 )
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

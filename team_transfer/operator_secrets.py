@@ -36,8 +36,8 @@ from typing import Any, ClassVar, Mapping
 
 from pydantic import BaseModel, Field
 
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -77,8 +77,8 @@ def _generated_names(
     config: Any = None, environment: Mapping[str, str] | None = None
 ) -> frozenset[str]:
     from internal_credentials import INTERNAL_ENV_KEYS
-    from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
-    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 
     del config, environment
     return frozenset(set(INTERNAL_ENV_KEYS) | set(REMOVED_SIGNING_KEY_ENV_VARS) | set(REMOVED_NATS_AUTH_ENV_VARS))
@@ -452,7 +452,7 @@ def _unreadable_nats_names(config: Any, environment: Mapping[str, str]) -> list[
 def _generated_reason(name: str, where: str) -> str:
     """Why the import refuses a carried value the new instance generates or removed."""
 
-    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 
     del where
     if name not in REMOVED_NATS_AUTH_ENV_VARS:

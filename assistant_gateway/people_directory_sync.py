@@ -59,7 +59,8 @@ import logging
 from collections import Counter
 from collections.abc import Callable
 
-from access_control.people import effective_roles, person_standing
+from ua_kernel.person_roles import effective_roles
+from access_control.people import person_standing
 from assistant_gateway.application.ports import GatewayClock
 from assistant_gateway.application.team_commands import PersonCopyNotCurrent
 from runtime_settings.instance_config import GatewayInstanceConfig

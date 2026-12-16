@@ -65,7 +65,7 @@ from access_control.ownership import (
     private_access,
 )
 from access_control.people_directory import PeopleDirectory
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.person_schedule_controls import schedule_owned_by
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessRequestStatus

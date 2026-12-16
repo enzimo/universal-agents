@@ -23,7 +23,7 @@ from custom_tools import code_sandbox  # noqa: E402
 from docker import message_hosts  # noqa: E402
 from docker.python_entrypoints import resolve_python_entrypoint  # noqa: E402
 from runtime_hosting import ssh_credentials  # noqa: E402
-from runtime_hosting.execution_contracts import OwnerScopeKind, OwnerScopeV1  # noqa: E402
+from custom_messages.contracts.execution_v1 import OwnerScopeKind, OwnerScopeV1  # noqa: E402
 
 STRIP_SCRIPT = REPO_ROOT / "docker" / "strip_python_sources.sh"
 CONTAINER_ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"

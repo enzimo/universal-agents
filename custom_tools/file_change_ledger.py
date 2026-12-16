@@ -54,15 +54,14 @@ from custom_tools.path_rules import is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
 from storage.change_ledger import (
-    ALL_FIELDS,
     ChangeRefused,
     ChangeType,
     ChangeWriter,
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     record_change,
     save_review,
 )

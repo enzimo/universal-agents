@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from access_control.people import PERSON_ROLE_MEMBER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.protocol1_work import GatewayDeliveryReceiptDispatch
 from custom_agents.conversation_store import ConversationStore

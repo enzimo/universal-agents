@@ -39,7 +39,7 @@ from custom_messages.contracts.access_v2 import (
     ToolSetupState,
     ToolSetupStateV1,
 )
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 
 logger = logging.getLogger(__name__)
 

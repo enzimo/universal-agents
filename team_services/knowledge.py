@@ -64,7 +64,7 @@ from custom_transport.protocol1.knowledge_blobs import (
     fit_reply_body,
 )
 from knowledge_base.milestones import NoticeSender
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     CODE_DISABLED,
     CODE_INVALID,
     CODE_MERGED,
@@ -77,9 +77,9 @@ from knowledge_base.records import (
     KnowledgePage,
     KnowledgeRevision,
 )
-from knowledge_base.sensitive_content import REVIEW_KIND_LABELS, SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import REVIEW_KIND_LABELS, SensitiveContentRules
 from knowledge_base.service import PERSONAL_OVERLAP_KIND, DraftInput, KnowledgeService, knowledge_service_for
-from knowledge_base.vocabulary import ActorKind, ContributionKind, KnowledgeSpace, PageStatus
+from ua_kernel.knowledge.vocabulary import ActorKind, ContributionKind, KnowledgeSpace, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.operation_outcomes import RECEIPT_KEY, CommandOutcome
 from team_services.outcomes import AnswerUnknown, CommandOnce

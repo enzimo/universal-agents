@@ -38,7 +38,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from nats.errors import TimeoutError as NatsTimeoutError
 
-from access_control.people import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from ua_kernel.gateway_domain.protocol1_ports import deterministic_access_decision_id
 from assistant_gateway.protocol1_work import build_access_resolved_body

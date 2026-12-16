@@ -65,8 +65,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from access_control.people import PERSON_ROLE_ADMIN
-from custom_agents.schedule_management import effective_system_schedule_kind
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from custom_messages.schedule_permits import effective_system_schedule_kind
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
@@ -92,12 +92,11 @@ from runtime_settings.security import (
 from storage.access_repository import AccessRepository
 from storage.change_ledger import (
     REQUEST_TERMINAL_STATE_VALUES,
-    RequestState,
     close_request,
-    ensure_ledger_tables,
     open_request,
     schedule_run_token_digest,
 )
+from storage.change_ledger_schema import RequestState, ensure_ledger_tables
 from storage.config import StorageSettings
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect

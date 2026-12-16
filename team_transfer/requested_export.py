@@ -68,10 +68,10 @@ from team_transfer.broker_credentials import (
     call_broker,
     supervisor_broker_endpoint,
 )
-from team_transfer.container import PARTIAL_SUFFIX, TransferFileError
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import TransferError
-from team_transfer.export_requests import (
+from ua_kernel.transfer.container import PARTIAL_SUFFIX, TransferFileError
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.export_requests import (
     EXPORT_FILE_SUFFIX,
     EXPORT_NOTICES_MAX,
     TeamExportPassphraseRequestV1,

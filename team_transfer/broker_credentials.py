@@ -43,7 +43,7 @@ from typing import Any, ClassVar, Mapping
 from pydantic import BaseModel
 
 from secure_tool_broker.credential_transfer import renamed_credential_owners, upgrade_v2_to_v3
-from team_transfer.errors import TransferError
+from ua_kernel.transfer.errors import TransferError
 from team_transfer.sections import (
     SECTION_UPGRADES,
     TEAM_ID_RENAMES,
@@ -53,8 +53,8 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
-    encrypted_member,
 )
+from ua_kernel.transfer.format import encrypted_member
 from team_transfer.team_id_choice import recorded_team_ids
 from ua_kernel.team_ids import TeamIds
 
@@ -312,7 +312,7 @@ def import_credential_bundle(
                     bundle, config, team_ids, selected_keys=selected_keys, dry_run=True
                 )
         from team_transfer.batches import import_lock, previous_records
-        from team_transfer.private_files import write_private_json
+        from ua_kernel.transfer.private_files import write_private_json
 
         with import_lock(config.layout):
             previous = previous_records(context)

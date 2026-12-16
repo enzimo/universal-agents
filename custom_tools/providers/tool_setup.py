@@ -54,7 +54,7 @@ from strands.interrupt import InterruptException
 from strands.types.tools import ToolContext
 
 from access_control.identity import IdentityRejected
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from custom_messages.contracts.access_v2 import AccessLevel, AccessRequestStatus, TargetKind, TargetRefV1
 from custom_tools.call_arg_rules import normalize_tool_setup_ids, parse_tool_setup_level
 from ua_kernel.provider_contract import ToolProvider
@@ -70,7 +70,7 @@ def _json(payload: dict[str, Any]) -> str:
 
 
 def _names(catalog: Any, tool_ids: list[str]) -> dict[str, str]:
-    from custom_agents.tool_setup_runs import service_name
+    from custom_messages.records.tool_setup_runs import service_name
 
     return {
         tool_id: service_name(tool_id, catalog.tools[tool_id].display_name if tool_id in catalog.tools else "")
@@ -113,7 +113,7 @@ def _piece_signature(pieces: Iterable[Any]) -> tuple[tuple[str, str, str, str | 
 def _transfer_workflow_steps(active_run: Any, orphan: Any) -> tuple[Any, set[str]]:
     """Carry matching workflow step links from a superseded run onto the replacement run."""
 
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
 
     transferred: set[str] = set()
     for orphan_piece in orphan.pieces:
@@ -164,7 +164,7 @@ class _Start:
             reconcile_own_workflow,
             run_repository,
         )
-        from custom_agents.tool_setup_runs import (
+        from custom_messages.records.tool_setup_runs import (
             RUN_WAITING,
             ToolSetupRunV1,
             needs_workflow,
@@ -350,7 +350,7 @@ class _Start:
 
     def _save_settled(self, repository: Any, run: Any) -> tuple[Any, list[Any]]:
         from custom_agents.tool_setup_run_runtime import reconcile_setup_run, save_setup_run_with_retry
-        from custom_agents.tool_setup_runs import settle
+        from custom_messages.records.tool_setup_runs import settle
 
         denied_all: list[Any] = []
 
@@ -394,7 +394,7 @@ class _Start:
         """Reuse a matching orphaned run via shared reconciliation so links, decisions, and saves stay consistent."""
 
         from custom_agents.tool_setup_run_runtime import complete_access_steps, reconcile_setup_run
-        from custom_agents.tool_setup_runs import needs_workflow
+        from custom_messages.records.tool_setup_runs import needs_workflow
 
         run, denied = reconcile_setup_run(
             self.agent,
@@ -431,7 +431,11 @@ class _Start:
         """Mark an orphaned run RUN_STOPPED (superseded), retrying version conflicts from concurrent decisions."""
 
         from custom_agents.tool_setup_run_runtime import RUN_SAVE_ATTEMPTS
-        from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, STOP_REASON_SUPERSEDED
+        from custom_messages.records.tool_setup_runs import (
+            RUN_STOPPED,
+            RUN_WAITING,
+            STOP_REASON_SUPERSEDED,
+        )
         from storage.tool_setup_run_repository import ToolSetupRunConflict
 
         for attempt in range(RUN_SAVE_ATTEMPTS):
@@ -569,7 +573,7 @@ class _Start:
         """Close open workflow steps from a superseded run so the completion guard never stalls."""
 
         from custom_agents.access_workflows import SAVE_ATTEMPTS, workflow_service_for
-        from custom_agents.tool_setup_runs import SETUP_SUPERSEDED_CODE
+        from custom_messages.records.tool_setup_runs import SETUP_SUPERSEDED_CODE
         from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES
         from storage.access_workflow_repository import WorkflowConflict
 
@@ -652,7 +656,7 @@ class _Start:
         from access_control.requests import is_setup_aborted_withdrawal, is_setup_superseded_withdrawal
         from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import PIECE_ACCESS
+        from custom_messages.records.tool_setup_runs import PIECE_ACCESS
         from custom_messages.contracts.access_workflow_v2 import WorkflowPhase
 
         wf_repo = workflow_service_for(self.agent).repository
@@ -701,7 +705,7 @@ class _Start:
         """Build shared check/submit arguments for each unsubmitted access piece of ``run``."""
 
         from access_control.requests import is_setup_aborted_withdrawal, is_setup_superseded_withdrawal
-        from custom_agents.tool_setup_runs import PIECE_ACCESS
+        from custom_messages.records.tool_setup_runs import PIECE_ACCESS
 
         entries: list[tuple[Any, Any, dict[str, Any]]] = []
         for piece in run.pieces:
@@ -767,7 +771,7 @@ class _Start:
 
         from access_control.entities import PersonPrincipal
         from custom_agents.access_runtime import AuthorizationOff, runtime_access, runtime_requests, task_access
-        from custom_agents.tool_setup_runs import PIECE_ACCESS
+        from custom_messages.records.tool_setup_runs import PIECE_ACCESS
 
         if not any(item.kind == PIECE_ACCESS and item.request_id is None for item in run.pieces):
             return
@@ -811,7 +815,7 @@ class _Start:
         """Complete any open capability steps on ``workflow_id`` whose linked requests are already approved."""
 
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import ACCESS_APPROVED_CODE
+        from custom_messages.records.tool_setup_runs import ACCESS_APPROVED_CODE
         from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2
         from storage.access_workflow_repository import WorkflowConflict
 
@@ -847,7 +851,7 @@ class _Start:
                 return
 
     def _advance_pending_access_steps(self, service: Any, workflow_id: str, run: Any) -> None:
-        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS
+        from custom_messages.records.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS
         from custom_messages.contracts.access_workflow_v2 import WorkflowPhase, WorkflowProgressV2, WorkflowStepState
 
         for step_id in dict.fromkeys(
@@ -869,7 +873,7 @@ class _Start:
         """Resume an open workflow published by an earlier crashed attempt of this same tool call."""
 
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import piece_step_id
+        from custom_messages.records.tool_setup_runs import piece_step_id
 
         service = workflow_service_for(self.agent)
         updated_pieces = [
@@ -909,7 +913,11 @@ class _Start:
         """
 
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import PIECE_ACCESS, needs_workflow, piece_step_id
+        from custom_messages.records.tool_setup_runs import (
+            PIECE_ACCESS,
+            needs_workflow,
+            piece_step_id,
+        )
         from custom_messages.contracts.access_workflow_v2 import OPEN_STEP_STATES
 
         service = workflow_service_for(self.agent)
@@ -962,7 +970,11 @@ class _Start:
 
         from custom_agents.access_runtime import verified_context_id
         from custom_agents.access_workflows import WorkflowRequester, workflow_service_for
-        from custom_agents.tool_setup_runs import ACCESS_REQUESTED_CODE, PIECE_ACCESS, workflow_proposal
+        from custom_messages.records.tool_setup_runs import (
+            ACCESS_REQUESTED_CODE,
+            PIECE_ACCESS,
+            workflow_proposal,
+        )
         from custom_messages.contracts.access_workflow_v2 import (
             WorkflowProgressV2,
             WorkflowProposalV2,
@@ -1023,7 +1035,7 @@ class _Start:
         """Close the workflow this call just published when a later step fails or is refused."""
 
         from custom_agents.access_workflows import workflow_service_for
-        from custom_agents.tool_setup_runs import SETUP_ABORTED_CODE
+        from custom_messages.records.tool_setup_runs import SETUP_ABORTED_CODE
 
         try:
             workflow_service_for(self.agent).cancel_aborted(
@@ -1042,7 +1054,7 @@ class _Start:
 
     @staticmethod
     def _piece_after_access_request(piece: Any, request: Any) -> Any:
-        from custom_agents.tool_setup_runs import DENIED, DONE, FAILED, WAITING
+        from custom_messages.records.tool_setup_runs import DENIED, DONE, FAILED, WAITING
 
         if request is None or request.status is AccessRequestStatus.GRANTED:
             return piece.model_copy(update={"status": DONE, "request_id": getattr(request, "request_id", None)})
@@ -1184,7 +1196,7 @@ def _wait(agent: Any, run: Any, tool_context: ToolContext) -> Any:
     """Pause the turn until trusted code ends the run (the answer is a wake-up; the run is re-read)."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND
+    from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_KIND
 
     waiting = sum(1 for piece in run.pieces if piece.status in {"pending", "waiting"})
     tool_context.interrupt(
@@ -1209,7 +1221,10 @@ def interrupt_setup_run_id(tool_context: Any) -> str | None:
     run.
     """
 
-    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+    from custom_messages.records.tool_setup_runs import (
+        TOOL_SETUP_RUN_KIND,
+        TOOL_SETUP_RUN_RESPONSE_KIND,
+    )
 
     def _run_id_from(mapping: Any, *, require_response_kind: bool = False) -> str | None:
         if not isinstance(mapping, Mapping):
@@ -1251,7 +1266,7 @@ def _set_up(
 ) -> dict[str, Any]:
     from custom_agents.access_runtime import task_person
     from custom_agents.tool_setup_run_runtime import outcome_for, run_repository
-    from custom_agents.tool_setup_runs import RUN_WAITING, run_id_for
+    from custom_messages.records.tool_setup_runs import RUN_WAITING, run_id_for
 
     agent = _team_lead()
     start = _Start(agent, tool_context, level=_level(level), worker=str(agent_type or "").strip(), purpose=str(purpose or "").strip())

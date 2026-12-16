@@ -11,7 +11,7 @@ from runtime_settings.code_sandbox_contract import CODE_SANDBOX_MODES, CODE_SAND
 from default_values import SECURITY_LAYER_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
 from runtime_settings.values import parse_bool_env_value
-from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
 
 
 class CodeExecutionSecuritySettings(BaseModel):
@@ -399,11 +399,6 @@ def reject_removed_tool_credential_env_vars(env: Mapping[str, str] | None = None
         raise ValueError("Removed tool credential variable(s) are set. " + " ".join(problems))
 
 
-# Task-context signing keys that used to live in team.env or Docker secrets.
-# From 0.10, only host certificates issued by the installation authority sign
-# protocol 1 authority tokens (gateway for people's requests, team services as
-# scheduler for scheduled runs and permits), and verifiers read host
-# certificates and revocations from UA1_CERTS.
 def removed_signing_key_env_names() -> tuple[str, ...]:
     """All 6 removed task-context signing-key variable names (base and ``_FILE`` forms)."""
 
@@ -778,3 +773,9 @@ def resolve_broker_credentials_dir(
     if not target.is_absolute():
         target = base / target
     return target.resolve()
+
+
+def security_layer_mode() -> str:
+    """Active security-layer mode from environment, defaulting to broker."""
+
+    return os.getenv("SECURITY_LAYER_MODE", SECURITY_LAYER_MODE_BROKER).strip().lower()

@@ -3290,7 +3290,7 @@ async def test_f22_confirmation_keeps_pool_root_gated_during_finalization_and_re
     on_before_confirm or on_confirmed do not advance custody_sequence/_high_water_sequence."""
 
     from access_control.authority_verifier import AuthorityTokenVerifier
-    from access_control.people import PERSON_ROLE_MEMBER
+    from ua_kernel.person_roles import PERSON_ROLE_MEMBER
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from custom_agents.task_queue_safety import next_ready_task
     from storage.access_repository import AccessRepository

@@ -96,7 +96,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from assistant_gateway.application.account_links import (
     ACCOUNT_LINK_NO_ACCESS_NOTE,
     ACCOUNT_LINK_PURPOSE_ACCOUNT,
@@ -183,12 +183,7 @@ from secure_tools.broker_pages import (
     SIGN_IN_STATUS_DECLINED,
     SIGN_IN_STATUS_ERROR,
 )
-from secure_tools.auth_methods import (
-    TEAM_CLIENT_METHOD,
-    ToolSignIn,
-    team_client_command,
-    tool_sign_in,
-)
+from ua_kernel.auth_methods import TEAM_CLIENT_METHOD, ToolSignIn, team_client_command, tool_sign_in
 
 # A waiting setup record; finished records keep the result status.
 SETUP_STATUS_WAITING = TOOL_SETUP_STATUS_WAITING

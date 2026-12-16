@@ -17,7 +17,7 @@ import hashlib
 import re
 import unicodedata
 
-from knowledge_base.vocabulary import KnowledgeSpace
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 
 SLUG_MAX_CHARS = 80
 _SLUG_SEPARATORS_RE = re.compile(r"[^a-z0-9]+")

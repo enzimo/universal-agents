@@ -51,7 +51,7 @@ from custom_agents.schedule_fields import (
     coerce_schedule_memory,
     schedule_memory_now,
 )
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationOperation,
     ScheduleMutationPermit,
     effective_system_schedule_kind,

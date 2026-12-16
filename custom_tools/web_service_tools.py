@@ -47,7 +47,8 @@ from custom_tools.call_arg_rules import (
     parse_screenshot_wait_seconds,
     strict_screenshot_viewport_dimension,
 )
-from custom_tools.research_identity import ResearchIdentity, research_identity, result_folder_name
+from custom_tools.research_identity import ResearchIdentity, research_identity
+from custom_tools.research_names import result_folder_name
 from runtime_settings.services import CRAWL4AI_URL_SETTING, configured_crawl4ai_base_url
 
 

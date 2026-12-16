@@ -876,7 +876,7 @@ def _resolve_admin_targets(
 ) -> tuple[Any, ...]:
     """Resolve one active chat session per active team administrator on this gateway (C33, C36)."""
 
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
     from custom_messages.contracts.access_v2 import PersonStanding
     from storage.access_repository import AccessRepository

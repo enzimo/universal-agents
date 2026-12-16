@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional
 
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_records import TaskInfo

@@ -67,7 +67,7 @@ from access_control.entities import (
     role_id,
 )
 from access_control.operator_commands import list_grants, parse_subject, parse_target_text
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.requests import LEVEL_WORDS, AccessRequests
 from access_control.standard_grants import is_standard_grant, standard_grants
 from access_control.starter_profiles import applied_profile, apply_starter_profile, starter_profiles
@@ -81,7 +81,7 @@ from assistant_gateway.application.access_map_ports import (
 )
 from assistant_gateway.file_sharing import GatewayFileSharing, share_view
 from custom_agents.history_cleanup import HISTORY_CLEANUP_TOOL_ID
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

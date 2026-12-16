@@ -4,12 +4,13 @@ from pathlib import Path
 
 import pytest
 
-from runtime_hosting.artifacts import ArtifactIntegrityError, FilesystemArtifactStore
+from ua_kernel.artifact_locks import ArtifactIntegrityError
+from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.builds import (
     BuildPolicyError,
     DeterministicBuilder,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     CodeArtifactV1,
     ExecutionBackendKind,

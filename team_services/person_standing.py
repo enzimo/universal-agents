@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.person_departure_runtime import (

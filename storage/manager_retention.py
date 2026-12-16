@@ -19,7 +19,7 @@ from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
     DELIVERY_STATE_SUPPRESSED,
 )
-from custom_agents.tool_setup_runs import RUN_FINISHED, RUN_STOPPED
+from custom_messages.records.tool_setup_runs import RUN_FINISHED, RUN_STOPPED
 from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     GrantLifetime,
@@ -33,7 +33,7 @@ from custom_messages.enums import (
     ProgressState,
 )
 from custom_messages.system_schedules import MEMORY_REVIEW_DELIVERY_MODE
-from knowledge_base.vocabulary import ContributionStatus, NoteStatus
+from ua_kernel.knowledge.vocabulary import ContributionStatus, NoteStatus
 from storage.config import StorageSettings
 from storage.coordination_repository import (
     PENDING_WAIT_ENDS_TABLE,
@@ -977,7 +977,7 @@ def _load_team_people_for_notices(
 ) -> tuple[set[str], dict[str, dict[str, tuple[str, frozenset[str]]]]]:
     """Return ``(synced_teams, people_by_team)`` where each person maps to ``(standing, effective_roles)``."""
 
-    from access_control.people import effective_roles
+    from ua_kernel.person_roles import effective_roles
 
     if not table_exists(conn, dialect, "access_people_synced") or not table_exists(conn, dialect, "access_people"):
         return set(), {}

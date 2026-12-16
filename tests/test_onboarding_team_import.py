@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from custom_agents.schedule_store import ScheduleStore
 from internal_credentials import parse_env_file
@@ -32,7 +32,7 @@ from storage.gateway_state_repository import create_gateway_state_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_transfer.broker_credentials import BrokerCredentialsSection
 from team_transfer.credential_handover import import_handed_over_credentials
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.onboarding_import import create_team_import_extension
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection

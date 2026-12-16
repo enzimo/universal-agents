@@ -52,11 +52,11 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.sql_dialect import SQLITE

@@ -49,7 +49,7 @@ from access_control.ownership import (
     private_access,
 )
 from access_control.people_directory import PeopleDirectory
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,
@@ -102,7 +102,7 @@ from custom_messages.wire.sizes import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from id_generation import new_id
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

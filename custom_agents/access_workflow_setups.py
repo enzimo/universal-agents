@@ -62,7 +62,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupRequestV1,
     ToolSetupResultV1,
 )
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from storage.access_workflow_repository import WorkflowConflict
 
 logger = logging.getLogger(__name__)

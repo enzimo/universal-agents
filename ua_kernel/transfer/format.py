@@ -137,6 +137,10 @@ class SectionDocumentV1(TransferModel):
     records: list[dict[str, Any]] = Field(default_factory=list)
 
 
+def encrypted_member(section: str) -> str:
+    return f"{CREDENTIALS_DIR}/{section}.enc"
+
+
 def valid_section_name(name: str) -> bool:
     return bool(_SECTION_NAME.match(name))
 
@@ -157,6 +161,7 @@ __all__ = [
     "TRANSFER_FORMAT_VERSION",
     "TransferManifestV1",
     "TransferModel",
+    "encrypted_member",
     "section_files_prefix",
     "section_member",
     "valid_section_name",

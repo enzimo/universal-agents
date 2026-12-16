@@ -26,29 +26,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
-from team_transfer.container import TransferFileError, TransferReader, TransferWriter
-from team_transfer.errors import TransferError
-from team_transfer.crypto import (
+from ua_kernel.transfer.container import TransferFileError, TransferReader, TransferWriter
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.crypto import (
     TransferKeys,
     check_passphrase,
     derive_keys,
     new_key_derivation,
 )
-from team_transfer.format import (
+from ua_kernel.transfer.format import (
     ExporterV1,
     KeyDerivationV1,
     SectionDocumentV1,
     SectionEntryV1,
     TransferManifestV1,
 )
-from team_transfer.private_files import write_private_json
+from ua_kernel.transfer.private_files import write_private_json
 from team_transfer.protocol1_ids import require_protocol1_ids
 from team_transfer.runtime_guard import import_writer, require_finished_import
 from ua_kernel.team_ids import TeamIds
 from team_transfer.sections import (
     DestinationChoices,
     ExportSource,
-    encrypted_member,
     ImportContext,
     PlannedRecord,
     RecordOutcome,
@@ -56,6 +55,7 @@ from team_transfer.sections import (
     TransferSection,
     read_section_records,
 )
+from ua_kernel.transfer.format import encrypted_member
 
 if TYPE_CHECKING:
     from runtime_settings.instance_config import GatewayInstanceConfig
@@ -130,7 +130,7 @@ def active_owner_problem(
     adds the host command's hint.
     """
 
-    from access_control.people import PERSON_ROLE_OWNER
+    from ua_kernel.person_roles import PERSON_ROLE_OWNER
     from custom_messages.contracts.access_v2 import PersonStanding
     from storage.access_repository import AccessRepository
 

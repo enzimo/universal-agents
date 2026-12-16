@@ -39,7 +39,7 @@ from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
 from ua_kernel.instance_layout import InstanceLayout, resolve_instance_path
-from team_transfer.export_requests import (
+from ua_kernel.transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     RepeatedProblemLog,
@@ -73,7 +73,7 @@ from runtime_settings.instance_config import (
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
-from runtime_settings.secrets_source import resolve_launch_env_file_path
+from ua_kernel.secrets_source import resolve_launch_env_file_path
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
@@ -91,7 +91,7 @@ from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -298,7 +298,7 @@ def protocol1_id_check_refusal(
 
     from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, check_ids_before_upgrade
     from team_transfer.id_caps import Protocol1IdCheckFailed
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
 
     try:
@@ -336,7 +336,7 @@ def check_protocol1_ids(
         load_saved_for_check,
     )
     from team_transfer.id_caps import Protocol1IdCheckFailed
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
 
     try:

@@ -25,7 +25,7 @@ from secure_tool_broker.credential_sources.base import (
     GITHUB_AUTH_AUTOMATION,
     SecretFieldMetadata,
 )
-from secure_tool_broker.redaction import parse_and_redact_stdout, redact_text
+from ua_kernel.redaction import parse_and_redact_stdout, redact_text
 from secure_tools.providers import ToolResult
 
 

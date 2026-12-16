@@ -37,8 +37,8 @@ from custom_messages.wire.ids import (
     team_id_over_cap,
 )
 from team_transfer.id_caps import IMPORT_REFUSED_EVENT, import_refusal_message
-from team_transfer.container import TransferReader
-from team_transfer.errors import TransferError
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.errors import TransferError
 
 LOGGER = logging.getLogger(__name__)
 

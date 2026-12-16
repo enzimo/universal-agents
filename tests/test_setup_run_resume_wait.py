@@ -31,7 +31,7 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     DONE,
     RUN_FINISHED,
     TOOL_SETUP_RUN_KIND,
@@ -1746,7 +1746,12 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     from strands.interrupt import InterruptException
 
     from custom_agents import access_runtime
-    from custom_agents.tool_setup_runs import FAILED, PIECE_ACCESS, RUN_STOPPED, still_waits
+    from custom_messages.records.tool_setup_runs import (
+        FAILED,
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        still_waits,
+    )
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_tools.providers.tool_setup import set_up_tools
     from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
@@ -1841,7 +1846,7 @@ async def test_c24_reconcile_recovered_run_records_denial_seen_on_save_conflict_
 
     from custom_agents import access_runtime
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_tools.providers.tool_setup import set_up_tools
@@ -1925,7 +1930,7 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
     from strands.interrupt import InterruptException
 
     from custom_agents import access_runtime
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_tools.providers.tool_setup import set_up_tools
     from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
     from tests.tool_setup_run_support import broker_states, lead_agent, pause_turn, the_run
@@ -1984,7 +1989,7 @@ async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_re
 ) -> None:
     """CP4b: if an access_request blocker reused a request id from a stopped setup run, on_access_decided returns False."""
 
-    from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
+    from custom_messages.records.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestStatus,

@@ -76,7 +76,7 @@ from runtime_hosting.authorization import (
     SSHDisabledError,
     SSHSettingsUnusableError,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     InteractiveSessionV1,
     SSHSecretRecipe,
     TERMINAL_INTERACTIVE_SESSION_STATUSES,

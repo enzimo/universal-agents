@@ -15,8 +15,8 @@ from datetime import datetime, timezone
 import pytest
 
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal
+from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables, ledger_table_statements
 from storage.change_ledger import (
-    ALL_FIELDS,
     BRIEF_VALUE_LIMIT,
     ChangeRefused,
     ChangeType,
@@ -26,8 +26,6 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
-    ledger_table_statements,
     open_request,
     record_change,
     save_review,

@@ -13,10 +13,10 @@ import pytest
 
 from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
 from internal_credentials import parse_env_file
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import TransferError
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.errors import TransferError
 from team_transfer.operator_secrets import EXTERNAL_NATS_DOCS, IMPORT_ENVIRONMENT, OperatorSecretsSection
 from team_transfer.sections import DestinationChoices, RecordOutcome, read_section_records
 from team_transfer.service import export_source, export_team, import_team
@@ -170,7 +170,7 @@ def _cli_export(
     """Runs ``assistant_cli team export`` for the settings and operator secrets sections."""
 
     import team_transfer.registry as registry
-    from team_transfer import crypto
+    from ua_kernel.transfer import crypto
     from tests.test_team_transfer import _owner_instance, _run_cli
 
     monkeypatch.setattr(registry, "TRANSFER_SECTIONS", SECTIONS)

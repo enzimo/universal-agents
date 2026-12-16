@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from nats.js.errors import NotFoundError
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.conversation_attachments import has_valid_blob_ref
 from custom_agents.schedule_store import ScheduleStore

@@ -16,7 +16,7 @@ from typing import Any, cast, Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     EXECUTION_AUTHORITY_SCHEMA_VERSION,
     ActivationRecordV2,
     AutomationJobV2,

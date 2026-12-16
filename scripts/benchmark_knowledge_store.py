@@ -29,10 +29,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from knowledge_base.records import KnowledgeActor, KnowledgeError  # noqa: E402
+from custom_messages.records.knowledge import KnowledgeActor, KnowledgeError  # noqa: E402
 from knowledge_base.service import DraftInput, KnowledgeService  # noqa: E402
-from knowledge_base.vocabulary import ActorKind  # noqa: E402
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits  # noqa: E402
+from ua_kernel.knowledge.vocabulary import ActorKind  # noqa: E402
+from runtime_settings.knowledge import KnowledgeSettings  # noqa: E402
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits  # noqa: E402
 from storage.config import StorageSettings, resolve_storage_settings  # noqa: E402
 from storage.knowledge_repository import create_knowledge_repository  # noqa: E402
 

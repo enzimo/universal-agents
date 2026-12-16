@@ -46,7 +46,7 @@ from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import NotFoundError
 from pydantic import TypeAdapter, ValidationError
 
-from access_control.people import PERSON_ROLE_ADMIN, is_administrator
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, PersonStanding
 from custom_messages.wire.encoding import b64url

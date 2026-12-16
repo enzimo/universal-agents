@@ -36,7 +36,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.manager_client import (

@@ -82,7 +82,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "NatsGatewayManagerRuntime",
     ),
     "OnboardingReport": ("assistant_gateway.onboarding_reconciliation", "OnboardingReport"),
-    "SECRETS_SOURCE_ENVIRONMENT": ("runtime_settings.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
+    "SECRETS_SOURCE_ENVIRONMENT": ("ua_kernel.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
     "UnexpectedCloseSignal": ("custom_transport.unexpected_close", "UnexpectedCloseSignal"),
     "UserGateway": ("assistant_gateway.gateway", "UserGateway"),
     "apply_onboarding_template": ("assistant_gateway.onboarding_engine", "apply_onboarding_template"),
@@ -154,7 +154,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "assistant_gateway.onboarding_web.settings_import",
         "looks_like_instance_config",
     ),
-    "manager_durable_scope_id": ("custom_agents.durable_owner_scope", "manager_durable_scope_id"),
+    "manager_durable_scope_id": ("ua_kernel.durable_owner_scope", "manager_durable_scope_id"),
     "materialize_secret_file_envs": ("env_secrets", "materialize_secret_file_envs"),
     "merge_env_file": ("internal_credentials", "merge_env_file"),
     "migrate_instance_config_file": ("runtime_settings.instance_config", "migrate_instance_config_file"),
@@ -5496,7 +5496,7 @@ def _approve_existing_command(args: argparse.Namespace, config: Any) -> None:
     from datetime import datetime, timezone
 
     from access_control.operator_commands import person_for
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.access_setup import MembershipRoles
     from mcp_control.registry import MCPConnectionRecordV1
     from runtime_settings.approval_cutover import old_approval_records, reapprove
@@ -5593,7 +5593,7 @@ def _confirming_administrator(args: argparse.Namespace, config: Any) -> str:
     """The person id of ``--by`` (default: the instance's user); refuses anyone but an active administrator."""
 
     from access_control.operator_commands import OperatorCommandError, person_for
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.access_setup import MembershipRoles
 
     try:

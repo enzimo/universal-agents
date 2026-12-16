@@ -34,7 +34,8 @@ from access_control.account_sharing import (
     uses_account,
 )
 from access_control.inbox import StoredAccessInbox
-from access_control.people import PERSON_ROLE_ADMIN, account_sharing_refusal
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from access_control.people import account_sharing_refusal
 from assistant_gateway.access_inbox import access_inbox_settings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.account_overview import (
@@ -54,7 +55,7 @@ from custom_messages.contracts.access_v2 import (
     ToolDefinitionV1,
 )
 from id_generation import new_id
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import OWN_MODEL_COMMAND, link_command
 from ua_kernel.chat_commands import (
     ACCOUNTS_COMMAND,

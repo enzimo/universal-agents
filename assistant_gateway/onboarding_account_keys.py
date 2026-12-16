@@ -52,7 +52,8 @@ from access_control.account_sharing import (
     fixed_sharing_text,
     starting_overview,
 )
-from access_control.people import PERSON_ROLE_ADMIN, account_sharing_refusal
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from access_control.people import account_sharing_refusal
 from assistant_gateway.application.ports import GatewaySecureBroker, GatewaySecureBrokerRefusal
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,

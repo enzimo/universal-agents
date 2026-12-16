@@ -28,7 +28,7 @@ import threading
 import time
 from typing import Protocol
 
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     InteractiveSessionV1,
     OwnerScopeKind,
     OwnerScopeV1,
@@ -38,7 +38,7 @@ from runtime_hosting.ssh_network import ssh_host_key_alias
 from secure_tool_broker.credential_catalog import ResolvedCredentialField, resolve_secret_field
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.fd_wait import wait_readable
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tools.providers import ToolResult
 
 CATALOG_BINDING_PREFIX = "catalog:"

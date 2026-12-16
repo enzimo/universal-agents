@@ -19,17 +19,15 @@ import pytest
 
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal, ObjectiveStatus
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState, ensure_ledger_tables
 from storage.change_ledger import (
-    CHANGE_REQUESTS_TABLE,
     ChangeRefused,
     ChangeType,
     ChangeWriter,
     ChangeWriterKind,
     PlannedChange,
     RecordRef,
-    RequestState,
     check_change,
-    ensure_ledger_tables,
     open_request,
     work_writer,
 )
@@ -847,8 +845,15 @@ def test_c11_real_store_planners_record_busy_and_record_removed(tmp_path: Path) 
     """C11: Real knowledge, pinned-memory, schedule, objective, and heartbeat stores enforce claims and trigger record_removed."""
 
     from custom_messages.records.objectives import ObjectiveRecord
-    from knowledge_base.records import KnowledgeActor, KnowledgeError, PageChange, PageDraft, PageKey, PageMerge
-    from knowledge_base.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
+    from custom_messages.records.knowledge import (
+        KnowledgeActor,
+        KnowledgeError,
+        PageChange,
+        PageDraft,
+        PageKey,
+        PageMerge,
+    )
+    from ua_kernel.knowledge.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
     from storage.heartbeat_changes import HeartbeatWriter
     from storage.heartbeat_repository import create_heartbeat_repository
     from storage.knowledge_repository import create_knowledge_repository
@@ -1309,8 +1314,8 @@ def test_c18_no_context_system_agent_and_scheduler_maintenance_claim_and_write_v
     from custom_agents.change_writers import agent_change_writer, coordination_identity, verified_work
     from custom_tools.providers.knowledge import knowledge_actor
     from custom_tools.runtime_context import task_work
-    from knowledge_base.records import KnowledgeError, PageChange, PageDraft, PageKey
-    from knowledge_base.vocabulary import ChangeKind, KnowledgeSpace, PageStatus
+    from custom_messages.records.knowledge import KnowledgeError, PageChange, PageDraft, PageKey
+    from ua_kernel.knowledge.vocabulary import ChangeKind, KnowledgeSpace, PageStatus
     from storage.change_ledger import ChangeRefused
     from storage.knowledge_repository import create_knowledge_repository
     from storage.pinned_memory_changes import MemoryWriter
@@ -1867,8 +1872,14 @@ def test_pr298_f1_f2_f3_f6_f7_storage_regressions(tmp_path: Path) -> None:
     F3 (deleted objectives excluded), F6 (multi-resource resources_json), F7 (archive knowledge page)."""
 
     from custom_messages.records.objectives import ObjectiveRecord
-    from knowledge_base.records import KnowledgeActor, PageChange, PageDraft, PageKey, PageMerge
-    from knowledge_base.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
+    from custom_messages.records.knowledge import (
+        KnowledgeActor,
+        PageChange,
+        PageDraft,
+        PageKey,
+        PageMerge,
+    )
+    from ua_kernel.knowledge.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
     from storage.coordination_repository import (
         claim_record_from_row,
         grant_eligible_waits_tx,

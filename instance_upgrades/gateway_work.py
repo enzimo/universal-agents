@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from nats.js.errors import APIError, NotFoundError
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.protocol1.dead_letters import (

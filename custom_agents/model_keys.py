@@ -660,7 +660,7 @@ def tell_administrators_about_key_problem(agent: Any, error: ModelKeyError) -> N
 
     from datetime import datetime, timezone
 
-    from access_control.people import PERSON_ROLE_ADMIN
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from custom_agents.access_runtime import send_runtime_notice_once
     from custom_messages.contracts.access_v2 import AccessNoticeKind
 

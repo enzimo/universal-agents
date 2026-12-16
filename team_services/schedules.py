@@ -29,7 +29,7 @@ from custom_agents.person_schedule_controls import (
 )
 from custom_agents.schedule_conversation_context import schedule_conversation_seed_task_id
 from custom_agents.schedule_execution_identity import follow_authorized_change
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     SystemScheduleMutationDenied,

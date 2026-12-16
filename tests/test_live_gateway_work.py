@@ -35,7 +35,7 @@ from uuid import uuid4
 import pytest
 from nats.js.api import AckPolicy, ConsumerConfig, StreamConfig
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
@@ -1816,7 +1816,7 @@ async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_s
         restored_cfg.max_bytes = orig_max_bytes
         await js.update_stream(restored_cfg)
 
-        from access_control.people import PERSON_ROLE_ADMIN
+        from ua_kernel.person_roles import PERSON_ROLE_ADMIN
         from custom_messages.contracts.access_v2 import AccessNoticeKind
         from instance_upgrades.gateway_work import (
             CURRENT_UPGRADE_STAGE,

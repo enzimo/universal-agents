@@ -345,9 +345,9 @@ def test_resolved_runtime_import_cycles_cannot_return(
 
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
-MAX_ALL_IMPORT_MODULE_SCCS = 3
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 112
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 108
+MAX_ALL_IMPORT_MODULE_SCCS = 1
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 85
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 85
 
 
 def _assert_shrink_only_counts(
@@ -451,20 +451,12 @@ def test_old_permission_system_paths_stay_deleted() -> None:
     assert [path for path in OLD_PERMISSION_SYSTEM_PATHS if (REPO_ROOT / path).exists()] == []
 
 
-# PR #305 (5a8b8dec) merged release/0.10 into main, restoring team_transfer modules
-# that secure_tool_broker imports directly. Keep assistant_gateway/custom_agents/
-# custom_tools/strands strictly forbidden and freeze loaded team_transfer modules shrink-only.
+# Remaining team_transfer modules still loaded via secure_tool_broker.credential_transfer_api
+# (SECTION_UPGRADES mutable registry). Pure transfer codecs live in ua_kernel.transfer.
 _FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
     {
         "team_transfer",
-        "team_transfer.container",
-        "team_transfer.crypto",
-        "team_transfer.errors",
-        "team_transfer.export_requests",
-        "team_transfer.format",
-        "team_transfer.private_files",
         "team_transfer.sections",
-        "team_transfer.titles",
     }
 )
 
@@ -580,29 +572,15 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
     assert violations == []
 
 
-# PR #305 (5a8b8dec) merged release/0.10 into main without transfer_codec, so
-# broker and gateway import these exact team_transfer helper modules. Frozen shrink-only
-# until Phase 2 extracts the leaf codec package.
+# Remaining broker imports of team_transfer (mutable SECTION_UPGRADES and section registry).
+# Pure transfer codecs and export request models live in ua_kernel.transfer.
 _FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
     {
-        ("secure_tool_broker/credential_transfer.py", "team_transfer.crypto"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.container"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.crypto"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.format"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.crypto"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.export_requests"),
         ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.titles"),
     }
 )
-_FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS = frozenset(
-    {
-        ("assistant_gateway/application/broker_sign_in.py", "team_transfer.export_requests"),
-        ("assistant_gateway/application/commands/team_export.py", "team_transfer.export_requests"),
-        ("assistant_gateway/application/team_exports.py", "team_transfer.export_requests"),
-    }
-)
+_FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 
 def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
@@ -1361,9 +1339,9 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
 MAX_TOP_LEVEL_PKG_SCC = 17
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 17
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 12
 MAX_ALL_IMPORT_PKG_SCC = 20
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 26
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2048,7 +2026,7 @@ def _find_package_edge_violations(
     """Find edges out of ``src_prefix`` matching ``forbidden_prefix`` or outside ``allowed_prefix``.
 
     Fails closed (raises AssertionError) if ``src_prefix`` or ``forbidden_prefix`` matches zero
-    modules in ``graph``, preventing silent green tests after a rename (C14).
+    modules in ``graph``, preventing silent green tests after a rename.
     """
     src_mods = [
         mod
@@ -2091,7 +2069,7 @@ def _find_non_root_importers(
     )
 
 
-# C12: Canonical owner for every symbol extracted out of a higher layer into a lower-layer
+# Canonical owner for every symbol extracted out of a higher layer into a lower-layer
 # module. No other project module may be used as a re-export shim for these symbols.
 _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ACCOUNTS_COMMAND": "ua_kernel.chat_commands",
@@ -2102,17 +2080,73 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "atomic_write_bytes": "ua_kernel.atomic_io",
     "sha256_bytes": "ua_kernel.atomic_io",
     "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
-    "REMOVED_SIGNING_KEY_ENV_VARS": "ua_kernel.env_constants",
-    "REMOVED_NATS_AUTH_ENV_VARS": "ua_kernel.env_constants",
-    "SECRETS_SOURCE_ENV_FILE": "ua_kernel.env_constants",
-    "FACT_SUMMARY_MIN_CHARS_KEY": "ua_kernel.env_constants",
-    "FACT_SUMMARY_MAX_CHARS_KEY": "ua_kernel.env_constants",
-    "DEFAULT_FACT_SUMMARY_MIN_CHARS": "ua_kernel.env_constants",
-    "DEFAULT_FACT_SUMMARY_MAX_CHARS": "ua_kernel.env_constants",
+    "REMOVED_SIGNING_KEY_ENV_VARS": "ua_kernel.removed_env_vars",
+    "REMOVED_NATS_AUTH_ENV_VARS": "ua_kernel.removed_env_vars",
+    "SECRETS_SOURCE_ENV_FILE": "ua_kernel.secrets_source",
+    "FACT_SUMMARY_MIN_CHARS_KEY": "ua_kernel.memory_defaults",
+    "FACT_SUMMARY_MAX_CHARS_KEY": "ua_kernel.memory_defaults",
+    "DEFAULT_FACT_SUMMARY_MIN_CHARS": "ua_kernel.memory_defaults",
+    "DEFAULT_FACT_SUMMARY_MAX_CHARS": "ua_kernel.memory_defaults",
     "nats_endpoint_host": "ua_kernel.nats_endpoints",
     "is_local_nats_endpoint": "ua_kernel.nats_endpoints",
     "validate_nats_endpoints_tls_policy": "ua_kernel.nats_endpoints",
     "argv_from_params": "ua_kernel.cli_argv",
+    "KnowledgeWriteLimits": "ua_kernel.knowledge.limits",
+    "ARTIFACT_SWEEP_LOCK_FILENAME": "ua_kernel.artifact_locks",
+    "ArtifactIntegrityError": "ua_kernel.artifact_locks",
+    "artifact_store_lock": "ua_kernel.artifact_locks",
+    "PERSON_ROLE_OWNER": "ua_kernel.person_roles",
+    "PERSON_ROLE_ADMIN": "ua_kernel.person_roles",
+    "PERSON_ROLE_MEMBER": "ua_kernel.person_roles",
+    "PERSON_ROLES": "ua_kernel.person_roles",
+    "ADMINISTRATOR_ROLES": "ua_kernel.person_roles",
+    "ROLES_THAT_KEEP_A_HOLDER": "ua_kernel.person_roles",
+    "normalized_roles": "ua_kernel.person_roles",
+    "effective_roles": "ua_kernel.person_roles",
+    "is_owner": "ua_kernel.person_roles",
+    "is_administrator": "ua_kernel.person_roles",
+    "parse_person_role": "ua_kernel.person_roles",
+    "DEFAULT_CONTEXT_LIFETIME": "ua_kernel.identity_defaults",
+    "ISSUER_GATEWAY": "ua_kernel.identity_defaults",
+    "ISSUER_SCHEDULER": "ua_kernel.identity_defaults",
+    "ScheduleMutationOperation": "custom_messages.schedule_permits",
+    "ScheduleMutationAuthorityMode": "custom_messages.schedule_permits",
+    "authority_mode_for_approval": "custom_messages.schedule_permits",
+    "SystemScheduleMutationDenied": "custom_messages.schedule_permits",
+    "is_system_managed_schedule": "custom_messages.schedule_permits",
+    "effective_system_schedule_kind": "custom_messages.schedule_permits",
+    "schedule_control_state_payload": "custom_messages.schedule_permits",
+    "schedule_control_state_digest": "custom_messages.schedule_permits",
+    "schedule_reviewed_state_digest": "custom_messages.schedule_permits",
+    "schedule_reviewed_change_digest": "custom_messages.schedule_permits",
+    "schedule_mutation_digest": "custom_messages.schedule_permits",
+    "ScheduleMutationPermit": "custom_messages.schedule_permits",
+    "build_schedule_mutation_permit": "custom_messages.schedule_permits",
+    "require_schedule_mutation_permit": "custom_messages.schedule_permits",
+    "encrypted_member": "ua_kernel.transfer.format",
+    "default_adapter_registry": "external_adapters",
+    "CHANGE_LEDGER_TABLE": "storage.change_ledger_schema",
+    "CHANGE_REQUESTS_TABLE": "storage.change_ledger_schema",
+    "CHANGE_REVIEWS_TABLE": "storage.change_ledger_schema",
+    "CHANGE_CASES_TABLE": "storage.change_ledger_schema",
+    "CHANGE_PERSON_COLUMN": "storage.change_ledger_schema",
+    "ALL_FIELDS": "storage.change_ledger_schema",
+    "CHANGED_FIELDS_COLUMN": "storage.change_ledger_schema",
+    "OLDER_ENTRY_FIELDS": "storage.change_ledger_schema",
+    "RECORD_LABEL_COLUMN": "storage.change_ledger_schema",
+    "TOKEN_DIGEST_COLUMN": "storage.change_ledger_schema",
+    "ROOT_TASK_ID_COLUMN": "storage.change_ledger_schema",
+    "NOTICED_POSITION_COLUMN": "storage.change_ledger_schema",
+    "RequestState": "storage.change_ledger_schema",
+    "ledger_table_statements": "storage.change_ledger_schema",
+    "ensure_ledger_tables": "storage.change_ledger_schema",
+    "is_result_folder_name": "custom_tools.research_names",
+    "result_folder_name": "custom_tools.research_names",
+    "task_folder_name": "custom_tools.research_names",
+    "safe_slug": "custom_tools.research_names",
+    "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
+    "security_layer_mode": "runtime_settings.security",
+    "website_base_url": "runtime_settings.network",
 }
 
 
@@ -2166,6 +2200,30 @@ def test_storage_does_not_import_assistant_gateway() -> None:
         _runtime_module_graph(), "storage", forbidden_prefix="assistant_gateway"
     )
     assert violations == [], f"storage imports assistant_gateway: {violations}"
+
+
+def test_storage_does_not_import_custom_agents() -> None:
+    """Storage repositories must not import agent runtime modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="custom_agents"
+    )
+    assert violations == [], f"storage imports custom_agents: {violations}"
+
+
+def test_storage_does_not_import_knowledge_base() -> None:
+    """Storage repositories must not import knowledge_base service modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="knowledge_base"
+    )
+    assert violations == [], f"storage imports knowledge_base: {violations}"
+
+
+def test_storage_does_not_import_runtime_hosting() -> None:
+    """Storage repositories must not import runtime_hosting orchestration modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="runtime_hosting"
+    )
+    assert violations == [], f"storage imports runtime_hosting: {violations}"
 
 
 def test_custom_transport_does_not_import_storage() -> None:
@@ -2269,10 +2327,10 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert _strongly_connected_components(strict_lazy_graph) == []
     assert len(_strongly_connected_components(all_lazy_graph)) == 1
 
-    # 10. Layer-boundary helpers catch planted upward and non-root entry-point imports (C11)
+    # 10. Layer-boundary helpers catch planted upward and non-root entry-point imports
     planted_layers = {
         "ua_kernel.x": {"storage.y", "ua_kernel.ok"},
-        "storage.z": {"assistant_gateway.w"},
+        "storage.z": {"assistant_gateway.w", "custom_agents.c", "knowledge_base.k", "runtime_hosting.h"},
         "custom_transport.a": {"storage.b"},
         "docker.launch_headless": {"team_services.process"},
         "assistant_cli": {"team_services.process"},
@@ -2283,6 +2341,15 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="assistant_gateway") == [
         ("storage.z", "assistant_gateway.w")
     ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="custom_agents") == [
+        ("storage.z", "custom_agents.c")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="knowledge_base") == [
+        ("storage.z", "knowledge_base.k")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="runtime_hosting") == [
+        ("storage.z", "runtime_hosting.h")
+    ]
     assert _find_package_edge_violations(planted_layers, "custom_transport", forbidden_prefix="storage") == [
         ("custom_transport.a", "storage.b")
     ]
@@ -2290,7 +2357,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         planted_layers, "team_services.process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS
     ) == ["docker.launch_headless"]
 
-    # 11. Layer-boundary helpers fail closed on missing src_prefix, forbidden_prefix, or target_module (C14)
+    # 11. Layer-boundary helpers fail closed on missing src_prefix, forbidden_prefix, or target_module
     with pytest.raises(AssertionError, match="src_prefix"):
         _find_package_edge_violations(planted_layers, "renamed_pkg", forbidden_prefix="storage")
     with pytest.raises(AssertionError, match="forbidden_prefix"):
@@ -2298,7 +2365,7 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     with pytest.raises(AssertionError, match="not found in graph"):
         _find_non_root_importers(planted_layers, "team_services.renamed_process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS)
 
-    # 12. Moved-symbol canonical-owner guard catches non-owner shim imports (C12)
+    # 12. Moved-symbol canonical-owner guard catches non-owner shim imports
     shim_trees = {
         "custom_agents/sneaky.py": ast.parse("from secure_tools.chat_commands import ACCOUNTS_SHARE\n"),
     }

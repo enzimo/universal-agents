@@ -46,8 +46,8 @@ from ua_kernel import safe_open
 from assistant_gateway.storage_usage import GIGABYTE, readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from knowledge_base.milestones import public_page_label
-from knowledge_base.records import KnowledgeBaseStats
-from knowledge_base.vocabulary import LOWEST_REVISION_MILESTONE
+from custom_messages.records.knowledge import KnowledgeBaseStats
+from ua_kernel.knowledge.vocabulary import LOWEST_REVISION_MILESTONE
 from ua_kernel.instance_layout import EXPORTS_DIRNAME, IMPORT_DIRNAME, InstanceLayout
 from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings

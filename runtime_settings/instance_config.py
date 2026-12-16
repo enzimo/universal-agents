@@ -33,7 +33,7 @@ from default_values import (
 )
 from env_secrets import get_env_with_file_fallback
 from storage.postgres_connection import with_bundled_postgres_address
-from runtime_settings.secrets_source import (
+from ua_kernel.secrets_source import (
     SECRETS_SOURCE_ENVIRONMENT,
     SecretsSource,
     normalize_secrets_source,
@@ -2126,7 +2126,7 @@ class LaunchSettings(BaseModel):
     env_file_path: Optional[str] = None
     # env_file: secrets live in env_file_path (team.env). environment: only the
     # process environment and Docker secrets (*_FILE) hold them; no env file is
-    # written or read (runtime_settings.secrets_source).
+    # written or read (ua_kernel.secrets_source).
     secrets_source: SecretsSource = cast(SecretsSource, LAUNCH_DEFAULTS.secrets_source.value)
 
     @field_validator("secrets_source", mode="before")

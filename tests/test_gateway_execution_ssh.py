@@ -37,7 +37,7 @@ from custom_messages.contracts.access_v2 import (
     ChangeApprovalMode,
     ChangeApprovalRecordV1,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     EnrolledSSHTargetV1,

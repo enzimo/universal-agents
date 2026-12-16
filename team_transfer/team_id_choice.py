@@ -24,12 +24,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from team_transfer.errors import NewTeamIdRefused, TransferError
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
 from ua_kernel.team_ids import RECEIPT_TEAM_ID, TeamIds
 
 if TYPE_CHECKING:
     from ua_kernel.instance_layout import InstanceLayout
-    from team_transfer.format import TransferManifestV1
+    from ua_kernel.transfer.format import TransferManifestV1
 
 
 def suggested_team_id(exported: str) -> str:

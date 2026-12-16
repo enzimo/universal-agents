@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     CODE_CONFLICT,
     CODE_EXISTS,
     CODE_FROZEN,
@@ -15,8 +15,9 @@ from knowledge_base.records import (
     KnowledgeError,
 )
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ContributionStatus, KnowledgeSpace
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from ua_kernel.knowledge.vocabulary import ContributionStatus, KnowledgeSpace
+from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
 from storage.knowledge_repository import (
     KNOWLEDGE_TABLE_COLUMNS,
     create_knowledge_repository,

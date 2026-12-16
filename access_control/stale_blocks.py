@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from access_catalog.catalog import ToolCatalog, missing_operation
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,

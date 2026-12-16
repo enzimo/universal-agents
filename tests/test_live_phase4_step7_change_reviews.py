@@ -119,12 +119,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository, pinned_memory_record_digest

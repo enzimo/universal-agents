@@ -31,7 +31,7 @@ from custom_tools.file_change_ledger import (
 from custom_tools.path_policy import PathPolicyError
 from storage.change_ledger import ChangeRefused
 from custom_tools.runtime_context import get_agent_ref
-from custom_tools.single_page_site_tools import website_base_url
+from runtime_settings.network import website_base_url
 from custom_tools.workspace_scope import current_workspace_scope
 from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,

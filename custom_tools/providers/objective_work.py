@@ -17,12 +17,12 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationOperation,
-    agent_tool_authority_mode,
     build_schedule_mutation_permit,
     is_system_managed_schedule,
 )
+from custom_agents.schedule_management import agent_tool_authority_mode
 from custom_agents.schedule_store import (
     schedule_claim_scope_for_agent,
     schedule_record_digest,

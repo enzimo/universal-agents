@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator
 
-from secure_tool_broker.redaction import SECRET_VALUE_RE
+from ua_kernel.redaction import SECRET_VALUE_RE
 
 
 @dataclass(frozen=True)

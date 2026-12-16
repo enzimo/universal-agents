@@ -48,7 +48,7 @@ from docker.nats_service import (
 from instance_upgrades.protocol1_ids import load_saved_for_check
 from internal_credentials import remove_env_file_keys
 from ua_kernel.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import resolve_launch_env_file_path
+from ua_kernel.secrets_source import resolve_launch_env_file_path
 from runtime_settings.transport import (
     drop_retired_nats_auth_settings,
     present_removed_nats_auth_env_vars,
@@ -58,7 +58,7 @@ from runtime_settings.transport import (
     split_nats_servers,
     transport_config_non_local_nats_signal,
 )
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from ua_kernel.nats_endpoints import is_local_nats_endpoint, nats_endpoint_host
 
 if TYPE_CHECKING:

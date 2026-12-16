@@ -20,7 +20,8 @@ from custom_messages.wire.authority_bindings import is_schedule_permit_binding
 from storage.schedule_worker_repository import ScheduleWorkerRepository
 from storage.schedule_occurrences import ensure_occurrence_schema
 from storage.scheduled_run_problems import ScheduledRunProblems
-from storage.change_ledger import ensure_ledger_tables, record_task_request_state, require_same_request_identity
+from storage.change_ledger_schema import ensure_ledger_tables
+from storage.change_ledger import record_task_request_state, require_same_request_identity
 from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,

@@ -31,7 +31,7 @@ from assistant_gateway.onboarding_engine import (
 )
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from docker.launch_headless import resolve_env_file_path
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT
 
 # Every name onboarding may require or read; cleared so the host running the
 # tests cannot supply them by accident.

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from access_control.people import PERSON_ROLE_MEMBER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import gateway_profile
 from custom_agents import agent_requests

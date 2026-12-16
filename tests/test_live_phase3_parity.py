@@ -226,7 +226,7 @@ from runtime_settings.security import reject_removed_signing_key_env_vars
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
-from storage.change_ledger import RequestState
+from storage.change_ledger_schema import RequestState
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

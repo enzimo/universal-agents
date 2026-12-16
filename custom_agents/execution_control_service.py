@@ -35,7 +35,7 @@ from runtime_hosting.authorization import (
     SSHDisabledError,
 )
 from runtime_hosting.builds import DeterministicBuilder, OpenShellRustBuilder
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     ArtifactKind,

@@ -681,7 +681,7 @@ async def test_b13_prepare_install_records_zero_repair_anomalies_for_task_and_fi
 
 def test_team_transfer_fixed_message_with_attachment_markdown_roundtrip() -> None:
     """C08: Team-transfer Markdown round-trips fixed_message with attachment; allows text edit, forbids tampering."""
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.schedule_markdown import edited_schedule, parse_schedule, render_schedule
 
     doc = ScheduledMessage(

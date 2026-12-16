@@ -54,7 +54,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Iterable, Literal
+from typing import Any, Final, Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -73,7 +73,7 @@ from custom_messages.contracts.credentials_v1 import (
     ToolSetupResultV1,
 )
 from custom_messages.contracts.tool_setup_spec_v1 import EXTERNAL_STEP_BY_ADMINISTRATOR
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 
 # The interrupt that pauses TeamLead's turn, and the task blocker it records.
 TOOL_SETUP_RUN_KIND = "tool_setup_run"
@@ -83,20 +83,20 @@ PIECE_ACCESS = "access"
 PAGE_KINDS = frozenset({TOOL_SETUP_SIGN_IN, TOOL_SETUP_ACCOUNT_LINK, TOOL_SETUP_TEAM_SIGN_IN_APP, TOOL_SETUP_EXTERNAL_STEP})
 PieceKind = Literal["access", "sign_in", "account_link", "team_sign_in_app", "external_step"]
 
-PENDING = "pending"
-WAITING = "waiting"
-DONE = "done"
-SKIPPED = "skipped"
-DECLINED = "declined"
-DENIED = "denied"
-FAILED = "failed"
+PENDING: Final = "pending"
+WAITING: Final = "waiting"
+DONE: Final = "done"
+SKIPPED: Final = "skipped"
+DECLINED: Final = "declined"
+DENIED: Final = "denied"
+FAILED: Final = "failed"
 PieceStatus = Literal["pending", "waiting", "done", "skipped", "declined", "denied", "failed"]
 STOPPING = frozenset({DECLINED, DENIED, FAILED})
 SETTLED = frozenset({DONE, SKIPPED})
 
-RUN_WAITING = "waiting"
-RUN_FINISHED = "finished"
-RUN_STOPPED = "stopped"
+RUN_WAITING: Final = "waiting"
+RUN_FINISHED: Final = "finished"
+RUN_STOPPED: Final = "stopped"
 TASK_ENDED_STOP_REASON = "task_ended"
 RunStatus = Literal["waiting", "finished", "stopped"]
 

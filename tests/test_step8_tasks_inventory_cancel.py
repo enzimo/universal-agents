@@ -36,7 +36,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from access_control.people_directory import PeopleDirectory
 from runtime_settings.instance_config import GatewayInstanceConfig
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

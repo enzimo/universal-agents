@@ -55,7 +55,8 @@ from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from storage.access_repository import AccessRepository
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
-from storage.change_ledger import RequestState, open_request
+from storage.change_ledger_schema import RequestState
+from storage.change_ledger import open_request
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.coordination_repository import (
     NoteState,
@@ -1353,7 +1354,8 @@ def test_cp5_claim_extend_release_note_rules_and_idempotency(tmp_path: Path) -> 
     assert bob_claim["outcome"] == "ok"
 
     # 10. Closing req_a via real close_request ends its claims (C27) and refuses later claim/extend/note/wait with request_closed.
-    from storage.change_ledger import RequestState, close_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request
 
     with coord.connect() as conn:
         conn.begin_write()
@@ -1670,7 +1672,8 @@ def test_cp6_unknown_person_release_answers_not_found_without_error_c28(
 def _run_c27_close_request_lifecycle(settings: StorageSettings, dialect: Any) -> None:
     """C27: close_request ends active claims, starts 1-day note TTL (+23h visible, +25h gone, +8d pruned), and wakes waiters."""
 
-    from storage.change_ledger import RequestState, close_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request
     from storage.coordination_repository import (
         RESOURCE_NOTES_TABLE,
         WORK_CLAIMS_TABLE,
@@ -3114,7 +3117,8 @@ def test_cp7_repeat_terminal_close_skips_coordination_cleanup_c32(
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
     from storage import coordination_repository as coord_mod
-    from storage.change_ledger import RequestState, close_request, record_task_request_state
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, record_task_request_state
 
     settings = _settings(tmp_path, "cp7_c32.db")
     coord = create_coordination_repository(settings)
@@ -3299,7 +3303,7 @@ def test_cp7_covered_team_services_record_busy_replies(tmp_path: Path) -> None:
 
     from custom_messages.enums import ChangeRefusal
     from custom_messages.wire.frame import body_model
-    from knowledge_base.records import KnowledgeError
+    from custom_messages.records.knowledge import KnowledgeError
     from storage.change_ledger import ChangeRefused
     from team_services.knowledge import _ledger_refusal_details
     from team_services.memory import MemoryOperations
@@ -3805,7 +3809,8 @@ def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
 
     from custom_messages.enums import ObjectiveStatus
     from custom_messages.records.objectives import ObjectiveRecord
-    from storage.change_ledger import RequestState, close_request, open_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, open_request
     from storage.coordination_repository import (
         WORK_CLAIMS_TABLE,
         WORK_WAITS_TABLE,

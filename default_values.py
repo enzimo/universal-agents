@@ -8,14 +8,14 @@ from typing import Any, Generic, Optional, TypeVar
 from custom_messages.contracts.authorization_presentation_mode import (
     AuthorizationPresentationMode,
 )
-from ua_kernel.env_constants import (
+from ua_kernel.memory_defaults import (
     DEFAULT_FACT_SUMMARY_MAX_CHARS,
     DEFAULT_FACT_SUMMARY_MIN_CHARS,
     FACT_SUMMARY_MAX_CHARS_KEY,
     FACT_SUMMARY_MIN_CHARS_KEY,
 )
 from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS
-from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from ua_kernel.schedule_worker_defaults import (
     SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,

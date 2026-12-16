@@ -79,8 +79,8 @@ from ua_kernel.broker_defaults import (
 from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
 from secure_tools.chat_commands import UPGRADE_COMMAND
-from size_presentation import size_words
-from team_transfer.export_requests import (
+from ua_kernel.size_presentation import size_words
+from ua_kernel.transfer.export_requests import (
     EXPORT_PAGE_CLOSED,
     EXPORT_PAGE_CREATED,
     EXPORT_PAGE_EXPORTING,
@@ -105,7 +105,7 @@ from team_transfer.export_requests import (
     supervisor_runs_exports,
     write_export_request,
 )
-from team_transfer.titles import section_title
+from ua_kernel.transfer.titles import section_title
 
 LOGGER = logging.getLogger(__name__)
 
@@ -481,7 +481,7 @@ def _stop_if_restored(session: Any) -> None:
 def _submission_problem(session: Any, form: Mapping[str, Any]) -> str:
     """Why this submission cannot start an export, or "" when it can."""
 
-    from team_transfer.crypto import TransferKeyError, check_passphrase
+    from ua_kernel.transfer.crypto import TransferKeyError, check_passphrase
 
     person = current_person(str(session.owner_canonical_user_id or ""))
     if person is not None and not person.active:

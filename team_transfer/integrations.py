@@ -48,7 +48,7 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,

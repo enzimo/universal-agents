@@ -32,14 +32,14 @@ from typing import Any, Final, Iterator
 
 from pydantic import ValidationError
 
-from team_transfer.crypto import (
+from ua_kernel.transfer.crypto import (
     TransferKeys,
     canonical_json,
     derive_keys,
     manifest_mac,
     verify_manifest,
 )
-from team_transfer.format import (
+from ua_kernel.transfer.format import (
     MANIFEST_MEMBER,
     MEMBER_ROOTS,
     TRANSFER_FORMAT,

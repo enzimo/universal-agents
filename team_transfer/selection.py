@@ -2,7 +2,7 @@
 
 from typing import Any
 
-from team_transfer.errors import TransferError
+from ua_kernel.transfer.errors import TransferError
 
 
 def record_key(section: str, raw: dict[str, Any]) -> str:

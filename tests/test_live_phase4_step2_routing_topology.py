@@ -36,7 +36,7 @@ import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
 from assistant_gateway.application.delivery_projection import (

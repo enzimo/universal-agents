@@ -107,7 +107,7 @@ from access_control.entities import AgentPrincipal, PersonPrincipal, operation_i
 from ua_kernel.safe_open import UnsafePath
 from assistant_gateway.attachments import extract_attachment_paths
 from config_loader import get_config
-from custom_agents.tool_setup_runs import run_id_for
+from custom_messages.records.tool_setup_runs import run_id_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -176,7 +176,7 @@ from runtime_hosting.authorization import (
     SSHCallerContext,
     SSHCapability,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     ExecutionActivationKind,

@@ -717,8 +717,9 @@ async def test_f9_f10_knowledge_merge_change_ledger_refusals_and_conflict_switch
     """F9 & F10: knowledge.merge emits schema-valid change_conflict/needs_person_decision/request_closed/record_busy
     and honors request_conflict_checks."""
 
-    from knowledge_base.records import KnowledgeError
-    from storage.change_ledger import RequestState, close_request, open_request
+    from custom_messages.records.knowledge import KnowledgeError
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, open_request
 
     env = _setup(tmp_path)
     curator_session = SimpleNamespace(agent="curator-1", agent_type="KnowledgeCuratorAgent")

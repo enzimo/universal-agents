@@ -55,7 +55,7 @@ from runtime_hosting.authorization import (
     SSHDisabledError,
     SSHSettingsUnusableError,
 )
-from runtime_hosting.execution_contracts import InteractiveSessionV1, OwnerScopeKind
+from custom_messages.contracts.execution_v1 import InteractiveSessionV1, OwnerScopeKind
 from runtime_hosting.ssh import (
     MAX_PTY_WRITE_BYTES,
     CatalogSSHCredentialMaterialProvider,
@@ -81,7 +81,7 @@ from ua_kernel.broker_defaults import (
     EXECUTION_SSH_REVOKE_SESSION_ROUTE,
     EXECUTION_SSH_REVOKE_TARGET_ROUTE,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tools.providers import ToolContext, ValidatedAction
 from storage.config import StorageSettings
 from storage.execution_control_repository import (

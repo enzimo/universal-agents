@@ -56,8 +56,8 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
-from knowledge_base.sensitive_content import SensitiveContentRules
-from storage.change_ledger import CHANGE_REQUESTS_TABLE, RequestState
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
+from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState
 from storage.coordination_repository import (
     CHANGE_REQUESTS_KIND_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,

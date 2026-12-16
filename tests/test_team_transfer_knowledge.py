@@ -9,8 +9,8 @@ from typing import Any
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
@@ -169,7 +169,7 @@ def test_knowledge_longer_than_inline_limit_travels_whole(tmp_path: Path) -> Non
 
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
-    from runtime_settings.knowledge import KnowledgeWriteLimits
+    from ua_kernel.knowledge.limits import KnowledgeWriteLimits
     from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES
 
     def repository(config: Path):

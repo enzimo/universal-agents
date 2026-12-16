@@ -54,7 +54,7 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_WAITING,
     RunPieceV1,
@@ -1420,7 +1420,13 @@ async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recove
 
     from custom_agents import tool_setup_run_runtime
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING, WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        PIECE_ACCESS,
+        RUN_WAITING,
+        WAITING,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
 
     clock = _FakeClock()
     trust, _lead_id, ts_id = _build_identities()

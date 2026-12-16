@@ -1144,7 +1144,7 @@ def test_scoped_environment_logs_count_at_info_and_withheld_names_at_debug_witho
 def _export_request(requests_dir: Path, export_id: str, minute: int) -> None:
     from datetime import datetime, timezone
 
-    from team_transfer.export_requests import TeamExportRequestV1, write_export_request
+    from ua_kernel.transfer.export_requests import TeamExportRequestV1, write_export_request
 
     write_export_request(
         requests_dir,

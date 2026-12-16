@@ -30,7 +30,8 @@ from custom_messages.enums import MessageMetaType
 from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX, person_system_schedule_name
 from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from storage.access_repository import AccessRepository
-from storage.change_ledger import ChangeRequestStore, ChangeWriterKind, RequestState
+from storage.change_ledger import ChangeRequestStore, ChangeWriterKind
+from storage.change_ledger_schema import RequestState
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token

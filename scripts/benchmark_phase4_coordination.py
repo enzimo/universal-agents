@@ -95,7 +95,7 @@ from custom_messages.records.objectives import (  # noqa: E402
     ObjectiveSuccessCriterion,
     objective_version,
 )
-from knowledge_base.records import (  # noqa: E402
+from custom_messages.records.knowledge import (  # noqa: E402
     CODE_CONFLICT,
     KnowledgeActor,
     KnowledgeError,
@@ -103,7 +103,7 @@ from knowledge_base.records import (  # noqa: E402
     PageDraft,
     PageKey,
 )
-from knowledge_base.vocabulary import (  # noqa: E402
+from ua_kernel.knowledge.vocabulary import (  # noqa: E402
     ActorKind,
     ChangeKind,
     KnowledgeSpace,
@@ -119,12 +119,12 @@ from storage.change_ledger import (  # noqa: E402
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables  # noqa: E402
 from storage.config import StorageSettings, resolve_storage_settings  # noqa: E402
 from storage.coordination_repository import (  # noqa: E402
     WORK_CLAIMS_TABLE,

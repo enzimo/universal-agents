@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
-from secure_tools.auth_methods import SIGN_IN_STATUS_COMMAND
+from ua_kernel.auth_methods import SIGN_IN_STATUS_COMMAND
 from secure_tools.broker_pages import SIGN_IN_MAY_REMAIN_FIELD
 from assistant_gateway.application.ports import (
     GatewayClock,

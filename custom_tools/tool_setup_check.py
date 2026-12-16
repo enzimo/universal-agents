@@ -37,7 +37,7 @@ from urllib.request import Request, urlopen
 from access_control.account_sharing import TeamAccountSharing
 from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.identity import IdentityRejected
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccountMode,
@@ -63,7 +63,7 @@ from custom_tools.call_arg_rules import (
 )
 from custom_tools.runtime_context import get_agent_ref
 from id_generation import new_id
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 from storage.access_repository import AccessRepository
 

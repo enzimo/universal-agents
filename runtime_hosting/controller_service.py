@@ -22,7 +22,7 @@ from runtime_hosting.execution_adapters import (
     LocalBatchExecutionAdapter,
     OpenShellBatchExecutionAdapter,
 )
-from runtime_hosting.execution_contracts import ExecutionBackendKind, ManagedServiceV1
+from custom_messages.contracts.execution_v1 import ExecutionBackendKind, ManagedServiceV1
 from runtime_hosting.kubernetes import (
     KubectlJobClient,
     KubectlResourceClient,

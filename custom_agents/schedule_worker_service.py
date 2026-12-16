@@ -33,10 +33,7 @@ from custom_agents.schedule_definition_identity import (
     build_definition_record,
     schedule_definition_digest,
 )
-from custom_agents.schedule_management import (
-    ScheduleMutationPermit,
-    schedule_control_state_digest,
-)
+from custom_messages.schedule_permits import ScheduleMutationPermit, schedule_control_state_digest
 from custom_agents.schedule_readiness import (
     effective_requirements,
     prepare_schedule_access,

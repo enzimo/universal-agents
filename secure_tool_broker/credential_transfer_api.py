@@ -75,14 +75,14 @@ def _key(encoded: str) -> bytes:
 
 
 def encrypt_records(request: CredentialExportRequestV1, records: list[dict[str, Any]]) -> CredentialExportResultV1:
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
 
     document = SectionDocumentV1(
         section=BROKER_CREDENTIALS_SECTION, schema_version=BROKER_CREDENTIALS_SCHEMA_VERSION, records=records
     )
     ciphertext = encrypt_with_key(canonical_json(document.model_dump(mode="json")), _key(request.encryption_key_b64))
-    from team_transfer.container import MAX_MEMBER_BYTES
+    from ua_kernel.transfer.container import MAX_MEMBER_BYTES
 
     if len(ciphertext) > MAX_MEMBER_BYTES:
         raise ValueError("credential transfer exceeds the archive member limit")
@@ -97,8 +97,8 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
     the team id the import gave the team (``renamed_credential_owners``).
     """
 
-    from team_transfer.crypto import decrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import decrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
     from team_transfer.sections import upgrade_records
     from ua_kernel.team_ids import TeamIds
 
@@ -114,7 +114,7 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
 
 
 async def _payload(request: web.Request) -> Any:
-    from team_transfer.container import MAX_MEMBER_BYTES
+    from ua_kernel.transfer.container import MAX_MEMBER_BYTES
 
     try:
         # Only these operator routes accept a transfer-sized request. Ordinary

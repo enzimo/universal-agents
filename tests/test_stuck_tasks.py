@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 import custom_agents.stuck_tasks as stuck_tasks_module
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_attachments import (
@@ -25,7 +25,7 @@ from custom_agents.conversation_attachments import (
     QUESTION_ANSWER_MESSAGE_TYPE,
     task_files_details,
 )
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_tasks import (
@@ -55,7 +55,14 @@ from custom_agents.task_steering_runtime import (
 from custom_agents import paused_wait_resume, tool_setup_run_runtime
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
-from custom_agents.tool_setup_runs import DONE, RUN_FINISHED, RUN_WAITING, TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
+from custom_messages.records.tool_setup_runs import (
+    DONE,
+    RUN_FINISHED,
+    RUN_WAITING,
+    TOOL_SETUP_RUN_KIND,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,

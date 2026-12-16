@@ -28,7 +28,7 @@ from assistant_gateway.application.tool_setup import GatewayToolSetups
 from custom_agents import access_runtime
 from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
 from access_catalog.catalog import CatalogSource
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     WORK_STEP_ID,
     ToolSetupRunV1,
     needs_workflow,

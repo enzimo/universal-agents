@@ -5,7 +5,7 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator
 
-from ua_kernel.env_constants import (
+from ua_kernel.memory_defaults import (
     DEFAULT_FACT_SUMMARY_MAX_CHARS,
     DEFAULT_FACT_SUMMARY_MIN_CHARS,
     FACT_SUMMARY_MAX_CHARS_KEY,

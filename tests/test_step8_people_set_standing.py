@@ -1094,7 +1094,7 @@ def test_c28_prepare_skips_immediate_iteration_0_upkeep_sweep(tmp_path: Path, mo
 def test_f3_delete_objective_records_checks_owner_before_touching_dependents(backend: str, tmp_path: Path) -> None:
     """F3 / SEC-2: delete_objective_records checks owner_canonical_user_id on objectives FIRST and preserves other owner's plans/policies."""
 
-    from custom_agents.durable_owner_scope import manager_durable_scope_id
+    from ua_kernel.durable_owner_scope import manager_durable_scope_id
     from custom_messages.enums import ObjectiveWorkPolicyStatus, PlanStatus
     from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkPolicy
     from custom_messages.records.plans import PlanRecord

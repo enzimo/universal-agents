@@ -23,7 +23,7 @@ from default_values import (
     MIN_STEERING_HOLD_SECONDS,
 )
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.settings import SettingsSection
 from team_transfer.sections import upgrade_records
 

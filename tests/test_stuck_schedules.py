@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
 )

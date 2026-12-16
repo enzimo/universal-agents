@@ -93,7 +93,7 @@ from typing import Any, Awaitable, Callable, Iterable, Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.person_settings import PersonSettings
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints

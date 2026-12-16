@@ -50,8 +50,8 @@ from runtime_settings.transport import (
 from team_transfer.sections import ExportSource, RecordOutcome, SectionExport, SectionFiles
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingV1, SettingsSection
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from tests.pinned_memory_support import new_instance
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config.example.yaml"

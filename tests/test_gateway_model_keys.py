@@ -30,7 +30,7 @@ from custom_messages.endpoints import (
     checked_endpoint_url,
     endpoint_address,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 
 ACTOR = GatewayActorContext(channel_name="website", user_id="u", chat_id="c", canonical_user_id="usr_alice")
 

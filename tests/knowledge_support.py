@@ -15,8 +15,8 @@ from uuid import uuid4
 
 import pytest
 
-from knowledge_base.records import KnowledgeActor
-from knowledge_base.vocabulary import ActorKind
+from custom_messages.records.knowledge import KnowledgeActor
+from ua_kernel.knowledge.vocabulary import ActorKind
 from storage.config import StorageSettings, resolve_storage_settings
 
 BACKENDS = [

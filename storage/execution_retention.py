@@ -41,8 +41,8 @@ from pathlib import Path
 from typing import Any
 
 from ua_kernel import safe_open
-from runtime_hosting.artifacts import artifact_store_lock
-from runtime_hosting.execution_contracts import TERMINAL_RUN_ATTEMPT_STATUSES
+from ua_kernel.artifact_locks import artifact_store_lock
+from custom_messages.contracts.execution_v1 import TERMINAL_RUN_ATTEMPT_STATUSES
 from storage.config import StorageSettings
 from storage.retention_runner import (
     RetentionRuleContext,

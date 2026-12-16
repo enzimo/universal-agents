@@ -30,7 +30,7 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import TIMED_WAIT_RESPONSE_KIND
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
@@ -833,7 +833,7 @@ def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_row
 
     import json
 
-    from custom_agents.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
     from storage.config import resolve_storage_settings
     from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
 
@@ -932,7 +932,13 @@ def test_c21_unreadable_waiting_setup_run_does_not_block_outlived_run_sweep(
     import json
 
     from custom_agents.access_runtime import withdraw_requests_of_finished_tasks
-    from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, TASK_ENDED_STOP_REASON, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        RUN_STOPPED,
+        RUN_WAITING,
+        TASK_ENDED_STOP_REASON,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
     from storage.config import resolve_storage_settings
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 

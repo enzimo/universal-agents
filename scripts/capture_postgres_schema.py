@@ -522,17 +522,17 @@ def open_all_postgres_stores(
 
     # 3. Standalone table initializers (not backed by a repository class).
     try:
-        from storage.change_ledger import ensure_ledger_tables
+        from storage.change_ledger_schema import ensure_ledger_tables
 
         with connect_postgres(dsn) as conn:
             ensure_ledger_tables(conn, POSTGRES)
             conn.commit()
-        opened.append("storage.change_ledger.ensure_ledger_tables")
+        opened.append("storage.change_ledger_schema.ensure_ledger_tables")
     except ModuleNotFoundError:
         if strict:
-            errors.append("missing module storage.change_ledger")
+            errors.append("missing module storage.change_ledger_schema")
     except Exception as exc:
-        errors.append(f"storage.change_ledger.ensure_ledger_tables: {exc}")
+        errors.append(f"storage.change_ledger_schema.ensure_ledger_tables: {exc}")
 
     try:
         from storage.operation_outcomes import ensure_outcome_table

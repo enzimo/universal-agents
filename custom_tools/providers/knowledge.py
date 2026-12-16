@@ -23,9 +23,15 @@ from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from custom_tools.tool_results import failed
 from knowledge_base.milestones import NoticeSender
-from knowledge_base.records import CODE_DISABLED, KnowledgeActor, KnowledgeError, KnowledgePage, SearchHit
+from custom_messages.records.knowledge import (
+    CODE_DISABLED,
+    KnowledgeActor,
+    KnowledgeError,
+    KnowledgePage,
+    SearchHit,
+)
 from knowledge_base.service import DraftInput, KnowledgeService, PageView, WriteResult, knowledge_service_for
-from knowledge_base.vocabulary import ActorKind
+from ua_kernel.knowledge.vocabulary import ActorKind
 from runtime_settings.knowledge import knowledge_settings
 from storage.access_repository import AccessRepository
 

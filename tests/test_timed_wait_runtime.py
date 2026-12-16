@@ -59,7 +59,7 @@ from custom_agents.timed_waits import (
     WaitLedger,
     timed_wait_record,
 )
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,

@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import TransferError, export_source, export_team, import_team

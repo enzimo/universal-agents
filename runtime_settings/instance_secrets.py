@@ -31,10 +31,12 @@ from internal_credentials import (
     merge_env_file,
     parse_env_file,
 )
-from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
 from runtime_settings.transport import split_nats_servers
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
 from ua_kernel.nats_endpoints import is_local_nats_endpoint
+from ua_kernel.removed_env_vars import (
+    REMOVED_NATS_AUTH_ENV_VARS,
+    REMOVED_SIGNING_KEY_ENV_VARS,
+)
 
 GENERATE_CREDENTIALS_MODULE = "scripts.generate_internal_credentials"
 # Where the docs explain supplying secrets from the environment.

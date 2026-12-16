@@ -14,13 +14,21 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Iterable,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+    TypeGuard,
+)
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from custom_transport.protocol1.nats_jwt import NatsSigningKey
     from custom_transport.protocol1.nats_operator import HostBootstrapNatsCredential
-    from runtime_settings.transport import TransportSettings
 
 from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.jetstream_account import reported_bytes, request_account_info
@@ -638,6 +646,65 @@ def _plaintext_cluster_refusal_error(hosts: Sequence[str]) -> ValueError:
     )
 
 
+class NatsTlsSettingsView(Protocol):
+    """Structural contract for the ``tls`` sub-object of transport settings."""
+
+    ca_cert_path: Any
+    client_cert_path: Any
+    client_key_path: Any
+    check_hostname: Any
+
+
+class NatsTransportSettingsView(Protocol):
+    """Structural contract for transport settings accepted without importing ``runtime_settings``."""
+
+    nats_servers: Optional[Sequence[str]]
+    nats_url: Optional[str]
+    nats_name: Optional[str]
+    subject_prefix: str
+    jetstream_enabled: bool
+    storage: str
+    replicas: int
+    ack_wait_seconds: float
+    max_deliver: int
+    duplicate_window_seconds: float
+    work_max_age_seconds: Optional[float]
+    process_consumer_inactive_threshold_seconds: float
+    tls: NatsTlsSettingsView
+
+
+_TRANSPORT_SETTINGS_ATTRS: tuple[str, ...] = (
+    "nats_servers",
+    "nats_url",
+    "nats_name",
+    "subject_prefix",
+    "jetstream_enabled",
+    "storage",
+    "replicas",
+    "ack_wait_seconds",
+    "max_deliver",
+    "duplicate_window_seconds",
+    "work_max_age_seconds",
+    "process_consumer_inactive_threshold_seconds",
+    "tls",
+)
+_TLS_SETTINGS_ATTRS: tuple[str, ...] = (
+    "ca_cert_path",
+    "client_cert_path",
+    "client_key_path",
+    "check_hostname",
+)
+
+
+def _is_transport_settings_view(obj: object) -> TypeGuard[NatsTransportSettingsView]:
+    """Verify ``obj`` satisfies ``NatsTransportSettingsView`` including a well-shaped ``tls``."""
+
+    if not all(hasattr(obj, attr) for attr in _TRANSPORT_SETTINGS_ATTRS):
+        return False
+    tls = getattr(obj, "tls", None)
+    return tls is not None and all(hasattr(tls, attr) for attr in _TLS_SETTINGS_ATTRS)
+
+
 @dataclass(frozen=True)
 class NatsTlsOptions:
     """Typed NATS TLS client options passed into ``nats_transport_config_from_settings``."""
@@ -648,7 +715,7 @@ class NatsTlsOptions:
     check_hostname: bool = True
 
     @classmethod
-    def from_transport_settings(cls, transport: TransportSettings) -> "NatsTlsOptions":
+    def from_transport_settings(cls, transport: NatsTransportSettingsView) -> "NatsTlsOptions":
         tls = transport.tls
         return cls(
             ca_cert_path=_optional_path(tls.ca_cert_path),
@@ -684,7 +751,7 @@ class NatsTlsOptions:
 
 
 def nats_transport_config_from_settings(
-    transport: TransportSettings | NatsTlsOptions,
+    transport: NatsTransportSettingsView | NatsTlsOptions,
     *,
     servers: Optional[Iterable[str]] = None,
     name: Optional[str] = None,
@@ -738,10 +805,7 @@ def nats_transport_config_from_settings(
         for key, value in optional_overrides.items():
             if value is not None:
                 kwargs[key] = value
-    elif all(
-        hasattr(transport, attr)
-        for attr in ("nats_servers", "nats_url", "nats_name", "subject_prefix", "tls")
-    ):
+    elif _is_transport_settings_view(transport):
         tls = NatsTlsOptions.from_transport_settings(transport)
         kwargs["servers"] = (
             list(servers)

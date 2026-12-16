@@ -17,7 +17,7 @@ import json
 import logging
 from typing import Any, Optional
 
-from custom_agents.durable_owner_scope import MANAGER_SCOPE_PREFIX
+from ua_kernel.durable_owner_scope import MANAGER_SCOPE_PREFIX
 from custom_messages.records.objectives import ObjectiveRecord, ObjectiveWorkCheckpoint, ObjectiveWorkInstalledProfile, ObjectiveWorkPolicy, ObjectiveWorkProfileProposal, ObjectiveWorkSession
 from custom_messages.records.plans import PlanRecord
 

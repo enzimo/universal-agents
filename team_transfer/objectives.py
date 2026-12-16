@@ -45,7 +45,7 @@ from typing import Any, Callable, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -86,11 +86,11 @@ def _key(kind: ObjectiveKind, record_id: str) -> str:
 def owner_scope(config: Any) -> str:
     """The team lead's durable scope in an instance (where its objectives live)."""
 
-    from custom_agents.durable_owner_scope import manager_durable_scope_id
+    from ua_kernel.durable_owner_scope import manager_durable_scope_id
 
     scope = manager_durable_scope_id(team_id=config.gateway.team_id, named_agent_type=config.gateway.named_agent_type)
     if not scope:
-        from team_transfer.errors import TransferError
+        from ua_kernel.transfer.errors import TransferError
 
         raise TransferError("The configuration names no team lead team and agent type, so objectives have no owner.")
     return scope
@@ -110,7 +110,7 @@ def _work(storage: Any) -> Any:
 
 def _capped(records: list[Any], what: str) -> list[Any]:
     if len(records) >= _LIST_LIMIT:
-        from team_transfer.errors import TransferError
+        from ua_kernel.transfer.errors import TransferError
 
         raise TransferError(
             f"The team has {_LIST_LIMIT} or more {what}, more than the export can read at once. Close or remove "
@@ -225,7 +225,7 @@ class _Known:
 
 
 def _scope_problem(owner_agent_id: Optional[str]) -> str:
-    from custom_agents.durable_owner_scope import MANAGER_SCOPE_PREFIX
+    from ua_kernel.durable_owner_scope import MANAGER_SCOPE_PREFIX
 
     if not str(owner_agent_id or "").startswith(f"{MANAGER_SCOPE_PREFIX}:"):
         return f"it belongs to the agent {owner_agent_id}, not to the team lead's lasting records"
@@ -311,7 +311,7 @@ def _renamed_objectives(records: SectionRecords, team_ids: TeamIds) -> SectionRe
     that is not a scope (refused by ``_scope_problem``), is left as it is.
     """
 
-    from custom_agents.durable_owner_scope import MANAGER_SCOPE_PREFIX
+    from ua_kernel.durable_owner_scope import MANAGER_SCOPE_PREFIX
 
     renamed = []
     for raw in records:

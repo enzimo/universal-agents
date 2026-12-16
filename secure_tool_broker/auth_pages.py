@@ -16,7 +16,7 @@ from runtime_hosting.page_icon import favicon_link_tag
 from runtime_settings.appearance import dark_appearance_css_declarations
 from custom_messages.contracts.model_keys_v1 import MODEL_KEY_AUTH_PROVIDER
 from ua_kernel.broker_defaults import DECLINE_FIELD, DECLINE_VALUE
-from secure_tools.auth_methods import X_SIGN_IN_PROVIDER
+from ua_kernel.auth_methods import X_SIGN_IN_PROVIDER
 from secure_tool_broker.page_view import current_view
 
 LOGGER = logging.getLogger(__name__)

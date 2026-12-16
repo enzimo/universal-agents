@@ -41,7 +41,7 @@ from typing import Any
 
 from custom_agents.access_runtime import send_runtime_notice_once
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
-from custom_agents.schedule_management import is_system_managed_schedule
+from custom_messages.schedule_permits import is_system_managed_schedule
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_OVERDUE_UNCLAIMED,
     SCHEDULE_OWNER_NOT_VOUCHED,

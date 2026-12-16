@@ -10,20 +10,22 @@ from datetime import timedelta
 from access_control.people import (
     MEMBERSHIP_STATUS_ACTIVE,
     MEMBERSHIP_STATUS_REMOVED,
-    PERSON_ROLE_MEMBER,
-    PERSON_ROLE_OWNER,
     PERSON_STATUS_ACTIVE,
     PERSON_STATUS_DISABLED,
     REMOVAL_NEEDS_ADMINISTRATOR,
     ROLE_WORDS,
-    ROLES_THAT_KEEP_A_HOLDER,
     PersonStanding,
-    is_owner,
-    parse_person_role,
     person_standing,
     team_administrator,
     team_model_keys_refusal,
     team_work_owner,
+)
+from ua_kernel.person_roles import (
+    PERSON_ROLE_MEMBER,
+    PERSON_ROLE_OWNER,
+    ROLES_THAT_KEEP_A_HOLDER,
+    is_owner,
+    parse_person_role,
 )
 from assistant_gateway.application.command_help import (
     USER_LIST_USAGE,

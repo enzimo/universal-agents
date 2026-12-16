@@ -52,7 +52,7 @@ import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile

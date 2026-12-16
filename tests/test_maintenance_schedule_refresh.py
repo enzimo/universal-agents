@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from access_control.people import effective_roles
+from ua_kernel.person_roles import effective_roles
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from assistant_gateway.application.maintenance_schedules import (
     GatewayHeartbeatScheduleSettings,
@@ -58,7 +58,7 @@ from custom_agents.internal_improvement_runtime import (
     ensure_internal_improvement_schedule_for_manager,
     internal_improvement_schedule_name,
 )
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,

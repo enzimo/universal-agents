@@ -40,7 +40,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from secure_tool_broker.credential_catalog import linked_credential_state
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tools.auth_methods import X_SIGN_IN_PROVIDER, ToolSignIn, tool_sign_in
+from ua_kernel.auth_methods import X_SIGN_IN_PROVIDER, ToolSignIn, tool_sign_in
 from secure_tools.providers import ToolContext
 from access_control.tool_setup_states import SOURCE_SETUP_CHECK, ToolSetupStates, safely, verdict_from_status
 

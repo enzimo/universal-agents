@@ -21,7 +21,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from access_control.caller_tokens import CALLER_GATEWAY, CALLER_MANAGER, CALLER_OPERATOR, agent_caller_label
 from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
-from team_transfer.crypto import new_key_derivation, derive_keys
+from ua_kernel.transfer.crypto import new_key_derivation, derive_keys
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, caller_token, open_gate
 
 KEY = derive_keys("correct horse battery staple", new_key_derivation(opslimit=1, memlimit=8192)).encryption_key
@@ -254,8 +254,8 @@ async def test_the_export_teams_records_are_stored_under_the_brokers_team_when_t
     from secure_tool_broker.credential_templates import resolve_template_overrides_path
     from secure_tool_broker.credential_transfer import CredentialOwnerV1, _owner_folder, export_credentials
     from secure_tool_broker.model_keys import TEAM_SCOPE, ModelKeyStore
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
 
     exported_team = "team_research_assistant_pro"
     team = {"kind": "team", "owner_id": exported_team}
@@ -378,8 +378,8 @@ def test_temporary_credential_transfer_carries_expiry_reapplies_ttl_and_upgrades
     from secure_tool_broker.credential_catalog import collect_credential, load_catalog, resolve_secret_field
     from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
     from secure_tool_broker.credential_transfer import export_credentials, import_credentials
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     future_expiry = (now + timedelta(hours=2)).isoformat().replace("+00:00", "Z")

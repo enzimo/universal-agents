@@ -1120,10 +1120,10 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
     from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
     from custom_tools.providers.access import (
         ACCESS_REQUEST_INTERRUPT_NAME,
-        ACCESS_TOOL_NAMES,
         request_access,
         withdraw_access_request,
     )
+    from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
     from custom_tools.runtime_context import set_agent_ref
 
     cedar_bin = _require_cedar()

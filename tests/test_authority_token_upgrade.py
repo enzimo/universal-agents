@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
 from access_control.ownership import request_context_id, sent_files_access
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.task_identity import reported_schedule_run, resolve_task_identity
 from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
@@ -49,9 +49,9 @@ from runtime_settings.security import (
     reject_removed_signing_key_env_vars,
     removed_signing_key_env_problems,
 )
-from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
 from storage.access_repository import AccessRepository
-from storage.change_ledger import RequestState
+from storage.change_ledger_schema import RequestState
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.runtime_state_repository import create_runtime_state_repository
 from tests.broker_access_support import (

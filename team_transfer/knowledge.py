@@ -50,8 +50,8 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.errors import NewTeamIdRefused
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.errors import NewTeamIdRefused
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -139,7 +139,7 @@ def _removed_people(source: ExportSource) -> set[str]:
 def _row_problem(table: KnowledgeTable, row: dict[str, Any]) -> str:
     """Why this version refuses the row, or an empty string."""
 
-    from knowledge_base.vocabulary import KnowledgeSpace
+    from ua_kernel.knowledge.vocabulary import KnowledgeSpace
     from storage.knowledge_repository import KNOWLEDGE_TABLE_COLUMNS, knowledge_row_converters
 
     table_name = _TABLES[table]
@@ -190,7 +190,7 @@ def _link_problem(row: dict[str, Any], page: dict[str, Any]) -> str:
     """A retained page's current text, rather than an old export, owns its links."""
 
     from knowledge_base.text import link_targets
-    from knowledge_base.vocabulary import KnowledgeSpace
+    from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 
     target = (KnowledgeSpace(row["target_space"]), row["target_slug"])
     if target not in link_targets(KnowledgeSpace(page["space"]), page["body"]):

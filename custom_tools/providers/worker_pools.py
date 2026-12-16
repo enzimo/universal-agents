@@ -257,7 +257,7 @@ async def set_worker_pool_limit(
 
 
 def _notify_administrators(agent: Any, *, scope: str, limit: Any, reason: str, until: datetime | None) -> None:
-    from access_control.people import PERSON_ROLE_ADMIN
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from custom_agents.access_runtime import send_runtime_notice_once
     from custom_messages.contracts.access_v2 import AccessNoticeKind
 

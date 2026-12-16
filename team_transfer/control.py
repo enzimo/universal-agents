@@ -55,8 +55,8 @@ from ua_kernel.instance_layout import (
     TEAM_COMPOSITION_FILENAME,
     TEAM_TEMPLATES_FILENAME,
 )
-from team_transfer.container import TransferFileError, TransferReader, iter_files
-from team_transfer.format import TransferModel, section_files_prefix
+from ua_kernel.transfer.container import TransferFileError, TransferReader, iter_files
+from ua_kernel.transfer.format import TransferModel, section_files_prefix
 from ua_kernel.team_ids import TeamIds
 from team_transfer.sections import (
     TEAM_ID_RENAMES,

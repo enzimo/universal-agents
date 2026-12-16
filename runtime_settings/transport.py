@@ -17,7 +17,7 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.values import MAX_INT64, whole_number
-from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 from ua_kernel.nats_endpoints import (
     is_local_nats_endpoint,
     nats_endpoint_host,
@@ -69,9 +69,7 @@ def refuse_retired_presence_setting(config: Any) -> None:
         )
 
 
-# Shared NATS user/password login and static .creds files were deleted in 0.10 (owner
-# decisions 88 and 89): every installation runs in NATS operator mode with one short-lived
-# user JWT per process.
+# Retired 0.9 transport config fields corresponding to REMOVED_NATS_AUTH_ENV_VARS.
 RETIRED_NATS_AUTH_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
     ("transport", "nats_user"),
     ("transport", "nats_password"),

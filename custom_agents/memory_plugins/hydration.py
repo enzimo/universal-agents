@@ -268,9 +268,9 @@ class KnowledgeRecallPlugin(BaseHydrationPlugin):
         return super().enabled(config, context) and context.knowledge_repository is not None
 
     def hydrate(self, context: MemoryPluginContext) -> list[MemoryHydrationSection]:
-        from knowledge_base.records import KnowledgeActor
+        from custom_messages.records.knowledge import KnowledgeActor
         from knowledge_base.service import KnowledgeService
-        from knowledge_base.vocabulary import ActorKind
+        from ua_kernel.knowledge.vocabulary import ActorKind
         from runtime_settings.knowledge import KnowledgeSettings
 
         request_text = str(getattr(context.task, "problem_statement", "") or "").strip()

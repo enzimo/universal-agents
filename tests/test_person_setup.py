@@ -197,7 +197,7 @@ class World:
 
         from access_control.tool_setup_states import HOW_SIGNED_IN, ToolSetupStates
         from custom_messages.contracts.access_v2 import AccountLinkV1, LinkOwnerKind, SubjectKind, SubjectRefV1
-        from secure_tools.auth_methods import tool_sign_in
+        from ua_kernel.auth_methods import tool_sign_in
 
         tools = CatalogSource(None).current().tools
         for tool_id in tool_ids:

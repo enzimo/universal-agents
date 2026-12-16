@@ -54,7 +54,7 @@ from pydantic import MISSING
 from nats.js.api import ConsumerConfig, KeyValueConfig
 
 from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
-from access_control.people import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
     GatewayDeferredDeliverySettings,

@@ -16,8 +16,8 @@ from typing import Any, Mapping, Optional
 
 from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.enums import ChangeRecordKind
+from storage.change_ledger_schema import ALL_FIELDS
 from storage.change_ledger import (
-    ALL_FIELDS,
     ChangeType,
     ChangeWriter,
     ChangeWriterKind,

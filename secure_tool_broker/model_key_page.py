@@ -39,7 +39,7 @@ from typing import Any, Mapping
 
 from pydantic import ValidationError
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from access_control.person_settings import PersonSettings
 from custom_messages.contracts.model_keys_v1 import (

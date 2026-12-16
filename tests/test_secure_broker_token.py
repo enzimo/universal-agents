@@ -27,8 +27,7 @@ from assistant_gateway.onboarding_engine import (
 )
 from docker.launch_headless import missing_secret_refusal
 from internal_credentials import parse_env_file
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
-from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT, SECRETS_SOURCE_ENV_FILE
 from runtime_settings.security import SecurityLayerSettings
 
 BROKER_TOKEN = "SECURE_TOOL_BROKER_TOKEN"

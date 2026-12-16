@@ -109,9 +109,9 @@ from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.tasks import TeamTaskStopper
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind
+from ua_kernel.knowledge.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository

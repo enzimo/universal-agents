@@ -16,7 +16,7 @@ import pytest
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.local_schedule_policy import local_schedule_service_id
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_management import (
+from custom_messages.schedule_permits import (
     ScheduleMutationAuthorityMode,
     build_schedule_mutation_permit,
     schedule_control_state_digest,
@@ -33,8 +33,8 @@ from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from ua_kernel.env_constants import REMOVED_SIGNING_KEY_ENV_VARS
-from runtime_hosting.execution_contracts import (
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
+from custom_messages.contracts.execution_v1 import (
     AutomationJobV2,
     AutomationScheduleKind,
     AutomationScheduleV1,
@@ -44,8 +44,8 @@ from runtime_hosting.execution_contracts import (
 from storage.execution_control_repository import create_execution_control_repository
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.worker_pool_repository import WorkerPoolRepository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.sections import RecordOutcome

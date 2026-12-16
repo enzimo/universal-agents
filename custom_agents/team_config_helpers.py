@@ -11,7 +11,7 @@ from custom_agents.default_tools import (
     default_tool_labels,
 )
 from ua_kernel.provider_contract import dedupe_tools, tool_name
-from custom_tools.providers.access import ACCESS_TOOL_NAMES
+from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
 from custom_agents.access_workflows import AUTHORIZATION_ONLY_WORKFLOW_TOOL_NAMES
 from custom_agents.tool_presentation import INDEX_MECHANISM_TOOLS
 

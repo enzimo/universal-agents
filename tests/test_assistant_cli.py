@@ -36,9 +36,11 @@ _ALLOWED_HELP_PROJECT_MODULES = frozenset(
         "team_transfer.cli_parsers",
         "ua_kernel",
         "ua_kernel.broker_defaults",
-        "ua_kernel.env_constants",
+        "ua_kernel.memory_defaults",
         "ua_kernel.model_request_options",
+        "ua_kernel.removed_env_vars",
         "ua_kernel.schedule_worker_defaults",
+        "ua_kernel.secrets_source",
         "ua_kernel.storage_backends",
     }
 )

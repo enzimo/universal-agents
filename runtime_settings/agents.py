@@ -12,7 +12,7 @@ from runtime_settings.memory import (
     MIN_FACT_SUMMARY_MIN_CHARS,
     MemoryConfig,
 )
-from ua_kernel.env_constants import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
+from ua_kernel.memory_defaults import DEFAULT_FACT_SUMMARY_MAX_CHARS, DEFAULT_FACT_SUMMARY_MIN_CHARS
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from runtime_settings.review_cleanup import ReviewCleanupSettings

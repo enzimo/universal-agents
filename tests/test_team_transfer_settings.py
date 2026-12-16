@@ -13,8 +13,8 @@ import pytest
 import yaml
 
 from internal_credentials import parse_env_file
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.sections import SECTION_UPGRADES, ExportSource, RecordOutcome, SectionExport, SectionFiles
 from team_transfer.service import TransferError, export_source, export_team, import_team
 from team_transfer.settings import SettingsSection, SettingV1
@@ -955,7 +955,7 @@ def test_v0915_settings_v9_export_keeps_wait_limits_and_backoff_and_v29_takes_de
 
     from runtime_settings.instance_config import GatewayInstanceConfig
     from ua_kernel.instance_layout import InstanceLayout
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.format import SectionDocumentV1
     from team_transfer.sections import ImportContext, upgrade_records
     from team_transfer.settings import _upgraded_settings, planned_config
     from ua_kernel.team_ids import TeamIds

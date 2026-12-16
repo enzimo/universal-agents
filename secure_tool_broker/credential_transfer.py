@@ -986,7 +986,7 @@ def _collection_request(record: CatalogEntryV1, original: Any) -> dict[str, Any]
     catalog's identity check still skips completed imports before this runs.
     """
 
-    from team_transfer.crypto import canonical_json
+    from ua_kernel.transfer.crypto import canonical_json
 
     identity = {
         "owner": record.owner.model_dump(mode="json"),

@@ -1913,7 +1913,7 @@ def _adopted_task_request_ids(agent: Any, task_id: str) -> tuple[list[str], bool
         if not run_id:
             return [], False
         try:
-            from custom_agents.tool_setup_runs import PIECE_ACCESS, WAITING
+            from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WAITING
             from storage.tool_setup_run_repository import ToolSetupRunRepository
 
             storage = getattr(agent.task_manager, "storage_settings", None)
@@ -1947,7 +1947,7 @@ def complete_setup_access_steps(agent: Any, run: Any) -> int:
     """Complete each workflow access step of ``run`` whose pieces are all settled (logged on failure)."""
 
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import ACCESS_APPROVED_CODE, settled_access_steps
+    from custom_messages.records.tool_setup_runs import ACCESS_APPROVED_CODE, settled_access_steps
     from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowProgressV2
 
     if not run.workflow_id:
@@ -1988,7 +1988,7 @@ def complete_open_setup_access_steps_for_task(
     if storage is None or not team_id or not task_id:
         return 0
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import settled_access_steps
+    from custom_messages.records.tool_setup_runs import settled_access_steps
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 
     candidate_task_ids: set[str] = {task_id}
@@ -2149,7 +2149,7 @@ def _waiting_setup_runs_for_archived_task(agent: Any, task_id: str) -> tuple[Any
     if not team_id:
         return None, []
     try:
-        from custom_agents.tool_setup_runs import RUN_WAITING
+        from custom_messages.records.tool_setup_runs import RUN_WAITING
         from storage.tool_setup_run_repository import run_repository_for_agent
 
         repo = run_repository_for_agent(agent, optional=True)
@@ -2190,7 +2190,7 @@ def _stop_archived_setup_runs(
 
     if repo is None or not runs:
         return 0
-    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+    from custom_messages.records.tool_setup_runs import TASK_ENDED_STOP_REASON
 
     stopped = 0
     for run in runs:
@@ -2792,7 +2792,7 @@ def _stop_outlived_setup_runs(
 ) -> int:
     if setup_run_repository is None or not waiting_runs:
         return 0
-    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+    from custom_messages.records.tool_setup_runs import TASK_ENDED_STOP_REASON
 
     stopped = 0
     for run in waiting_runs:

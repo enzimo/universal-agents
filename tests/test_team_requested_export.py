@@ -31,10 +31,11 @@ from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository
 from storage.gateway_state_repository import create_gateway_state_repository
-from team_transfer import crypto, requested_export
+from team_transfer import requested_export
+from ua_kernel.transfer import crypto
 from team_transfer.broker_credentials import BrokerCredentialsSection
-from team_transfer.container import TransferReader
-from team_transfer.export_requests import (
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     TeamExportRequestV1,
@@ -306,7 +307,7 @@ def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
 
     from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
-    from ua_kernel.env_constants import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
     import team_transfer.registry as registry
     from team_transfer.operator_secrets import OperatorSecretsSection
 
@@ -351,7 +352,7 @@ async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
     from assistant_gateway.application.broker_session_watch import WATCH_FINISHED, BrokerSessionOutcome
     from assistant_gateway.application.team_exports import team_export_result_text
     from secure_tool_broker import team_export_page
-    from team_transfer.export_requests import NOTICES_HEADING
+    from ua_kernel.transfer.export_requests import NOTICES_HEADING
 
     config_path = _export_with_external_nats(tmp_path, monkeypatch)
     if compose_address:
@@ -405,7 +406,7 @@ async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
 def test_notices_past_the_results_bound_stay_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
     """A published archive's result must always validate, so notices beyond the bound are logged, not dropped silently."""
 
-    from team_transfer.export_requests import EXPORT_NOTICES_MAX
+    from ua_kernel.transfer.export_requests import EXPORT_NOTICES_MAX
 
     many = [f"Notice {number}." for number in range(EXPORT_NOTICES_MAX + 2)]
 

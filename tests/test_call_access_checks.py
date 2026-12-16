@@ -79,7 +79,7 @@ from custom_tools.tool_script_context import tool_script_call
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_tools.web_research_artifact_tools import web_artifact_inspect
 from id_generation import new_id
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     AutomationScheduleKind,
@@ -2023,7 +2023,7 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
     assert "require lasting access" in permissions_doc
 
     # C16: shared validate_sudo_call_args is used by both broker and planner; no private import.
-    from runtime_hosting.execution_contracts import SSHSecretRecipe
+    from custom_messages.contracts.execution_v1 import SSHSecretRecipe
     from runtime_hosting.ssh_operations import validate_sudo_call_args
 
     assert not hasattr(call_access_checks, "_RECIPE_REQUIRED_FIELD")
@@ -4769,7 +4769,7 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
         standard_grants as real_standard_grants,
     )
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import DONE, settle
+    from custom_messages.records.tool_setup_runs import DONE, settle
     from custom_tools.providers.tool_setup import set_up_tools
     from custom_tools.runtime_context import task_work
     from secure_tool_broker.access_gate import BrokerAccessGate
@@ -5311,7 +5311,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
     import logging
     from types import SimpleNamespace
 
-    from custom_agents.tool_setup_runs import ToolSetupRunV1, run_id_for
+    from custom_messages.records.tool_setup_runs import ToolSetupRunV1, run_id_for
     from custom_tools.providers.tool_setup import set_up_tools
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 

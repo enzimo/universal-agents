@@ -74,12 +74,11 @@ from pydantic import Field, ValidationError
 from assistant_gateway.onboarding_web.extensions import OnboardingExtensionContext
 from custom_messages.wire.ids import TEAM_ID
 from ua_kernel.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import normalize_secrets_source
-from ua_kernel.env_constants import SECRETS_SOURCE_ENV_FILE
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import NewTeamIdRefused, TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.protocol1_ids import require_protocol1_agent_types
 from team_transfer.review import ReviewFiles, prepare_review, saved_review_team_id
 from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1

@@ -38,12 +38,12 @@ from typing import Any, Callable
 from pydantic import Field
 
 from ua_kernel import safe_open
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.review import ReviewFiles, ReviewRecordV1, text_digest
 from team_transfer.sections import DestinationChoices, PlannedRecord, RecordOutcome
 from team_transfer.service import default_sections, import_team, plan_import
-from team_transfer.titles import record_title, section_title
+from ua_kernel.transfer.titles import record_title, section_title
 
 LOGGER = logging.getLogger(__name__)
 

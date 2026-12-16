@@ -20,9 +20,9 @@ from assistant_gateway.onboarding_engine import shortened_team_id, team_id_answe
 from custom_messages.wire.ids import TEAM_ID
 from ua_kernel.instance_layout import InstanceLayout
 from storage.pinned_memory_repository import COREMEM_BANK, create_pinned_memory_repository
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import NewTeamIdRefused, TransferError
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.sections import TEAM_ID_RENAMES, RecordOutcome, renamed_records

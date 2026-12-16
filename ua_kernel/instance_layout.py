@@ -862,7 +862,7 @@ class InstanceLayout:
         remove retired 0.9 signing-key lines from ``team.env`` and strip leftover ambient
         container / Docker-secret signing-key variables with a warning before starting
         services, while ``build_process_env`` and individually started runtime processes
-        refuse ``runtime_settings.security.REMOVED_SIGNING_KEY_ENV_VARS`` fail-closed.
+        refuse ``ua_kernel.removed_env_vars.REMOVED_SIGNING_KEY_ENV_VARS`` fail-closed.
         Under ``state/``, so no agent tool or sandboxed code can reach it."""
 
         return self.state_dir / UPGRADES_DIRNAME / AUTHORITY_TOKENS_UPGRADE_FILENAME

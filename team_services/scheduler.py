@@ -36,10 +36,13 @@ from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_agents.schedule_management import effective_system_schedule_kind, is_system_managed_schedule
+from custom_messages.schedule_permits import (
+    effective_system_schedule_kind,
+    is_system_managed_schedule,
+)
 from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,

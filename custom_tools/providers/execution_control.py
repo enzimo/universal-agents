@@ -46,7 +46,7 @@ from custom_tools.providers._execution_ssh import (
     upload_execution_ssh_bundle,
     write_execution_ssh_session,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AutomationScheduleKind,
     AutomationScheduleV1,
     MissedRunPolicy,

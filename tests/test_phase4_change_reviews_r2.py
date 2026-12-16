@@ -70,12 +70,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
@@ -1642,12 +1642,12 @@ async def test_f4_change_review_view_renders_real_code_written_brief_fields(tmp_
         PlannedChange,
         RecordRef,
         check_change,
-        ensure_ledger_tables,
         open_request,
         record_change,
         save_review,
         work_writer,
     )
+    from storage.change_ledger_schema import ensure_ledger_tables
     from storage.sql_dialect import SQLITE
     from storage.sqlite_connection import connect_sqlite
 

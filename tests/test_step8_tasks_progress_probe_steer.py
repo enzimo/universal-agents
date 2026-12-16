@@ -42,7 +42,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from runtime_settings.instance_config import GatewayInstanceConfig
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
 from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_steering_runtime import (

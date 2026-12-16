@@ -47,17 +47,17 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
 from pydantic import BaseModel
 
-from team_transfer.container import (
+from ua_kernel.transfer.container import (
     TransferFileError,
     TransferReader,
     TransferWriter,
     check_member_name,
 )
-from team_transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
-from team_transfer.errors import TransferError
-from team_transfer.format import (
-    CREDENTIALS_DIR,
+from ua_kernel.transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import (
     SectionDocumentV1,
+    encrypted_member,
     section_files_prefix,
 )
 from ua_kernel.team_ids import TeamIds
@@ -141,7 +141,7 @@ class DestinationChoices:
 
     Only a first import into a fresh root uses them; later batches cannot move
     existing data or keys. ``secrets_source`` is ``launch.secrets_source``
-    (``runtime_settings.secrets_source``): the old instance's choice travels
+    (``ua_kernel.secrets_source``): the old instance's choice travels
     in the ``settings`` section, but the new host may differ (for example a
     Docker Swarm service that gives every secret as a Docker secret), so
     onboarding's Import asks and its answer wins.
@@ -255,10 +255,6 @@ class TransferSection(Protocol):
     def apply(
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None: ...
-
-
-def encrypted_member(section: str) -> str:
-    return f"{CREDENTIALS_DIR}/{section}.enc"
 
 
 def encrypt_section(

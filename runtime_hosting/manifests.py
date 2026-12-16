@@ -9,7 +9,7 @@ from pydantic_core import to_jsonable_python
 from runtime_settings.execution import ExecutionSSHTargetSettings
 from secure_tool_broker.mcp_config import BrokerMCPConfig
 from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
-from runtime_hosting.execution_contracts import ExecutionProfileV1
+from custom_messages.contracts.execution_v1 import ExecutionProfileV1
 
 
 RUNTIME_MANIFEST_SCHEMA_VERSION: Literal[1] = 1

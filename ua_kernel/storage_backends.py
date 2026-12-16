@@ -1,7 +1,7 @@
-"""Canonical storage backend identifiers.
+"""Canonical storage backend identifiers shared across layers.
 
-The storage layer owns these values so repository implementations do not
-depend on agent-runtime modules merely to select a backend.
+Kept in ``ua_kernel`` so defaults, settings, and repository implementations
+share backend names without upward package imports.
 """
 
 STORAGE_BACKEND_SQLITE = "sqlite"

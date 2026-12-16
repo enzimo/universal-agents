@@ -19,9 +19,9 @@ from typing import Any
 
 import pytest
 
-from team_transfer.container import TransferReader
-from team_transfer.errors import NewTeamIdRefused
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.errors import NewTeamIdRefused
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.registry import TRANSFER_SECTIONS
 from team_transfer.sections import ImportContext, RecordOutcome, renamed_records, upgrade_records
 from ua_kernel.team_ids import TeamIds
@@ -538,7 +538,7 @@ def test_procedures_follow_the_new_id_and_keep_their_definition_id(tmp_path: Pat
 
 
 def _import(tmp_path: Path, config_path: Path, sections: tuple, *, team_ids: TeamIds = IDS) -> tuple[Any, Path]:
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.service import export_source, export_team, import_team
 
     out = tmp_path / "team.uatransfer"
@@ -796,7 +796,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
     from custom_agents.schedule_execution_identity import execution_digest
-    from custom_agents.schedule_management import (
+    from custom_messages.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,
@@ -808,7 +808,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
     from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
     from storage.gateway_state_repository import create_gateway_state_repository
     from storage.worker_pool_repository import WorkerPoolRepository
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.service import export_source, export_team, import_team
     from tests.test_team_transfer_schedules import PASSPHRASE, SECTIONS, WORKER, _old_instance
 
@@ -920,8 +920,8 @@ def test_a_schedule_this_version_cannot_read_gets_the_same_outcome_under_a_new_i
     """The rename leaves it under the export's id, so only the planner's refusal keeps the old id out."""
 
     import team_transfer.schedule_markdown as schedule_markdown
-    from team_transfer.crypto import new_key_derivation
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.service import export_source, export_team, import_team
     from tests.test_team_transfer_schedules import PASSPHRASE, SECTIONS, _old_instance
 
@@ -993,7 +993,7 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     from storage.gateway_state_repository import create_gateway_state_repository
     from team_transfer.broker_credentials import BrokerCredentialsSection
     from team_transfer.credential_handover import import_handed_over_credentials, write_credential_handover
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.people import PeopleSection
     from team_transfer.review import archive_records
     from team_transfer.service import export_source, export_team, import_team

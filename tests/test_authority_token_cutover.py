@@ -64,7 +64,8 @@ from custom_transport.protocol1.trust_state import PersistentTrustStore
 from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.service import SecureToolBrokerService
-from storage.change_ledger import ensure_ledger_tables, record_task_request_state, require_same_request_identity
+from storage.change_ledger_schema import ensure_ledger_tables
+from storage.change_ledger import record_task_request_state, require_same_request_identity
 from storage.config import resolve_storage_settings
 from storage.sql_dialect import SQLITE
 from tests import message_contract_support as fixtures

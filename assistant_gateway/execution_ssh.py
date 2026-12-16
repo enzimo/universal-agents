@@ -42,7 +42,7 @@ from custom_agents.execution_changes import (
     SSH_INTERACTION_CHANGE_KIND,
     SSH_TARGET_ENROLL_CHANGE_KIND,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     EnrolledSSHTargetV1,
     InteractiveSessionStatus,
     InteractiveSessionV1,

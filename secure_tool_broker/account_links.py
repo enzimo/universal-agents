@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 from access_catalog.catalog import ToolCatalog
 from access_control.account_sharing import TeamAccountSharing, team_account_private_text
 from access_control.entities import AGENT_ROLE_SYSTEM, AGENT_ROLE_TEAM_LEAD, AGENT_ROLE_WORKER
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.standard_grants import standard_grants
 from custom_messages.contracts.access_v2 import (
     CREDENTIAL_KEY_PATTERN,
@@ -59,8 +59,8 @@ from secure_tool_broker.auth_pages import render_credential_input, render_sessio
 from secure_tool_broker.credential_catalog import collect_credential, credential_key_lock, load_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import format_expiry_label, is_expired
-from secure_tool_broker.redaction import redact_text
-from secure_tools.auth_methods import sign_in_instead_text, tool_sign_in
+from ua_kernel.redaction import redact_text
+from ua_kernel.auth_methods import sign_in_instead_text, tool_sign_in
 from secure_tools.chat_commands import link_command
 from storage.access_repository import AccessRepository
 

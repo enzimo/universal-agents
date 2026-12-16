@@ -640,7 +640,8 @@ def _seed_asked_change_case(
 ) -> None:
     from custom_messages.enums import ChangeRecordKind
     from storage.change_cases import ChangeCaseStore
-    from storage.change_ledger import CaseState, ensure_ledger_tables
+    from storage.change_ledger import CaseState
+    from storage.change_ledger_schema import ensure_ledger_tables
     from storage.sql_dialect import SQLITE
     from storage.sqlite_connection import connect_sqlite
 
