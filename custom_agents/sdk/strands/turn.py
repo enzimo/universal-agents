@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
+from uuid import uuid4
 from strands import Agent
 from custom_agents.context_engine import ContextEngine
 from custom_agents.model_turn import TurnDecisionOutcome
@@ -767,6 +768,11 @@ class _TurnState:
     invocation_started: float = field(init=False)
     span_attributes: dict[str, Any] = field(init=False)
     provider_retry_attempt: int = field(init=False)
+    telemetry_turn_id: str = field(default_factory=lambda: f"turn_{uuid4().hex}")
+    failover_occurred: bool = False
+    failover_from_model: str | None = None
+    failover_to_model: str | None = None
+    failover_reason: str | None = None
     strands_invocation_attempt: int = field(init=False)
     reasoning_summary_repair_attempted: bool = field(init=False)
     # The turn's stop for its tool commands, from set_active_execution_context.
@@ -2056,6 +2062,7 @@ class LLMTurnExecutor:
         msg_header: MessageHeader,
         msg_meta: MessageMeta,
         tool_call_limit_handler: Any,
+        turn_state: Optional[_TurnState] = None,
     ) -> bool:
         """Apply a configured fallback and report whether the turn should retry inline."""
 
@@ -2064,6 +2071,14 @@ class LLMTurnExecutor:
         )
         if outcome is None:
             return False
+
+        if turn_state is not None:
+            turn_state.failover_occurred = True
+            turn_state.failover_from_model = getattr(outcome.from_candidate, "key", None)
+            turn_state.failover_to_model = getattr(outcome.to_candidate, "key", None)
+            turn_state.failover_reason = getattr(outcome, "reason", None) or getattr(
+                outcome, "notice", None
+            )
 
         await self._notify_user_of_model_failover(
             outcome=outcome,
@@ -2637,15 +2652,46 @@ class LLMTurnExecutor:
                     task_id=turn.active_task_id,
                 )
             )
+        turn.telemetry_turn_id = f"turn_{uuid4().hex}"
+        vis_scope, vis_owner = self.effects.resolve_telemetry_visibility(
+            msg_meta=turn.msg_meta
+        )
+        task_id = getattr(turn.msg_content, "task_id", None) or turn.active_task_id
+        parent_task_id = getattr(turn.msg_content, "parent_task_id", None)
+        top_level_task_id = getattr(turn.msg_content, "top_level_task_id", None) or task_id
+        objective_id = getattr(turn.work_session, "objective_id", None)
         callbacks.append(
             ActivityPhaseCallbackHandler(
                 emit_activity=self.effects.emit_activity_event,
                 task_id=turn.active_task_id,
                 resolve_name=self.resolve_tool_name,
                 is_team_lead=self.settings.is_team_lead,
+                emit_telemetry_action=self.effects.emit_telemetry_action,
+                action_context={
+                    "team_id": self.settings.team_id,
+                    "owner_canonical_user_id": vis_owner,
+                    "visibility_scope": vis_scope,
+                    "conversation_id": getattr(turn.msg_meta, "conversation_id", None),
+                    "top_level_task_id": top_level_task_id,
+                    "parent_task_id": parent_task_id,
+                    "objective_id": objective_id,
+                    "agent_id": self.settings.id,
+                    "agent_name": self.settings.name,
+                    "named_agent_type": self.settings.named_agent_type,
+                    "turn_id": turn.telemetry_turn_id,
+                    "capture_settings": self.effects.telemetry_capture_settings,
+                },
             )
         )
         turn.callback_handler = CompositeCallbackHandler(*callbacks)
+        ua_span_attrs = self.effects.build_telemetry_span_attributes(
+            turn_id=turn.telemetry_turn_id,
+            task_id=task_id,
+            top_level_task_id=top_level_task_id,
+            parent_task_id=parent_task_id,
+            objective_id=objective_id,
+            msg_meta=turn.msg_meta,
+        )
         turn.span_attributes = {
             "team_id": self.settings.team_id or "",
             "agent_id": self.settings.id,
@@ -2653,7 +2699,83 @@ class LLMTurnExecutor:
             "correlation_id": getattr(turn.msg_meta, "msg_correlation_id", None) or "",
             "task_id": getattr(turn.msg_content, "task_id", None) or "",
             "conversation_id": getattr(turn.msg_meta, "conversation_id", None) or "",
+            **ua_span_attrs,
         }
+
+    def _emit_turn_telemetry(
+        self,
+        turn: _TurnState,
+        *,
+        outcome: str,
+        error_kind: Optional[str] = None,
+    ) -> None:
+        try:
+            from custom_agents.telemetry_capture import (
+                build_turn_record,
+                extract_strands_turn_usage,
+            )
+
+            vis_scope, vis_owner = self.effects.resolve_telemetry_visibility(
+                msg_meta=turn.msg_meta
+            )
+            usage = extract_strands_turn_usage(turn.result)
+            elapsed_ms = max(
+                0, int(round((time.monotonic() - turn.invocation_started) * 1000.0))
+            )
+            task_id = getattr(turn.msg_content, "task_id", None) or turn.active_task_id
+            parent_task_id = getattr(turn.msg_content, "parent_task_id", None)
+            top_level_task_id = (
+                getattr(turn.msg_content, "top_level_task_id", None) or task_id
+            )
+            objective_id = getattr(turn.work_session, "objective_id", None)
+            gw_ctx = getattr(turn.msg_meta, "gateway_context", None)
+            sched_run = getattr(gw_ctx, "schedule_run", None) if gw_ctx is not None else None
+            schedule_id = getattr(sched_run, "schedule_id", None) if sched_run is not None else None
+            tool_count = usage["tool_call_count"]
+            if tool_count is None and turn.tool_call_limit_handler is not None:
+                tool_count = len(turn.tool_call_limit_handler.tool_sequence)
+
+            record = build_turn_record(
+                turn_id=turn.telemetry_turn_id,
+                team_id=self.settings.team_id,
+                owner_canonical_user_id=vis_owner,
+                visibility_scope=vis_scope,
+                conversation_id=getattr(turn.msg_meta, "conversation_id", None),
+                top_level_task_id=top_level_task_id,
+                task_id=task_id,
+                parent_task_id=parent_task_id,
+                objective_id=objective_id,
+                schedule_id=schedule_id,
+                agent_id=self.settings.id,
+                agent_name=self.settings.name,
+                named_agent_type=self.settings.named_agent_type,
+                provider=self.settings.model_provider,
+                model_id=self.settings.model_id,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+                cache_read_tokens=usage["cache_read_tokens"],
+                cache_write_tokens=usage["cache_write_tokens"],
+                reasoning_tokens=usage["reasoning_tokens"],
+                latency_ms=usage["sdk_latency_ms"] if usage["sdk_latency_ms"] is not None else elapsed_ms,
+                first_token_ms=usage["first_token_ms"],
+                cycle_count=usage["cycle_count"],
+                tool_call_count=tool_count,
+                failover_occurred=turn.failover_occurred,
+                failover_from_model=turn.failover_from_model,
+                failover_to_model=turn.failover_to_model,
+                failover_reason=turn.failover_reason,
+                outcome=outcome,
+                error_kind=error_kind,
+                capture_settings=self.effects.telemetry_capture_settings,
+            )
+            self.effects.emit_telemetry_turn(record)
+        except Exception:  # noqa: BLE001 - telemetry capture never alters turn outcomes
+            self.logger.debug(
+                "[%s] Ignored turn telemetry emission error. event=telemetry_turn_capture_error",
+                self.settings.id,
+                exc_info=True,
+            )
 
     async def _invoke_model(self, turn: _TurnState) -> None:
         with start_runtime_span(
@@ -2665,65 +2787,81 @@ class LLMTurnExecutor:
             turn.strands_invocation_attempt = 0
             turn.reasoning_summary_repair_attempted = False
             turn.invocation_started = time.monotonic()
-            while True:
-                try:
-                    strands_prompt_input = self._build_strands_prompt_input(
-                        turn.full_prompt,
-                        turn.prompt_content,
-                        direct_images=await self._direct_images_for_attempt(turn),
-                    )
-                    prompt_input_summary = _strands_prompt_input_summary(
-                        strands_prompt_input
-                    )
-                    self.logger.info(
-                        "[%s] Strands invoke input summary: attempt=%s summary=%s",
-                        self.settings.id,
-                        turn.strands_invocation_attempt,
-                        _compact_debug_preview(prompt_input_summary, max_chars=1600),
-                    )
-                    self._write_strands_prompt_input_debug_dump(
-                        request=turn.context_request,
-                        assembly=turn.assembly,
-                        strands_prompt_input=strands_prompt_input,
-                        attempt=turn.strands_invocation_attempt,
-                    )
-                    model = self._require_model()
-                    tool_stop = self._require_tool_stop(turn)
-                    turn.result = await invoke_with_tool_stop(
-                        model,
-                        strands_prompt_input,
-                        tool_stop=tool_stop,
-                        invoke_kwargs=turn.invoke_kwargs,
-                        callback_handler=turn.callback_handler,
-                        logger=self.logger,
-                    )
-                    if call_paused(turn.result):
-                        # A paused Strands agent takes only interrupt answers:
-                        # called again with text it raises TypeError and stays
-                        # paused. It is marked first, so no later turn reuses
-                        # it even if this one ends before saving the pause.
-                        # For a Task, _complete_turn hands the pause to
-                        # send_interrupt_request_for_result; guidance waits for
-                        # the resumed turn (its next new tool call, or
-                        # task_steering_runtime._call_until_guidance_read).
-                        self._keep_new_turns_off_paused_agent(turn, model)
-                        break
-                    hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
-                        turn.active_task_id,
-                        poll_stop=tool_stop.is_requested,
-                    )
-                    if hold_outcome == "stopped":
-                        # C29: Treat registry 'stopped' as authoritative even if
-                        # stop_task_execution has not yet written _stop_reasons_by_task_id.
-                        self.effects.raise_if_stop_requested(turn.active_task_id)
-                        raise asyncio.CancelledError(
-                            f"Task {turn.active_task_id or '-'} stopped while held for steering."
+            turn_outcome = "completed"
+            turn_error_kind: Optional[str] = None
+            try:
+                while True:
+                    try:
+                        strands_prompt_input = self._build_strands_prompt_input(
+                            turn.full_prompt,
+                            turn.prompt_content,
+                            direct_images=await self._direct_images_for_attempt(turn),
                         )
-                    if await self._reinvoke_for_late_guidance(turn):
-                        continue
-                    break
-                except Exception as invoke_error:
-                    await self._recover_invocation(turn, invoke_error)
+                        prompt_input_summary = _strands_prompt_input_summary(
+                            strands_prompt_input
+                        )
+                        self.logger.info(
+                            "[%s] Strands invoke input summary: attempt=%s summary=%s",
+                            self.settings.id,
+                            turn.strands_invocation_attempt,
+                            _compact_debug_preview(prompt_input_summary, max_chars=1600),
+                        )
+                        self._write_strands_prompt_input_debug_dump(
+                            request=turn.context_request,
+                            assembly=turn.assembly,
+                            strands_prompt_input=strands_prompt_input,
+                            attempt=turn.strands_invocation_attempt,
+                        )
+                        model = self._require_model()
+                        tool_stop = self._require_tool_stop(turn)
+                        turn.result = await invoke_with_tool_stop(
+                            model,
+                            strands_prompt_input,
+                            tool_stop=tool_stop,
+                            invoke_kwargs=turn.invoke_kwargs,
+                            callback_handler=turn.callback_handler,
+                            logger=self.logger,
+                        )
+                        if call_paused(turn.result):
+                            # A paused Strands agent takes only interrupt answers:
+                            # called again with text it raises TypeError and stays
+                            # paused. It is marked first, so no later turn reuses
+                            # it even if this one ends before saving the pause.
+                            # For a Task, _complete_turn hands the pause to
+                            # send_interrupt_request_for_result; guidance waits for
+                            # the resumed turn (its next new tool call, or
+                            # task_steering_runtime._call_until_guidance_read).
+                            self._keep_new_turns_off_paused_agent(turn, model)
+                            turn_outcome = "paused"
+                            break
+                        hold_outcome = await self.effects.wait_for_steering_hold_before_commit(
+                            turn.active_task_id,
+                            poll_stop=tool_stop.is_requested,
+                        )
+                        if hold_outcome == "stopped":
+                            # C29: Treat registry 'stopped' as authoritative even if
+                            # stop_task_execution has not yet written _stop_reasons_by_task_id.
+                            self.effects.raise_if_stop_requested(turn.active_task_id)
+                            raise asyncio.CancelledError(
+                                f"Task {turn.active_task_id or '-'} stopped while held for steering."
+                            )
+                        if await self._reinvoke_for_late_guidance(turn):
+                            continue
+                        break
+                    except Exception as invoke_error:
+                        await self._recover_invocation(turn, invoke_error)
+            except BaseException as exc:
+                turn_outcome = (
+                    "cancelled"
+                    if isinstance(exc, asyncio.CancelledError)
+                    else "failed"
+                )
+                turn_error_kind = type(exc).__name__
+                raise
+            finally:
+                self._emit_turn_telemetry(
+                    turn, outcome=turn_outcome, error_kind=turn_error_kind
+                )
 
     def _keep_new_turns_off_paused_agent(self, turn: _TurnState, model: Any) -> None:
         """Mark the agent whose call just paused for replacement before the next turn (``strands_parts.mark_paused``)."""
@@ -2929,6 +3067,7 @@ class LLMTurnExecutor:
             msg_header=turn.msg_header,
             msg_meta=turn.msg_meta,
             tool_call_limit_handler=turn.tool_call_limit_handler,
+            turn_state=turn,
         ):
             turn.provider_retry_attempt = 0
             turn.strands_invocation_attempt += 1

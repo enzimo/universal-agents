@@ -538,6 +538,34 @@ def _project_telemetry(
             "ingest_token_env_var",
             ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
         ),
+        "activity_collector_preview_max_chars": _normalize_positive_int(
+            activity_collector_cfg.get(
+                "preview_max_chars",
+                ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+            ),
+            field_name="activity_collector.preview_max_chars",
+            max_value=8192,
+        ),
+        "activity_collector_debug_preview_enabled": bool(
+            activity_collector_cfg.get(
+                "debug_preview_enabled",
+                ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+            )
+        ),
+        "activity_collector_debug_preview_max_chars": _normalize_positive_int(
+            activity_collector_cfg.get(
+                "debug_preview_max_chars",
+                ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+            ),
+            field_name="activity_collector.debug_preview_max_chars",
+            max_value=16384,
+        ),
+        "activity_collector_otlp_ingest_enabled": bool(
+            activity_collector_cfg.get(
+                "otlp_ingest_enabled",
+                ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
+            )
+        ),
         "otel_enabled": otel_cfg.get("enabled", OTEL_DEFAULTS.enabled.value),
         "otel_enable_traces": otel_cfg.get(
             "enable_traces", OTEL_DEFAULTS.enable_traces.value

@@ -1,20 +1,25 @@
-"""Non-blocking HTTP client for curated TaskActivityEvent submission."""
+"""Non-blocking HTTP client for curated TaskActivityEvent and rich telemetry submission (C12)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections import deque
 from dataclasses import dataclass
 from time import monotonic
-from typing import Deque, Optional
+from typing import Any, Deque, Mapping, Optional
 
 import aiohttp
 
 from custom_agents.otel_runtime import current_trace_context
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from env_secrets import get_env_with_file_fallback
+
+# Keep serialized JSON batches comfortably under the collector's 1 MiB HTTP body limit
+# even when debug_preview_enabled=true (4 KB previews) and batch_max_events is large.
+DEFAULT_MAX_TELEMETRY_BATCH_BYTES = 768 * 1024
 
 
 @dataclass(frozen=True)
@@ -25,6 +30,8 @@ class ActivityCollectorClientSettings:
     batch_max_events: int = 25
     flush_interval_seconds: float = 1.0
     max_buffered_events: int = 500
+    max_buffered_telemetry: int = 500
+    max_batch_bytes: int = DEFAULT_MAX_TELEMETRY_BATCH_BYTES
     drop_when_unavailable: bool = True
     ingest_token_env_var: str = "ACTIVITY_COLLECTOR_INGEST_TOKEN"
     warning_interval_seconds: float = 30.0
@@ -35,7 +42,12 @@ class ActivityCollectorClientSettings:
 
 
 class ActivityCollectorClient:
-    """Best-effort async batching client that never blocks task execution."""
+    """Best-effort async batching client with isolated activity vs telemetry buffers (C12).
+
+    ``_buffer`` holds live ``TaskActivityEvent`` progress/Inbox events with priority.
+    ``_turn_buffer`` and ``_action_buffer`` hold rich telemetry records separately so
+    telemetry bursts never evict live activity events.
+    """
 
     def __init__(
         self,
@@ -46,6 +58,8 @@ class ActivityCollectorClient:
         self.settings = settings
         self._logger = logger
         self._buffer: Deque[TaskActivityEvent] = deque()
+        self._turn_buffer: Deque[dict[str, Any]] = deque()
+        self._action_buffer: Deque[dict[str, Any]] = deque()
         self._sequence = 0
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._session: Optional[aiohttp.ClientSession] = None
@@ -54,6 +68,7 @@ class ActivityCollectorClient:
         self._periodic_task: Optional[asyncio.Task] = None
         self._last_warning_at: Optional[float] = None
         self._dropped_events = 0
+        self._dropped_telemetry = 0
         self._closed = False
 
     @property
@@ -115,6 +130,36 @@ class ActivityCollectorClient:
             return
         self._loop.call_soon_threadsafe(self._enqueue_event, event)
 
+    def emit_turn(self, turn: Mapping[str, Any]) -> None:
+        """Enqueue a per-turn telemetry record into the separate turn buffer (C12)."""
+
+        if not self.enabled or self._closed:
+            return
+        record = dict(turn)
+        trace_id, span_id = current_trace_context()
+        if not record.get("trace_id") and trace_id:
+            record["trace_id"] = trace_id
+        if not record.get("span_id") and span_id:
+            record["span_id"] = span_id
+        if self._loop is None:
+            return
+        self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._turn_buffer, record)
+
+    def emit_action(self, action: Mapping[str, Any]) -> None:
+        """Enqueue a correlated tool-action telemetry record into the separate action buffer (C12)."""
+
+        if not self.enabled or self._closed:
+            return
+        record = dict(action)
+        trace_id, span_id = current_trace_context()
+        if not record.get("trace_id") and trace_id:
+            record["trace_id"] = trace_id
+        if not record.get("span_id") and span_id:
+            record["span_id"] = span_id
+        if self._loop is None:
+            return
+        self._loop.call_soon_threadsafe(self._enqueue_telemetry, self._action_buffer, record)
+
     def _enqueue_event(self, event: TaskActivityEvent) -> None:
         if self._closed:
             return
@@ -129,18 +174,96 @@ class ActivityCollectorClient:
         if len(self._buffer) >= self.settings.batch_max_events:
             self._schedule_flush()
 
+    def _enqueue_telemetry(
+        self, target: Deque[dict[str, Any]], record: dict[str, Any]
+    ) -> None:
+        if self._closed:
+            return
+        cap = max(1, int(self.settings.max_buffered_telemetry))
+        if len(target) >= cap:
+            target.popleft()
+            self._dropped_telemetry += 1
+            self._log_warning(
+                "Evicting oldest telemetry record because the telemetry buffer is full "
+                f"(max_buffered_telemetry={cap}, dropped={self._dropped_telemetry})."
+            )
+        target.append(record)
+        if len(target) >= self.settings.batch_max_events:
+            self._schedule_flush()
+
     def _schedule_flush(self) -> None:
         if self._flush_task is not None and not self._flush_task.done():
             return
         self._flush_task = asyncio.create_task(self._flush_once(), name="activity_collector_flush")
 
+    async def flush_now(self) -> None:
+        """Drain currently buffered activity, turn, and action batches to the collector."""
+
+        if self._flush_task is not None and not self._flush_task.done():
+            await self._flush_task
+        while self._buffer or self._turn_buffer or self._action_buffer:
+            before = (len(self._buffer), len(self._turn_buffer), len(self._action_buffer))
+            await self._flush_once()
+            after = (len(self._buffer), len(self._turn_buffer), len(self._action_buffer))
+            if after == before:
+                break
+
     async def _periodic_flush_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(self.settings.flush_interval_seconds)
-            if self._buffer:
+            if self._buffer or self._turn_buffer or self._action_buffer:
                 self._schedule_flush()
 
+    def _pop_byte_bounded_batch(
+        self,
+        source: Deque[dict[str, Any]],
+        *,
+        max_items: int,
+        max_bytes: int,
+    ) -> list[dict[str, Any]]:
+        """Pop up to ``max_items`` records while keeping serialized JSON within ``max_bytes``."""
+
+        batch: list[dict[str, Any]] = []
+        running_bytes = 32  # outer wrapper overhead
+        while source and len(batch) < max_items:
+            candidate = source[0]
+            try:
+                encoded_len = len(json.dumps(candidate, separators=(",", ":")).encode("utf-8")) + 2
+            except Exception:  # noqa: BLE001
+                source.popleft()
+                self._dropped_telemetry += 1
+                continue
+            if batch and running_bytes + encoded_len > max_bytes:
+                break
+            source.popleft()
+            batch.append(candidate)
+            running_bytes += encoded_len
+            if running_bytes >= max_bytes:
+                break
+        return batch
+
     async def _flush_once(self) -> None:
+        if self._session is None or not self._ingest_token:
+            return
+        # Always prioritize live TaskActivityEvent batches ahead of telemetry turns/actions (C12).
+        if self._buffer:
+            await self._flush_activity_batch()
+        if self._turn_buffer:
+            await self._flush_telemetry_batch(
+                self._turn_buffer,
+                path="/api/telemetry/turns/batch",
+                key="turns",
+                label="turn",
+            )
+        if self._action_buffer:
+            await self._flush_telemetry_batch(
+                self._action_buffer,
+                path="/api/telemetry/actions/batch",
+                key="actions",
+                label="action",
+            )
+
+    async def _flush_activity_batch(self) -> None:
         if self._session is None or not self._buffer or not self._ingest_token:
             return
         batch: list[TaskActivityEvent] = []
@@ -171,6 +294,56 @@ class ActivityCollectorClient:
             self._dropped_events += len(batch)
             self._log_warning(
                 f"Activity collector submission failed; dropped {len(batch)} event(s): {exc}"
+            )
+
+    async def _flush_telemetry_batch(
+        self,
+        source: Deque[dict[str, Any]],
+        *,
+        path: str,
+        key: str,
+        label: str,
+    ) -> None:
+        if self._session is None or not source or not self._ingest_token:
+            return
+        batch = self._pop_byte_bounded_batch(
+            source,
+            max_items=self.settings.batch_max_events,
+            max_bytes=max(4096, int(self.settings.max_batch_bytes)),
+        )
+        if not batch:
+            return
+        try:
+            async with self._session.post(
+                f"{self.settings.base_url}{path}",
+                json={key: batch},
+                headers={"Authorization": f"Bearer {self._ingest_token}"},
+            ) as response:
+                if response.status >= 300:
+                    raise RuntimeError(f"collector returned HTTP {response.status}")
+                with contextlib.suppress(Exception):
+                    body = await response.json()
+                    rejected = body.get("rejected") if isinstance(body, Mapping) else None
+                    if isinstance(rejected, list) and rejected:
+                        self._log_warning(
+                            f"Telemetry collector accepted {body.get('accepted', 0)} {label}(s) and "
+                            f"rejected {len(rejected)} invalid record(s)."
+                        )
+        except Exception as exc:
+            if not self.settings.drop_when_unavailable:
+                cap = max(1, int(self.settings.max_buffered_telemetry))
+                while batch and len(source) < cap:
+                    source.appendleft(batch.pop())
+                if batch:
+                    self._dropped_telemetry += len(batch)
+                self._log_warning(
+                    f"Telemetry {label} submission failed; re-queued where possible and dropped "
+                    f"{len(batch)} overflow record(s): {exc}"
+                )
+                return
+            self._dropped_telemetry += len(batch)
+            self._log_warning(
+                f"Telemetry {label} submission failed; dropped {len(batch)} record(s): {exc}"
             )
 
     def _log_warning(self, message: str) -> None:

@@ -46,6 +46,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
@@ -3025,8 +3026,24 @@ class AccessDecisionHook:
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
+        self._active_action_telemetry: dict[str, dict[str, Any]] = {}
+        self._action_attempts: dict[tuple[str, str], int] = {}
         if getattr(agent, "task_manager", None) is not None:
             register_task_access_cleanup(agent)
+
+    def _next_action_attempt(self, task_id: str | None, action_id: str) -> int:
+        key = (str(task_id or ""), action_id)
+        attempt = self._action_attempts.get(key, 0) + 1
+        # Bound in-memory replay map to avoid unbounded growth over long-lived agent processes.
+        if len(self._action_attempts) > 2048:
+            self._action_attempts.clear()
+        self._action_attempts[key] = attempt
+        return attempt
+
+    def _emit_action(self, **kwargs: Any) -> None:
+        from custom_agents.telemetry_capture import emit_tool_action_safe
+
+        emit_tool_action_safe(self.agent, **kwargs)
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ACCESS_HOOK_ORDER)
@@ -3089,6 +3106,12 @@ class AccessDecisionHook:
         # and in-tool checks share one id.
         op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
         tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
+        from custom_agents.telemetry_capture import compute_input_fingerprint
+        from custom_tools.runtime_context import bound_task_id as _bound_task_id
+
+        initial_task_id = _bound_task_id()
+        attempt_number = self._next_action_attempt(initial_task_id, op_id)
+        input_fp = compute_input_fingerprint(function, arguments)
         try:
             outcome = await asyncio.to_thread(
                 partial(
@@ -3102,11 +3125,24 @@ class AccessDecisionHook:
                 function,
                 arguments if isinstance(arguments, Mapping) else None,
             )
-        except Exception:  # noqa: BLE001 - a decision that cannot run denies
+        except Exception as exc:  # noqa: BLE001 - a decision that cannot run denies
             logger.exception(
                 "Access decision failed; refusing the tool call. event=access_decision_failed agent_id=%s tool=%s",
                 getattr(self.agent, "id", None),
                 function,
+            )
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="denied",
+                raw_tool_use_id=tool_use_id,
+                tool_input=arguments,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                status="denied",
+                error_kind=type(exc).__name__,
+                denial_reason="The access check could not run, so the call was refused.",
+                attempt_number=attempt_number,
             )
             event.cancel_tool = json.dumps(
                 {"status": "access_denied", "reason_code": "access_decision_failed",
@@ -3116,10 +3152,63 @@ class AccessDecisionHook:
         if outcome is None:
             _push_undecided_frame()
             self._record_post_access_outward_begin(event, function, arguments)
+            self._active_action_telemetry[call_key] = {
+                "action_id": op_id,
+                "raw_tool_use_id": tool_use_id,
+                "tool_name": function,
+                "catalog_tool_id": None,
+                "operation_name": None,
+                "input_fingerprint": input_fp,
+                "started_at": time.monotonic(),
+                "attempt_number": attempt_number,
+                "task_id": initial_task_id,
+            }
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="started",
+                raw_tool_use_id=tool_use_id,
+                tool_input=arguments,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                status="running",
+                attempt_number=attempt_number,
+            )
             return
+        catalog_tool_id = getattr(outcome.decision, "tool_id", None)
+        operation_name = getattr(outcome.decision, "operation", None)
+        resolved_task_id = outcome.task_id or initial_task_id
         if not outcome.decision.allowed:
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="denied",
+                raw_tool_use_id=tool_use_id,
+                tool_input=arguments,
+                input_fingerprint=input_fp,
+                task_id=resolved_task_id,
+                catalog_tool_id=catalog_tool_id,
+                operation_name=operation_name,
+                status="denied",
+                denial_reason=getattr(outcome.decision, "reason", None)
+                or outcome.refusal_reason_code,
+                attempt_number=attempt_number,
+            )
             event.cancel_tool = refusal_text(outcome.decision, reason_code=outcome.refusal_reason_code)
             return
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="allowed",
+            raw_tool_use_id=tool_use_id,
+            tool_input=arguments,
+            input_fingerprint=input_fp,
+            task_id=resolved_task_id,
+            catalog_tool_id=catalog_tool_id,
+            operation_name=operation_name,
+            status="allowed",
+            attempt_number=attempt_number,
+        )
         if outcome.identity_key is not None:
             begin_active_tool_call(
                 ActiveToolCall(
@@ -3133,6 +3222,29 @@ class AccessDecisionHook:
                 nested=nested,
             )
         self._record_post_access_outward_begin(event, function, arguments, task_id=outcome.task_id)
+        self._active_action_telemetry[call_key] = {
+            "action_id": op_id,
+            "raw_tool_use_id": tool_use_id,
+            "tool_name": function,
+            "catalog_tool_id": catalog_tool_id,
+            "operation_name": operation_name,
+            "input_fingerprint": input_fp,
+            "started_at": time.monotonic(),
+            "attempt_number": attempt_number,
+            "task_id": resolved_task_id,
+        }
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="started",
+            raw_tool_use_id=tool_use_id,
+            input_fingerprint=input_fp,
+            task_id=resolved_task_id,
+            catalog_tool_id=catalog_tool_id,
+            operation_name=operation_name,
+            status="running",
+            attempt_number=attempt_number,
+        )
 
     def _record_post_access_outward_begin(
         self,
@@ -3169,24 +3281,53 @@ class AccessDecisionHook:
         )
         from custom_tools.runtime_context import bound_task_id, end_active_tool_call
 
-        end_active_tool_call(_hook_call_key(event))
+        call_key = _hook_call_key(event)
+        end_active_tool_call(call_key)
         resolved_task_id = bound_task_id()
+        result = getattr(event, "result", None)
+        exc = getattr(event, "exception", None)
+        in_tool_denied = False
+        is_error_result = False
+        if isinstance(result, Mapping) and result.get("status") == "error":
+            is_error_result = True
+            content = result.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
+                        in_tool_denied = True
+                        break
         if resolved_task_id:
-            result = getattr(event, "result", None)
-            in_tool_denied = False
-            if isinstance(result, Mapping) and result.get("status") == "error":
-                content = result.get("content")
-                if isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
-                            in_tool_denied = True
-                            break
             record_post_access_tool_end(
                 self.agent,
                 task_id=resolved_task_id,
                 call_key=tool_call_action_key(event),
-                succeeded=(getattr(event, "exception", None) is None),
+                succeeded=(exc is None),
                 cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
+            )
+        active = self._active_action_telemetry.pop(call_key, None)
+        if active is not None:
+            elapsed_ms = max(0, int(round((time.monotonic() - active["started_at"]) * 1000.0)))
+            failed = exc is not None or is_error_result or bool(getattr(event, "cancel_tool", False))
+            phase = "denied" if in_tool_denied else ("failed" if failed else "completed")
+            error_kind = (
+                type(exc).__name__
+                if exc is not None
+                else ("access_denied" if in_tool_denied else ("tool_error" if is_error_result else None))
+            )
+            self._emit_action(
+                action_id=active["action_id"],
+                tool_name=active["tool_name"],
+                phase=phase,
+                raw_tool_use_id=active["raw_tool_use_id"],
+                tool_output=result,
+                input_fingerprint=active["input_fingerprint"],
+                task_id=resolved_task_id or active["task_id"],
+                catalog_tool_id=active["catalog_tool_id"],
+                operation_name=active["operation_name"],
+                status="denied" if in_tool_denied else ("error" if failed else "success"),
+                duration_ms=elapsed_ms,
+                error_kind=error_kind,
+                attempt_number=active["attempt_number"],
             )
 
 

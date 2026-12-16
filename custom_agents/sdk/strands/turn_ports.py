@@ -389,6 +389,18 @@ async def _noop_refresh_shared_work_count(_meta: Any, _task_id: Optional[str] = 
     return None
 
 
+def _noop_telemetry_emit(_record: Dict[str, Any]) -> None:
+    return None
+
+
+def _noop_telemetry_span_attrs(**_kwargs: Any) -> Dict[str, str]:
+    return {}
+
+
+def _noop_telemetry_visibility(**_kwargs: Any) -> tuple[str, Optional[str]]:
+    return ("private_unowned", None)
+
+
 class WaitForSteeringHoldBeforeCommitOperation(Protocol):
     async def __call__(
         self,
@@ -453,6 +465,15 @@ class TurnRuntimeEffects:
     refresh_shared_work_count: Callable[[Any, Optional[str]], Awaitable[Any]] = (
         _noop_refresh_shared_work_count
     )
+    emit_telemetry_turn: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
+    emit_telemetry_action: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
+    build_telemetry_span_attributes: Callable[..., Dict[str, str]] = (
+        _noop_telemetry_span_attrs
+    )
+    resolve_telemetry_visibility: Callable[..., tuple[str, Optional[str]]] = (
+        _noop_telemetry_visibility
+    )
+    telemetry_capture_settings: Any = None
 
 
 class PublishTurnMessage(Protocol):
