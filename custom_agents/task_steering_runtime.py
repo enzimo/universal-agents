@@ -1860,6 +1860,8 @@ async def apply_person_task_steer(
         knowledge_view=getattr(decoded, "knowledge_view", None),
         status=TaskSteeringStatus.ACCEPTED,
         idempotency_key=decoded.steer_id,
+        person_steering_id=getattr(decoded, "person_steering_id", None),
+        guidance_source=getattr(decoded, "guidance_source", None),
     )
     accepted = await channel.keep_files(task_info, guidance)
     if accepted is None or not await _record_guidance_history(agent, task_id, accepted, applied=False):

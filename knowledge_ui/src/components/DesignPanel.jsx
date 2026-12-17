@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { VISUAL_LANGUAGE_REGISTRY, formatDesignYaml } from "../visual_language/index.mjs";
 import { ReviewFlagList } from "./DiffBlock.jsx";
 
@@ -51,6 +51,15 @@ export function DesignPanel({
   onConfirmReview,
   onClose,
 }) {
+  const closeBtnRef = useRef(null);
+
+  // F10: Move keyboard focus into the Design panel dialog when it opens.
+  useEffect(() => {
+    if (open && page) {
+      closeBtnRef.current?.focus?.();
+    }
+  }, [open, page]);
+
   if (!open || !page) return null;
 
   const { styles, accents, covers, types, layouts } = VISUAL_LANGUAGE_REGISTRY;
@@ -73,6 +82,7 @@ export function DesignPanel({
         <div className="kb-design-header-row">
           <strong className="kb-design-title">Page design</strong>
           <button
+            ref={closeBtnRef}
             type="button"
             className="kb-btn kb-btn-sm"
             onClick={onClose}
@@ -262,7 +272,7 @@ export function DesignPanel({
             type="button"
             role="switch"
             aria-checked={effectivePreviewOff}
-            disabled={previewOffLocked}
+            aria-disabled={previewOffLocked ? "true" : undefined}
             className={`kb-pref-switch${effectivePreviewOff ? " is-on" : ""}${previewOffLocked ? " is-locked" : ""}`}
             onClick={() => {
               if (!previewOffLocked) onTogglePreviewDesignsOff?.();

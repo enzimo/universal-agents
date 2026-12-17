@@ -1164,8 +1164,9 @@ test("Ask detects person_changed on GET/POST ask-thread and closes/reopens SSE s
   assert.equal(pages.length, 2);
   sseSources[1].onmessage({ data: JSON.stringify({ status: "cursor_reset_required", event_cursor: "cur-9" }) });
   assert.equal(resets.length, 1);
-  sub2.close();
+  // F3: EventSource must be closed immediately on cursor_reset_required before onCursorReset.
   assert.equal(sseSources[1].closed, true);
+  sub2.close();
 
   // Switch signed-in person in another tab -> GET findAskSessionKey immediately detects person_changed
   // via canonical_user_id and NEVER adopts Bob's Ask thread.
@@ -1187,4 +1188,61 @@ test("Ask detects person_changed on GET/POST ask-thread and closes/reopens SSE s
   );
   assert.equal(client.getAskSessionKey(), "");
   assert.equal(unauthorized[unauthorized.length - 1].reason, "person_changed");
+});
+
+test("F17: sendAskMessage does not retry plain-text 404 knowledge_view refusals as missing threads", async () => {
+  const calls = [];
+  const client = createKnowledgeApiClient({
+    fetchImpl: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      calls.push(`${method} ${url}`);
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: "person_alice",
+          display_name: "Alice",
+          user_bound: true,
+          permission_csrf_token: "csrf-alice",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:alice" }] });
+      }
+      if (url === "/api/web-chat/knowledge/ask-thread") {
+        return jsonResponse({
+          status: "ok",
+          canonical_user_id: "person_alice",
+          session: { session_key: "web:ask-alice", session_alias: "Ask · Knowledge · Alice" },
+          created: false,
+          reopened: false,
+          event_cursor: "cur-1",
+        });
+      }
+      if (url === "/api/web-chat/chat" && method === "POST") {
+        return new Response("team/missing-page has no revision 99.", {
+          status: 404,
+          headers: { "Content-Type": "text/plain" },
+        });
+      }
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    },
+  });
+
+  await client.bootstrap();
+  calls.length = 0;
+  await assert.rejects(
+    () =>
+      client.sendAskMessage({
+        message: "Explain this",
+        knowledgeView: { page: "team/missing-page", revision: 99 },
+      }),
+    err => err.status === 404 && err.message.includes("no revision 99"),
+  );
+  // Only ensureAskSessionKey + single POST /api/web-chat/chat — zero missing-thread retries.
+  assert.deepEqual(calls, [
+    "POST /api/web-chat/knowledge/ask-thread",
+    "POST /api/web-chat/chat",
+  ]);
 });

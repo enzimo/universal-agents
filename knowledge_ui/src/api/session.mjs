@@ -602,7 +602,12 @@ export function createKnowledgeApiClient({
         notifySessionRestored();
         return data;
       } catch (err) {
-        if (attempt === 0 && err?.status === 404 && !err.code) {
+        if (
+          attempt === 0 &&
+          err?.status === 404 &&
+          !err.code &&
+          err.message === "Thread not found."
+        ) {
           const refreshed = await refreshSession();
           if (!refreshed.ok) {
             throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
@@ -740,6 +745,12 @@ export function createKnowledgeApiClient({
       try {
         const payload = JSON.parse(String(event?.data || "{}"));
         if (payload.status === "cursor_reset_required") {
+          closed = true;
+          try {
+            source.close?.();
+          } catch {
+            // Ignore close errors.
+          }
           onCursorReset?.(payload);
           return;
         }

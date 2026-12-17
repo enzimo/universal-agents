@@ -1189,7 +1189,10 @@ def _render_html(
       --accent-mid: #0284c7;
       --warn: #8a4b08;
       --warn-bg: rgba(255, 245, 219, 0.76);
+      --verify: #1f5f35;
+      --verify-border: #bde5c8;
       --verify-bg: rgba(233, 247, 239, 0.76);
+      --accent-on: #ffffff;
       --shadow: 0 34px 120px rgba(3, 28, 42, 0.22);
     }}
     :root[data-color-mode="dark"] {{
@@ -1363,7 +1366,7 @@ def _render_html(
       margin-right: 8px;
       border-radius: 50%;
       background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid));
-      color: white;
+      color: var(--accent-on, white);
       font-size: .82rem;
     }}
     .warning, .verify {{
@@ -1372,7 +1375,7 @@ def _render_html(
       border: 1px solid transparent;
     }}
     .warning {{ background: var(--warn-bg); border-color: #efd28a; color: var(--warn); }}
-    .verify {{ background: var(--verify-bg); border-color: #bde5c8; color: #1f5f35; }}
+    .verify {{ background: var(--verify-bg); border-color: var(--verify-border, #bde5c8); color: var(--verify, #1f5f35); }}
     .plan {{ border-top: 1px solid var(--line); padding-top: 12px; }}
     .plan:first-child {{ border-top: 0; padding-top: 0; }}
     .muted {{ color: var(--muted); }}
@@ -1404,7 +1407,8 @@ def _render_html(
     }}
     .chat-popout-button svg {{ width: 19px; height: 19px; stroke: currentColor; }}
     .chat-popout-button:hover,
-    .chat-popout-button:focus-visible {{ color: white; background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid)); outline: none; }}
+    .chat-popout-button:focus-visible {{ color: var(--accent-on, white); background: linear-gradient(135deg, var(--accent-strong), var(--accent-mid)); }}
+    .chat-popout-button:focus-visible {{ outline: 2px solid var(--accent-strong); outline-offset: 2px; }}
     .chat.is-popped {{
       position: fixed;
       left: 18px;

@@ -725,7 +725,12 @@ async function main() {
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
 
-    // Per-heading 'Ask' button stays hidden at rest (opacity 0), reveals on heading hover and keyboard focus.
+    // F13: Per-heading 'Ask' button is a sibling inside .kb-section-heading-row (never a child of <h2>),
+    // stays hidden at rest (opacity 0), reveals on heading hover and keyboard focus.
+    const headingButtonChildCount = await page.evaluate(
+      () => document.querySelectorAll('[data-testid="article-body"] h2 button').length,
+    );
+    assert.equal(headingButtonChildCount, 0, "F13 regression: Ask button must not be a child of <h2>");
     await page.mouse.move(10, 10);
     const headingAskBtn = page.locator('[data-testid="section-ask-btn-shipping-software"]');
     await headingAskBtn.waitFor({ state: "attached" });
@@ -795,9 +800,15 @@ async function main() {
     await page.keyboard.press("Escape");
     await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
 
-    // Design panel: switch styles in Light and Dark, inspect YAML preview, save design as ordinary revision, verify reader override.
-    await page.click('[data-testid="design-panel-btn"]');
+    // Design panel: F10 focus moves into panel on open and restores on close; switch styles in Light and Dark.
+    await page.locator('[data-testid="design-panel-btn"]').focus();
+    await page.keyboard.press("Enter");
     await page.waitForSelector('[data-testid="design-panel"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "design-panel-close",
+      "F10 regression: opening DesignPanel must move focus into the dialog",
+    );
     await page.click('[data-testid="design-style-editorial"]');
     assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "editorial");
     assert.ok(
@@ -834,6 +845,9 @@ async function main() {
     });
     await page.click('[data-testid="design-panel-close"]');
     await page.waitForSelector('[data-testid="design-panel"]', { state: "detached" });
+    await page.waitForFunction(
+      () => document.activeElement?.getAttribute("data-testid") === "design-panel-btn",
+    );
 
     assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
     const bodyAfterDesignSave = await page.locator('[data-testid="article-body"]').innerText();
@@ -931,18 +945,40 @@ async function main() {
       `Expected Ask window drag to move window: before=${JSON.stringify(askWinBeforeDrag)}, after=${JSON.stringify(askWinAfterDrag)}`,
     );
 
-    // Dock to the side, capture screenshot, then float again.
+    // Dock to the side, verify F16 static ARIA label + 24px selection remove target + F12 log live region.
+    const askA11y = await page.evaluate(() => {
+      const log = document.querySelector('[data-testid="ask-log"]');
+      const clearBtn = document.querySelector('[data-testid="ask-clear-selection-btn"]');
+      const rect = clearBtn ? clearBtn.getBoundingClientRect() : null;
+      return {
+        logRole: log?.getAttribute("role"),
+        logLive: log?.getAttribute("aria-live"),
+        clearW: rect ? Math.round(rect.width) : 0,
+        clearH: rect ? Math.round(rect.height) : 0,
+      };
+    });
+    assert.equal(askA11y.logRole, "log", "F12 regression: ask-log must have role=log");
+    assert.equal(askA11y.logLive, "polite", "F12 regression: ask-log must have aria-live=polite");
+    assert.ok(askA11y.clearW >= 24 && askA11y.clearH >= 24, `F16 regression: ask-clear-selection-btn too small (${askA11y.clearW}x${askA11y.clearH})`);
+
     await page.click('[data-testid="ask-dock-btn"]');
     assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "true");
+    assert.equal(await page.locator('[data-testid="ask-dock-btn"]').getAttribute("aria-label"), "Dock to the side");
+    assert.equal(await page.locator('[data-testid="ask-dock-btn"]').getAttribute("aria-pressed"), "true");
     assert.equal(await page.locator('[data-testid="knowledge-workspace"]').getAttribute("data-ask-docked"), "true");
     await saveShot(page, "06-ask-window-docked.png");
     await page.click('[data-testid="ask-dock-btn"]');
     assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "false");
 
-    // Minimize via Escape -> pill shows current section -> click pill to reopen.
+    // Minimize via Escape -> F10 focus moves to pill -> click pill to reopen.
     await page.locator('[data-testid="ask-drag-header"]').click();
     await page.keyboard.press("Escape");
     await page.waitForSelector('[data-testid="ask-pill"]');
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute("data-testid")),
+      "ask-pill",
+      "F10 regression: minimizing Ask must move focus to ask-pill",
+    );
     assert.ok(
       (await page.locator('[data-testid="ask-pill"]').innerText()).includes("Reliability targets"),
       "Expected minimized Ask pill to display active section",
@@ -950,7 +986,8 @@ async function main() {
     await page.click('[data-testid="ask-pill"]');
     await page.waitForSelector('[data-testid="ask-window"]');
 
-    // Send a question and verify POST /api/web-chat/chat carries dedicated Ask thread + knowledge_view.
+    // F1: Send a question against the blocking POST /api/web-chat/chat fixture; verify live progress
+    // renders WHILE the POST is still pending AND composer accepts mid-turn follow-up guidance.
     const sentAskBodies = [];
     const onAskChatReq = req => {
       if (req.method() === "POST" && req.url().includes("/api/web-chat/chat")) {
@@ -962,11 +999,36 @@ async function main() {
       }
     };
     page.on("request", onAskChatReq);
+    let firstPostFinished = false;
+    const firstPostRespPromise = page
+      .waitForResponse(
+        r =>
+          r.request().method() === "POST" &&
+          r.url().includes("/api/web-chat/chat") &&
+          (r.request().postData() || "").includes("Explain this latency target"),
+      )
+      .then(r => {
+        firstPostFinished = true;
+        return r;
+      });
     await page.fill('[data-testid="ask-input"]', "Explain this latency target");
     await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(() => {
+      const prog = document.querySelector('[data-testid="ask-live-progress"]');
+      return prog && !prog.classList.contains("is-idle") && prog.textContent.includes("Reading team/home");
+    });
+    assert.equal(
+      firstPostFinished,
+      false,
+      "F1 regression: live progress must render while blocking POST /api/web-chat/chat is still pending",
+    );
+    // Mid-turn follow-up guidance while the first POST is still blocked.
+    await page.fill('[data-testid="ask-input"]', "Focus on p99 specifically");
+    await page.click('[data-testid="ask-send-btn"]');
+    await firstPostRespPromise;
     await page.waitForSelector('[data-testid="ask-sent-stamp"]');
     await page.waitForSelector('[data-testid="ask-msg-assistant"]');
-    assert.equal(sentAskBodies.length, 1, "Expected exactly one POST /api/web-chat/chat for Ask send");
+    assert.equal(sentAskBodies.length, 2, "Expected initial POST + mid-turn follow-up guidance POST");
     assert.notEqual(
       sentAskBodies[0].session_key,
       "website:web-chat:dev",
@@ -975,6 +1037,8 @@ async function main() {
     assert.equal(sentAskBodies[0].knowledge_view?.page, "team/home");
     assert.equal(sentAskBodies[0].knowledge_view?.section_slug, "reliability-targets");
     assert.equal(sentAskBodies[0].knowledge_view?.selection?.text, "API latency stays within");
+    assert.equal(sentAskBodies[1].message, "Focus on p99 specifically");
+    assert.equal(sentAskBodies[1].knowledge_view?.page, "team/home");
 
     // Verify reply cites using TeamLead's page-qualified /knowledge?space=...&page=...#slug form (C50)
     // and clicking the current-page citation chip scrolls to and flashes the cited passage.
@@ -1024,7 +1088,52 @@ async function main() {
     );
     await page.click('[data-testid="ask-close-btn"]');
     await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
-    checks.push("A6.2: Ask window selection chip, What's sent JSON, drag/dock/minimize, dedicated thread + knowledge_view POST, SSE reply + citation scroll/flash, proposal card, and page divider");
+
+    // F1 (504 timeout after acceptance) & reload mid-turn resume checks.
+    await page.click('[data-testid="ask-topbar-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+    const beforeTimeoutReplies = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    const errorsBefore504 = consoleErrors.length;
+    await page.fill('[data-testid="ask-input"]', "Check timeout recovery [simulate-timeout]");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(
+      expectedCount =>
+        document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      beforeTimeoutReplies,
+    );
+    assert.equal(
+      await page.locator('[data-testid="ask-input"]').inputValue(),
+      "",
+      "F1 regression: 504 after acceptance must not restore the accepted question into the draft",
+    );
+    if (
+      consoleErrors.length === errorsBefore504 + 1 &&
+      consoleErrors[errorsBefore504].includes("504")
+    ) {
+      consoleErrors.pop();
+    }
+
+    // F1: Reload mid-turn resumes waiting via getAskLiveProgress and receives the reply.
+    const beforeReloadReplies = await page.locator('[data-testid="ask-msg-assistant"]').count();
+    await page.fill('[data-testid="ask-input"]', "Long turn across reload [simulate-slow]");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForFunction(() => {
+      const prog = document.querySelector('[data-testid="ask-live-progress"]');
+      return prog && !prog.classList.contains("is-idle") && prog.textContent.includes("Reading team/release-process");
+    });
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('[data-testid="article-reader"]');
+    await page.click('[data-testid="ask-topbar-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+    await page.waitForFunction(
+      expectedCount =>
+        document.querySelectorAll('[data-testid="ask-msg-assistant"]').length > expectedCount,
+      beforeReloadReplies,
+    );
+    await page.click('[data-testid="ask-close-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
+
+    checks.push("A6.2/F1/F10/F12/F13/F16: Ask blocking-POST live progress, mid-turn guidance, 504 catch-up, reload resume, selection chip, What's sent JSON, drag/dock/minimize focus, citation scroll/flash, proposal card, and page divider");
 
     // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
     await page.click('[data-testid="nav-health"]');

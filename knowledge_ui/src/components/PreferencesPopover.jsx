@@ -15,6 +15,8 @@ export function PreferencesPopover({
   onUpdatePrefs,
 }) {
   const anchorRef = useRef(null);
+  const triggerRef = useRef(null);
+  const wasOpenRef = useRef(open);
   const highContrastState =
     typeof systemHighContrast === "boolean"
       ? {
@@ -38,9 +40,32 @@ export function PreferencesPopover({
     return () => document.removeEventListener("mousedown", handleOutsideMouseDown);
   }, [open, onClose]);
 
+  // F10: Restore focus to the Aa trigger when the popover closes without
+  // focus having moved to another intentional target (e.g. Escape key).
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (wasOpen && !open && typeof document !== "undefined") {
+      const active = document.activeElement;
+      if (!active || active === document.body || active === document.documentElement) {
+        triggerRef.current?.focus?.();
+      }
+    }
+  }, [open]);
+
+  // F22: Close the popover when keyboard focus tabs outside its anchor container.
+  function handleAnchorBlur(event) {
+    if (!open) return;
+    const nextTarget = event.relatedTarget;
+    if (nextTarget && anchorRef.current && !anchorRef.current.contains(nextTarget)) {
+      onClose?.();
+    }
+  }
+
   return (
-    <div className="kb-prefs-anchor" ref={anchorRef}>
+    <div className="kb-prefs-anchor" ref={anchorRef} onBlur={handleAnchorBlur}>
       <button
+        ref={triggerRef}
         type="button"
         className={`kb-btn kb-btn-sm kb-prefs-trigger${open ? " is-active" : ""}`}
         aria-label="Reading preferences"
@@ -173,7 +198,7 @@ export function PreferencesPopover({
                 type="button"
                 role="switch"
                 aria-checked={highContrastState.checked}
-                disabled={highContrastState.disabled}
+                aria-disabled={highContrastState.disabled ? "true" : undefined}
                 className={`kb-pref-switch${highContrastState.checked ? " is-on" : ""}${highContrastState.disabled ? " is-locked" : ""}`}
                 onClick={() => {
                   if (highContrastState.disabled) return;
@@ -184,6 +209,25 @@ export function PreferencesPopover({
                 <span className="kb-pref-switch-track" aria-hidden="true" />
                 <span className="kb-pref-switch-copy">
                   <strong>High contrast</strong> — {highContrastState.description}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={prefs.singleKeyShortcuts !== false}
+                className={`kb-pref-switch${prefs.singleKeyShortcuts !== false ? " is-on" : ""}`}
+                onClick={() =>
+                  onUpdatePrefs({
+                    ...prefs,
+                    singleKeyShortcuts: prefs.singleKeyShortcuts === false,
+                  })
+                }
+                data-testid="pref-toggle-single-key-shortcuts"
+              >
+                <span className="kb-pref-switch-track" aria-hidden="true" />
+                <span className="kb-pref-switch-copy">
+                  <strong>Single-key shortcuts</strong> — W for width and [ for sidebar
                 </span>
               </button>
             </div>

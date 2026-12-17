@@ -130,21 +130,33 @@ export function ArticleReader({
       theme,
     }).catch(() => {});
 
-    // Attach trusted Ask buttons to section headings (never injected through Markdown HTML).
+    // Attach trusted Ask buttons as siblings next to section <h2> headings (F13:
+    // never append inside <h2>, which would corrupt every heading's accessible name).
     const doc = el.ownerDocument;
     if (doc && typeof doc.createElement === "function") {
       for (const sec of el.querySelectorAll("section[data-kb-section]")) {
         const slug = sec.getAttribute("data-kb-section") || "";
         const heading = sec.querySelector(":scope > h2");
-        if (!slug || !heading || heading.querySelector(".kb-section-ask-btn")) continue;
+        if (
+          !slug ||
+          !heading ||
+          sec.querySelector(":scope > .kb-section-heading-row .kb-section-ask-btn")
+        ) {
+          continue;
+        }
+        const headingText = heading.textContent?.trim() || slug;
+        const row = doc.createElement("div");
+        row.className = "kb-section-heading-row";
+        heading.parentNode?.insertBefore(row, heading);
+        row.appendChild(heading);
         const btn = doc.createElement("button");
         btn.type = "button";
         btn.className = "kb-section-ask-btn";
         btn.setAttribute("data-kb-section-ask", slug);
         btn.setAttribute("data-testid", `section-ask-btn-${slug}`);
-        btn.setAttribute("aria-label", `Ask about ${heading.textContent?.trim() || slug}`);
+        btn.setAttribute("aria-label", `Ask about ${headingText}`);
         btn.textContent = "Ask";
-        heading.appendChild(btn);
+        row.appendChild(btn);
       }
     }
 

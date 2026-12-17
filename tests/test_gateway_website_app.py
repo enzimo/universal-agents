@@ -3679,6 +3679,80 @@ async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_sto
 
 
 @pytest.mark.asyncio
+async def test_knowledge_ask_thread_cannot_be_blocked_by_teammate_alias_squatting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F6: Renaming into the reserved 'Ask · Knowledge' prefix is refused, and pre-claiming every deterministic candidate still lets the victim create an Ask thread."""
+
+    from assistant_gateway.application.website_services import _knowledge_ask_alias_candidates
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(
+        store,
+        {
+            "tok_mallory": ("user_mallory", "Mallory"),
+            "tok_alice": ("user_alice", "Alice"),
+        },
+        knowledge_enabled=True,
+    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        _, mallory_headers = await _sign_in_browser_with_csrf(client, "tok_mallory")
+        _, alice_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        # 1. Mallory cannot manually rename a regular thread into the reserved Ask prefix.
+        created = await client.post("/api/web-chat/sessions", headers=mallory_headers, json={})
+        assert created.status in (200, 201)
+        mallory_key = (await created.json())["session"]["session_key"]
+
+        rename_resp = await client.patch(
+            f"/api/web-chat/sessions/{mallory_key}",
+            headers=mallory_headers,
+            json={"session_alias": "Ask · Knowledge · Alice"},
+        )
+        assert rename_resp.status == 400
+        assert "reserved" in (await rename_resp.text()).lower()
+
+        # 2. Even if every deterministic candidate for Alice is already owned by Mallory in the store,
+        # Alice's Ask thread creation falls back to an unpredictable code and succeeds.
+        candidates = _knowledge_ask_alias_candidates("user_alice", "Alice")
+        assert len(candidates) >= 11
+        for idx, candidate in enumerate(candidates):
+            store.create_session(
+                session_key=f"web:squat-{idx}",
+                conversation_id=f"conv-squat-{idx}",
+                channel_name="website",
+                user_id="user_mallory",
+                chat_id="web-chat",
+                thread_id=None,
+                manager_agent_id="team_architect",
+                owner_canonical_user_id="user_mallory",
+                session_alias=candidate,
+            )
+
+        alice_resp = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice_headers,
+            json={},
+        )
+        assert alice_resp.status == 201
+        alice_body = await alice_resp.json()
+        assert alice_body["created"] is True
+        alice_alias = alice_body["session"]["session_alias"]
+        assert alice_alias.startswith("Ask · Knowledge · Alice · ")
+        assert alice_alias not in candidates
+
+        # Subsequent GET and POST return Alice's existing Ask thread cleanly.
+        alice_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice_headers)
+        assert alice_get.status == 200
+        assert (await alice_get.json())["session"]["session_key"] == alice_body["session"]["session_key"]
+
+
+@pytest.mark.asyncio
 async def test_knowledge_ask_thread_auth_csrf_origin_and_knowledge_off_enforcement(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -8,6 +8,9 @@ import {
   cleanSearchSnippet,
   findNewPageProposals,
   formatSentStamp,
+  hasNewTerminalAskReply,
+  isDefinitePreAcceptanceRefusal,
+  isTerminalAskReply,
   mergeAskTimeline,
   renderAskMessageHtml,
   shouldKeepAskStreamOpen,
@@ -200,4 +203,37 @@ test("cleanSearchSnippet strips complete and truncated leading design front matt
     "Rollback gate checklist",
   );
   assert.equal(cleanSearchSnippet("Ordinary search snippet text"), "Ordinary search snippet text");
+});
+
+test("F1/F3 reply and refusal helpers ignore guidance acks and prior history replies", () => {
+  assert.equal(isDefinitePreAcceptanceRefusal({ status: 400 }), true);
+  assert.equal(isDefinitePreAcceptanceRefusal({ status: 404 }), true);
+  assert.equal(isDefinitePreAcceptanceRefusal({ status: 422 }), true);
+  assert.equal(isDefinitePreAcceptanceRefusal({ status: 504 }), false);
+  assert.equal(isDefinitePreAcceptanceRefusal({ status: 502 }), false);
+  assert.equal(isDefinitePreAcceptanceRefusal(new TypeError("Failed to fetch")), false);
+
+  assert.equal(isTerminalAskReply({ role: "assistant", message_type: "assistant_message" }), true);
+  assert.equal(isTerminalAskReply({ role: "system", message_type: "guidance", delivery_status: "delivered" }), false);
+  assert.equal(isTerminalAskReply({ role: "assistant", message_type: "guidance" }), false);
+  assert.equal(isTerminalAskReply({ role: "user", message_type: "user_message" }), false);
+
+  const known = new Set(["m-old-reply"]);
+  assert.equal(
+    hasNewTerminalAskReply(
+      [
+        { message_id: "m-old-reply", role: "assistant", session_sequence: 2 },
+        { message_id: "m-guidance-ack", role: "system", message_type: "guidance", delivery_status: "delivered", session_sequence: 4 },
+      ],
+      { knownMessageIds: known, minSessionSequence: 2 },
+    ),
+    false,
+  );
+  assert.equal(
+    hasNewTerminalAskReply(
+      [{ message_id: "m-new-reply", role: "assistant", session_sequence: 5 }],
+      { knownMessageIds: known, minSessionSequence: 2 },
+    ),
+    true,
+  );
 });

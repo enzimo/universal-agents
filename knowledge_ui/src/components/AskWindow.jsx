@@ -6,6 +6,8 @@ import {
   clampFloatingWindowPosition,
   findNewPageProposals,
   formatSentStamp,
+  hasNewTerminalAskReply,
+  isDefinitePreAcceptanceRefusal,
   mergeAskTimeline,
   renderAskMessageHtml,
   shouldKeepAskStreamOpen,
@@ -41,6 +43,7 @@ function AssistantMessageBody({
   onOpenPage,
 }) {
   const [missingNote, setMissingNote] = useState("");
+  const [citationStatus, setCitationStatus] = useState("");
   const html = useMemo(
     () => renderAskMessageHtml(content, { dompurify }),
     [content, dompurify],
@@ -56,9 +59,13 @@ function AssistantMessageBody({
       const found = onNavigateCitation?.(citation);
       if (found === false) {
         setMissingNote(`"${citation.label}" is not in this revision.`);
+        setCitationStatus("");
+      } else {
+        setCitationStatus(`Jumped to ${citation.label}.`);
       }
       return;
     }
+    setCitationStatus(`Opened ${citation.label}.`);
     onOpenPage?.(citation.space, citation.page, null, citation.fragment || "");
   }
 
@@ -135,6 +142,14 @@ function AssistantMessageBody({
           {missingNote}
         </div>
       ) : null}
+      <div
+        className="kb-sr-only"
+        role="status"
+        aria-live="polite"
+        data-testid="ask-citation-status"
+      >
+        {citationStatus}
+      </div>
     </>
   );
 }
@@ -167,8 +182,9 @@ export function AskWindow({
 }) {
   const [timeline, setTimeline] = useState([]);
   const [draft, setDraft] = useState("");
-  const [sending, setSending] = useState(false);
+  const [preparingSend, setPreparingSend] = useState(false);
   const [expectingReply, setExpectingReply] = useState(false);
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
   const [askError, setAskError] = useState("");
   const [showSentPreview, setShowSentPreview] = useState(false);
   const [liveProgress, setLiveProgress] = useState(null);
@@ -177,6 +193,7 @@ export function AskWindow({
   const [dragging, setDragging] = useState(false);
 
   const windowRef = useRef(null);
+  const pillRef = useRef(null);
   const logRef = useRef(null);
   const inputRef = useRef(null);
   const dragStateRef = useRef(null);
@@ -184,11 +201,33 @@ export function AskWindow({
   const askSessionKeyRef = useRef("");
   const historyLoadedRef = useRef(false);
   const lastPageKeyRef = useRef("");
+  const prevModeRef = useRef(mode);
   const knownProposalIdsRef = useRef(new Set());
+  const knownMessageIdsRef = useRef(new Set());
+  const maxSeenSeqRef = useRef(0);
+  const waitingAfterSequenceRef = useRef(0);
+  const expectingReplyRef = useRef(false);
+  const liveProgressRef = useRef(null);
+  const inFlightRequestsRef = useRef(0);
   const sentViewsByClientIdRef = useRef(new Map());
   const sentViewsByMessageIdRef = useRef(new Map());
   const activePageRef = useRef(page);
   activePageRef.current = page;
+  expectingReplyRef.current = expectingReply;
+  liveProgressRef.current = liveProgress;
+
+  const recordSeenMessages = useCallback(messages => {
+    if (!Array.isArray(messages)) return;
+    for (const msg of messages) {
+      if (!msg || typeof msg !== "object") continue;
+      const msgId = String(msg.message_id || msg.id || "").trim();
+      if (msgId) knownMessageIdsRef.current.add(msgId);
+      const seq = Number(msg.session_sequence || msg.sessionSequence || 0) || 0;
+      if (seq > maxSeenSeqRef.current) {
+        maxSeenSeqRef.current = seq;
+      }
+    }
+  }, []);
 
   const isOpen = mode === "open";
   const isMinimized = mode === "minimized";
@@ -258,9 +297,10 @@ export function AskWindow({
     }
   }, [apiClient, onProposalsCountChanged]);
 
-  // On open (including after closing and reopening), look up an existing
-  // 'Ask · Knowledge' thread without creating one (C09, C48) and merge any
-  // messages posted from Web Chat.
+  // On open (including after closing and reopening or page reload), look up an
+  // existing 'Ask · Knowledge' thread without creating one (C09, C48), merge
+  // messages posted from Web Chat, and resume waiting if live progress is
+  // currently active (F1).
   useEffect(() => {
     if (mode === "closed") {
       historyLoadedRef.current = false;
@@ -280,18 +320,29 @@ export function AskWindow({
         }
         if (found?.sessionKey) {
           askSessionKeyRef.current = found.sessionKey;
-          const history = await apiClient.getAskMessages({ limit: 50, createIfMissing: false });
+          const [history, progressSnap] = await Promise.all([
+            apiClient.getAskMessages({ limit: 50, createIfMissing: false }),
+            apiClient
+              .getAskLiveProgress({ createIfMissing: false })
+              .catch(() => ({ active: false, steps: [] })),
+          ]);
           if (cancelled) return;
           if (history?.event_cursor) {
             cursorRef.current = history.event_cursor;
           }
           if (Array.isArray(history?.messages) && history.messages.length > 0) {
+            recordSeenMessages(history.messages);
             setTimeline(prev =>
               mergeAskTimeline(prev, history.messages, {
                 sentViewsByClientId: sentViewsByClientIdRef.current,
                 sentViewsByMessageId: sentViewsByMessageIdRef.current,
               }),
             );
+          }
+          if (progressSnap?.active) {
+            waitingAfterSequenceRef.current = maxSeenSeqRef.current;
+            setLiveProgress(progressSnap);
+            setExpectingReply(true);
           }
         }
       } catch (err) {
@@ -303,14 +354,18 @@ export function AskWindow({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, apiClient, captureBaselineProposals]);
+  }, [isOpen, mode, apiClient, captureBaselineProposals, recordSeenMessages]);
 
-  // Focus composer when opening Ask.
+  // Focus composer when opening Ask, and focus the minimized pill when minimizing (F10).
   useEffect(() => {
-    if (isOpen) {
+    const prev = prevModeRef.current;
+    prevModeRef.current = mode;
+    if (mode === "open") {
       inputRef.current?.focus?.();
+    } else if (mode === "minimized" && prev === "open") {
+      pillRef.current?.focus?.();
     }
-  }, [isOpen]);
+  }, [mode]);
 
   // Insert a 'Now looking at <Page>' divider when navigating to another page
   // while the Ask conversation already has messages.
@@ -345,12 +400,20 @@ export function AskWindow({
 
   const applyIncomingMessages = useCallback(
     incoming => {
-      if (!Array.isArray(incoming) || incoming.length === 0) return;
+      if (!Array.isArray(incoming) || incoming.length === 0) return false;
       const activeKey = askSessionKeyRef.current || apiClient.getAskSessionKey();
       const matching = activeKey
         ? incoming.filter(msg => !msg.session_key || msg.session_key === activeKey)
         : incoming;
-      if (matching.length === 0) return;
+      if (matching.length === 0) return false;
+
+      // F3: compute hasReply strictly from NEW terminal replies (excluding prior
+      // history and local guidance acknowledgements) before recording their IDs.
+      const hasReply = hasNewTerminalAskReply(matching, {
+        knownMessageIds: knownMessageIdsRef.current,
+        minSessionSequence: waitingAfterSequenceRef.current,
+      });
+      recordSeenMessages(matching);
 
       setTimeline(prev =>
         mergeAskTimeline(prev, matching, {
@@ -359,21 +422,19 @@ export function AskWindow({
         }),
       );
 
-      const hasReply = matching.some(
-        msg => msg.role === "assistant" || (msg.role === "system" && msg.delivery_status === "delivered"),
-      );
       if (hasReply) {
         setExpectingReply(false);
         setLiveProgress(null);
         checkForNewProposals();
       }
+      return hasReply;
     },
-    [apiClient, checkForNewProposals],
+    [apiClient, checkForNewProposals, recordSeenMessages],
   );
 
   // Strict C09 SSE & live-progress lifecycle: open ONLY while Ask is open (not
   // minimized), a reply is expected, and the tab is visible. Close immediately
-  // otherwise, and catch up from cursorRef on reopen.
+  // otherwise, and catch up from cursorRef on reopen or cursor_reset_required (F1, F3).
   const streamShouldBeOpen = shouldKeepAskStreamOpen({
     askOpen: isOpen,
     minimized: isMinimized,
@@ -386,20 +447,22 @@ export function AskWindow({
       return undefined;
     }
     let active = true;
+    let sawActiveProgress = false;
 
     const catchUpMessages = async () => {
       try {
         const res = await apiClient.getAskMessages({ limit: 50, createIfMissing: false });
-        if (!active) return;
+        if (!active) return false;
         if (res?.event_cursor) {
-          cursorRef.current = res.event_cursor;
+          cursorRef.current = String(res.event_cursor);
         }
         if (Array.isArray(res?.messages) && res.messages.length > 0) {
-          applyIncomingMessages(res.messages);
+          return applyIncomingMessages(res.messages);
         }
       } catch {
         // Non-fatal: SSE stream will still deliver upcoming events.
       }
+      return false;
     };
 
     const subscription = apiClient.subscribeAskEvents({
@@ -413,12 +476,15 @@ export function AskWindow({
           applyIncomingMessages(payload.messages);
         }
       },
-      onCursorReset: payload => {
+      onCursorReset: async payload => {
         if (!active) return;
         if (payload?.event_cursor) {
           cursorRef.current = String(payload.event_cursor);
         }
-        catchUpMessages();
+        const gotReply = await catchUpMessages();
+        if (!active || gotReply || !expectingReplyRef.current) return;
+        // F3: resubscribe with the refreshed cursor after the old EventSource closed.
+        setStreamReconnectNonce(n => n + 1);
       },
     });
 
@@ -427,52 +493,112 @@ export function AskWindow({
         const snap = await apiClient.getAskLiveProgress({ createIfMissing: false });
         if (!active) return;
         if (snap?.active) {
+          sawActiveProgress = true;
           setLiveProgress(snap);
         } else {
           setLiveProgress(null);
+          if (sawActiveProgress && expectingReplyRef.current) {
+            sawActiveProgress = false;
+            await catchUpMessages();
+          }
         }
       } catch {
         // Ignore transient progress poll errors.
       }
     };
     pollProgress();
+    const quickPollTimer = setTimeout(pollProgress, 200);
     const progressTimer = setInterval(pollProgress, 2000);
 
     return () => {
       active = false;
+      clearTimeout(quickPollTimer);
       clearInterval(progressTimer);
       subscription?.close?.();
     };
-  }, [streamShouldBeOpen, apiClient, applyIncomingMessages]);
+  }, [streamShouldBeOpen, streamReconnectNonce, apiClient, applyIncomingMessages]);
 
-  async function handleSend(rawText) {
+  async function handleSend(
+    rawText,
+    { reuseClientRequestId = "", reuseKnowledgeView = undefined } = {},
+  ) {
     const text = String(rawText ?? "").trim();
-    if (!text || sending) return;
+    if (!text || preparingSend) return;
     setAskError("");
-    setSending(true);
-    setDraft("");
+    setPreparingSend(true);
+    if (!reuseClientRequestId) {
+      setDraft("");
+    }
 
     if (knownProposalIdsRef.current.size === 0) {
       await captureBaselineProposals();
     }
 
-    const clientRequestId = generateRequestId();
-    const outgoingView = shareView && knowledgeView ? knowledgeView : null;
-    const cursorBeforeSend = cursorRef.current;
+    const clientRequestId = reuseClientRequestId || generateRequestId();
+    const outgoingView =
+      reuseKnowledgeView !== undefined
+        ? reuseKnowledgeView
+        : shareView && knowledgeView
+          ? knowledgeView
+          : null;
 
-    setTimeline(prev => [
-      ...prev,
-      {
-        kind: "message",
-        id: `client:${clientRequestId}`,
-        messageId: "",
-        clientRequestId,
-        role: "user",
-        content: text,
-        pending: true,
-        sentKnowledgeView: null,
-      },
-    ]);
+    // F1: Resolve the Ask thread BEFORE dispatching POST /api/web-chat/chat so
+    // askSessionKeyRef is known immediately and live-progress + SSE can start
+    // while the real gateway holds the POST open until the final answer.
+    try {
+      const ensured = await apiClient.ensureAskSessionKey({ createIfMissing: true });
+      if (ensured?.sessionKey) {
+        askSessionKeyRef.current = ensured.sessionKey;
+      }
+      if (ensured?.eventCursor && !cursorRef.current) {
+        cursorRef.current = String(ensured.eventCursor);
+      }
+    } catch (err) {
+      setPreparingSend(false);
+      if (!reuseClientRequestId) {
+        setDraft(prev => (prev ? prev : text));
+      }
+      setAskError(formatFailureMessage(err, "Could not start your Ask thread."));
+      return;
+    }
+
+    if (!expectingReplyRef.current) {
+      waitingAfterSequenceRef.current = maxSeenSeqRef.current;
+    }
+
+    setTimeline(prev => {
+      const existingIdx = prev.findIndex(
+        entry => entry.kind === "message" && entry.clientRequestId === clientRequestId,
+      );
+      if (existingIdx >= 0) {
+        return prev.map((entry, idx) =>
+          idx === existingIdx
+            ? { ...entry, pending: true, uncertain: false, retryKnowledgeView: outgoingView }
+            : entry,
+        );
+      }
+      return [
+        ...prev,
+        {
+          kind: "message",
+          id: `client:${clientRequestId}`,
+          messageId: "",
+          clientRequestId,
+          role: "user",
+          content: text,
+          pending: true,
+          uncertain: false,
+          retryKnowledgeView: outgoingView,
+          sentKnowledgeView: null,
+        },
+      ];
+    });
+
+    // F1: Start live progress + SSE immediately and release the composer so
+    // follow-up guidance can be sent while the blocking chat POST is in flight.
+    setExpectingReply(true);
+    setPreparingSend(false);
+    inFlightRequestsRef.current += 1;
 
     try {
       const res = await apiClient.sendAskMessage({
@@ -502,6 +628,12 @@ export function AskWindow({
         }
       }
 
+      const repliedImmediately = hasNewTerminalAskReply(returnedMessages, {
+        knownMessageIds: knownMessageIdsRef.current,
+        minSessionSequence: waitingAfterSequenceRef.current,
+      });
+      recordSeenMessages(returnedMessages);
+
       if (returnedMessages.length > 0) {
         setTimeline(prev =>
           mergeAskTimeline(prev, returnedMessages, {
@@ -513,15 +645,12 @@ export function AskWindow({
         setTimeline(prev =>
           prev.map(entry =>
             entry.kind === "message" && entry.clientRequestId === clientRequestId
-              ? { ...entry, pending: false, sentKnowledgeView: confirmedView }
+              ? { ...entry, pending: false, uncertain: false, sentKnowledgeView: confirmedView }
               : entry,
           ),
         );
       }
 
-      const repliedImmediately = returnedMessages.some(
-        msg => msg.role === "assistant" || msg.role === "system",
-      );
       if (repliedImmediately) {
         if (res?.event_cursor) {
           cursorRef.current = String(res.event_cursor);
@@ -530,23 +659,88 @@ export function AskWindow({
         setLiveProgress(null);
         checkForNewProposals();
       } else {
-        // Keep the pre-send cursor if we have one so an immediate server reply
-        // between POST and SSE open is never skipped; mergeAskTimeline dedupes.
-        cursorRef.current = cursorBeforeSend || String(res?.event_cursor || "");
+        // Keep waiting (for example after mid-turn guidance ack or async gateway).
         setExpectingReply(true);
       }
     } catch (err) {
-      setExpectingReply(false);
-      setLiveProgress(null);
-      setTimeline(prev =>
-        prev.filter(
-          entry => !(entry.kind === "message" && entry.clientRequestId === clientRequestId && entry.pending),
-        ),
-      );
-      setDraft(prev => (prev ? prev : text));
-      setAskError(formatFailureMessage(err, "Could not send your question."));
+      if (isDefinitePreAcceptanceRefusal(err)) {
+        setTimeline(prev =>
+          prev.filter(
+            entry =>
+              !(
+                entry.kind === "message" &&
+                entry.clientRequestId === clientRequestId &&
+                entry.pending
+              ),
+          ),
+        );
+        if (!reuseClientRequestId) {
+          setDraft(prev => (prev ? prev : text));
+        }
+        setAskError(formatFailureMessage(err, "Could not send your question."));
+        if (inFlightRequestsRef.current <= 1 && !liveProgressRef.current?.active) {
+          setExpectingReply(false);
+          setLiveProgress(null);
+        }
+      } else {
+        // F1: 504 timeout or network interruption after possible acceptance.
+        // Keep the user's message in the timeline (never drop it or put it back
+        // into the draft), catch up via messages + live-progress, and keep SSE
+        // open if the turn is active or accepted.
+        let acceptedOrActive = false;
+        try {
+          const [history, progressSnap] = await Promise.all([
+            apiClient
+              .getAskMessages({ limit: 50, createIfMissing: false })
+              .catch(() => null),
+            apiClient
+              .getAskLiveProgress({ createIfMissing: false })
+              .catch(() => null),
+          ]);
+          if (history?.event_cursor) {
+            cursorRef.current = String(history.event_cursor);
+          }
+          const historyMessages = Array.isArray(history?.messages) ? history.messages : [];
+          const gotReply =
+            historyMessages.length > 0 ? applyIncomingMessages(historyMessages) : false;
+          if (gotReply) {
+            acceptedOrActive = true;
+          } else {
+            const acceptedInHistory = historyMessages.some(
+              msg => String(msg?.client_request_id || "") === clientRequestId,
+            );
+            if (progressSnap?.active) {
+              setLiveProgress(progressSnap);
+              acceptedOrActive = true;
+            }
+            if (acceptedInHistory || progressSnap?.active) {
+              acceptedOrActive = true;
+              setExpectingReply(true);
+              setStreamReconnectNonce(n => n + 1);
+            }
+          }
+        } catch {
+          // Fall through to uncertain-delivery retry state below.
+        }
+        if (!acceptedOrActive) {
+          setTimeline(prev =>
+            prev.map(entry =>
+              entry.kind === "message" && entry.clientRequestId === clientRequestId
+                ? { ...entry, pending: false, uncertain: true, retryKnowledgeView: outgoingView }
+                : entry,
+            ),
+          );
+          setAskError(
+            "Connection dropped before confirmation. Retry to resend without duplicating an accepted question.",
+          );
+          if (inFlightRequestsRef.current <= 1) {
+            setExpectingReply(false);
+            setLiveProgress(null);
+          }
+        }
+      }
     } finally {
-      setSending(false);
+      inFlightRequestsRef.current = Math.max(0, inFlightRequestsRef.current - 1);
     }
   }
 
@@ -601,6 +795,7 @@ export function AskWindow({
       : "Knowledge";
     return (
       <button
+        ref={pillRef}
         type="button"
         className="kb-ask-pill"
         data-testid="ask-pill"
@@ -656,12 +851,12 @@ export function AskWindow({
             type="button"
             className={`kb-ask-icon-btn${docked ? " is-active" : ""}`}
             aria-pressed={docked}
-            title={docked ? "Float as a window" : "Dock to the side"}
-            aria-label={docked ? "Float as a window" : "Dock to the side"}
+            title={docked ? "Docked to the side — click to float" : "Dock to the side"}
+            aria-label="Dock to the side"
             data-testid="ask-dock-btn"
             onClick={onToggleDock}
           >
-            {docked ? "Float" : "Dock"}
+            Dock
           </button>
           <button
             type="button"
@@ -727,11 +922,14 @@ export function AskWindow({
                 <button
                   type="button"
                   className={`kb-ask-chip kb-ask-chip-btn${sectionPinned ? " is-pinned" : ""}`}
+                  disabled={!shareView}
                   aria-pressed={sectionPinned}
                   title={
-                    sectionPinned
-                      ? "Pinned — click to follow your scrolling again"
-                      : "Follows your scrolling — click to pin"
+                    !shareView
+                      ? "View sharing is off"
+                      : sectionPinned
+                        ? "Pinned — click to follow your scrolling again"
+                        : "Follows your scrolling — click to pin"
                   }
                   data-testid="ask-chip-section"
                   onClick={onTogglePinSection}
@@ -759,10 +957,14 @@ export function AskWindow({
                   <button
                     type="button"
                     className="kb-ask-chip-remove"
+                    disabled={!shareView}
                     aria-label="Remove selected passage"
                     title="Remove selection"
                     data-testid="ask-clear-selection-btn"
-                    onClick={onClearSelection}
+                    onClick={() => {
+                      onClearSelection?.();
+                      inputRef.current?.focus?.();
+                    }}
                   >
                     ×
                   </button>
@@ -791,7 +993,14 @@ export function AskWindow({
         ) : null}
       </div>
 
-      <div ref={logRef} className="kb-ask-log" data-testid="ask-log">
+      <div
+        ref={logRef}
+        className="kb-ask-log"
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions"
+        data-testid="ask-log"
+      >
         {timeline.length === 0 ? (
           <div className="kb-ask-empty">
             Ask a question about{" "}
@@ -845,7 +1054,33 @@ export function AskWindow({
                       {stamp}
                     </div>
                   ) : null}
+                  {entry.uncertain ? (
+                    <div className="kb-ask-retry-row" data-testid="ask-retry-row">
+                      <span>Not confirmed</span>
+                      <button
+                        type="button"
+                        className="kb-ask-retry-btn"
+                        data-testid="ask-retry-btn"
+                        onClick={() =>
+                          handleSend(entry.content, {
+                            reuseClientRequestId: entry.clientRequestId,
+                            reuseKnowledgeView: entry.retryKnowledgeView ?? null,
+                          })
+                        }
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
+              </div>
+            );
+          }
+
+          if (entry.role === "system" && entry.messageType === "guidance") {
+            return (
+              <div key={entry.id} className="kb-ask-divider" data-testid="ask-msg-guidance">
+                <span>{entry.content}</span>
               </div>
             );
           }
@@ -870,9 +1105,14 @@ export function AskWindow({
           );
         })}
 
-        {expectingReply ? (
-          <div className="kb-ask-progress" role="status" data-testid="ask-live-progress">
-            {progressSteps.length > 0 ? (
+        <div
+          className={`kb-ask-progress${expectingReply ? "" : " is-idle"}`}
+          role="status"
+          aria-live="polite"
+          data-testid="ask-live-progress"
+        >
+          {expectingReply ? (
+            progressSteps.length > 0 ? (
               <ul className="kb-ask-steps">
                 {progressSteps.map((step, idx) => (
                   <li
@@ -886,9 +1126,9 @@ export function AskWindow({
               </ul>
             ) : (
               <div className="kb-ask-thinking">Waiting for Team lead…</div>
-            )}
-          </div>
-        ) : null}
+            )
+          ) : null}
+        </div>
 
         {askError ? (
           <div className="kb-banner kb-banner-error" role="alert" data-testid="ask-error">
@@ -903,7 +1143,7 @@ export function AskWindow({
             key={action.id}
             type="button"
             className="kb-ask-quick-btn"
-            disabled={sending}
+            disabled={preparingSend}
             data-testid={`ask-quick-${action.id}`}
             onClick={() => handleSend(action.prompt)}
           >
@@ -923,7 +1163,11 @@ export function AskWindow({
           ref={inputRef}
           rows={1}
           className="kb-ask-input"
-          placeholder="Ask about what you're reading…"
+          placeholder={
+            expectingReply
+              ? "Send follow-up guidance while Team lead works…"
+              : "Ask about what you're reading…"
+          }
           aria-label="Ask a question"
           data-testid="ask-input"
           value={draft}
@@ -938,7 +1182,7 @@ export function AskWindow({
         <button
           type="submit"
           className="kb-ask-send-btn"
-          disabled={sending || !draft.trim()}
+          disabled={preparingSend || !draft.trim()}
           title="Send"
           aria-label="Send question"
           data-testid="ask-send-btn"

@@ -303,6 +303,14 @@ def _render_markdown_page(
     redirects: Mapping[PageTarget, PageTarget],
     include_notes: bool,
 ) -> str:
+    def _rewrite_links(text: str) -> str:
+        return rewrite_vault_wikilinks(
+            page.space,
+            text,
+            vault_paths=vault_paths,
+            redirects=redirects,
+        )
+
     front_matter, stripped_body = render_merged_front_matter(
         {
             "title": page.title,
@@ -318,13 +326,9 @@ def _render_markdown_page(
             "updated_by": page.updated_by,
         },
         page.body,
+        value_transform=_rewrite_links,
     )
-    body = rewrite_vault_wikilinks(
-        page.space,
-        stripped_body,
-        vault_paths=vault_paths,
-        redirects=redirects,
-    ).rstrip()
+    body = _rewrite_links(stripped_body).rstrip()
     parts = [front_matter, body, "\n"]
     if include_notes and page.notes:
         note_lines = ["\n## Open notes\n"]
@@ -342,6 +346,14 @@ def _render_markdown_revision(
     vault_paths: Mapping[PageTarget, str],
     redirects: Mapping[PageTarget, PageTarget],
 ) -> str:
+    def _rewrite_links(text: str) -> str:
+        return rewrite_vault_wikilinks(
+            page.space,
+            text,
+            vault_paths=vault_paths,
+            redirects=redirects,
+        )
+
     front_matter, stripped_body = render_merged_front_matter(
         {
             "title": rev.title,
@@ -358,13 +370,9 @@ def _render_markdown_revision(
             "updated_by": rev.author,
         },
         rev.body,
+        value_transform=_rewrite_links,
     )
-    body = rewrite_vault_wikilinks(
-        page.space,
-        stripped_body,
-        vault_paths=vault_paths,
-        redirects=redirects,
-    ).rstrip()
+    body = _rewrite_links(stripped_body).rstrip()
     return f"{front_matter}{body}\n"
 
 

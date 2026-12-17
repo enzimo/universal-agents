@@ -46,6 +46,7 @@ from assistant_gateway.application.website_application import (
     WEB_CHAT_CHAT_ID,
     WEB_CHAT_THREAD_ACTION_REFUSAL,
     WEB_CHAT_THREAD_LIST_LIMIT,
+    GatewayReservedSessionAliasError,
     GatewaySessionAliasConflict,
     WebChatParallelSettingResult,
     WebChatThreadAction,
@@ -577,6 +578,10 @@ class WebsiteConversationHandlers:
                 owner_canonical_user_id=self.operations._web_session_owner_scope(
                     web_session
                 ),
+            )
+        except GatewayReservedSessionAliasError:
+            raise web.HTTPBadRequest(
+                text="Thread names starting with 'Ask · Knowledge' are reserved for the Knowledge Ask window."
             )
         except GatewaySessionAliasConflict:
             raise web.HTTPConflict(text=f"Thread name already exists: {session_alias}")

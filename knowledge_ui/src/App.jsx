@@ -369,8 +369,36 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     };
   }, [askMode, askDocked, recomputeAskContext]);
 
+  const designReturnFocusRef = useRef(null);
+  const askReturnFocusRef = useRef(null);
+
+  const restoreFocusTo = useCallback((el, fallbackSelector) => {
+    if (typeof document === "undefined") return;
+    const focusTarget = () => {
+      if (el && el.isConnected && typeof el.focus === "function") {
+        el.focus();
+        return;
+      }
+      if (fallbackSelector) {
+        const fallback = document.querySelector(fallbackSelector);
+        fallback?.focus?.();
+      }
+    };
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(focusTarget);
+    } else {
+      setTimeout(focusTarget, 0);
+    }
+  }, []);
+
   const handleOpenAsk = useCallback(
     ({ pinSection = "", selection: nextSel = undefined } = {}) => {
+      if (typeof document !== "undefined" && askMode === "closed") {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+          askReturnFocusRef.current = active;
+        }
+      }
       if (nextSel !== undefined) {
         setAskSelection(nextSel);
       } else if (
@@ -391,7 +419,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       }
       setAskMode("open");
     },
-    [],
+    [askMode],
   );
 
   const handleMinimizeAsk = useCallback(() => {
@@ -400,12 +428,15 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   }, []);
 
   const handleCloseAsk = useCallback(() => {
+    const returnEl = askReturnFocusRef.current;
+    askReturnFocusRef.current = null;
     setAskMode("closed");
     setAskDocked(false);
     setAskPinnedSection("");
     setAskSelection(null);
     syncSelectionHighlight(null);
-  }, []);
+    restoreFocusTo(returnEl, '[data-testid="ask-topbar-btn"]');
+  }, [restoreFocusTo]);
 
   const handleToggleAsk = useCallback(() => {
     if (askMode === "open") {
@@ -500,6 +531,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         prefsOpen,
         designOpen,
         askOpen: askMode === "open",
+        singleKeyShortcuts: prefsRef.current.singleKeyShortcuts !== false,
         onTogglePalette: () =>
           setPaletteOpen(o => {
             if (!o) setPrefsOpen(false);
@@ -507,8 +539,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           }),
         onClosePrefs: () => setPrefsOpen(false),
         onCloseDesign: () => {
+          const returnEl = designReturnFocusRef.current;
+          designReturnFocusRef.current = null;
           setDesignOpen(false);
           setPreviewDesignsOff(false);
+          restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
         },
         onToggleAsk: handleToggleAsk,
         onMinimizeAsk: handleMinimizeAsk,
@@ -533,6 +568,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     askMode,
     handleToggleAsk,
     handleMinimizeAsk,
+    restoreFocusTo,
     updatePrefs,
     showToast,
   ]);
@@ -657,8 +693,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       })
       .catch(err => {
         if (ac.signal.aborted) return;
+        setPage(null);
         if (err?.status === 404 || err?.code === "not_found") {
-          setPage(null);
           setPageNotFound(true);
         } else {
           setPageError(formatFailureMessage(err, "Could not load this page."));
@@ -903,11 +939,20 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const handleToggleDesign = useCallback(() => {
     setDesignOpen(open => {
       if (open) {
+        const returnEl = designReturnFocusRef.current;
+        designReturnFocusRef.current = null;
         setPreviewDesignsOff(false);
         setDesignError("");
         setDesignErrorCode("");
         setDesignFlags([]);
+        restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
         return false;
+      }
+      if (typeof document !== "undefined") {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== document.documentElement) {
+          designReturnFocusRef.current = active;
+        }
       }
       setPrefsOpen(false);
       setDesignError("");
@@ -916,7 +961,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
       return true;
     });
-  }, [savedPageDesign]);
+  }, [savedPageDesign, restoreFocusTo]);
 
   const handlePersistDesign = useCallback(
     async (nextDesignOrNull, { confirmReview = false } = {}) => {
@@ -996,7 +1041,15 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     }
   }, []);
 
-  const activeArticleRead = view === "article" && subMode === "read" && Boolean(page);
+  const activeArticleRead =
+    view === "article" &&
+    subMode === "read" &&
+    !loadingPage &&
+    !pageError &&
+    !pageNotFound &&
+    Boolean(page) &&
+    page.space === space &&
+    page.page === selectedSlug;
   const designPanelOpen = activeArticleRead && designOpen;
   const askIsOpen = askMode === "open";
   const askIsDocked = askIsOpen && askDocked;
@@ -1421,8 +1474,11 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           )
         }
         onClose={() => {
+          const returnEl = designReturnFocusRef.current;
+          designReturnFocusRef.current = null;
           setDesignOpen(false);
           setPreviewDesignsOff(false);
+          restoreFocusTo(returnEl, '[data-testid="design-panel-btn"]');
         }}
       />
 

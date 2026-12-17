@@ -785,6 +785,36 @@ def test_knowledge_service_validates_ua_component_fences_across_write_paths(tmp_
     assert exc_merge.value.code == CODE_INVALID
     assert "ua-infobx" in exc_merge.value.message
 
+    # 6. F24: merge() allows keeping an unchanged legacy invalid ua-* block already present in the source page.
+    legacy_source_block = "```ua-legacy-src\ntitle: Old source widget\n```"
+    legacy_source_body = f"Legacy source intro.\n\n{legacy_source_block}\n"
+    legacy_source = service._repository.apply_page_change(
+        PageChange(
+            key=PageKey(TEAM, KnowledgeSpace.TEAM, "", "merge-legacy-src"),
+            base_revision=0,
+            draft=PageDraft("Legacy Merge Src", "reference", "", (), legacy_source_body),
+            status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.CREATE,
+            change_summary="Pre-upgrade legacy source block",
+            actor=alice,
+            link_targets=(),
+            fingerprint="fp-legacy-merge-src-1",
+        ),
+        limits=None,
+        now=NOW,
+    )
+
+    merged_legacy = service.merge(
+        alice,
+        "team/merge-legacy-src",
+        "team/release-notes",
+        DraftInput(body=f"Merged target content.\n\n{legacy_source_block}\n"),
+        base_revision=created.page.revision,
+        source_revision=legacy_source.revision,
+    )
+    assert merged_legacy.target is not None
+    assert legacy_source_block in merged_legacy.target.body
+
 
 def test_knowledge_write_and_team_lead_prompt_document_ua_component_fences() -> None:
     """C47: Agents are told the ua-<component> fence format and all 10 component names."""

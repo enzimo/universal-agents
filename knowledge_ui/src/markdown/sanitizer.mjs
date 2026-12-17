@@ -40,7 +40,7 @@ export const FORBIDDEN_HTML_TAGS = Object.freeze([
 
 // Plain HTML allowlist: intentionally omits `style`, `class`, `id`, and all `on*` / `data-*`.
 export const ALLOWED_HTML_ATTRS = Object.freeze([
-  "href", "title", "rel", "src", "alt", "start", "colspan", "rowspan",
+  "href", "title", "rel", "src", "alt", "start", "colspan", "rowspan", "scope",
 ]);
 
 // Structural `data-*` attributes emitted exclusively by our own Markdown reader
@@ -75,6 +75,7 @@ export const ALLOWED_READER_DATA_ATTRS = Object.freeze([
   "data-kb-section",
   "data-kb-block-id",
   "aria-hidden",
+  "role",
 ]);
 
 export const MERMAID_CONFIG = Object.freeze({
@@ -100,6 +101,8 @@ export const MERMAID_CONFIG = Object.freeze({
 });
 
 const CALLOUT_VALUE_SET = Object.freeze(new Set(["note", "tip", "important", "warning", "caution"]));
+const VL_TONE_VALUE_SET = Object.freeze(new Set(["note", "info", "tip", "warning", "caution"]));
+const TABLE_SCOPE_VALUE_SET = Object.freeze(new Set(["col", "row"]));
 const ALIGN_VALUE_SET = Object.freeze(new Set(["left", "center", "right"]));
 const VL_COMPONENT_SET = Object.freeze(new Set(Object.keys(VISUAL_LANGUAGE_REGISTRY.components)));
 const VL_STATUS_SET = Object.freeze(new Set(["current", "draft", "warning", "archived", "done", "upcoming"]));
@@ -169,7 +172,7 @@ function sanitizeHtmlAttributesHook(node) {
   }
   if (node.hasAttribute("data-vl-tone")) {
     const tone = String(node.getAttribute("data-vl-tone") || "").toLowerCase();
-    if (!CALLOUT_VALUE_SET.has(tone)) node.removeAttribute("data-vl-tone");
+    if (!VL_TONE_VALUE_SET.has(tone)) node.removeAttribute("data-vl-tone");
   }
   if (node.hasAttribute("data-vl-status")) {
     const status = String(node.getAttribute("data-vl-status") || "").toLowerCase();
@@ -202,6 +205,20 @@ function sanitizeHtmlAttributesHook(node) {
       node.getAttribute("data-vl-part") !== "mark"
     ) {
       node.removeAttribute("aria-hidden");
+    }
+  }
+  if (node.hasAttribute("role")) {
+    if (
+      node.getAttribute("role") !== "note" ||
+      node.getAttribute("data-vl-component") !== "callout"
+    ) {
+      node.removeAttribute("role");
+    }
+  }
+  if (node.hasAttribute("scope")) {
+    const scope = String(node.getAttribute("scope") || "").toLowerCase();
+    if (tag !== "th" || !TABLE_SCOPE_VALUE_SET.has(scope)) {
+      node.removeAttribute("scope");
     }
   }
 }

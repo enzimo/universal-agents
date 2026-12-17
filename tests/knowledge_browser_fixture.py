@@ -1043,6 +1043,7 @@ class KnowledgeFixtureServer(WebChatFixtureServer):
         self.ask_lock = threading.Lock()
         self.ask_session: dict[str, Any] | None = None
         self.ask_live_progress: dict[str, dict[str, Any]] = {}
+        self.ask_active_turns: dict[str, threading.Event] = {}
         self.recorded_ask_requests: list[dict[str, Any]] = []
         self._stream_cond = threading.Condition()
         self._shutting_down = False
@@ -1060,6 +1061,10 @@ class KnowledgeFixtureServer(WebChatFixtureServer):
         with self.ask_lock:
             timers = list(self._pending_timers)
             self._pending_timers.clear()
+            active_events = list(self.ask_active_turns.values())
+            self.ask_active_turns.clear()
+        for ev in active_events:
+            ev.set()
         for timer in timers:
             timer.cancel()
         super().shutdown()
@@ -1081,6 +1086,31 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
         if route == ASK_THREAD_ROUTE:
             self._handle_get_ask_thread()
             return
+        if route.startswith("/api/web-chat/sessions/") and route.endswith("/messages"):
+            key = urllib_parse.unquote(
+                route.removeprefix("/api/web-chat/sessions/").removesuffix("/messages")
+            )
+            with self.server.ask_lock:
+                ask_key = self.server.ask_session["session_key"] if self.server.ask_session else ""
+                ask_msgs = (
+                    [m for m in self.server.web_chat_preview_messages if m.get("session_key") == ask_key]
+                    if ask_key and key == ask_key
+                    else None
+                )
+            if ask_msgs is not None:
+                if self._require_session():
+                    limit_raw = self._query_value("limit", "50")
+                    limit = int(limit_raw) if limit_raw.isdigit() else 50
+                    self._write_json(
+                        {
+                            "status": "ok",
+                            "messages": ask_msgs[-max(1, limit) :],
+                            "before_cursor": None,
+                            "has_more": len(ask_msgs) > limit,
+                            "event_cursor": self._event_cursor(),
+                        }
+                    )
+                return
         if route == KNOWLEDGE_PREFIX + "/export":
             self._write_knowledge_export()
             return
@@ -1232,7 +1262,13 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
                 )
                 return
 
+        simulate_timeout = "[simulate-timeout]" in message
+        simulate_slow = "[simulate-slow]" in message
+        turn_delay = 1.4 if simulate_slow else (0.45 if simulate_timeout else 0.35)
+
         requested_key = str(payload.get("session_key") or "").strip()
+        is_guidance = False
+        turn_done: threading.Event | None = None
         with self.server.ask_lock:
             ask_session = copy.deepcopy(self.server.ask_session)
             is_ask_thread = bool(ask_session and requested_key == ask_session["session_key"])
@@ -1278,91 +1314,153 @@ class KnowledgeFixtureHandler(WebChatFixtureHandler):
                     "knowledge_view": encoded_view,
                 }
             )
-            step_summary = (
-                f"Reading {validated_view.page} (r{validated_view.revision})."
-                if validated_view is not None
-                else "Reading your Knowledge Base."
-            )
-            self.server.ask_live_progress[session_key] = {
-                "status": "ok",
-                "active": True,
-                "session_key": session_key,
-                "conversation_id": conversation_id,
-                "top_level_task_id": f"task-{cid}",
-                "stage": "running",
-                "delegated_total": 0,
-                "delegated_responded": 0,
-                "source": "live",
-                "steps": [
-                    {
-                        "id": f"{cid}:step-1",
-                        "kind": "step",
-                        "activity_type": "tool_phase",
-                        "stage": "running",
-                        "summary": step_summary,
-                        "created_at": now_iso,
-                    }
-                ],
-            }
-            event_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
-
-        def _deliver_reply() -> None:
-            if self.server._shutting_down:
-                return
-            created_proposal: dict[str, Any] | None = None
-            lowered = message.lower()
-            if validated_view is not None and ("suggest" in lowered or "propose" in lowered):
-                space_name, slug = validated_view.page.split("/", 1)
-                created_proposal = self.server.knowledge_state.add_ask_proposal(
-                    space=space_name,
-                    page_slug=slug,
-                    section_heading=validated_view.section_heading or "",
-                )
-            reply_text = _build_ask_reply_text(
-                message,
-                validated_view,
-                created_proposal=created_proposal,
-            )
-            reply_iso = datetime.now(timezone.utc).isoformat()
-            with self.server.ask_lock:
-                reply_seq = len(self.server.web_chat_preview_messages) + 1
-                reply_msg = {
+            existing_turn = self.server.ask_active_turns.get(session_key)
+            if existing_turn is not None and not existing_turn.is_set():
+                # F1: Mid-turn follow-up guidance while the first POST is still blocked.
+                is_guidance = True
+                ack_seq = len(self.server.web_chat_preview_messages) + 1
+                guidance_ack = {
                     "schema_version": 1,
-                    "message_id": f"{cid}:reply",
+                    "message_id": f"{cid}:guidance-ack",
                     "client_request_id": None,
                     "session_key": session_key,
                     "conversation_id": conversation_id,
-                    "session_sequence": reply_seq,
-                    "event_sequence": reply_seq,
-                    "role": "assistant",
-                    "content": reply_text,
-                    "message_type": "assistant_message",
+                    "session_sequence": ack_seq,
+                    "event_sequence": ack_seq,
+                    "role": "system",
+                    "content": "Guidance forwarded to Team lead.",
+                    "message_type": "guidance",
                     "message_level": "normal",
                     "correlation_id": cid,
                     "attachments": [],
                     "delivery_status": "delivered",
-                    "created_at_utc": reply_iso,
+                    "created_at_utc": now_iso,
                 }
-                self.server.web_chat_preview_messages.append(reply_msg)
-                sample_inner = self._threads()._samples.get(session_key)
-                if sample_inner is not None:
-                    sample_inner.turns.append(("assistant", reply_text, 0))
-                    self._threads()._refresh(sample_inner)
-                self.server.ask_live_progress.pop(session_key, None)
-            self.server.notify_stream_event()
+                self.server.web_chat_preview_messages.append(guidance_ack)
+                event_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
+            else:
+                turn_done = threading.Event()
+                self.server.ask_active_turns[session_key] = turn_done
+                step_summary = (
+                    f"Reading {validated_view.page} (r{validated_view.revision})."
+                    if validated_view is not None
+                    else "Reading your Knowledge Base."
+                )
+                self.server.ask_live_progress[session_key] = {
+                    "status": "ok",
+                    "active": True,
+                    "session_key": session_key,
+                    "conversation_id": conversation_id,
+                    "top_level_task_id": f"task-{cid}",
+                    "stage": "running",
+                    "delegated_total": 0,
+                    "delegated_responded": 0,
+                    "source": "live",
+                    "steps": [
+                        {
+                            "id": f"{cid}:step-1",
+                            "kind": "step",
+                            "activity_type": "tool_phase",
+                            "stage": "running",
+                            "summary": step_summary,
+                            "created_at": now_iso,
+                        }
+                    ],
+                }
+                event_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
 
-        timer = threading.Timer(0.12, _deliver_reply)
+        self.server.notify_stream_event()
+
+        if is_guidance:
+            response_payload: dict[str, Any] = {
+                "status": "ok",
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "messages": [user_msg, guidance_ack],
+                "event_cursor": event_cursor,
+                "knowledge_view_sent": validated_view is not None,
+            }
+            if encoded_view is not None:
+                response_payload["knowledge_view"] = encoded_view
+            self._write_json(response_payload)
+            return
+
+        reply_holder: list[dict[str, Any]] = []
+        assert turn_done is not None
+
+        def _deliver_reply() -> None:
+            try:
+                if self.server._shutting_down:
+                    return
+                created_proposal: dict[str, Any] | None = None
+                lowered = message.lower()
+                if validated_view is not None and ("suggest" in lowered or "propose" in lowered):
+                    space_name, slug = validated_view.page.split("/", 1)
+                    created_proposal = self.server.knowledge_state.add_ask_proposal(
+                        space=space_name,
+                        page_slug=slug,
+                        section_heading=validated_view.section_heading or "",
+                    )
+                reply_text = _build_ask_reply_text(
+                    message,
+                    validated_view,
+                    created_proposal=created_proposal,
+                )
+                reply_iso = datetime.now(timezone.utc).isoformat()
+                with self.server.ask_lock:
+                    reply_seq = len(self.server.web_chat_preview_messages) + 1
+                    reply_msg = {
+                        "schema_version": 1,
+                        "message_id": f"{cid}:reply",
+                        "client_request_id": None,
+                        "session_key": session_key,
+                        "conversation_id": conversation_id,
+                        "session_sequence": reply_seq,
+                        "event_sequence": reply_seq,
+                        "role": "assistant",
+                        "content": reply_text,
+                        "message_type": "assistant_message",
+                        "message_level": "normal",
+                        "correlation_id": cid,
+                        "attachments": [],
+                        "delivery_status": "delivered",
+                        "created_at_utc": reply_iso,
+                    }
+                    self.server.web_chat_preview_messages.append(reply_msg)
+                    reply_holder.append(reply_msg)
+                    sample_inner = self._threads()._samples.get(session_key)
+                    if sample_inner is not None:
+                        sample_inner.turns.append(("assistant", reply_text, 0))
+                        self._threads()._refresh(sample_inner)
+                    self.server.ask_live_progress.pop(session_key, None)
+                    if self.server.ask_active_turns.get(session_key) is turn_done:
+                        self.server.ask_active_turns.pop(session_key, None)
+                self.server.notify_stream_event()
+            finally:
+                turn_done.set()
+
+        timer = threading.Timer(turn_delay, _deliver_reply)
         timer.daemon = True
         with self.server.ask_lock:
             self.server._pending_timers.append(timer)
         timer.start()
 
-        response_payload: dict[str, Any] = {
+        if simulate_timeout:
+            # F1: Match real gateway HTTP 504 after accepting and dispatching the task.
+            self._write_error(HTTPStatus.GATEWAY_TIMEOUT, "Timed out waiting for Team lead response.")
+            return
+
+        # F1: Hold POST /api/web-chat/chat open until Team lead finishes (matching real gateway).
+        turn_done.wait(timeout=max(5.0, turn_delay + 4.0))
+        with self.server.ask_lock:
+            final_cursor = f"preview-stream:{len(self.server.web_chat_preview_messages)}"
+        returned_messages = [user_msg] + reply_holder
+        response_payload = {
             "status": "ok",
             "session_key": session_key,
             "conversation_id": conversation_id,
-            "messages": [user_msg],
-            "event_cursor": event_cursor,
+            "messages": returned_messages,
+            "event_cursor": final_cursor,
             "knowledge_view_sent": validated_view is not None,
         }
         if encoded_view is not None:

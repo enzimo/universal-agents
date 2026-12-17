@@ -81,6 +81,7 @@ export function handleWorkspaceKeydown(
     prefsOpen = false,
     designOpen = false,
     askOpen = false,
+    singleKeyShortcuts = true,
     onTogglePalette = null,
     onClosePrefs = null,
     onCloseDesign = null,
@@ -116,12 +117,17 @@ export function handleWorkspaceKeydown(
       onClosePrefs?.();
       return "close-prefs";
     }
+    if (askOpen && isInsideAskWindow(event.target)) {
+      event.preventDefault?.();
+      onMinimizeAsk?.();
+      return "minimize-ask";
+    }
     if (designOpen && !editing) {
       event.preventDefault?.();
       onCloseDesign?.();
       return "close-design";
     }
-    if (askOpen && (!editing || isInsideAskWindow(event.target))) {
+    if (askOpen && !editing) {
       event.preventDefault?.();
       onMinimizeAsk?.();
       return "minimize-ask";
@@ -140,6 +146,10 @@ export function handleWorkspaceKeydown(
   }
 
   if (hasPrimaryMod || event.altKey) {
+    return null;
+  }
+
+  if (!singleKeyShortcuts || prefsOpen || designOpen) {
     return null;
   }
 

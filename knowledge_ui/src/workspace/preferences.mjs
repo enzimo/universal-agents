@@ -64,6 +64,7 @@ export const DEFAULT_PREFERENCES = Object.freeze({
   rail: true,
   designs: true,
   highContrast: false,
+  singleKeyShortcuts: true,
 });
 
 export function normalizePreferences(raw) {
@@ -77,6 +78,10 @@ export function normalizePreferences(raw) {
     designs: typeof src.designs === "boolean" ? src.designs : DEFAULT_PREFERENCES.designs,
     highContrast:
       typeof src.highContrast === "boolean" ? src.highContrast : DEFAULT_PREFERENCES.highContrast,
+    singleKeyShortcuts:
+      typeof src.singleKeyShortcuts === "boolean"
+        ? src.singleKeyShortcuts
+        : DEFAULT_PREFERENCES.singleKeyShortcuts,
   };
 }
 

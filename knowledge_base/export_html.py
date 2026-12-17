@@ -1159,7 +1159,8 @@ a:hover { text-decoration: underline; }
   color: var(--muted);
   text-decoration: line-through;
 }
-[data-vl-component="checklist"] [data-vl-part="state"] {
+[data-vl-component="checklist"] [data-vl-part="state"],
+[data-vl-component="checklist"] [data-vl-part="note-sep"] {
   position: absolute;
   width: 1px;
   height: 1px;

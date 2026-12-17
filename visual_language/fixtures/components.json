@@ -11,7 +11,7 @@
         "title": "Freeze & verify <script>",
         "body": "Do not merge until checks pass — 'green' means all suites."
       },
-      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"warning\"><p data-vl-part=\"title\"><strong>Freeze &amp; verify &lt;script&gt;</strong></p><p data-vl-part=\"body\">Do not merge until checks pass — &#39;green&#39; means all suites.</p></aside>"
+      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"warning\" role=\"note\"><p data-vl-part=\"title\"><span data-vl-part=\"tone\">Warning: </span><strong>Freeze &amp; verify &lt;script&gt;</strong></p><p data-vl-part=\"body\">Do not merge until checks pass — &#39;green&#39; means all suites.</p></aside>"
     },
     {
       "id": "infobox-with-status-and-yaml11-traps",
@@ -43,7 +43,7 @@
           }
         ]
       },
-      "expected_html": "<aside data-vl-component=\"infobox\"><h4 data-vl-part=\"title\">At a glance</h4><dl data-vl-part=\"rows\"><dt data-vl-part=\"label\">Owner</dt><dd data-vl-part=\"value\">Platform team</dd><dt data-vl-part=\"label\">Reviewed</dt><dd data-vl-part=\"value\">2024-01-15</dd><dt data-vl-part=\"label\">Window</dt><dd data-vl-part=\"value\">12:30</dd><dt data-vl-part=\"label\">Approved</dt><dd data-vl-part=\"value\">yes</dd><dt data-vl-part=\"label\">Status</dt><dd data-vl-part=\"value\" data-vl-status=\"current\">Current <span data-vl-part=\"status\">Current</span></dd></dl></aside>"
+      "expected_html": "<aside data-vl-component=\"infobox\"><p data-vl-part=\"title\">At a glance</p><dl data-vl-part=\"rows\"><dt data-vl-part=\"label\">Owner</dt><dd data-vl-part=\"value\">Platform team</dd><dt data-vl-part=\"label\">Reviewed</dt><dd data-vl-part=\"value\">2024-01-15</dd><dt data-vl-part=\"label\">Window</dt><dd data-vl-part=\"value\">12:30</dd><dt data-vl-part=\"label\">Approved</dt><dd data-vl-part=\"value\">yes</dd><dt data-vl-part=\"label\">Status</dt><dd data-vl-part=\"value\" data-vl-status=\"current\">Current <span data-vl-part=\"status\">Current</span></dd></dl></aside>"
     },
     {
       "id": "figure-base64-png",
@@ -117,7 +117,7 @@
           }
         ]
       },
-      "expected_html": "<div data-vl-component=\"cards\" data-vl-cols=\"2\"><section data-vl-part=\"card\"><span data-vl-part=\"eyebrow\">Guide</span><h4 data-vl-part=\"title\">CI pipeline</h4><p data-vl-part=\"body\">Checks run on every pull request.</p><p data-vl-part=\"link\"><a href=\"/knowledge?space=team&amp;page=ci-pipeline\">Open guide</a></p></section><section data-vl-part=\"card\"><h4 data-vl-part=\"title\">Status page</h4><p data-vl-part=\"body\">External uptime feed.</p><p data-vl-part=\"link\"><a href=\"https://status.example.org/uptime\" rel=\"noopener noreferrer\">View status</a></p></section></div>"
+      "expected_html": "<div data-vl-component=\"cards\" data-vl-cols=\"2\"><section data-vl-part=\"card\"><span data-vl-part=\"eyebrow\">Guide</span><p data-vl-part=\"title\">CI pipeline</p><p data-vl-part=\"body\">Checks run on every pull request.</p><p data-vl-part=\"link\"><a href=\"/knowledge?space=team&amp;page=ci-pipeline\">Open guide</a></p></section><section data-vl-part=\"card\"><p data-vl-part=\"title\">Status page</p><p data-vl-part=\"body\">External uptime feed.</p><p data-vl-part=\"link\"><a href=\"https://status.example.org/uptime\" rel=\"noopener noreferrer\">View status</a></p></section></div>"
     },
     {
       "id": "steps-basic",
@@ -137,7 +137,7 @@
           }
         ]
       },
-      "expected_html": "<section data-vl-component=\"steps\"><h4 data-vl-part=\"title\">Release sequence</h4><ol data-vl-part=\"list\"><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Freeze branch</strong><p data-vl-part=\"step-body\">Announce the freeze in the channel.</p></li><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Push signed tag</strong><p data-vl-part=\"step-body\">Tag the verified commit.</p><p data-vl-part=\"step-detail\">Triggers build and docs jobs.</p></li></ol></section>"
+      "expected_html": "<section data-vl-component=\"steps\"><p data-vl-part=\"title\">Release sequence</p><ol data-vl-part=\"list\"><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Freeze branch</strong><p data-vl-part=\"step-body\">Announce the freeze in the channel.</p></li><li data-vl-part=\"step\"><strong data-vl-part=\"step-title\">Push signed tag</strong><p data-vl-part=\"step-body\">Tag the verified commit.</p><p data-vl-part=\"step-detail\">Triggers build and docs jobs.</p></li></ol></section>"
     },
     {
       "id": "timeline-with-iso-date",
@@ -159,7 +159,7 @@
           }
         ]
       },
-      "expected_html": "<section data-vl-component=\"timeline\"><h4 data-vl-part=\"title\">Rollout milestones</h4><ol data-vl-part=\"list\"><li data-vl-part=\"entry\" data-vl-status=\"done\"><time data-vl-part=\"date\">2024-01-15</time> <span data-vl-part=\"status\">Done</span><strong data-vl-part=\"entry-title\">Canary started</strong><p data-vl-part=\"entry-body\">Routed 5% traffic.</p></li><li data-vl-part=\"entry\" data-vl-status=\"current\"><time data-vl-part=\"date\">2024-01-16</time> <span data-vl-part=\"status\">Current</span><strong data-vl-part=\"entry-title\">Full rollout</strong></li></ol></section>"
+      "expected_html": "<section data-vl-component=\"timeline\"><p data-vl-part=\"title\">Rollout milestones</p><ol data-vl-part=\"list\"><li data-vl-part=\"entry\" data-vl-status=\"done\"><time data-vl-part=\"date\">2024-01-15</time> <span data-vl-part=\"status\">Done</span><strong data-vl-part=\"entry-title\">Canary started</strong><p data-vl-part=\"entry-body\">Routed 5% traffic.</p></li><li data-vl-part=\"entry\" data-vl-status=\"current\"><time data-vl-part=\"date\">2024-01-16</time> <span data-vl-part=\"status\">Current</span><strong data-vl-part=\"entry-title\">Full rollout</strong></li></ol></section>"
     },
     {
       "id": "comparison-matrix",
@@ -188,7 +188,7 @@
           }
         ]
       },
-      "expected_html": "<div data-vl-component=\"comparison\"><table data-vl-part=\"table\"><caption data-vl-part=\"caption\">Storage modes</caption><thead><tr><th data-vl-part=\"corner\"></th><th data-vl-part=\"column\">SQLite</th><th data-vl-part=\"column\">PostgreSQL</th></tr></thead><tbody><tr><th data-vl-part=\"row-label\">Setup</th><td data-vl-part=\"cell\">Zero config</td><td data-vl-part=\"cell\">Managed server</td></tr><tr><th data-vl-part=\"row-label\">High availability</th><td data-vl-part=\"cell\">no</td><td data-vl-part=\"cell\">yes</td></tr></tbody></table></div>"
+      "expected_html": "<div data-vl-component=\"comparison\"><table data-vl-part=\"table\"><caption data-vl-part=\"caption\">Storage modes</caption><thead><tr><td data-vl-part=\"corner\"></td><th scope=\"col\" data-vl-part=\"column\">SQLite</th><th scope=\"col\" data-vl-part=\"column\">PostgreSQL</th></tr></thead><tbody><tr><th scope=\"row\" data-vl-part=\"row-label\">Setup</th><td data-vl-part=\"cell\">Zero config</td><td data-vl-part=\"cell\">Managed server</td></tr><tr><th scope=\"row\" data-vl-part=\"row-label\">High availability</th><td data-vl-part=\"cell\">no</td><td data-vl-part=\"cell\">yes</td></tr></tbody></table></div>"
     },
     {
       "id": "checklist-with-explicit-booleans",
@@ -208,7 +208,7 @@
           }
         ]
       },
-      "expected_html": "<section data-vl-component=\"checklist\"><h4 data-vl-part=\"title\">Before tagging</h4><ul data-vl-part=\"list\"><li data-vl-part=\"item\" data-vl-checked=\"true\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">✓</span><span data-vl-part=\"state\">Done</span></span><span data-vl-part=\"text\">Run upgrade checks</span></li><li data-vl-part=\"item\" data-vl-checked=\"false\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">☐</span><span data-vl-part=\"state\">Not done</span></span><span data-vl-part=\"text\">Read release notes</span><span data-vl-part=\"note\">Owner sign-off required</span></li></ul></section>"
+      "expected_html": "<section data-vl-component=\"checklist\"><p data-vl-part=\"title\">Before tagging</p><ul data-vl-part=\"list\"><li data-vl-part=\"item\" data-vl-checked=\"true\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">✓</span><span data-vl-part=\"state\">Done: </span></span> <span data-vl-part=\"text\">Run upgrade checks</span></li><li data-vl-part=\"item\" data-vl-checked=\"false\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">☐</span><span data-vl-part=\"state\">Not done: </span></span> <span data-vl-part=\"text\">Read release notes</span><span data-vl-part=\"note\"><span data-vl-part=\"note-sep\"> — </span>Owner sign-off required</span></li></ul></section>"
     },
     {
       "id": "callout-preserves-nbsp-boundaries",
@@ -218,7 +218,7 @@
         "tone": "note",
         "body": " Pinned spacing "
       },
-      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"note\"><p data-vl-part=\"body\"> Pinned spacing </p></aside>"
+      "expected_html": "<aside data-vl-component=\"callout\" data-vl-tone=\"note\" role=\"note\"><p data-vl-part=\"title\"><span data-vl-part=\"tone\">Note</span></p><p data-vl-part=\"body\"> Pinned spacing </p></aside>"
     }
   ],
   "refused_cases": [

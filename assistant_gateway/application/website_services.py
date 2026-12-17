@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import logging
 import re
+import secrets
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence, Set as AbstractSet
@@ -80,6 +81,7 @@ from assistant_gateway.application.website_application import (
     web_chat_threads_revision,
     GatewayAttachmentContent,
     GatewayGeneratedSiteSession,
+    GatewayReservedSessionAliasError,
     GatewaySessionAliasConflict,
     GatewayWorkspaceFileContent,
     GatewayWorkspaceFileDownload,
@@ -401,6 +403,18 @@ _STORE_INTEGER_MAX = 2**63 - 1
 _KNOWLEDGE_ASK_NAME_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
 _KNOWLEDGE_ASK_CODE_CHARS = 6
 _KNOWLEDGE_ASK_MAX_COLLISION_RETRIES = 10
+_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES = 16
+_KNOWLEDGE_ASK_RANDOM_CODE_BYTES = 4
+
+
+def _is_reserved_knowledge_ask_alias(alias: str) -> bool:
+    """Return True when ``alias`` falls inside the reserved Knowledge Ask prefix."""
+
+    lowered = str(alias or "").strip().lower()
+    prefix_lower = KNOWLEDGE_ASK_THREAD_PREFIX.lower()
+    return lowered == prefix_lower or lowered.startswith(
+        f"{prefix_lower}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
+    )
 
 
 def knowledge_ask_thread_code(owner_canonical_user_id: str, *, attempt: int = 1) -> str:
@@ -410,27 +424,43 @@ def knowledge_ask_thread_code(owner_canonical_user_id: str, *, attempt: int = 1)
     return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:_KNOWLEDGE_ASK_CODE_CHARS]
 
 
+def _clean_knowledge_ask_name(
+    owner_canonical_user_id: str,
+    display_name: str | None,
+) -> str:
+    clean_name = _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(display_name or "")).strip()
+    if not clean_name:
+        clean_name = (
+            _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(owner_canonical_user_id or "")).strip()
+            or "user"
+        )
+    return clean_name
+
+
+def _format_knowledge_ask_alias(clean_name: str, code: str | None = None) -> str:
+    prefix_with_sep = f"{KNOWLEDGE_ASK_THREAD_PREFIX}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
+    if code is None:
+        max_base_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep)
+        base_name = clean_name[:max_base_name].rstrip() or "user"
+        return f"{prefix_with_sep}{base_name}"
+    suffix = f"{KNOWLEDGE_ASK_THREAD_SEPARATOR}{code}"
+    max_coded_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep) - len(suffix)
+    coded_name = clean_name[:max_coded_name].rstrip() or "user"
+    return f"{prefix_with_sep}{coded_name}{suffix}"
+
+
 def _knowledge_ask_alias_candidates(
     owner_canonical_user_id: str,
     display_name: str | None,
 ) -> tuple[str, ...]:
-    """Build ordered candidate aliases for a new Knowledge Ask thread (<= 80 chars)."""
+    """Build ordered deterministic candidate aliases for a new Knowledge Ask thread (<= 80 chars)."""
 
-    clean_name = _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(display_name or "")).strip()
-    if not clean_name:
-        clean_name = _KNOWLEDGE_ASK_NAME_WS_RE.sub(" ", str(owner_canonical_user_id or "")).strip() or "user"
-
-    prefix_with_sep = f"{KNOWLEDGE_ASK_THREAD_PREFIX}{KNOWLEDGE_ASK_THREAD_SEPARATOR}"
-    max_base_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep)
-    base_name = clean_name[:max_base_name].rstrip() or "user"
-    candidates: list[str] = [f"{prefix_with_sep}{base_name}"]
+    clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
+    candidates: list[str] = [_format_knowledge_ask_alias(clean_name)]
 
     for attempt in range(1, _KNOWLEDGE_ASK_MAX_COLLISION_RETRIES + 1):
         code = knowledge_ask_thread_code(owner_canonical_user_id, attempt=attempt)
-        suffix = f"{KNOWLEDGE_ASK_THREAD_SEPARATOR}{code}"
-        max_coded_name = WEB_CHAT_SESSION_ALIAS_MAX_CHARS - len(prefix_with_sep) - len(suffix)
-        coded_name = clean_name[:max_coded_name].rstrip() or "user"
-        candidates.append(f"{prefix_with_sep}{coded_name}{suffix}")
+        candidates.append(_format_knowledge_ask_alias(clean_name, code))
     return tuple(dict.fromkeys(candidates))
 
 
@@ -997,6 +1027,11 @@ class WebsiteSessionApplication:
             )
         ):
             return None
+        if (
+            _is_reserved_knowledge_ask_alias(session_alias)
+            and (session.session_alias or "").strip().lower() != session_alias.strip().lower()
+        ):
+            raise GatewayReservedSessionAliasError(session_alias)
         existing_alias = self._session_repository.get_session_by_alias(session_alias)
         if (
             existing_alias is not None
@@ -1103,7 +1138,15 @@ class WebsiteSessionApplication:
             chat_id=WEB_CHAT_CHAT_ID,
             thread_id=None,
         )
-        for candidate in _knowledge_ask_alias_candidates(owner_canonical_user_id, display_name):
+        clean_name = _clean_knowledge_ask_name(owner_canonical_user_id, display_name)
+        candidate_aliases = list(_knowledge_ask_alias_candidates(owner_canonical_user_id, display_name))
+        for _ in range(_KNOWLEDGE_ASK_RANDOM_FALLBACK_RETRIES):
+            candidate_aliases.append(
+                _format_knowledge_ask_alias(
+                    clean_name, secrets.token_hex(_KNOWLEDGE_ASK_RANDOM_CODE_BYTES)
+                )
+            )
+        for candidate in candidate_aliases:
             taken = self._session_repository.get_session_by_alias(candidate)
             if taken is not None:
                 if (

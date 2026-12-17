@@ -53,6 +53,7 @@ test("preferences persist safely, normalize unknown values, and format person-fr
     rail: false,
     designs: false,
     highContrast: true,
+    singleKeyShortcuts: true,
   });
 
   // Invalid stored values fall back cleanly.

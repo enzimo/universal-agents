@@ -142,8 +142,8 @@
   },
   "accents": {
     "indigo": {"label": "Indigo", "hex": "#5b5bd6", "on_accent": "#ffffff"},
-    "vermilion": {"label": "Vermilion", "hex": "#e2552d", "on_accent": "#ffffff"},
-    "teal": {"label": "Teal", "hex": "#0e9384", "on_accent": "#ffffff"},
+    "vermilion": {"label": "Vermilion", "hex": "#c4411b", "on_accent": "#ffffff"},
+    "teal": {"label": "Teal", "hex": "#0b7a6d", "on_accent": "#ffffff"},
     "cyan": {"label": "Cyan", "hex": "#2aa7d4", "on_accent": "#04121f"},
     "forest": {"label": "Forest", "hex": "#3a7d44", "on_accent": "#ffffff"},
     "amber": {"label": "Amber", "hex": "#d18b0b", "on_accent": "#1a1200"},
@@ -152,7 +152,7 @@
     "cobalt": {"label": "Cobalt", "hex": "#3366cc", "on_accent": "#ffffff"},
     "graphite": {"label": "Graphite", "hex": "#4b5563", "on_accent": "#ffffff"},
     "oxblood": {"label": "Oxblood", "hex": "#9b2226", "on_accent": "#ffffff"},
-    "green": {"label": "Green", "hex": "#1f9d55", "on_accent": "#ffffff"},
+    "green": {"label": "Green", "hex": "#177a42", "on_accent": "#ffffff"},
     "rose": {"label": "Rose", "hex": "#d6336c", "on_accent": "#ffffff"}
   },
   "covers": {

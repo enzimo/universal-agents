@@ -7091,7 +7091,16 @@ remain concise without losing enforcement records):
 - **Server-authoritative controls and untrusted agent text:** Browser storage
   and Activity Collector projections never authorize actions or infer
   administrator status (`can_change` and available actions come only from the
-  gateway). Opening a tab, following a link, toggling checkboxes, viewing info
+  gateway); for Memory team facts in particular, team facts remain readable to
+  active team members while only administrators receive mutation actions from
+  the gateway, and the browser must never infer administrator access from client
+  state. Settings rail page links open new windows on the signed-in Web Chat
+  origin, and no Collector token, broker token, or credential material belongs
+  in either link or browser state. For task and queue removals, when a removal
+  response times out, the UI reports the result as unconfirmed, clears
+  confirmation, fetches the current task state, resumes polling, and never
+  retries a destructive request automatically. Opening a tab, following a link,
+  toggling checkboxes, viewing info
   popups, or typing free-text replies ("approve", "yes") never approves a
   request. Decision buttons submit only gateway-owned choice keys (or proposal
   IDs for installed procedures, never handler IDs, schemas, risk text, or

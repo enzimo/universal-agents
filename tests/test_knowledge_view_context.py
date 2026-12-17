@@ -1513,14 +1513,19 @@ def test_team_architect_prompt_includes_knowledge_view_and_citation_guidance() -
 async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
     """C40: woken lead turn renders the queued session's knowledge_view once instead of duplicating it."""
 
+    import logging
     from datetime import datetime, timezone
     from types import SimpleNamespace
 
     from custom_agents.lead_steering_runtime import build_turn_steering_instruction
-    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
-    from custom_messages.contracts.task_v1 import TaskSteering
-    from custom_messages.enums import TaskSteeringType
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.task_steering_runtime import (
+        consume_pending_proactive_guidance_message,
+        register_protocol1_steering_hooks,
+    )
     from storage.team_steering_sql import SteeringSessionRecord
+
+    register_protocol1_steering_hooks()
 
     view_1 = parse_knowledge_view(_valid_view_dict())
     view_2 = KnowledgeView(
@@ -1598,6 +1603,7 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
     task_info = SimpleNamespace(
         task=Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Help"),
         history=[],
+        state=None,
     )
 
     class _FakeTaskManager:
@@ -1613,25 +1619,53 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
         def append_history_entry(self, *_args: Any, **_kwargs: Any) -> bool:
             return True
 
+        def is_locally_executable_task(self, _task_id: str) -> bool:
+            return False
+
     agent = SimpleNamespace(
         id="lead_1",
         team_id="team_alpha",
         is_team_lead=True,
+        _logger=logging.getLogger("test_woken_lead_dedup"),
         task_manager=_FakeTaskManager(),
-        _pending_proactive_task_steering={
-            "root-1": [
-                TaskSteering(
-                    steering_id="st-1",
-                    person_steering_id="ps-woken-1",
-                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-                    guidance_text="Check this passage",
-                    knowledge_view=view_1,
-                    idempotency_key="ps-woken-1",
-                )
-            ]
-        },
+        _pending_proactive_task_steering={},
         _consumed_task_steering_ids={},
+        _processed_task_steering_ids=set(),
+        _proactive_guidance_enabled=True,
+        paused=True,
+        _should_exit=SimpleNamespace(is_set=lambda: False),
+        _schedule_pending_work=lambda: None,
     )
+
+    # F4: Enqueue the person steering through the real apply_protocol1_task_steer ->
+    # apply_person_task_steer path so person_steering_id and guidance_source are preserved.
+    decoded_1 = DecodedTaskSteer(
+        task_id="root-1",
+        steer_id="st-1",
+        person_steering_id="ps-woken-1",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Check this passage",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=datetime(2026, 12, 17, 3, 0, 0, tzinfo=timezone.utc),
+        issued_at=datetime(2026, 12, 17, 2, 0, 0, tzinfo=timezone.utc),
+        knowledge_view=view_1,
+    )
+    outcome_1 = await apply_protocol1_task_steer(
+        agent,
+        task_info=task_info,
+        decoded=decoded_1,
+        blob_store=None,
+        logger=agent._logger,
+    )
+    assert outcome_1 == "guidance_applied"
+    assert agent._pending_proactive_task_steering["root-1"][0].person_steering_id == "ps-woken-1"
+    assert agent._pending_proactive_task_steering["root-1"][0].guidance_source == "person_as_is"
 
     # Turn 1: ps-woken-1 is queued as proactive guidance AND open in steering sessions;
     # ps-earlier-2 is only in open steering sessions (already consumed earlier).
@@ -1653,31 +1687,54 @@ async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
     task_info_2 = SimpleNamespace(
         task=Task(task_id="root-2", task_type=MessageMetaType.REQUEST, problem_statement="Help"),
         history=[],
+        state=None,
     )
     agent_2 = SimpleNamespace(
         id="lead_1",
         team_id="team_alpha",
         is_team_lead=True,
+        _logger=logging.getLogger("test_woken_lead_dedup_2"),
         task_manager=SimpleNamespace(
             operations_runtime=_SyncRuntime(),
             runtime_operations_coordinator=SimpleNamespace(get_turn_action_batch=lambda _b: None),
             get_task_info=lambda tid: task_info_2 if tid == "root-2" else None,
             append_history_entry=lambda *_a, **_kw: True,
+            is_locally_executable_task=lambda _tid: False,
         ),
-        _pending_proactive_task_steering={
-            "root-2": [
-                TaskSteering(
-                    steering_id="st-only",
-                    person_steering_id="ps-only",
-                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
-                    guidance_text="Focus here",
-                    knowledge_view=view_1,
-                    idempotency_key="ps-only",
-                )
-            ]
-        },
+        _pending_proactive_task_steering={},
         _consumed_task_steering_ids={},
+        _processed_task_steering_ids=set(),
+        _proactive_guidance_enabled=True,
+        paused=True,
+        _should_exit=SimpleNamespace(is_set=lambda: False),
+        _schedule_pending_work=lambda: None,
     )
+    decoded_2 = DecodedTaskSteer(
+        task_id="root-2",
+        steer_id="st-only",
+        person_steering_id="ps-only",
+        action_type="guidance",
+        guidance_source="person_as_is",
+        guidance_text="Focus here",
+        attachments=(),
+        replied_message=None,
+        sender_agent_id=None,
+        sender_runtime="team-services-1",
+        sender_is_team_services=True,
+        sender_is_lead=False,
+        expires_at=datetime(2026, 12, 17, 3, 0, 0, tzinfo=timezone.utc),
+        issued_at=datetime(2026, 12, 17, 2, 0, 0, tzinfo=timezone.utc),
+        knowledge_view=view_1,
+    )
+    outcome_2 = await apply_protocol1_task_steer(
+        agent_2,
+        task_info=task_info_2,
+        decoded=decoded_2,
+        blob_store=None,
+        logger=agent_2._logger,
+    )
+    assert outcome_2 == "guidance_applied"
+    assert agent_2._pending_proactive_task_steering["root-2"][0].person_steering_id == "ps-only"
     queued_2 = await consume_pending_proactive_guidance_message(agent_2, "root-2")
     ctx_2 = await build_turn_steering_instruction(agent_2, "root-2", custody_repo=repo_single)
     assert ctx_2 is not None

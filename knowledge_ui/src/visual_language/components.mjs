@@ -411,13 +411,26 @@ export function parseComponentYaml(kind, rawYaml) {
 // Component HTML renderers (byte-for-byte parity with visual_language/components.py)
 // ---------------------------------------------------------------------------
 
+const CALLOUT_TONE_LABELS = Object.freeze({
+  note: "Note",
+  info: "Info",
+  tip: "Tip",
+  warning: "Warning",
+  caution: "Caution",
+});
+
 function renderCallout(data) {
-  const tone = escapeHtml(data.tone);
+  const toneRaw = String(data.tone);
+  const tone = escapeHtml(toneRaw);
+  const toneLabel = escapeHtml(
+    CALLOUT_TONE_LABELS[toneRaw] ||
+      (toneRaw ? toneRaw[0].toUpperCase() + toneRaw.slice(1) : "Note"),
+  );
   const titleHtml = data.title
-    ? `<p data-vl-part="title"><strong>${escapeHtml(data.title)}</strong></p>`
-    : "";
+    ? `<p data-vl-part="title"><span data-vl-part="tone">${toneLabel}: </span><strong>${escapeHtml(data.title)}</strong></p>`
+    : `<p data-vl-part="title"><span data-vl-part="tone">${toneLabel}</span></p>`;
   const bodyHtml = `<p data-vl-part="body">${escapeHtml(data.body)}</p>`;
-  return `<aside data-vl-component="callout" data-vl-tone="${tone}">${titleHtml}${bodyHtml}</aside>`;
+  return `<aside data-vl-component="callout" data-vl-tone="${tone}" role="note">${titleHtml}${bodyHtml}</aside>`;
 }
 
 function renderInfobox(data) {
@@ -436,7 +449,7 @@ function renderInfobox(data) {
     .join("");
   return (
     `<aside data-vl-component="infobox">` +
-    `<h4 data-vl-part="title">${escapeHtml(data.title)}</h4>` +
+    `<p data-vl-part="title">${escapeHtml(data.title)}</p>` +
     `<dl data-vl-part="rows">${rowsHtml}</dl>` +
     `</aside>`
   );
@@ -522,7 +535,7 @@ function renderCards(data) {
       return (
         `<section data-vl-part="card">` +
         `${eyebrowHtml}` +
-        `<h4 data-vl-part="title">${escapeHtml(item.title)}</h4>` +
+        `<p data-vl-part="title">${escapeHtml(item.title)}</p>` +
         `<p data-vl-part="body">${escapeHtml(item.body)}</p>` +
         `${linkHtml}` +
         `</section>`
@@ -534,7 +547,7 @@ function renderCards(data) {
 
 function renderSteps(data) {
   const titleHtml = data.title
-    ? `<h4 data-vl-part="title">${escapeHtml(data.title)}</h4>`
+    ? `<p data-vl-part="title">${escapeHtml(data.title)}</p>`
     : "";
   const itemsHtml = data.items
     .map(item => {
@@ -555,7 +568,7 @@ function renderSteps(data) {
 
 function renderTimeline(data) {
   const titleHtml = data.title
-    ? `<h4 data-vl-part="title">${escapeHtml(data.title)}</h4>`
+    ? `<p data-vl-part="title">${escapeHtml(data.title)}</p>`
     : "";
   const itemsHtml = data.items
     .map(item => {
@@ -584,20 +597,20 @@ function renderComparison(data) {
     ? `<caption data-vl-part="caption">${escapeHtml(data.caption)}</caption>`
     : "";
   const colThs = data.columns
-    .map(col => `<th data-vl-part="column">${escapeHtml(col)}</th>`)
+    .map(col => `<th scope="col" data-vl-part="column">${escapeHtml(col)}</th>`)
     .join("");
   const rowsHtml = data.rows
     .map(row => {
       const cells = row.values
         .map(cell => `<td data-vl-part="cell">${escapeHtml(cell)}</td>`)
         .join("");
-      return `<tr><th data-vl-part="row-label">${escapeHtml(row.label)}</th>${cells}</tr>`;
+      return `<tr><th scope="row" data-vl-part="row-label">${escapeHtml(row.label)}</th>${cells}</tr>`;
     })
     .join("");
   return (
     `<div data-vl-component="comparison">` +
     `<table data-vl-part="table">${captionHtml}` +
-    `<thead><tr><th data-vl-part="corner"></th>${colThs}</tr></thead>` +
+    `<thead><tr><td data-vl-part="corner"></td>${colThs}</tr></thead>` +
     `<tbody>${rowsHtml}</tbody>` +
     `</table>` +
     `</div>`
@@ -606,16 +619,16 @@ function renderComparison(data) {
 
 function renderChecklist(data) {
   const titleHtml = data.title
-    ? `<h4 data-vl-part="title">${escapeHtml(data.title)}</h4>`
+    ? `<p data-vl-part="title">${escapeHtml(data.title)}</p>`
     : "";
   const itemsHtml = data.items
     .map(item => {
       const checked = Boolean(item.checked);
       const checkedStr = checked ? "true" : "false";
       const mark = checked ? "✓" : "☐";
-      const stateLabel = checked ? "Done" : "Not done";
+      const stateLabel = checked ? "Done: " : "Not done: ";
       const noteHtml = item.note
-        ? `<span data-vl-part="note">${escapeHtml(item.note)}</span>`
+        ? `<span data-vl-part="note"><span data-vl-part="note-sep"> — </span>${escapeHtml(item.note)}</span>`
         : "";
       return (
         `<li data-vl-part="item" data-vl-checked="${checkedStr}">` +
@@ -623,7 +636,7 @@ function renderChecklist(data) {
         `<span data-vl-part="mark" aria-hidden="true">${mark}</span>` +
         `<span data-vl-part="state">${stateLabel}</span>` +
         `</span>` +
-        `<span data-vl-part="text">${escapeHtml(item.text)}</span>` +
+        ` <span data-vl-part="text">${escapeHtml(item.text)}</span>` +
         `${noteHtml}` +
         `</li>`
       );

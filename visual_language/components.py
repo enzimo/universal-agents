@@ -421,16 +421,33 @@ def parse_component_yaml(kind: str, raw_yaml: str) -> dict[str, Any]:
     return validate_component(kind, parsed)
 
 
+_CALLOUT_TONE_LABELS: dict[str, str] = {
+    "note": "Note",
+    "info": "Info",
+    "tip": "Tip",
+    "warning": "Warning",
+    "caution": "Caution",
+}
+
+
 def _render_callout(data: Mapping[str, Any], *, offline: bool = False) -> str:
     del offline
-    tone = escape_html(data["tone"])
-    title_html = (
-        f'<p data-vl-part="title"><strong>{escape_html(data["title"])}</strong></p>'
-        if data.get("title")
-        else ""
-    )
+    tone_raw = str(data["tone"])
+    tone = escape_html(tone_raw)
+    tone_label = escape_html(_CALLOUT_TONE_LABELS.get(tone_raw, tone_raw.capitalize()))
+    if data.get("title"):
+        title_html = (
+            f'<p data-vl-part="title">'
+            f'<span data-vl-part="tone">{tone_label}: </span>'
+            f'<strong>{escape_html(data["title"])}</strong>'
+            f"</p>"
+        )
+    else:
+        title_html = (
+            f'<p data-vl-part="title"><span data-vl-part="tone">{tone_label}</span></p>'
+        )
     body_html = f'<p data-vl-part="body">{escape_html(data["body"])}</p>'
-    return f'<aside data-vl-component="callout" data-vl-tone="{tone}">{title_html}{body_html}</aside>'
+    return f'<aside data-vl-component="callout" data-vl-tone="{tone}" role="note">{title_html}{body_html}</aside>'
 
 
 _INFOBOX_STATUS_LABELS: dict[str, str] = {
@@ -463,7 +480,7 @@ def _render_infobox(data: Mapping[str, Any], *, offline: bool = False) -> str:
         )
     return (
         f'<aside data-vl-component="infobox">'
-        f'<h4 data-vl-part="title">{escape_html(data["title"])}</h4>'
+        f'<p data-vl-part="title">{escape_html(data["title"])}</p>'
         f'<dl data-vl-part="rows">{"".join(rows_parts)}</dl>'
         f"</aside>"
     )
@@ -562,7 +579,7 @@ def _render_cards(data: Mapping[str, Any], *, offline: bool = False) -> str:
         parts.append(
             f'<section data-vl-part="card">'
             f"{eyebrow_html}"
-            f'<h4 data-vl-part="title">{escape_html(item["title"])}</h4>'
+            f'<p data-vl-part="title">{escape_html(item["title"])}</p>'
             f'<p data-vl-part="body">{escape_html(item["body"])}</p>'
             f"{link_html}"
             f"</section>"
@@ -573,7 +590,7 @@ def _render_cards(data: Mapping[str, Any], *, offline: bool = False) -> str:
 def _render_steps(data: Mapping[str, Any], *, offline: bool = False) -> str:
     del offline
     title_html = (
-        f'<h4 data-vl-part="title">{escape_html(data["title"])}</h4>'
+        f'<p data-vl-part="title">{escape_html(data["title"])}</p>'
         if data.get("title")
         else ""
     )
@@ -597,7 +614,7 @@ def _render_steps(data: Mapping[str, Any], *, offline: bool = False) -> str:
 def _render_timeline(data: Mapping[str, Any], *, offline: bool = False) -> str:
     del offline
     title_html = (
-        f'<h4 data-vl-part="title">{escape_html(data["title"])}</h4>'
+        f'<p data-vl-part="title">{escape_html(data["title"])}</p>'
         if data.get("title")
         else ""
     )
@@ -633,7 +650,7 @@ def _render_comparison(data: Mapping[str, Any], *, offline: bool = False) -> str
         else ""
     )
     col_ths = "".join(
-        f'<th data-vl-part="column">{escape_html(col)}</th>'
+        f'<th scope="col" data-vl-part="column">{escape_html(col)}</th>'
         for col in data["columns"]
     )
     row_parts: list[str] = []
@@ -643,12 +660,12 @@ def _render_comparison(data: Mapping[str, Any], *, offline: bool = False) -> str
             for cell in row["values"]
         )
         row_parts.append(
-            f'<tr><th data-vl-part="row-label">{escape_html(row["label"])}</th>{cells}</tr>'
+            f'<tr><th scope="row" data-vl-part="row-label">{escape_html(row["label"])}</th>{cells}</tr>'
         )
     return (
         f'<div data-vl-component="comparison">'
         f'<table data-vl-part="table">{caption_html}'
-        f'<thead><tr><th data-vl-part="corner"></th>{col_ths}</tr></thead>'
+        f'<thead><tr><td data-vl-part="corner"></td>{col_ths}</tr></thead>'
         f'<tbody>{"".join(row_parts)}</tbody>'
         f"</table>"
         f"</div>"
@@ -658,7 +675,7 @@ def _render_comparison(data: Mapping[str, Any], *, offline: bool = False) -> str
 def _render_checklist(data: Mapping[str, Any], *, offline: bool = False) -> str:
     del offline
     title_html = (
-        f'<h4 data-vl-part="title">{escape_html(data["title"])}</h4>'
+        f'<p data-vl-part="title">{escape_html(data["title"])}</p>'
         if data.get("title")
         else ""
     )
@@ -667,9 +684,9 @@ def _render_checklist(data: Mapping[str, Any], *, offline: bool = False) -> str:
         checked = bool(item.get("checked"))
         checked_str = "true" if checked else "false"
         mark = "✓" if checked else "☐"
-        state_label = "Done" if checked else "Not done"
+        state_label = "Done: " if checked else "Not done: "
         note_html = (
-            f'<span data-vl-part="note">{escape_html(item["note"])}</span>'
+            f'<span data-vl-part="note"><span data-vl-part="note-sep"> — </span>{escape_html(item["note"])}</span>'
             if item.get("note")
             else ""
         )
@@ -679,7 +696,7 @@ def _render_checklist(data: Mapping[str, Any], *, offline: bool = False) -> str:
             f'<span data-vl-part="mark" aria-hidden="true">{mark}</span>'
             f'<span data-vl-part="state">{state_label}</span>'
             f"</span>"
-            f'<span data-vl-part="text">{escape_html(item["text"])}</span>'
+            f' <span data-vl-part="text">{escape_html(item["text"])}</span>'
             f"{note_html}"
             f"</li>"
         )

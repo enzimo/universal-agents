@@ -14,6 +14,61 @@ export const ASK_QUICK_ACTIONS = Object.freeze([
   Object.freeze({ id: "checklist", label: "Make a checklist", prompt: "Turn this into a checklist" }),
 ]);
 
+const PRE_ACCEPTANCE_REFUSAL_STATUSES = Object.freeze(new Set([400, 401, 403, 404, 409, 422]));
+
+/**
+ * Returns true when an error from POST /api/web-chat/chat is a definite
+ * pre-acceptance refusal (the gateway did not store or dispatch the message).
+ * 5xx timeouts (including 504) and network aborts return false because the
+ * gateway may have already accepted and started running the request (F1).
+ */
+export function isDefinitePreAcceptanceRefusal(err) {
+  const status = Number(err?.status || 0);
+  return PRE_ACCEPTANCE_REFUSAL_STATUSES.has(status);
+}
+
+/**
+ * Returns true when a transcript message is a terminal reply that ends waiting
+ * for the current Ask turn. Local guidance acknowledgements
+ * (`message_type === 'guidance'`) are intentionally ignored so mid-turn
+ * steering does not stop live progress or SSE streaming (F1, F3).
+ */
+export function isTerminalAskReply(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  const role = String(msg.role || "").trim().toLowerCase();
+  const messageType = String(msg.message_type || msg.messageType || "").trim().toLowerCase();
+  if (messageType === "guidance") return false;
+  if (role === "assistant") return true;
+  if (role === "system") {
+    const status = String(msg.delivery_status || msg.deliveryStatus || "").trim().toLowerCase();
+    return !status || status === "delivered";
+  }
+  return false;
+}
+
+/**
+ * Returns true only when `messages` contains at least one newly arrived
+ * terminal reply (not already in `knownMessageIds` and newer than
+ * `minSessionSequence` when sequence numbers are present) (F1, F3).
+ */
+export function hasNewTerminalAskReply(
+  messages,
+  { knownMessageIds = null, minSessionSequence = 0 } = {},
+) {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  const known = knownMessageIds instanceof Set ? knownMessageIds : null;
+  const minSeq = Number(minSessionSequence || 0) || 0;
+  for (const msg of messages) {
+    if (!isTerminalAskReply(msg)) continue;
+    const msgId = String(msg.message_id || msg.id || "").trim();
+    if (known && msgId && known.has(msgId)) continue;
+    const seq = Number(msg.session_sequence || msg.sessionSequence || 0) || 0;
+    if (minSeq > 0 && seq > 0 && seq <= minSeq) continue;
+    return true;
+  }
+  return false;
+}
+
 /**
  * C09 SSE lifecycle rule: keep `/api/web-chat/events/stream` open ONLY while
  * the Ask window is open (not minimized), a reply is expected, and the tab is

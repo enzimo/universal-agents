@@ -22,7 +22,7 @@ unreadable mapping's lines as comments inside the single exporter block (C23).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 import json
@@ -495,15 +495,81 @@ def _comment_out_yaml_block(heading: str, raw_block: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _extract_yaml_comments(raw_block: str) -> list[str]:
+    """Extract full-line and inline YAML ``# ...`` comments from a readable block (F18)."""
+    comments: list[str] = []
+    for raw_line in _split_lines_keepends(raw_block):
+        plain = _strip_line_ending(raw_line)
+        trimmed = strip_ascii_whitespace(plain)
+        if not trimmed:
+            continue
+        if trimmed.startswith("#"):
+            comments.append(trimmed)
+            continue
+        in_single = False
+        in_double = False
+        escaped = False
+        idx = 0
+        length = len(plain)
+        while idx < length:
+            ch = plain[idx]
+            if escaped:
+                escaped = False
+                idx += 1
+                continue
+            if in_double:
+                if ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_double = False
+                idx += 1
+                continue
+            if in_single:
+                if ch == "'":
+                    if idx + 1 < length and plain[idx + 1] == "'":
+                        idx += 2
+                        continue
+                    in_single = False
+                idx += 1
+                continue
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#" and (idx == 0 or plain[idx - 1] in (" ", "\t")):
+                comment = plain[idx:].rstrip(" \t")
+                if comment:
+                    comments.append(comment)
+                break
+            idx += 1
+    return comments
+
+
+def _transform_yaml_strings(value: Any, transform: Callable[[str], str]) -> Any:
+    """Recursively apply ``transform`` to string values inside parsed YAML front matter (F18)."""
+    if isinstance(value, str):
+        return transform(value)
+    if isinstance(value, list):
+        return [_transform_yaml_strings(item, transform) for item in value]
+    if isinstance(value, dict):
+        return {k: _transform_yaml_strings(v, transform) for k, v in value.items()}
+    return value
+
+
 def render_merged_front_matter(
     exporter_fields: Mapping[str, Any],
     page_body: str,
+    *,
+    value_transform: Callable[[str], str] | None = None,
 ) -> tuple[str, str]:
     """Build one merged YAML front-matter block and return ``(front_matter, stripped_body)``.
 
     Exporter keys take precedence; non-conflicting readable page keys (including
     ``design``) are merged into the single block, while page keys replaced by
-    exporter fields are kept as ``# `` comments (C30). When the page had
+    exporter fields and YAML comments from readable page front matter are kept
+    as ``# `` comments (C30, F18). When ``value_transform`` is supplied, string
+    values in non-``design`` readable page front matter are transformed (for
+    example, vault wikilink rewriting) before serialization. When the page had
     unreadable YAML mapping front matter (anchors, tags, duplicate keys, or
     exceeded limits), its original lines are kept as ``# `` comments inside that
     same block so nothing is silently lost on export (C23).
@@ -514,26 +580,39 @@ def render_merged_front_matter(
         dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
         return f"---\n{dumped}---\n\n", parsed.body
 
-    preserved_comments = ""
+    comment_blocks: list[str] = []
     if parsed.unreadable_reason is None:
         overridden: dict[str, Any] = {}
         for key, value in parsed.data.items():
+            transformed = (
+                _transform_yaml_strings(value, value_transform)
+                if value_transform is not None and key != "design"
+                else value
+            )
             if key not in merged:
-                merged[key] = value
+                merged[key] = transformed
             else:
-                overridden[key] = value
+                overridden[key] = transformed
+        page_comments = _extract_yaml_comments(parsed.raw_front_matter)
+        if page_comments:
+            comment_blocks.append("\n".join(page_comments) + "\n")
         if overridden:
             overridden_yaml = yaml.safe_dump(overridden, sort_keys=False, allow_unicode=True)
-            preserved_comments = _comment_out_yaml_block(
-                "# page front matter keys replaced by the export:",
-                overridden_yaml,
+            comment_blocks.append(
+                _comment_out_yaml_block(
+                    "# page front matter keys replaced by the export:",
+                    overridden_yaml,
+                )
             )
     else:
-        preserved_comments = _comment_out_yaml_block(
-            "# original front matter, not readable by this version:",
-            parsed.raw_front_matter,
+        comment_blocks.append(
+            _comment_out_yaml_block(
+                "# original front matter, not readable by this version:",
+                parsed.raw_front_matter,
+            )
         )
 
+    preserved_comments = "".join(comment_blocks)
     dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
     return f"---\n{dumped}{preserved_comments}---\n\n", _strip_leading_blank_line(parsed.body)
 

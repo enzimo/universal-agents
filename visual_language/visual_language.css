@@ -262,7 +262,7 @@
   --vl-muted: #64645e;
   --vl-rule: #e1e1dc;
   --vl-rule-strong: #c4c4bd;
-  --vl-red: #d4380d;
+  --vl-red: #b82f09;
   --vl-code-bg: #121315;
   --vl-code-ink: #e6e6e0;
   --vl-lede-style: normal;
@@ -287,7 +287,7 @@
   --vl-muted: #54595d;
   --vl-rule: #c8ccd1;
   --vl-rule-strong: #a2a9b1;
-  --vl-red: #d73333;
+  --vl-red: #b82424;
   --vl-code-bg: #f8f9fa;
   --vl-code-ink: #202122;
   --vl-lede-style: normal;
@@ -365,7 +365,7 @@
   --vl-muted: #5d6079;
   --vl-rule: rgba(20, 22, 39, 0.12);
   --vl-rule-strong: rgba(20, 22, 39, 0.25);
-  --vl-red: #d6336c;
+  --vl-red: #b32255;
   --vl-code-bg: rgba(20, 22, 39, 0.9);
   --vl-code-ink: #eef0f8;
   --vl-lede-style: normal;
@@ -427,7 +427,7 @@
   --vl-muted: #5c5c5c;
   --vl-rule: #e3e3e3;
   --vl-rule-strong: #0a0a0a;
-  --vl-red: #e0301e;
+  --vl-red: #be2313;
   --vl-code-bg: #0a0a0a;
   --vl-code-ink: #f3f3f3;
   --vl-lede-style: normal;
@@ -505,20 +505,54 @@
 
 /* ============================================================================
    13 ACCENTS
+   Each accent pairs a >= 4.5:1 fill/foreground pair (--vl-acc / --vl-on-acc)
+   with mode-specific accessible link colours (--vl-link >= 4.5:1 on every
+   style's --vl-bg and --vl-surface in both light and dark modes).
    ============================================================================ */
-[data-vl-accent="indigo"]    { --vl-acc: #5b5bd6; --vl-on-acc: #ffffff; }
-[data-vl-accent="vermilion"] { --vl-acc: #e2552d; --vl-on-acc: #ffffff; }
-[data-vl-accent="teal"]      { --vl-acc: #0e9384; --vl-on-acc: #ffffff; }
-[data-vl-accent="cyan"]      { --vl-acc: #2aa7d4; --vl-on-acc: #04121f; }
-[data-vl-accent="forest"]    { --vl-acc: #3a7d44; --vl-on-acc: #ffffff; }
-[data-vl-accent="amber"]     { --vl-acc: #d18b0b; --vl-on-acc: #1a1200; }
-[data-vl-accent="plum"]      { --vl-acc: #9a4fc4; --vl-on-acc: #ffffff; }
-[data-vl-accent="lime"]      { --vl-acc: #a6d936; --vl-on-acc: #0e0f11; }
-[data-vl-accent="cobalt"]    { --vl-acc: #3366cc; --vl-on-acc: #ffffff; }
-[data-vl-accent="graphite"]  { --vl-acc: #4b5563; --vl-on-acc: #ffffff; }
-[data-vl-accent="oxblood"]   { --vl-acc: #9b2226; --vl-on-acc: #ffffff; }
-[data-vl-accent="green"]     { --vl-acc: #1f9d55; --vl-on-acc: #ffffff; }
-[data-vl-accent="rose"]      { --vl-acc: #d6336c; --vl-on-acc: #ffffff; }
+[data-vl-accent="indigo"]    { --vl-acc: #5b5bd6; --vl-on-acc: #ffffff; --vl-link: #4343b8; }
+[data-vl-accent="vermilion"] { --vl-acc: #c4411b; --vl-on-acc: #ffffff; --vl-link: #ad3715; }
+[data-vl-accent="teal"]      { --vl-acc: #0b7a6d; --vl-on-acc: #ffffff; --vl-link: #08685d; }
+[data-vl-accent="cyan"]      { --vl-acc: #2aa7d4; --vl-on-acc: #04121f; --vl-link: #0e6485; }
+[data-vl-accent="forest"]    { --vl-acc: #3a7d44; --vl-on-acc: #ffffff; --vl-link: #286631; }
+[data-vl-accent="amber"]     { --vl-acc: #d18b0b; --vl-on-acc: #1a1200; --vl-link: #855200; }
+[data-vl-accent="plum"]      { --vl-acc: #9a4fc4; --vl-on-acc: #ffffff; --vl-link: #7a34a0; }
+[data-vl-accent="lime"]      { --vl-acc: #a6d936; --vl-on-acc: #0e0f11; --vl-link: #446600; }
+[data-vl-accent="cobalt"]    { --vl-acc: #3366cc; --vl-on-acc: #ffffff; --vl-link: #2452b3; }
+[data-vl-accent="graphite"]  { --vl-acc: #4b5563; --vl-on-acc: #ffffff; --vl-link: #3b4450; }
+[data-vl-accent="oxblood"]   { --vl-acc: #9b2226; --vl-on-acc: #ffffff; --vl-link: #8f1d21; }
+[data-vl-accent="green"]     { --vl-acc: #177a42; --vl-on-acc: #ffffff; --vl-link: #126b38; }
+[data-vl-accent="rose"]      { --vl-acc: #d6336c; --vl-on-acc: #ffffff; --vl-link: #b02153; }
+
+/* Dark-mode accessible link hues per accent (>= 4.5:1 on every dark style bg & surface) */
+:is([data-color-mode="dark"] [data-vl-accent="indigo"], [data-color-mode="dark"][data-vl-accent="indigo"])       { --vl-link: #a5a6ff; }
+:is([data-color-mode="dark"] [data-vl-accent="vermilion"], [data-color-mode="dark"][data-vl-accent="vermilion"]) { --vl-link: #ff9c7d; }
+:is([data-color-mode="dark"] [data-vl-accent="teal"], [data-color-mode="dark"][data-vl-accent="teal"])           { --vl-link: #56d4c2; }
+:is([data-color-mode="dark"] [data-vl-accent="cyan"], [data-color-mode="dark"][data-vl-accent="cyan"])           { --vl-link: #68ccf2; }
+:is([data-color-mode="dark"] [data-vl-accent="forest"], [data-color-mode="dark"][data-vl-accent="forest"])       { --vl-link: #7ed489; }
+:is([data-color-mode="dark"] [data-vl-accent="amber"], [data-color-mode="dark"][data-vl-accent="amber"])         { --vl-link: #f2be52; }
+:is([data-color-mode="dark"] [data-vl-accent="plum"], [data-color-mode="dark"][data-vl-accent="plum"])           { --vl-link: #d49af5; }
+:is([data-color-mode="dark"] [data-vl-accent="lime"], [data-color-mode="dark"][data-vl-accent="lime"])           { --vl-link: #b6e64c; }
+:is([data-color-mode="dark"] [data-vl-accent="cobalt"], [data-color-mode="dark"][data-vl-accent="cobalt"])       { --vl-link: #85b0ff; }
+:is([data-color-mode="dark"] [data-vl-accent="graphite"], [data-color-mode="dark"][data-vl-accent="graphite"])   { --vl-link: #b4beca; }
+:is([data-color-mode="dark"] [data-vl-accent="oxblood"], [data-color-mode="dark"][data-vl-accent="oxblood"])     { --vl-link: #f4908b; }
+:is([data-color-mode="dark"] [data-vl-accent="green"], [data-color-mode="dark"][data-vl-accent="green"])         { --vl-link: #68db92; }
+:is([data-color-mode="dark"] [data-vl-accent="rose"], [data-color-mode="dark"][data-vl-accent="rose"])           { --vl-link: #ff8fb3; }
+
+@media (prefers-color-scheme: dark) {
+  :is([data-color-mode="system"] [data-vl-accent="indigo"], [data-color-mode="system"][data-vl-accent="indigo"])       { --vl-link: #a5a6ff; }
+  :is([data-color-mode="system"] [data-vl-accent="vermilion"], [data-color-mode="system"][data-vl-accent="vermilion"]) { --vl-link: #ff9c7d; }
+  :is([data-color-mode="system"] [data-vl-accent="teal"], [data-color-mode="system"][data-vl-accent="teal"])           { --vl-link: #56d4c2; }
+  :is([data-color-mode="system"] [data-vl-accent="cyan"], [data-color-mode="system"][data-vl-accent="cyan"])           { --vl-link: #68ccf2; }
+  :is([data-color-mode="system"] [data-vl-accent="forest"], [data-color-mode="system"][data-vl-accent="forest"])       { --vl-link: #7ed489; }
+  :is([data-color-mode="system"] [data-vl-accent="amber"], [data-color-mode="system"][data-vl-accent="amber"])         { --vl-link: #f2be52; }
+  :is([data-color-mode="system"] [data-vl-accent="plum"], [data-color-mode="system"][data-vl-accent="plum"])           { --vl-link: #d49af5; }
+  :is([data-color-mode="system"] [data-vl-accent="lime"], [data-color-mode="system"][data-vl-accent="lime"])           { --vl-link: #b6e64c; }
+  :is([data-color-mode="system"] [data-vl-accent="cobalt"], [data-color-mode="system"][data-vl-accent="cobalt"])       { --vl-link: #85b0ff; }
+  :is([data-color-mode="system"] [data-vl-accent="graphite"], [data-color-mode="system"][data-vl-accent="graphite"])   { --vl-link: #b4beca; }
+  :is([data-color-mode="system"] [data-vl-accent="oxblood"], [data-color-mode="system"][data-vl-accent="oxblood"])     { --vl-link: #f4908b; }
+  :is([data-color-mode="system"] [data-vl-accent="green"], [data-color-mode="system"][data-vl-accent="green"])         { --vl-link: #68db92; }
+  :is([data-color-mode="system"] [data-vl-accent="rose"], [data-color-mode="system"][data-vl-accent="rose"])           { --vl-link: #ff8fb3; }
+}
 
 /* ============================================================================
    7 TYPE PAIRINGS
@@ -591,41 +625,60 @@
 
 /* ============================================================================
    HIGH CONTRAST OVERRIDES (reader switch + prefers-contrast: more)
+   Overrides bg, surface, ink, muted, rules, links, accents, and danger tokens
+   across every [data-vl-style] and [data-vl-accent] combination.
    ============================================================================ */
 [data-vl-contrast="high"] [data-vl-style],
-[data-vl-contrast="high"][data-vl-style] {
+[data-vl-contrast="high"][data-vl-style],
+[data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+[data-vl-contrast="high"][data-vl-style][data-vl-accent] {
   --vl-bg: #ffffff;
   --vl-surface: #ffffff;
   --vl-ink: #000000;
   --vl-muted: #1f2328;
   --vl-rule: #000000;
   --vl-rule-strong: #000000;
+  --vl-acc: #0038a8;
+  --vl-on-acc: #ffffff;
   --vl-link: #0038a8;
+  --vl-red: #9e0000;
   --vl-canvas-pattern: none;
 }
 :is([data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style],
     [data-color-mode="dark"] [data-vl-contrast="high"][data-vl-style],
-    [data-color-mode="dark"][data-vl-contrast="high"][data-vl-style]) {
+    [data-color-mode="dark"][data-vl-contrast="high"][data-vl-style],
+    [data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+    [data-color-mode="dark"] [data-vl-contrast="high"][data-vl-style][data-vl-accent],
+    [data-color-mode="dark"][data-vl-contrast="high"][data-vl-style][data-vl-accent]) {
   --vl-bg: #000000;
   --vl-surface: #0a0a0a;
   --vl-ink: #ffffff;
   --vl-muted: #e5e7eb;
   --vl-rule: #ffffff;
   --vl-rule-strong: #ffffff;
+  --vl-acc: #ffd60a;
+  --vl-on-acc: #000000;
   --vl-link: #7cc4ff;
+  --vl-red: #ff8a80;
   --vl-canvas-pattern: none;
 }
 @media (prefers-color-scheme: dark) {
   :is([data-color-mode="system"][data-vl-contrast="high"] [data-vl-style],
       [data-color-mode="system"] [data-vl-contrast="high"][data-vl-style],
-      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style]) {
+      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style],
+      [data-color-mode="system"][data-vl-contrast="high"] [data-vl-style][data-vl-accent],
+      [data-color-mode="system"] [data-vl-contrast="high"][data-vl-style][data-vl-accent],
+      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style][data-vl-accent]) {
     --vl-bg: #000000;
     --vl-surface: #0a0a0a;
     --vl-ink: #ffffff;
     --vl-muted: #e5e7eb;
     --vl-rule: #ffffff;
     --vl-rule-strong: #ffffff;
+    --vl-acc: #ffd60a;
+    --vl-on-acc: #000000;
     --vl-link: #7cc4ff;
+    --vl-red: #ff8a80;
     --vl-canvas-pattern: none;
   }
 }
@@ -637,7 +690,7 @@
 }
 
 /* ============================================================================
-   GENERATED SITE INTEGRATION (C10, C17)
+   GENERATED SITE INTEGRATION (C10, C17, F15)
    Maps visual-language tokens onto single_page_site_tools template variables so
    existing panels, cards, tables, and headers adopt the chosen style cleanly.
    Uses html:root[...] specificity so the mapping beats the template's inline
@@ -656,14 +709,19 @@ html:root[data-color-mode="dark"][data-vl-style] {
   --accent: var(--vl-acc);
   --accent-strong: var(--vl-link);
   --accent-mid: var(--vl-acc);
-  --warn: #9a5b13;
+  --accent-on: var(--vl-on-acc);
+  --warn: #854d0e;
   --warn-bg: color-mix(in oklab, #d18b0b 14%, var(--vl-surface));
+  --verify: #14532d;
+  --verify-border: #86c99b;
   --verify-bg: color-mix(in oklab, #1f9d55 14%, var(--vl-surface));
   --shadow: 0 18px 50px -24px rgba(0, 0, 0, 0.2);
 }
 html:root[data-color-mode="dark"][data-vl-style] {
-  --warn: #e6b86e;
+  --warn: #f4cb7a;
   --warn-bg: color-mix(in oklab, #e6b86e 18%, var(--vl-surface));
+  --verify: #a3f0be;
+  --verify-border: #3a6b4e;
   --verify-bg: color-mix(in oklab, #6fd396 18%, var(--vl-surface));
 }
 html[data-vl-style] {
@@ -700,9 +758,30 @@ html[data-vl-style] .message.assistant {
   border-color: var(--vl-rule);
   color: var(--vl-ink);
 }
-html[data-vl-style] button {
+html[data-vl-style] button:not(:disabled):not(.chat-popout-button) {
   background: var(--vl-acc);
   color: var(--vl-on-acc);
+}
+html[data-vl-style] button:disabled {
+  background: var(--panel-soft);
+  color: var(--vl-muted);
+  border: 1px solid var(--vl-rule);
+  opacity: 0.72;
+  cursor: wait;
+}
+html[data-vl-style] .step-number {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+}
+html[data-vl-style] .chat-popout-button:hover,
+html[data-vl-style] .chat-popout-button:focus-visible {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
+  border-color: var(--vl-acc);
+}
+html[data-vl-style] .chat-popout-button:focus-visible {
+  outline: 2px solid var(--vl-link);
+  outline-offset: 2px;
 }
 html[data-vl-style] .ua-vl-site-cover {
   position: relative;
@@ -764,6 +843,12 @@ html[data-vl-style] .ua-vl-site-cover svg {
 [data-vl-component="callout"] [data-vl-part="title"] {
   margin: 0 0 4px;
 }
+[data-vl-component="callout"] [data-vl-part="tone"] {
+  font-size: 0.78em;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
 [data-vl-component="callout"] [data-vl-part="body"] {
   margin: 0;
 }
@@ -795,6 +880,15 @@ html[data-vl-style] .ua-vl-site-cover svg {
   border: 0;
   background: var(--vl-acc);
   color: var(--vl-on-acc);
+}
+[data-vl-contrast="high"] [data-vl-style="fieldnotes"] [data-vl-component="callout"],
+[data-vl-contrast="high"][data-vl-style="fieldnotes"] [data-vl-component="callout"],
+[data-vl-contrast="high"] [data-vl-style="swiss"] [data-vl-component="callout"],
+[data-vl-contrast="high"][data-vl-style="swiss"] [data-vl-component="callout"] {
+  background: var(--vl-surface);
+  color: var(--vl-ink);
+  border: 2px solid var(--vl-rule-strong);
+  border-left: 5px solid var(--vl-acc);
 }
 
 /* 2. Info box */
@@ -1177,7 +1271,8 @@ html[data-vl-style] .ua-vl-site-cover svg {
   border-bottom: 1px solid var(--vl-rule, #e4e0d6);
   vertical-align: top;
 }
-[data-vl-component="comparison"] thead th {
+[data-vl-component="comparison"] thead th,
+[data-vl-component="comparison"] thead td[data-vl-part="corner"] {
   font-size: 0.8em;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -1241,7 +1336,8 @@ html[data-vl-style] .ua-vl-site-cover svg {
   border-color: var(--vl-acc, #5b5bd6);
   color: var(--vl-on-acc, #ffffff);
 }
-[data-vl-component="checklist"] [data-vl-part="state"] {
+[data-vl-component="checklist"] [data-vl-part="state"],
+[data-vl-component="checklist"] [data-vl-part="note-sep"] {
   position: absolute;
   width: 1px;
   height: 1px;

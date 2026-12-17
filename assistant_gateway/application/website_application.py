@@ -948,6 +948,10 @@ class GatewaySessionAliasConflict(ValueError):
     """Raised when a requested session alias is owned by another session."""
 
 
+class GatewayReservedSessionAliasError(ValueError):
+    """Raised when a caller manually tries to rename a thread into a reserved prefix."""
+
+
 @dataclass(frozen=True)
 class KnowledgeAskSessionResult:
     """Result of resolving or creating a signed-in person's Knowledge Ask thread."""

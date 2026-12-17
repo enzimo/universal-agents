@@ -2130,3 +2130,85 @@ def test_static_html_export_renders_checklist_and_status_in_text_with_valid_css_
         assert stale not in wiki_css
     for expected in ('data-vl-checked="true"', 'data-vl-status="warning"', 'data-vl-trend="down"', 'data-vl-cols="2"'):
         assert expected in wiki_css
+
+
+def test_markdown_export_rewrites_front_matter_wikilinks_and_preserves_comments() -> None:
+    """F18: Markdown export rewrites wikilinks in readable front matter and preserves YAML comments."""
+
+    from knowledge_base.exporter import ExportRevision
+
+    page_body = (
+        "---\n"
+        "# reviewed quarterly\n"
+        'related: "[[old-release]]" # redirect target\n'
+        "see_also:\n"
+        '  - "[[old-release|Old Release]]"\n'
+        "---\n\n"
+        "See [[old-release]].\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="deploy",
+                title="Deploy",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=page_body,
+                status=PageStatus.ACTIVE,
+                revision=2,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Alice",
+                revisions=(
+                    ExportRevision(
+                        revision=1,
+                        title="Deploy",
+                        page_type="guide",
+                        summary="",
+                        tags=(),
+                        body=page_body,
+                        status=PageStatus.ACTIVE,
+                        author="Alice",
+                        change_kind="create",
+                        change_summary="Initial",
+                        created_at_utc="2026-10-09T12:00:00Z",
+                    ),
+                ),
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="release",
+                title="Release",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body="Current release page.\n",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Alice",
+            ),
+        ),
+        redirects={(KnowledgeSpace.TEAM, "old-release"): (KnowledgeSpace.TEAM, "release")},
+        include_history=True,
+    )
+
+    files = render_export_files(
+        bundle,
+        ExportOptions(format=ExportFormat.MARKDOWN, include_history=True),
+    )
+    for key in ("team/deploy.md", "_history/team/deploy/rev-0001.md"):
+        rendered = files[key].decode("utf-8")
+        meta, body = _split_front_matter(rendered)
+        assert meta["related"] == "[[team/release|old-release]]"
+        assert meta["see_also"] == ["[[team/release|Old Release]]"]
+        assert "[[team/release|old-release]]" in body
+        front_block = rendered.split("\n---\n", 1)[0]
+        assert "# reviewed quarterly" in front_block
+        assert "# redirect target" in front_block

@@ -82,6 +82,7 @@ test("normalize/load/save/apply cover every reading preference option with Wide 
     rail: true,
     designs: true,
     highContrast: false,
+    singleKeyShortcuts: true,
   });
 
   // Corrupt / non-object / partial inputs normalize safely.
@@ -96,6 +97,7 @@ test("normalize/load/save/apply cover every reading preference option with Wide 
       rail: false,
       designs: false,
       highContrast: true,
+      singleKeyShortcuts: false,
     }),
     {
       mode: "system",
@@ -105,6 +107,7 @@ test("normalize/load/save/apply cover every reading preference option with Wide 
       rail: false,
       designs: false,
       highContrast: true,
+      singleKeyShortcuts: false,
     },
   );
   assert.deepEqual(
@@ -136,6 +139,7 @@ test("normalize/load/save/apply cover every reading preference option with Wide 
     rail: false,
     designs: true,
     highContrast: false,
+    singleKeyShortcuts: false,
   };
   savePreferences(custom, storage);
   assert.deepEqual(loadPreferences(storage), custom);
@@ -442,7 +446,7 @@ test("PreferencesPopover shows High contrast as on, disabled, and explained when
   try {
     const { PreferencesPopover } = await server.ssrLoadModule("/src/components/PreferencesPopover.jsx");
 
-    // When matchMedia('(prefers-contrast: more)') matches, popover shows switch ON + disabled + note.
+  // When matchMedia('(prefers-contrast: more)') matches, popover shows switch ON + aria-disabled + note (C45, F22).
     globalThis.window = moreContrastWin;
     const forcedHtml = renderToStaticMarkup(
       React.createElement(PreferencesPopover, {
@@ -457,7 +461,8 @@ test("PreferencesPopover shows High contrast as on, disabled, and explained when
     const forcedBtn = forcedDoc.querySelector('[data-testid="pref-toggle-high-contrast"]');
     assert.ok(forcedBtn, "Expected High contrast switch button");
     assert.equal(forcedBtn.getAttribute("aria-checked"), "true");
-    assert.equal(forcedBtn.hasAttribute("disabled"), true);
+    assert.equal(forcedBtn.getAttribute("aria-disabled"), "true");
+    assert.equal(forcedBtn.hasAttribute("disabled"), false);
     assert.ok(forcedBtn.classList.contains("is-on"));
     assert.ok(
       forcedBtn.textContent.includes("On because your system asks for more contrast"),
@@ -479,6 +484,7 @@ test("PreferencesPopover shows High contrast as on, disabled, and explained when
     const normalBtn = normalDoc.querySelector('[data-testid="pref-toggle-high-contrast"]');
     assert.ok(normalBtn);
     assert.equal(normalBtn.getAttribute("aria-checked"), "false");
+    assert.equal(normalBtn.getAttribute("aria-disabled"), null);
     assert.equal(normalBtn.hasAttribute("disabled"), false);
     assert.ok(!normalBtn.classList.contains("is-on"));
     assert.ok(normalBtn.textContent.includes("stronger borders and clearer ink"));
@@ -490,4 +496,46 @@ test("PreferencesPopover shows High contrast as on, disabled, and explained when
     }
     await server.close();
   }
+});
+
+test("single-key shortcuts suppress in open panels and when disabled, and Escape inside Ask prioritizes Ask (F21)", () => {
+  const dom = new JSDOM(
+    '<!doctype html><html><body><div data-ask-window=""><button id="ask-btn">Dock</button></div><button id="page-btn">Edit</button></body></html>',
+  );
+  const askBtn = dom.window.document.getElementById("ask-btn");
+  const pageBtn = dom.window.document.getElementById("page-btn");
+  const calls = [];
+  const handlers = {
+    onCycleWidth: () => calls.push("cycle-width"),
+    onToggleSidebar: () => calls.push("toggle-sidebar"),
+    onCloseDesign: () => calls.push("close-design"),
+    onMinimizeAsk: () => calls.push("minimize-ask"),
+  };
+  const makeEvt = (key, target) => ({ key, target, preventDefault() {} });
+
+  // Single-key shortcuts suppressed while prefsOpen or designOpen or singleKeyShortcuts=false.
+  assert.equal(
+    handleWorkspaceKeydown(makeEvt("w", pageBtn), { ...handlers, prefsOpen: true }),
+    null,
+  );
+  assert.equal(
+    handleWorkspaceKeydown(makeEvt("[", pageBtn), { ...handlers, designOpen: true }),
+    null,
+  );
+  assert.equal(
+    handleWorkspaceKeydown(makeEvt("w", pageBtn), { ...handlers, singleKeyShortcuts: false }),
+    null,
+  );
+  assert.equal(calls.length, 0);
+
+  // Escape inside Ask minimizes Ask even when DesignPanel is also open.
+  assert.equal(
+    handleWorkspaceKeydown(makeEvt("Escape", askBtn), {
+      ...handlers,
+      designOpen: true,
+      askOpen: true,
+    }),
+    "minimize-ask",
+  );
+  assert.deepEqual(calls, ["minimize-ask"]);
 });
