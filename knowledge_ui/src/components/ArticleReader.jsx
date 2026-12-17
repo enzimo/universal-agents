@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { renderMarkdownToSafeHtml } from "../markdown/reader.mjs";
+import { renderCoverSvg, stripFrontMatter } from "../visual_language/index.mjs";
 import { formatEditorName, formatLocalTime } from "../workspace/preferences.mjs";
 import {
   enhanceWikilinkSpans,
@@ -14,11 +15,15 @@ import { ReviewFlagList } from "./DiffBlock.jsx";
 export function ArticleReader({
   page,
   theme = "light",
+  colorMode = "light",
+  effectiveDesign = null,
+  designOpen = false,
   apiClient,
   previewCacheRef,
   onOpenPage,
   onCreateMissingPage,
   onEdit,
+  onToggleDesign,
   onOpenHistory,
   onArchive,
   onRestore,
@@ -27,6 +32,7 @@ export function ArticleReader({
   onOpenProposals,
   onNoteAdded,
   actionBusy,
+  dompurify = DOMPurify,
 }) {
   const bodyRef = useRef(null);
   const [confirmArchive, setConfirmArchive] = useState(false);
@@ -71,9 +77,21 @@ export function ArticleReader({
       sourceSpace: page.space || "team",
       knownLinks: Array.isArray(page.links) ? page.links : [],
       defaultLinkExists: true,
-      dompurify: DOMPurify,
+      dompurify,
     });
-  }, [page]);
+  }, [page, dompurify]);
+
+  const coverSvg = useMemo(() => {
+    if (!page || !effectiveDesign || !effectiveDesign.cover || effectiveDesign.cover === "none") {
+      return "";
+    }
+    return renderCoverSvg(
+      effectiveDesign.cover,
+      effectiveDesign.accent,
+      `${page.space || "team"}/${page.page || "home"}`,
+      { dark: colorMode === "dark", width: 1200, height: 260 },
+    );
+  }, [page?.space, page?.page, effectiveDesign, colorMode]);
 
   useEffect(() => {
     const el = bodyRef.current;
@@ -82,12 +100,12 @@ export function ArticleReader({
     enhanceWikilinkSpans(el);
     highlightCodeBlocks(el, el.ownerDocument);
     renderMermaidBlocks(el, rendered.mermaidBlocks, {
-      dompurify: DOMPurify,
+      dompurify,
       signal: ac.signal,
       theme,
     }).catch(() => {});
     return () => ac.abort();
-  }, [rendered, theme]);
+  }, [rendered, theme, dompurify]);
 
   useEffect(() => {
     return () => {
@@ -237,7 +255,17 @@ export function ArticleReader({
   }
 
   return (
-    <article data-testid="article-reader">
+    <article className="kb-article" data-testid="article-reader">
+      {coverSvg ? (
+        <div
+          className="kb-article-cover"
+          data-vl-cover={effectiveDesign.cover}
+          data-testid="article-cover"
+          aria-hidden="true"
+          dangerouslySetInnerHTML={{ __html: coverSvg }}
+        />
+      ) : null}
+
       {page.redirected_from ? (
         <div className="kb-banner" role="status">
           <span>{page.redirected_from} was merged into this page.</span>
@@ -335,6 +363,15 @@ export function ArticleReader({
             ) : null}
             <button
               type="button"
+              className={`kb-btn kb-btn-sm${designOpen ? " is-active" : ""}`}
+              aria-pressed={designOpen}
+              onClick={onToggleDesign}
+              data-testid="design-panel-btn"
+            >
+              Design
+            </button>
+            <button
+              type="button"
               className="kb-btn kb-btn-sm"
               onClick={onOpenHistory}
               data-testid="history-btn"
@@ -421,8 +458,10 @@ export function ArticleReader({
                 <div className="kb-hover-summary">{hoverCard.page.summary}</div>
               ) : null}
               <div className="kb-brand-sub">
-                {String(hoverCard.page.body || "").slice(0, 160)}
-                {String(hoverCard.page.body || "").length > 160 ? "…" : ""}
+                {(() => {
+                  const previewBody = stripFrontMatter(hoverCard.page.body || "").trim();
+                  return `${previewBody.slice(0, 160)}${previewBody.length > 160 ? "…" : ""}`;
+                })()}
               </div>
             </>
           )}

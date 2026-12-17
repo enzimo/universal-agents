@@ -8,11 +8,19 @@ import {
 } from "./api/session.mjs";
 import { extractToc } from "./markdown/index.mjs";
 import {
+  DesignValidationError,
+  VISUAL_LANGUAGE_REGISTRY,
+  resolvePageDesignLenient,
+  rewriteDesignFrontMatter,
+} from "./visual_language/index.mjs";
+import {
   applyPreferencesToDocument,
   cycleReadingWidth,
   formatLocationUrl,
   loadPreferences,
   parseLocationState,
+  prefersSystemHighContrast,
+  resolveColorMode,
   resolveMermaidTheme,
   savePreferences,
   titleFromSlug,
@@ -22,6 +30,7 @@ import { formatRefusalMessage } from "./workspace/proposals.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { TocRail } from "./components/TocRail.jsx";
 import { ArticleReader } from "./components/ArticleReader.jsx";
+import { DesignPanel, defaultDesignForStyle } from "./components/DesignPanel.jsx";
 import { RevisionDiffView } from "./components/RevisionDiffView.jsx";
 import { WikiHealthView } from "./components/WikiHealthView.jsx";
 import { ProposalsView } from "./components/ProposalsView.jsx";
@@ -63,10 +72,18 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const [actionBusy, setActionBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
 
-  // Proposals badge, palette, preferences popover, toast, export, TOC active slug
+  // Proposals badge, palette, preferences popover, design panel, toast, export, TOC active slug
   const [pendingProposals, setPendingProposals] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [designOpen, setDesignOpen] = useState(false);
+  const [designDraft, setDesignDraft] = useState(null);
+  const [previewDesignsOff, setPreviewDesignsOff] = useState(false);
+  const [designSaving, setDesignSaving] = useState(false);
+  const [designError, setDesignError] = useState("");
+  const [designErrorCode, setDesignErrorCode] = useState("");
+  const [designFlags, setDesignFlags] = useState([]);
+  const [designPendingAction, setDesignPendingAction] = useState("save");
   const [toastMessage, setToastMessage] = useState("");
   const [mediaTick, setMediaTick] = useState(0);
   const [exportBusy, setExportBusy] = useState(false);
@@ -133,6 +150,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       setDirTotal(0);
       setPendingProposals(0);
       setPrefsOpen(false);
+      setDesignOpen(false);
+      setDesignDraft(null);
+      setPreviewDesignsOff(false);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
       setToastMessage("");
       setSubMode("read");
       setCreateSeed(null);
@@ -202,10 +225,40 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     };
   }, []);
 
+  const colorMode = useMemo(
+    () => resolveColorMode(prefs.mode, typeof window !== "undefined" ? window : undefined),
+    [prefs.mode, mediaTick],
+  );
+
+  const systemHighContrast = useMemo(
+    () => prefersSystemHighContrast(typeof window !== "undefined" ? window : undefined),
+    [mediaTick],
+  );
+
   const mermaidTheme = useMemo(
     () => resolveMermaidTheme(prefs, typeof window !== "undefined" ? window : undefined),
     [prefs, mediaTick],
   );
+
+  const savedPageDesign = useMemo(
+    () => (page?.body ? resolvePageDesignLenient(page.body) : null),
+    [page?.body],
+  );
+
+  useEffect(() => {
+    setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+    setPreviewDesignsOff(false);
+    setDesignError("");
+    setDesignErrorCode("");
+    setDesignFlags([]);
+  }, [page?.space, page?.page, page?.revision, page?.shown_revision, savedPageDesign]);
+
+  useEffect(() => {
+    if (view !== "article" || subMode !== "read") {
+      setDesignOpen(false);
+      setPreviewDesignsOff(false);
+    }
+  }, [view, subMode]);
 
   // Bootstrap session on mount
   useEffect(() => {
@@ -236,6 +289,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       handleWorkspaceKeydown(e, {
         paletteOpen,
         prefsOpen,
+        designOpen,
         askOpen: false,
         onTogglePalette: () =>
           setPaletteOpen(o => {
@@ -243,6 +297,10 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             return !o;
           }),
         onClosePrefs: () => setPrefsOpen(false),
+        onCloseDesign: () => {
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+        },
         onCycleWidth: () => {
           const current = prefsRef.current;
           const next = cycleReadingWidth(current.width);
@@ -257,7 +315,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, prefsOpen, updatePrefs, showToast]);
+  }, [paletteOpen, prefsOpen, designOpen, updatePrefs, showToast]);
 
   // Warn before closing or refreshing the tab while a draft has unsaved changes (C77.2).
   useEffect(() => {
@@ -621,6 +679,89 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     [apiClient],
   );
 
+  const handleToggleDesign = useCallback(() => {
+    setDesignOpen(open => {
+      if (open) {
+        setPreviewDesignsOff(false);
+        setDesignError("");
+        setDesignErrorCode("");
+        setDesignFlags([]);
+        return false;
+      }
+      setPrefsOpen(false);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
+      setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+      return true;
+    });
+  }, [savedPageDesign]);
+
+  const handlePersistDesign = useCallback(
+    async (nextDesignOrNull, { confirmReview = false } = {}) => {
+      if (!page) return;
+      const isHistorical =
+        Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision);
+      if (page.status === "archived" || isHistorical) return;
+
+      const targetSpace = page.space;
+      const targetSlug = page.page;
+      let updatedBody;
+      try {
+        updatedBody = rewriteDesignFrontMatter(page.body || "", nextDesignOrNull);
+      } catch (err) {
+        const msg =
+          err instanceof DesignValidationError
+            ? err.message
+            : "Could not update the page's design front matter.";
+        setDesignError(msg);
+        setDesignErrorCode("invalid_design");
+        setDesignFlags([]);
+        return;
+      }
+
+      const actionId = ++latestActionRef.current;
+      setDesignSaving(true);
+      setDesignError("");
+      setDesignErrorCode("");
+      setDesignFlags([]);
+      setDesignPendingAction(nextDesignOrNull ? "save" : "remove");
+      try {
+        const res = await apiClient.savePage(targetSpace, targetSlug, {
+          title: page.title,
+          summary: page.summary || "",
+          tags: Array.isArray(page.tags) ? page.tags : [],
+          body: updatedBody,
+          base_revision: page.revision,
+          confirm_review: confirmReview,
+        });
+        setListTick(t => t + 1);
+        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        if (res?.page) {
+          setPage(res.page);
+          previewCacheRef.current.set(`${res.page.space}/${res.page.page}`, res.page);
+        }
+        if (nextDesignOrNull === null) {
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+        }
+        showToast(nextDesignOrNull ? "Saved page design." : "Cleared page design.");
+      } catch (err) {
+        if (!isSameActiveArticle(targetSpace, targetSlug)) return;
+        const code = String(err?.code || "");
+        const flags = err?.payload?.review_flags || err?.payload?.sensitive_flags || [];
+        setDesignError(formatRefusalMessage(err, "The page design was not saved."));
+        setDesignErrorCode(code);
+        setDesignFlags(Array.isArray(flags) ? flags : []);
+      } finally {
+        if (latestActionRef.current === actionId) {
+          setDesignSaving(false);
+        }
+      }
+    },
+    [apiClient, page, isSameActiveArticle, showToast],
+  );
+
   const jumpToHeading = useCallback(slug => {
     setActiveHeadingSlug(slug);
     const els = document.querySelectorAll("[data-heading-slug]");
@@ -673,8 +814,34 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     );
   }
 
+  const activeArticleRead = view === "article" && subMode === "read" && Boolean(page);
+  const designPanelOpen = activeArticleRead && designOpen;
+  const pageIsReadOnly =
+    Boolean(page) &&
+    (page.status === "archived" ||
+      (Number(page.shown_revision || 0) > 0 && Number(page.shown_revision) !== Number(page.revision)));
+  const effectiveDesign =
+    activeArticleRead && prefs.designs && !previewDesignsOff
+      ? designPanelOpen
+        ? designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style)
+        : savedPageDesign
+      : null;
+  const canvasDesignAttrs = effectiveDesign
+    ? {
+        "data-vl-style": effectiveDesign.style,
+        "data-vl-accent": effectiveDesign.accent,
+        "data-vl-cover": effectiveDesign.cover,
+        "data-vl-type": effectiveDesign.type,
+        "data-vl-layout": effectiveDesign.layout,
+      }
+    : {};
+
   return (
-    <div className="kb-shell" data-testid="knowledge-workspace">
+    <div
+      className="kb-shell"
+      data-testid="knowledge-workspace"
+      data-design-panel={designPanelOpen ? "open" : "closed"}
+    >
       <Sidebar
         assistantName={bootState.session?.assistantName}
         view={view}
@@ -731,6 +898,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             <PreferencesPopover
               open={prefsOpen}
               prefs={prefs}
+              systemHighContrast={systemHighContrast}
               onToggleOpen={() => setPrefsOpen(o => !o)}
               onClose={() => setPrefsOpen(false)}
               onUpdatePrefs={updatePrefs}
@@ -738,6 +906,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           </div>
         </div>
 
+        <div className="kb-canvas" data-testid="article-canvas" {...canvasDesignAttrs}>
         <div className="kb-main-inner">
           {sessionBanner ? (
             <div className="kb-banner kb-banner-error" role="alert" data-testid="session-banner">
@@ -881,14 +1050,19 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             <ArticleReader
               page={page}
               theme={mermaidTheme}
+              colorMode={colorMode}
+              effectiveDesign={effectiveDesign}
+              designOpen={designPanelOpen}
               apiClient={apiClient}
               previewCacheRef={previewCacheRef}
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
               onCreateMissingPage={openCreateMissingPage}
               onEdit={() => {
+                setDesignOpen(false);
                 subModeRef.current = "edit";
                 setSubMode("edit");
               }}
+              onToggleDesign={handleToggleDesign}
               onOpenHistory={() => {
                 if (selectedRevision !== null) {
                   setSelectedRevision(null);
@@ -919,19 +1093,71 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
             />
           )}
         </div>
+        </div>
       </main>
 
       <TocRail
         headings={headings}
         activeSlug={activeHeadingSlug}
-        page={view === "article" && subMode === "read" ? page : null}
+        page={activeArticleRead ? page : null}
         onJumpHeading={jumpToHeading}
+      />
+
+      <DesignPanel
+        open={designPanelOpen}
+        page={page}
+        savedDesign={savedPageDesign}
+        draftDesign={designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style)}
+        colorMode={colorMode}
+        readerDesignsEnabled={prefs.designs}
+        previewDesignsOff={previewDesignsOff}
+        readOnly={pageIsReadOnly}
+        saving={designSaving}
+        errorMessage={designError}
+        errorCode={designErrorCode}
+        reviewFlags={designFlags}
+        onChangeDraft={next => {
+          setDesignError("");
+          setDesignErrorCode("");
+          setDesignFlags([]);
+          setDesignDraft(next);
+        }}
+        onChangeColorMode={nextMode => updatePrefs({ ...prefs, mode: nextMode })}
+        onTogglePreviewDesignsOff={() => setPreviewDesignsOff(v => !v)}
+        onSave={({ confirmReview = false } = {}) =>
+          handlePersistDesign(
+            designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style),
+            { confirmReview },
+          )
+        }
+        onReset={() => {
+          setDesignError("");
+          setDesignErrorCode("");
+          setDesignFlags([]);
+          setDesignDraft(savedPageDesign || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style));
+        }}
+        onRemoveDesign={({ confirmReview = false } = {}) =>
+          handlePersistDesign(null, { confirmReview })
+        }
+        onConfirmReview={() =>
+          handlePersistDesign(
+            designPendingAction === "remove"
+              ? null
+              : designDraft || defaultDesignForStyle(VISUAL_LANGUAGE_REGISTRY.default_style),
+            { confirmReview: true },
+          )
+        }
+        onClose={() => {
+          setDesignOpen(false);
+          setPreviewDesignsOff(false);
+        }}
       />
 
       <CommandPalette
         open={paletteOpen}
         space={space}
         prefs={prefs}
+        systemHighContrast={systemHighContrast}
         apiClient={apiClient}
         onClose={() => setPaletteOpen(false)}
         onOpenPage={(s, slug) => openPage(s, slug, null)}

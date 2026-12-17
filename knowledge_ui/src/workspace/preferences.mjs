@@ -121,8 +121,7 @@ export function resolveColorMode(mode, win = globalThis.window) {
   return "light";
 }
 
-export function resolveHighContrast(highContrast, win = globalThis.window) {
-  if (highContrast === true) return true;
+export function prefersSystemHighContrast(win = globalThis.window) {
   try {
     if (typeof win?.matchMedia === "function" && win.matchMedia("(prefers-contrast: more)").matches) {
       return true;
@@ -133,10 +132,29 @@ export function resolveHighContrast(highContrast, win = globalThis.window) {
   return false;
 }
 
+export function resolveHighContrast(highContrast, win = globalThis.window) {
+  if (highContrast === true) return true;
+  return prefersSystemHighContrast(win);
+}
+
+export function resolveHighContrastSwitchState(prefs, win = globalThis.window) {
+  const normalized = normalizePreferences(prefs);
+  const systemForced = prefersSystemHighContrast(win);
+  return {
+    checked: Boolean(normalized.highContrast || systemForced),
+    disabled: systemForced,
+    systemForced,
+    description: systemForced
+      ? "On because your system asks for more contrast"
+      : "stronger borders and clearer ink",
+  };
+}
+
 export function resolveMermaidTheme(prefs, win = globalThis.window) {
   const normalized = normalizePreferences(prefs);
   const colorMode = resolveColorMode(normalized.mode, win);
-  const highContrast = resolveHighContrast(normalized.highContrast, win);
+  const systemHighContrast = prefersSystemHighContrast(win);
+  const highContrast = normalized.highContrast === true || systemHighContrast;
   if (highContrast) {
     return colorMode === "dark" ? "high-contrast-dark" : "high-contrast-light";
   }
@@ -160,7 +178,8 @@ export function cycleReadingWidth(currentWidth) {
 export function resolveEffectiveReadingState(prefs, pageDesign = null, win = globalThis.window) {
   const normalized = normalizePreferences(prefs);
   const colorMode = resolveColorMode(normalized.mode, win);
-  const highContrast = resolveHighContrast(normalized.highContrast, win);
+  const systemHighContrast = prefersSystemHighContrast(win);
+  const highContrast = normalized.highContrast === true || systemHighContrast;
   const activeDesign =
     normalized.designs && pageDesign && typeof pageDesign === "object" ? pageDesign : null;
 
@@ -176,6 +195,7 @@ export function resolveEffectiveReadingState(prefs, pageDesign = null, win = glo
     prefs: normalized,
     colorMode,
     highContrast,
+    systemHighContrast,
     width: normalized.width,
     measure: metrics.measure,
     layoutMax: metrics.layoutMax,
@@ -199,7 +219,8 @@ export function applyPreferencesToDocument(
   if (!root || typeof root.setAttribute !== "function") return normalized;
 
   const colorMode = resolveColorMode(normalized.mode, win);
-  const highContrast = resolveHighContrast(normalized.highContrast, win);
+  const systemHighContrast = prefersSystemHighContrast(win);
+  const highContrast = normalized.highContrast === true || systemHighContrast;
 
   root.setAttribute("data-color-mode", colorMode);
   root.setAttribute("data-color-pref", normalized.mode);

@@ -1053,3 +1053,55 @@ test("images with disallowed protocols like ftp:// open as opaque rawMarkdownBlo
   assert.equal(checked.ok, true, checked.error);
   assert.equal(checked.markdown, md);
 });
+
+test("pages with leading design: front matter and ua-<component> fences round-trip untouched in visual mode (A2, A3)", () => {
+  const md = [
+    "---",
+    "owner: platform",
+    "design:",
+    "  style: blueprint",
+    "  accent: cyan",
+    "  cover: grid",
+    "  type: technical",
+    "  layout: reference",
+    "---",
+    "",
+    "## Overview",
+    "",
+    "Introductory paragraph before edits.",
+    "",
+    "```ua-infobox",
+    "title: At a glance",
+    "rows:",
+    "  - label: Owner",
+    "    value: Platform",
+    "    status: current",
+    "```",
+    "",
+    "```ua-callout",
+    "tone: tip",
+    "title: Keep components",
+    "body: Agents author structured YAML only.",
+    "```",
+    "",
+  ].join("\n");
+
+  const fidelity = checkVisualEditorFidelity(md);
+  assert.equal(fidelity.safeForVisual, true, fidelity.reason);
+  assert.equal(fidelity.doc.content[0].type, "rawMarkdownBlock");
+  assert.ok(fidelity.doc.content[0].attrs.raw.includes("style: blueprint"));
+  assert.equal(fidelity.roundTripped, md);
+
+  // Editing an ordinary paragraph preserves front matter and both ua-* fences byte-for-byte.
+  const edited = structuredClone(fidelity.doc);
+  const para = edited.content.find(n => n.type === "paragraph");
+  assert.ok(para, "Expected editable paragraph node");
+  para.content = [{ type: "text", text: "Updated overview paragraph." }];
+
+  const saved = serializeDocChecked(edited, fidelity.sourceMap);
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(
+    saved.markdown,
+    md.replace("Introductory paragraph before edits.", "Updated overview paragraph."),
+  );
+});

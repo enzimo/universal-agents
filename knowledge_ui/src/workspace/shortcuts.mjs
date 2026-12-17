@@ -79,9 +79,11 @@ export function handleWorkspaceKeydown(
   {
     paletteOpen = false,
     prefsOpen = false,
+    designOpen = false,
     askOpen = false,
     onTogglePalette = null,
     onClosePrefs = null,
+    onCloseDesign = null,
     onToggleAsk = null,
     onMinimizeAsk = null,
     onCycleWidth = null,
@@ -113,6 +115,11 @@ export function handleWorkspaceKeydown(
       event.preventDefault?.();
       onClosePrefs?.();
       return "close-prefs";
+    }
+    if (designOpen && !editing) {
+      event.preventDefault?.();
+      onCloseDesign?.();
+      return "close-design";
     }
     if (askOpen && (!editing || isInsideAskWindow(event.target))) {
       event.preventDefault?.();

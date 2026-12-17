@@ -4,6 +4,9 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer as createViteServer } from "vite";
 
 import {
   APPEARANCE_MODES,
@@ -15,9 +18,11 @@ import {
   cycleReadingWidth,
   loadPreferences,
   normalizePreferences,
+  prefersSystemHighContrast,
   resolveColorMode,
   resolveEffectiveReadingState,
   resolveHighContrast,
+  resolveHighContrastSwitchState,
   resolveMermaidTheme,
   savePreferences,
 } from "../src/workspace/preferences.mjs";
@@ -284,6 +289,7 @@ test("keyboard shortcuts work on reading canvas and never fire while typing in i
   const handlers = {
     onTogglePalette: () => calls.push("palette"),
     onClosePrefs: () => calls.push("close-prefs"),
+    onCloseDesign: () => calls.push("close-design"),
     onToggleAsk: () => calls.push("ask"),
     onMinimizeAsk: () => calls.push("minimize-ask"),
     onCycleWidth: () => calls.push("width"),
@@ -312,15 +318,20 @@ test("keyboard shortcuts work on reading canvas and never fire while typing in i
   const evCmdK = makeKeyEvent("k", { target: readerPara, metaKey: true });
   assert.equal(handleWorkspaceKeydown(evCmdK, handlers), "toggle-palette");
 
-  // Escape closes preferences popover first, then minimizes Ask.
+  // Escape closes preferences popover first, then design panel, then minimizes Ask.
   const evEscPrefs = makeKeyEvent("Escape", { target: readerPara });
   assert.equal(
-    handleWorkspaceKeydown(evEscPrefs, { ...handlers, prefsOpen: true, askOpen: true }),
+    handleWorkspaceKeydown(evEscPrefs, { ...handlers, prefsOpen: true, designOpen: true, askOpen: true }),
     "close-prefs",
+  );
+  const evEscDesign = makeKeyEvent("Escape", { target: readerPara });
+  assert.equal(
+    handleWorkspaceKeydown(evEscDesign, { ...handlers, prefsOpen: false, designOpen: true, askOpen: true }),
+    "close-design",
   );
   const evEscAsk = makeKeyEvent("Escape", { target: readerPara });
   assert.equal(
-    handleWorkspaceKeydown(evEscAsk, { ...handlers, prefsOpen: false, askOpen: true }),
+    handleWorkspaceKeydown(evEscAsk, { ...handlers, prefsOpen: false, designOpen: false, askOpen: true }),
     "minimize-ask",
   );
   const evEscInsideAsk = makeKeyEvent("Escape", { target: askInput });
@@ -345,6 +356,7 @@ test("keyboard shortcuts work on reading canvas and never fire while typing in i
     "ask",
     "palette",
     "close-prefs",
+    "close-design",
     "minimize-ask",
     "minimize-ask",
   ]);
@@ -393,4 +405,89 @@ test("keyboard shortcuts work on reading canvas and never fire while typing in i
     null,
   );
   assert.equal(calls.length, 0);
+});
+
+test("PreferencesPopover shows High contrast as on, disabled, and explained when OS prefers-contrast: more matches (C45)", async () => {
+  const moreContrastWin = makeMatchMedia({ moreContrast: true });
+  const normalContrastWin = makeMatchMedia({ moreContrast: false });
+
+  assert.equal(prefersSystemHighContrast(moreContrastWin), true);
+  assert.equal(prefersSystemHighContrast(normalContrastWin), false);
+  assert.deepEqual(
+    resolveHighContrastSwitchState({ ...DEFAULT_PREFERENCES, highContrast: false }, moreContrastWin),
+    {
+      checked: true,
+      disabled: true,
+      systemForced: true,
+      description: "On because your system asks for more contrast",
+    },
+  );
+  assert.deepEqual(
+    resolveHighContrastSwitchState({ ...DEFAULT_PREFERENCES, highContrast: false }, normalContrastWin),
+    {
+      checked: false,
+      disabled: false,
+      systemForced: false,
+      description: "stronger borders and clearer ink",
+    },
+  );
+
+  const server = await createViteServer({
+    root: UI_DIR,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+    logLevel: "error",
+  });
+  const prevWindow = globalThis.window;
+  try {
+    const { PreferencesPopover } = await server.ssrLoadModule("/src/components/PreferencesPopover.jsx");
+
+    // When matchMedia('(prefers-contrast: more)') matches, popover shows switch ON + disabled + note.
+    globalThis.window = moreContrastWin;
+    const forcedHtml = renderToStaticMarkup(
+      React.createElement(PreferencesPopover, {
+        open: true,
+        prefs: { ...DEFAULT_PREFERENCES, highContrast: false },
+        onToggleOpen: () => {},
+        onClose: () => {},
+        onUpdatePrefs: () => {},
+      }),
+    );
+    const forcedDoc = new JSDOM(`<body>${forcedHtml}</body>`).window.document;
+    const forcedBtn = forcedDoc.querySelector('[data-testid="pref-toggle-high-contrast"]');
+    assert.ok(forcedBtn, "Expected High contrast switch button");
+    assert.equal(forcedBtn.getAttribute("aria-checked"), "true");
+    assert.equal(forcedBtn.hasAttribute("disabled"), true);
+    assert.ok(forcedBtn.classList.contains("is-on"));
+    assert.ok(
+      forcedBtn.textContent.includes("On because your system asks for more contrast"),
+      `Unexpected switch text: ${forcedBtn.textContent}`,
+    );
+
+    // When OS does not force more contrast, switch reflects stored preference and stays interactive.
+    globalThis.window = normalContrastWin;
+    const normalHtml = renderToStaticMarkup(
+      React.createElement(PreferencesPopover, {
+        open: true,
+        prefs: { ...DEFAULT_PREFERENCES, highContrast: false },
+        onToggleOpen: () => {},
+        onClose: () => {},
+        onUpdatePrefs: () => {},
+      }),
+    );
+    const normalDoc = new JSDOM(`<body>${normalHtml}</body>`).window.document;
+    const normalBtn = normalDoc.querySelector('[data-testid="pref-toggle-high-contrast"]');
+    assert.ok(normalBtn);
+    assert.equal(normalBtn.getAttribute("aria-checked"), "false");
+    assert.equal(normalBtn.hasAttribute("disabled"), false);
+    assert.ok(!normalBtn.classList.contains("is-on"));
+    assert.ok(normalBtn.textContent.includes("stronger borders and clearer ink"));
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+    await server.close();
+  }
 });

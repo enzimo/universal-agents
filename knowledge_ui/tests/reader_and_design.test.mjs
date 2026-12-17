@@ -1,0 +1,341 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import createDOMPurify from "dompurify";
+import { JSDOM } from "jsdom";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer as createViteServer } from "vite";
+
+import {
+  extractToc,
+  renderMarkdownToSafeHtml,
+  sanitizeMarkdownHtml,
+} from "../src/markdown/index.mjs";
+import {
+  VISUAL_LANGUAGE_REGISTRY,
+  resolvePageDesignLenient,
+} from "../src/visual_language/index.mjs";
+
+const TESTS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const UI_DIR = path.resolve(TESTS_DIR, "..");
+const REPO_DIR = path.resolve(UI_DIR, "..");
+const COMPONENTS_FIXTURES = JSON.parse(
+  fs.readFileSync(path.join(REPO_DIR, "visual_language/fixtures/components.json"), "utf8"),
+);
+
+const { window: purifyWindow } = new JSDOM("");
+const dompurify = createDOMPurify(purifyWindow);
+
+function wrapInFence(lang, body) {
+  const runs = String(body || "").match(/`+/g) || [];
+  const maxRun = runs.reduce((m, s) => Math.max(m, s.length), 0);
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
+  const cleanBody = String(body || "").endsWith("\n") ? String(body) : `${body}\n`;
+  return `${fence}${lang}\n${cleanBody}${fence}\n`;
+}
+
+test("reader strips leading design front matter, ignores unknown values leniently, and excludes front matter from TOC (A2)", () => {
+  const md = [
+    "---",
+    "owner: platform",
+    "design:",
+    "  style: unknown-style",
+    "  accent: cyan",
+    "  cover: bogus-cover",
+    "  type: technical",
+    "  layout: huge",
+    "---",
+    "",
+    "Opening overview paragraph.",
+    "",
+    "## Release checklist",
+    "",
+    "Run every check before tagging.",
+    "",
+    "## Rollback",
+    "",
+    "Revert cleanly if metrics degrade.",
+  ].join("\n");
+
+  const resolved = resolvePageDesignLenient(md);
+  assert.deepEqual(resolved, {
+    style: "studio",
+    accent: "cyan",
+    cover: "facets",
+    type: "technical",
+    layout: "reference",
+  });
+
+  const toc = extractToc(md);
+  assert.deepEqual(toc, [
+    { level: 2, text: "Release checklist", slug: "release-checklist" },
+    { level: 2, text: "Rollback", slug: "rollback" },
+  ]);
+
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+  assert.ok(!rendered.html.includes("unknown-style"));
+  assert.ok(!rendered.html.includes("owner: platform"));
+  assert.deepEqual(rendered.toc, toc);
+  assert.deepEqual(rendered.sections, [
+    { slug: "overview", title: "Overview" },
+    { slug: "release-checklist", title: "Release checklist" },
+    { slug: "rollback", title: "Rollback" },
+  ]);
+
+  const doc = new JSDOM(`<body>${rendered.html}</body>`).window.document;
+  const sections = Array.from(doc.querySelectorAll("section[data-kb-section]"));
+  assert.equal(sections.length, 3);
+  assert.equal(sections[0].getAttribute("data-kb-section"), "overview");
+  assert.equal(sections[0].getAttribute("data-kb-section-title"), "Overview");
+  assert.equal(sections[1].getAttribute("data-kb-section"), "release-checklist");
+  assert.equal(sections[1].getAttribute("data-kb-section-title"), "Release checklist");
+  assert.equal(sections[2].getAttribute("data-kb-section"), "rollback");
+
+  const blocks = Array.from(doc.querySelectorAll("[data-kb-block-id]"));
+  assert.equal(blocks.length, 3);
+  assert.deepEqual(
+    blocks.map(el => el.getAttribute("data-kb-block-id")),
+    ["b-1", "b-2", "b-3"],
+  );
+  assert.ok(blocks[0].getAttribute("data-kb-block-label").includes("Opening overview paragraph"));
+});
+
+test("reader renders every valid shared component fixture identically through DOMPurify and refuses every invalid/hostile fixture safely (A3, C32)", () => {
+  // C32: ALLOW_ARIA_ATTR stays false globally; only aria-hidden="true" on data-vl-part="mark" survives.
+  const strippedAria = sanitizeMarkdownHtml(
+    '<span aria-hidden="true">nope</span><span data-vl-part="mark" aria-hidden="false">nope</span><span data-vl-part="mark" aria-hidden="true">✓</span>',
+    dompurify,
+  );
+  const ariaDoc = new JSDOM(`<body>${strippedAria}</body>`).window.document;
+  const spans = Array.from(ariaDoc.querySelectorAll("span"));
+  assert.equal(spans[0].hasAttribute("aria-hidden"), false);
+  assert.equal(spans[1].hasAttribute("aria-hidden"), false);
+  assert.equal(spans[2].getAttribute("aria-hidden"), "true");
+
+  const seenKinds = new Set();
+  for (const fixture of COMPONENTS_FIXTURES.valid_cases) {
+    const md = wrapInFence(`ua-${fixture.kind}`, fixture.source);
+    const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+
+    assert.deepEqual(
+      rendered.componentsRendered,
+      [fixture.kind],
+      `Expected valid fixture '${fixture.id}' to render component '${fixture.kind}'`,
+    );
+    assert.deepEqual(rendered.componentsRejected, []);
+    seenKinds.add(fixture.kind);
+
+    const expectedDoc = new JSDOM(`<body>${fixture.expected_html}</body>`).window.document;
+    const readerDoc = new JSDOM(`<body>${rendered.html}</body>`).window.document;
+
+    const compEl = readerDoc.querySelector(`[data-vl-component="${fixture.kind}"]`);
+    assert.ok(compEl, `Missing rendered [data-vl-component="${fixture.kind}"] for '${fixture.id}'`);
+    assert.equal(
+      compEl.outerHTML,
+      expectedDoc.body.firstElementChild.outerHTML,
+      `Sanitized reader DOM drifted from expected_html for '${fixture.id}'`,
+    );
+
+    // Zero scripts, styles, classes, ids, or event handlers anywhere in reader output.
+    assert.equal(readerDoc.querySelectorAll("script, style, iframe, button, form, input, svg").length, 0);
+    for (const el of readerDoc.querySelectorAll("*")) {
+      for (const attr of Array.from(el.attributes)) {
+        assert.ok(!/^on/i.test(attr.name), `Unexpected event attr ${attr.name} in '${fixture.id}'`);
+        assert.notEqual(attr.name, "style", `Unexpected style attr in '${fixture.id}'`);
+        assert.notEqual(attr.name, "class", `Unexpected class attr in '${fixture.id}'`);
+        assert.notEqual(attr.name, "id", `Unexpected id attr in '${fixture.id}'`);
+      }
+    }
+
+    const blockWrapper = compEl.closest("[data-kb-block-id]");
+    assert.ok(blockWrapper, `Expected block id wrapper around '${fixture.id}'`);
+    assert.ok(blockWrapper.getAttribute("data-kb-block-label"));
+  }
+
+  assert.deepEqual(
+    [...seenKinds].sort(),
+    Object.keys(VISUAL_LANGUAGE_REGISTRY.components).sort(),
+    "All 10 shared visual-language components must be exercised through the /knowledge reader",
+  );
+
+  for (const fixture of COMPONENTS_FIXTURES.refused_cases) {
+    const md = wrapInFence(`ua-${fixture.kind}`, fixture.source);
+    const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+
+    assert.deepEqual(
+      rendered.componentsRendered,
+      [],
+      `Refused fixture '${fixture.id}' must not render as a visual-language component`,
+    );
+    assert.equal(
+      rendered.componentsRejected.length,
+      1,
+      `Expected rejected entry for '${fixture.id}'`,
+    );
+
+    const doc = new JSDOM(`<body>${rendered.html}</body>`).window.document;
+    assert.equal(doc.querySelectorAll("[data-vl-component]").length, 0);
+    assert.equal(doc.querySelectorAll("script, style, iframe, img, button, form, input, svg").length, 0);
+    assert.ok(doc.querySelector("pre > code"), `Expected escaped code fallback for '${fixture.id}'`);
+    for (const anchor of doc.querySelectorAll("a")) {
+      assert.ok(!String(anchor.getAttribute("href") || "").toLowerCase().startsWith("javascript:"));
+    }
+  }
+});
+
+test("all 11 styles define light and dark tokens and DesignPanel renders every registry choice and live YAML preview (A2)", async () => {
+  const vlCss = fs.readFileSync(path.join(REPO_DIR, "visual_language/visual_language.css"), "utf8");
+  const wsCss = fs.readFileSync(path.join(UI_DIR, "src/styles/workspace.css"), "utf8");
+
+  const styleIds = Object.keys(VISUAL_LANGUAGE_REGISTRY.styles);
+  assert.equal(styleIds.length, 11);
+  for (const styleId of styleIds) {
+    assert.ok(
+      vlCss.includes(`[data-vl-style="${styleId}"]`),
+      `Missing light visual_language.css block for style '${styleId}'`,
+    );
+    assert.ok(
+      vlCss.includes(`[data-color-mode="dark"] [data-vl-style="${styleId}"]`),
+      `Missing dark visual_language.css block for style '${styleId}'`,
+    );
+  }
+  assert.ok(wsCss.includes(".kb-canvas[data-vl-style]"));
+  assert.ok(wsCss.includes(".kb-design-panel"));
+
+  const server = await createViteServer({
+    root: UI_DIR,
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+    logLevel: "error",
+  });
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = purifyWindow;
+  globalThis.document = purifyWindow.document;
+  try {
+    const { DesignPanel, defaultDesignForStyle } = await server.ssrLoadModule(
+      "/src/components/DesignPanel.jsx",
+    );
+    const { ArticleReader } = await server.ssrLoadModule("/src/components/ArticleReader.jsx");
+
+    const blueprintDesign = defaultDesignForStyle("blueprint");
+    const panelHtml = renderToStaticMarkup(
+      React.createElement(DesignPanel, {
+        open: true,
+        page: {
+          space: "team",
+          page: "release-process",
+          title: "Release process",
+          revision: 3,
+          body: "# Release\n",
+        },
+        savedDesign: null,
+        draftDesign: blueprintDesign,
+        colorMode: "dark",
+        readerDesignsEnabled: true,
+        previewDesignsOff: false,
+        readOnly: false,
+        saving: false,
+      }),
+    );
+    const panelDoc = new JSDOM(`<body>${panelHtml}</body>`).window.document;
+
+    for (const styleId of styleIds) {
+      assert.ok(
+        panelDoc.querySelector(`[data-testid="design-style-${styleId}"]`),
+        `Missing style tile for '${styleId}'`,
+      );
+    }
+    assert.equal(
+      panelDoc.querySelector('[data-testid="design-style-blueprint"]')?.getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.equal(
+      panelDoc.querySelector('[data-testid="design-mode-dark"]')?.getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.equal(
+      panelDoc.querySelectorAll('[data-testid^="design-accent-"]').length,
+      Object.keys(VISUAL_LANGUAGE_REGISTRY.accents).length,
+    );
+    assert.equal(
+      panelDoc.querySelectorAll('[data-testid^="design-cover-"]').length,
+      Object.keys(VISUAL_LANGUAGE_REGISTRY.covers).length,
+    );
+    assert.equal(
+      panelDoc.querySelectorAll('[data-testid^="design-type-"]').length,
+      Object.keys(VISUAL_LANGUAGE_REGISTRY.types).length,
+    );
+    assert.equal(
+      panelDoc.querySelectorAll('[data-testid^="design-layout-"]').length,
+      Object.keys(VISUAL_LANGUAGE_REGISTRY.layouts).length,
+    );
+    const yamlPreview = panelDoc.querySelector('[data-testid="design-yaml-preview"]')?.textContent || "";
+    assert.ok(yamlPreview.includes("style: blueprint"));
+    assert.ok(yamlPreview.includes("accent: cyan"));
+    assert.ok(yamlPreview.includes("cover: grid"));
+    assert.ok(yamlPreview.includes("type: technical"));
+    assert.ok(yamlPreview.includes("layout: reference"));
+
+    // Verify ArticleReader renders decorative cover SVG and hides design front matter.
+    const readerHtml = renderToStaticMarkup(
+      React.createElement(ArticleReader, {
+        page: {
+          space: "team",
+          page: "release-process",
+          title: "Release process",
+          summary: "How we ship releases.",
+          revision: 3,
+          status: "active",
+          tags: ["release"],
+          links: [],
+          backlinks: [],
+          open_notes: [],
+          body: [
+            "---",
+            "design:",
+            "  style: blueprint",
+            "  accent: cyan",
+            "  cover: grid",
+            "  type: technical",
+            "  layout: reference",
+            "---",
+            "",
+            "## Before you tag",
+            "",
+            "```ua-callout",
+            "tone: note",
+            "title: Gate",
+            "body: Confirm green checks.",
+            "```",
+          ].join("\n"),
+        },
+        theme: "dark",
+        colorMode: "dark",
+        effectiveDesign: blueprintDesign,
+        designOpen: true,
+        previewCacheRef: { current: new Map() },
+        dompurify,
+      }),
+    );
+    const artDoc = new JSDOM(`<body>${readerHtml}</body>`).window.document;
+    assert.ok(artDoc.querySelector('[data-testid="article-cover"] svg'), "Expected cover SVG");
+    assert.ok(
+      artDoc.querySelector('[data-testid="design-panel-btn"]')?.getAttribute("aria-pressed") === "true",
+    );
+    const bodyEl = artDoc.querySelector('[data-testid="article-body"]');
+    assert.ok(bodyEl);
+    assert.ok(!bodyEl.textContent.includes("style: blueprint"));
+    assert.ok(bodyEl.querySelector('[data-vl-component="callout"]'));
+    assert.ok(bodyEl.querySelector('section[data-kb-section="before-you-tag"]'));
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    await server.close();
+  }
+});

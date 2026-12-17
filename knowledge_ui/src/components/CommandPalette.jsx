@@ -5,6 +5,7 @@ export function CommandPalette({
   open,
   space,
   prefs,
+  systemHighContrast = false,
   apiClient,
   onClose,
   onOpenPage,
@@ -112,12 +113,16 @@ export function CommandPalette({
         hint: "Reading",
         run: () => onUpdatePrefs({ ...prefs, designs: !prefs.designs }),
       },
-      {
-        id: "toggle-high-contrast",
-        label: prefs.highContrast ? "Turn high contrast off" : "Turn high contrast on",
-        hint: "Accessibility",
-        run: () => onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast }),
-      },
+      ...(systemHighContrast
+        ? []
+        : [
+            {
+              id: "toggle-high-contrast",
+              label: prefs.highContrast ? "Turn high contrast off" : "Turn high contrast on",
+              hint: "Accessibility",
+              run: () => onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast }),
+            },
+          ]),
       {
         id: "export-md",
         label: "Export Markdown Vault (.zip)",
@@ -132,7 +137,7 @@ export function CommandPalette({
       },
     ];
     return q ? base.filter(a => a.label.toLowerCase().includes(q)) : base;
-  }, [query, prefs, space, onNewPage, onSelectView, onUpdatePrefs, onDownloadExport]);
+  }, [query, prefs, systemHighContrast, space, onNewPage, onSelectView, onUpdatePrefs, onDownloadExport]);
 
   const entries = useMemo(() => {
     const pageItems = results.map(p => ({

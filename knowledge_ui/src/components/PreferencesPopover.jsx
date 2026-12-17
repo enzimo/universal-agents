@@ -1,8 +1,31 @@
 import React, { useEffect, useRef } from "react";
-import { APPEARANCE_MODES, READING_WIDTHS, TEXT_SIZES } from "../workspace/preferences.mjs";
+import {
+  APPEARANCE_MODES,
+  READING_WIDTHS,
+  TEXT_SIZES,
+  resolveHighContrastSwitchState,
+} from "../workspace/preferences.mjs";
 
-export function PreferencesPopover({ open, prefs, onToggleOpen, onClose, onUpdatePrefs }) {
+export function PreferencesPopover({
+  open,
+  prefs,
+  systemHighContrast = null,
+  onToggleOpen,
+  onClose,
+  onUpdatePrefs,
+}) {
   const anchorRef = useRef(null);
+  const highContrastState =
+    typeof systemHighContrast === "boolean"
+      ? {
+          checked: Boolean(prefs.highContrast || systemHighContrast),
+          disabled: systemHighContrast,
+          systemForced: systemHighContrast,
+          description: systemHighContrast
+            ? "On because your system asks for more contrast"
+            : "stronger borders and clearer ink",
+        }
+      : resolveHighContrastSwitchState(prefs);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -149,14 +172,18 @@ export function PreferencesPopover({ open, prefs, onToggleOpen, onClose, onUpdat
               <button
                 type="button"
                 role="switch"
-                aria-checked={prefs.highContrast}
-                className={`kb-pref-switch${prefs.highContrast ? " is-on" : ""}`}
-                onClick={() => onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast })}
+                aria-checked={highContrastState.checked}
+                disabled={highContrastState.disabled}
+                className={`kb-pref-switch${highContrastState.checked ? " is-on" : ""}${highContrastState.disabled ? " is-locked" : ""}`}
+                onClick={() => {
+                  if (highContrastState.disabled) return;
+                  onUpdatePrefs({ ...prefs, highContrast: !prefs.highContrast });
+                }}
                 data-testid="pref-toggle-high-contrast"
               >
                 <span className="kb-pref-switch-track" aria-hidden="true" />
                 <span className="kb-pref-switch-copy">
-                  <strong>High contrast</strong> — stronger borders and clearer ink
+                  <strong>High contrast</strong> — {highContrastState.description}
                 </span>
               </button>
             </div>

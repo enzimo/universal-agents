@@ -10,6 +10,14 @@
  *    DOMPurify so untrusted page text never needs a `style` allowance.
  */
 
+import {
+  ComponentValidationError,
+  VISUAL_LANGUAGE_REGISTRY,
+  YamlSubsetError,
+  parseComponentYaml,
+  renderComponentHtml,
+  stripFrontMatter,
+} from "../visual_language/index.mjs";
 import { tokenizeMarkdown } from "./parser.mjs";
 import {
   MERMAID_CONFIG,
@@ -17,12 +25,78 @@ import {
   renderMathToHtml,
   sanitizeMarkdownHtml,
 } from "./sanitizer.mjs";
-import { extractTocFromTokens } from "./toc.mjs";
+import { extractTocFromTokens, inlineTokenPlainText } from "./toc.mjs";
 import { LINK_REL, isExternalHttpHref, isSafeImageSrc, isSafeLinkHref } from "./urls.mjs";
 import { parseWikilinkParts } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
 const MATH_PLACEHOLDER_RE = /<(span|div) data-math-mode="(inline|block)" data-math-tex="(\d+)"><\/\1>/g;
+const MAX_BLOCK_LABEL_CHARS = 120;
+
+const COMPONENT_LABEL_NAMES = Object.freeze({
+  callout: "Callout",
+  infobox: "Info box",
+  figure: "Figure",
+  pullquote: "Pull quote",
+  stats: "Stat tiles",
+  cards: "Cards",
+  steps: "Steps",
+  timeline: "Timeline",
+  comparison: "Comparison table",
+  checklist: "Checklist",
+});
+
+function formatBlockLabel(raw) {
+  // Strip angle brackets and replace colons so DOMPurify's strict
+  // ALLOW_UNKNOWN_PROTOCOLS check never drops human-readable labels such as
+  // "Note: ..." or "Step 1: ...".
+  const cleaned = String(raw ?? "")
+    .replace(/[<>]/g, "")
+    .replace(/\s*:\s*/g, " — ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "Block";
+  if (cleaned.length <= MAX_BLOCK_LABEL_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_BLOCK_LABEL_CHARS - 1).trimEnd()}…`;
+}
+
+function componentBlockLabel(kind, data) {
+  const base = COMPONENT_LABEL_NAMES[kind] || kind;
+  const detail = data?.title || data?.caption || data?.quote || "";
+  if (detail) return formatBlockLabel(`${base} — ${detail}`);
+  return base;
+}
+
+function paragraphBlockLabel(inlineTok) {
+  const text = inlineTok && inlineTok.type === "inline" ? inlineTokenPlainText(inlineTok) : "";
+  if (!text) return "Paragraph";
+  const snippet = text.length > 56 ? `${text.slice(0, 55).trimEnd()}…` : text;
+  return formatBlockLabel(snippet);
+}
+
+function tryRenderVisualComponentFence(lang, code) {
+  const lower = lang.toLowerCase();
+  if (!lower.startsWith("ua-")) return null;
+  const kind = lower.slice(3);
+  if (!Object.prototype.hasOwnProperty.call(VISUAL_LANGUAGE_REGISTRY.components, kind)) {
+    return { ok: false, kind, error: `Unknown component '${kind}'.` };
+  }
+  try {
+    const validated = parseComponentYaml(kind, code);
+    const html = renderComponentHtml(kind, validated);
+    return {
+      ok: true,
+      kind,
+      html,
+      label: componentBlockLabel(kind, validated),
+    };
+  } catch (err) {
+    if (err instanceof ComponentValidationError || err instanceof YamlSubsetError) {
+      return { ok: false, kind, error: err.message };
+    }
+    throw err;
+  }
+}
 
 function escapeHtml(value) {
   return String(value ?? "")
@@ -192,13 +266,55 @@ function renderTokensToHtml(tokens, ctx) {
   const footnotes = [];
   const seenFootnoteIds = new Set();
   ctx.definedFootnotes = collectDefinedFootnoteIds(tokens);
+  let currentSection = null;
+  let blockSeq = 0;
+
+  function openSection(slug, title) {
+    if (currentSection !== null) {
+      parts.push("</section>\n");
+    }
+    const cleanSlug = String(slug || "overview").trim() || "overview";
+    const cleanTitle =
+      String(title || "Overview")
+        .replace(/[<>]/g, "")
+        .replace(/\s*:\s*/g, " — ")
+        .replace(/\s+/g, " ")
+        .trim() || "Overview";
+    currentSection = { slug: cleanSlug, title: cleanTitle };
+    ctx.sections.push(currentSection);
+    parts.push(
+      `<section data-kb-section="${escapeHtml(cleanSlug)}" data-kb-section-title="${escapeHtml(cleanTitle)}">\n`,
+    );
+  }
+
+  function ensureSectionOpen() {
+    if (currentSection === null) {
+      openSection("overview", "Overview");
+    }
+  }
+
+  function allocateBlockAttrs(label) {
+    blockSeq += 1;
+    const id = `b-${blockSeq}`;
+    const safeLabel = formatBlockLabel(label);
+    return ` data-kb-block-id="${id}" data-kb-block-label="${escapeHtml(safeLabel)}"`;
+  }
+
   let idx = 0;
 
   while (idx < tokens.length) {
     const tok = tokens[idx];
+    const isTopLevel = tok.level === 0;
     switch (tok.type) {
       case "heading_open": {
         const slug = tok.meta?.headingSlug || "";
+        if (isTopLevel && tok.tag === "h2") {
+          const next = tokens[idx + 1];
+          const headingText = next && next.type === "inline" ? inlineTokenPlainText(next) : "";
+          openSection(slug || `section-${ctx.sections.length + 1}`, headingText || "Section");
+        } else if (isTopLevel) {
+          ensureSectionOpen();
+        }
         const slugAttr = slug ? ` data-heading-slug="${escapeHtml(slug)}"` : "";
         parts.push(`<${tok.tag}${slugAttr}>`);
         break;
@@ -207,13 +323,25 @@ function renderTokensToHtml(tokens, ctx) {
         parts.push(`</${tok.tag}>\n`);
         break;
       case "paragraph_open":
-        if (!tok.hidden) parts.push("<p>");
+        if (!tok.hidden) {
+          if (isTopLevel) {
+            ensureSectionOpen();
+            parts.push(`<p${allocateBlockAttrs(paragraphBlockLabel(tokens[idx + 1]))}>`);
+          } else {
+            parts.push("<p>");
+          }
+        }
         break;
       case "paragraph_close":
         parts.push(tok.hidden ? "\n" : "</p>\n");
         break;
       case "blockquote_open":
-        parts.push("<blockquote>\n");
+        if (isTopLevel) {
+          ensureSectionOpen();
+          parts.push(`<blockquote${allocateBlockAttrs("Quote")}>\n`);
+        } else {
+          parts.push("<blockquote>\n");
+        }
         break;
       case "blockquote_close":
         parts.push("</blockquote>\n");
@@ -221,21 +349,48 @@ function renderTokensToHtml(tokens, ctx) {
       case "callout_open": {
         const kind = escapeHtml(tok.meta?.calloutType || "note");
         const title = tok.meta?.title ? ` data-callout-title="${escapeHtml(tok.meta.title)}"` : "";
-        parts.push(`<blockquote data-callout="${kind}"${title}>\n`);
+        const label = tok.meta?.title
+          ? `Callout: ${tok.meta.title}`
+          : `Callout (${tok.meta?.calloutType || "note"})`;
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs(label);
+        }
+        parts.push(`<blockquote data-callout="${kind}"${title}${blockAttrs}>\n`);
         break;
       }
       case "callout_close":
         parts.push("</blockquote>\n");
         break;
-      case "bullet_list_open":
-        parts.push(tok.meta?.isTaskList ? '<ul data-task-list="true">\n' : "<ul>\n");
+      case "bullet_list_open": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs(tok.meta?.isTaskList ? "Checklist" : "List");
+        }
+        parts.push(
+          tok.meta?.isTaskList
+            ? `<ul data-task-list="true"${blockAttrs}>\n`
+            : `<ul${blockAttrs}>\n`,
+        );
         break;
+      }
       case "bullet_list_close":
         parts.push("</ul>\n");
         break;
       case "ordered_list_open": {
         const start = Number(tok.attrGet("start") || 1);
-        parts.push(start !== 1 && Number.isFinite(start) ? `<ol start="${start}">\n` : "<ol>\n");
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Numbered list");
+        }
+        parts.push(
+          start !== 1 && Number.isFinite(start)
+            ? `<ol start="${start}"${blockAttrs}>\n`
+            : `<ol${blockAttrs}>\n`,
+        );
         break;
       }
       case "ordered_list_close":
@@ -251,9 +406,15 @@ function renderTokensToHtml(tokens, ctx) {
       case "list_item_close":
         parts.push("</li>\n");
         break;
-      case "table_open":
-        parts.push("<table>\n");
+      case "table_open": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Table");
+        }
+        parts.push(`<table${blockAttrs}>\n`);
         break;
+      }
       case "table_close":
         parts.push("</table>\n");
         break;
@@ -288,11 +449,13 @@ function renderTokensToHtml(tokens, ctx) {
         parts.push("</td>");
         break;
       case "hr":
+        if (isTopLevel) ensureSectionOpen();
         parts.push("<hr>\n");
         break;
       case "fence": {
         const lang = (tok.info || "").trim().split(/\s+/)[0] || "";
         const code = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
+        if (isTopLevel) ensureSectionOpen();
         if (lang.toLowerCase() === "mermaid") {
           const blockIndex = ctx.mermaidBlocks.length;
           const tooLarge = code.length > MERMAID_CONFIG.maxTextSize;
@@ -302,22 +465,54 @@ function renderTokensToHtml(tokens, ctx) {
             renderSource: tooLarge ? "" : prepareMermaidSource(code),
             tooLarge,
           });
-          parts.push(`<div data-mermaid-source="${blockIndex}"></div>\n`);
+          const blockAttrs = isTopLevel ? allocateBlockAttrs("Mermaid diagram") : "";
+          parts.push(`<div data-mermaid-source="${blockIndex}"${blockAttrs}></div>\n`);
         } else {
-          const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
-          parts.push(`<pre${langAttr}><code${langAttr}>${escapeHtml(code)}</code></pre>\n`);
+          const componentResult = tryRenderVisualComponentFence(lang, code);
+          if (componentResult?.ok) {
+            ctx.componentsRendered.push(componentResult.kind);
+            if (isTopLevel) {
+              parts.push(`<div${allocateBlockAttrs(componentResult.label)}>${componentResult.html}</div>\n`);
+            } else {
+              parts.push(`${componentResult.html}\n`);
+            }
+          } else {
+            if (componentResult) {
+              ctx.componentsRejected.push({
+                kind: componentResult.kind,
+                error: componentResult.error,
+              });
+            }
+            const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
+            const blockAttrs = isTopLevel
+              ? allocateBlockAttrs(lang ? `Code (${lang})` : "Code block")
+              : "";
+            parts.push(`<pre${langAttr}${blockAttrs}><code${langAttr}>${escapeHtml(code)}</code></pre>\n`);
+          }
         }
         break;
       }
       case "code_block": {
         const code = tok.content.endsWith("\n") ? tok.content.slice(0, -1) : tok.content;
-        parts.push(`<pre><code>${escapeHtml(code)}</code></pre>\n`);
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Code block");
+        }
+        parts.push(`<pre${blockAttrs}><code>${escapeHtml(code)}</code></pre>\n`);
         break;
       }
       case "math_block": {
         const mathIdx = ctx.mathItems.length;
         ctx.mathItems.push({ mode: "block", tex: tok.content });
-        parts.push(`<div data-math-mode="block" data-math-tex="${mathIdx}"></div>\n`);
+        if (isTopLevel) {
+          ensureSectionOpen();
+          parts.push(
+            `<div${allocateBlockAttrs("Math block")}><div data-math-mode="block" data-math-tex="${mathIdx}"></div></div>\n`,
+          );
+        } else {
+          parts.push(`<div data-math-mode="block" data-math-tex="${mathIdx}"></div>\n`);
+        }
         break;
       }
       case "footnote_def_open": {
@@ -336,13 +531,23 @@ function renderTokensToHtml(tokens, ctx) {
       case "inline":
         parts.push(renderInlineTokens(tok.children, ctx));
         break;
-      case "html_block":
-        parts.push(`<p>${escapeHtml(tok.content)}</p>\n`);
+      case "html_block": {
+        let blockAttrs = "";
+        if (isTopLevel) {
+          ensureSectionOpen();
+          blockAttrs = allocateBlockAttrs("Text block");
+        }
+        parts.push(`<p${blockAttrs}>${escapeHtml(tok.content)}</p>\n`);
         break;
+      }
       default:
         break;
     }
     idx += 1;
+  }
+
+  if (currentSection !== null) {
+    parts.push("</section>\n");
   }
 
   if (footnotes.length > 0) {
@@ -358,9 +563,11 @@ function renderTokensToHtml(tokens, ctx) {
 }
 
 /**
- * Renders Markdown to strictly sanitized reader HTML, extracting TOC entries,
- * resolved wikilinks, Mermaid blocks (with safe render copies), and hydrated
- * KaTeX math (`trust: false`) inserted AFTER DOMPurify sanitization (C03).
+ * Renders Markdown to strictly sanitized reader HTML, stripping leading YAML
+ * front matter, grouping H2 sections with deterministic block markers, rendering
+ * validated `ua-<component>` fences with trusted HTML, extracting TOC entries,
+ * resolved wikilinks, Mermaid blocks, and hydrating KaTeX math (`trust: false`)
+ * AFTER DOMPurify sanitization (C03, A2, A3).
  */
 export function renderMarkdownToSafeHtml(
   markdown,
@@ -372,7 +579,8 @@ export function renderMarkdownToSafeHtml(
     renderMath = true,
   } = {},
 ) {
-  const { tokens } = tokenizeMarkdown(markdown, {});
+  const bodyMarkdown = stripFrontMatter(markdown);
+  const { tokens } = tokenizeMarkdown(bodyMarkdown, {});
   const toc = extractTocFromTokens(tokens);
   const ctx = {
     sourceSpace,
@@ -381,6 +589,9 @@ export function renderMarkdownToSafeHtml(
     wikilinks: [],
     mathItems: [],
     mermaidBlocks: [],
+    sections: [],
+    componentsRendered: [],
+    componentsRejected: [],
   };
 
   const unsanitizedHtml = renderTokensToHtml(tokens, ctx);
@@ -398,8 +609,11 @@ export function renderMarkdownToSafeHtml(
   return {
     html: safeHtml,
     toc,
+    sections: ctx.sections,
     wikilinks: ctx.wikilinks,
     mermaidBlocks: ctx.mermaidBlocks,
     mathBlocks: ctx.mathItems,
+    componentsRendered: ctx.componentsRendered,
+    componentsRejected: ctx.componentsRejected,
   };
 }

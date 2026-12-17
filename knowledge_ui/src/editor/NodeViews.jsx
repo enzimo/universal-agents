@@ -13,7 +13,7 @@ import { renderMathToHtml } from "../markdown/sanitizer.mjs";
 import { renderSingleMermaidDiagram } from "../workspace/renderRuntime.mjs";
 import { CALLOUT_OPTIONS, CODE_LANGUAGES } from "./extensions.mjs";
 
-export const EditorThemeContext = createContext("paper");
+export const EditorThemeContext = createContext("light");
 
 /**
  * Renders LaTeX math for the editor's live previews using the same KaTeX
