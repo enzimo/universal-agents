@@ -1,0 +1,223 @@
+"""Pinned failsafe YAML subset parser shared by page front matter and components.
+
+Every scalar is decoded strictly as a string (no YAML 1.1 implicit typing of
+dates, sexagesimal times like ``12:30``, ``yes``/``no``, octal ``010``, or
+underscored integers like ``1_000``). Anchors, aliases, explicit tags,
+non-string mapping keys, multiple YAML documents, and duplicate keys are
+refused so Python and the browser parser agree identically on every input.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import yaml
+
+DEFAULT_MAX_BYTES = 8192
+DEFAULT_MAX_DEPTH = 8
+DEFAULT_MAX_NODES = 500
+
+
+class YamlSubsetError(ValueError):
+    """Raised when YAML violates the pinned failsafe subset rules."""
+
+
+def _normalize_yaml_source(source: str) -> str:
+    text = source
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def _check_event_forbidden(event: yaml.Event) -> None:
+    if isinstance(event, yaml.AliasEvent):
+        raise YamlSubsetError("YAML anchors and aliases are not allowed.")
+    if getattr(event, "anchor", None):
+        raise YamlSubsetError("YAML anchors and aliases are not allowed.")
+    if getattr(event, "tag", None):
+        raise YamlSubsetError("YAML tags are not allowed.")
+
+
+class _SubsetEventParser:
+    """Walks a PyYAML event stream enforcing the pinned failsafe subset."""
+
+    def __init__(
+        self,
+        events: Iterator[yaml.Event],
+        *,
+        max_depth: int,
+        max_nodes: int,
+    ) -> None:
+        self._events = events
+        self._max_depth = max_depth
+        self._max_nodes = max_nodes
+        self._nodes = 0
+
+    def _bump_node(self) -> None:
+        self._nodes += 1
+        if self._nodes > self._max_nodes:
+            raise YamlSubsetError(
+                f"YAML block exceeds the limit of {self._max_nodes} items."
+            )
+
+    def parse_value(self, first_event: yaml.Event, depth: int) -> Any:
+        _check_event_forbidden(first_event)
+        self._bump_node()
+        if isinstance(first_event, yaml.ScalarEvent):
+            return str(first_event.value)
+        if isinstance(first_event, yaml.MappingStartEvent):
+            if depth >= self._max_depth:
+                raise YamlSubsetError(
+                    f"YAML nesting exceeds the limit of {self._max_depth} levels."
+                )
+            return self._parse_mapping(depth + 1)
+        if isinstance(first_event, yaml.SequenceStartEvent):
+            if depth >= self._max_depth:
+                raise YamlSubsetError(
+                    f"YAML nesting exceeds the limit of {self._max_depth} levels."
+                )
+            return self._parse_sequence(depth + 1)
+        raise YamlSubsetError("Unsupported YAML structure.")
+
+    def _parse_mapping(self, depth: int) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        while True:
+            key_event = next(self._events)
+            if isinstance(key_event, yaml.MappingEndEvent):
+                return result
+            _check_event_forbidden(key_event)
+            if not isinstance(key_event, yaml.ScalarEvent):
+                raise YamlSubsetError("YAML mapping keys must be strings.")
+            self._bump_node()
+            key = str(key_event.value)
+            if not key:
+                raise YamlSubsetError("YAML mapping keys must not be empty.")
+            if key in result:
+                raise YamlSubsetError(f"Duplicate YAML key '{key}' is not allowed.")
+            value_event = next(self._events)
+            result[key] = self.parse_value(value_event, depth)
+
+    def _parse_sequence(self, depth: int) -> list[Any]:
+        items: list[Any] = []
+        while True:
+            item_event = next(self._events)
+            if isinstance(item_event, yaml.SequenceEndEvent):
+                return items
+            items.append(self.parse_value(item_event, depth))
+
+
+def _parse_single_document(
+    source: str,
+    *,
+    max_bytes: int,
+    max_depth: int,
+    max_nodes: int,
+    require_mapping: bool,
+    syntax_error_returns_none: bool,
+) -> tuple[bool, Any]:
+    if not isinstance(source, str):
+        raise YamlSubsetError("YAML input must be a string.")
+    encoded_size = len(source.encode("utf-8"))
+    if encoded_size > max_bytes:
+        raise YamlSubsetError(
+            f"YAML block exceeds the maximum size of {max_bytes} bytes."
+        )
+
+    normalized = _normalize_yaml_source(source)
+    try:
+        events = iter(yaml.parse(normalized, Loader=yaml.BaseLoader))
+        first = next(events)
+        if not isinstance(first, yaml.StreamStartEvent):
+            return (False, None)
+        doc_start = next(events)
+        if isinstance(doc_start, yaml.StreamEndEvent):
+            return (False, None)
+        if not isinstance(doc_start, yaml.DocumentStartEvent):
+            return (False, None)
+        root_event = next(events)
+        if isinstance(root_event, yaml.DocumentEndEvent):
+            return (False, None)
+        if require_mapping and not isinstance(root_event, yaml.MappingStartEvent):
+            if syntax_error_returns_none:
+                return (False, None)
+            raise YamlSubsetError("YAML block must be a key-value mapping.")
+
+        parser = _SubsetEventParser(
+            events,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+        )
+        value = parser.parse_value(root_event, 0)
+
+        doc_end = next(events)
+        if not isinstance(doc_end, yaml.DocumentEndEvent):
+            raise YamlSubsetError("Unexpected trailing content in YAML block.")
+        stream_end = next(events)
+        if not isinstance(stream_end, yaml.StreamEndEvent):
+            raise YamlSubsetError("Multiple YAML documents are not allowed.")
+        return (True, value)
+    except yaml.YAMLError as exc:
+        if syntax_error_returns_none:
+            return (False, None)
+        raise YamlSubsetError(f"Invalid YAML syntax: {exc}") from exc
+
+
+def parse_yaml_subset(
+    source: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_nodes: int = DEFAULT_MAX_NODES,
+    require_mapping: bool = True,
+) -> Any:
+    """Parse ``source`` under the pinned failsafe YAML subset.
+
+    Raises ``YamlSubsetError`` on syntax errors, empty input, non-mapping roots
+    (when ``require_mapping=True``), anchors, aliases, tags, duplicate keys,
+    or exceeded size/depth/node limits.
+    """
+    ok, value = _parse_single_document(
+        source,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        require_mapping=require_mapping,
+        syntax_error_returns_none=False,
+    )
+    if not ok:
+        raise YamlSubsetError("YAML block must be a non-empty mapping.")
+    return value
+
+
+def parse_yaml_mapping_or_none(
+    source: str,
+    *,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_nodes: int = DEFAULT_MAX_NODES,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Parse a potential front-matter block as a failsafe YAML mapping.
+
+    Returns ``(False, None)`` when ``source`` is empty, is a scalar or sequence,
+    or is ordinary text that does not parse as a YAML mapping (for example a
+    page opening with a horizontal rule ``---``).
+
+    Raises ``YamlSubsetError`` when the root IS a YAML mapping that uses
+    forbidden features (anchors, aliases, tags, duplicate keys, multiple
+    documents, or exceeded bounds).
+    """
+    ok, value = _parse_single_document(
+        source,
+        max_bytes=max_bytes,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        require_mapping=True,
+        syntax_error_returns_none=True,
+    )
+    if not ok:
+        return (False, None)
+    assert isinstance(value, dict)
+    return (True, value)
