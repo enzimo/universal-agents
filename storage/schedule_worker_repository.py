@@ -861,6 +861,20 @@ class ScheduleWorkerRepository:
             if record.state == "admitted" and record.finished_at_utc is None
         )
 
+    def recent_occurrences(
+        self, team_id: str, *, finished_after: datetime
+    ) -> tuple[ScheduleOccurrenceV1, ...]:
+        """Unfinished occurrences plus recently finished ones still within team-view retention."""
+        p = self.dialect.bind
+        cutoff = canonical_utc_iso(finished_after)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM schedule_occurrences "
+                f"WHERE team_id={p} AND (finished_at IS NULL OR finished_at > {p})",
+                (team_id, cutoff),
+            ).fetchall()
+        return tuple(ScheduleOccurrenceV1.model_validate_json(row[0]) for row in rows)
+
     def occurrences_for_schedule(
         self, schedule_id: str, team_id: str
     ) -> tuple[ScheduleOccurrenceV1, ...]:

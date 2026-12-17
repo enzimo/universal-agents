@@ -618,6 +618,12 @@ class _PostConsumeStoreView:
         grant = self._store.get(grant_id)
         return self._project(grant) if grant is not None else None
 
+    def get_many(self, grant_ids: Any) -> dict[str, GrantV1]:
+        return {
+            grant_id: self._project(grant)
+            for grant_id, grant in self._store.get_many(grant_ids).items()
+        }
+
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 

@@ -40,8 +40,8 @@ def test_build_instance_env_defaults_uses_instance_runtime_paths(
     tmp_path: Path,
 ) -> None:
     config = _make_config(tmp_path)
-    config.transport.nats_url = "nats://nats.internal:4222"
-    config.transport.nats_servers = ["nats://nats.internal:4222"]
+    config.transport.nats_url = "tls://nats.internal:4222"
+    config.transport.nats_servers = ["tls://nats.internal:4222"]
     config.transport.nats_name = "team-test"
     config.llm.xai_oauth.auth_store_path = "auth/custom_xai.json"
     config.llm.xai_oauth.refresh_skew_seconds = 2400
@@ -68,8 +68,8 @@ def test_build_instance_env_defaults_uses_instance_runtime_paths(
         assert removed not in env_defaults
     assert env_defaults["TASK_HISTORY_DB_PATH"] == str(config.layout.task_database_path)
     assert env_defaults["TRANSPORT_TYPE"] == "nats"
-    assert env_defaults["NATS_URL"] == "nats://nats.internal:4222"
-    assert env_defaults["NATS_SERVERS"] == "nats://nats.internal:4222"
+    assert env_defaults["NATS_URL"] == "tls://nats.internal:4222"
+    assert env_defaults["NATS_SERVERS"] == "tls://nats.internal:4222"
     assert env_defaults["NATS_NAME"] == "team-test"
     assert env_defaults["DEFAULT_TEAM_ID"] == "team_test"
     assert env_defaults["DEFAULT_REQUEST_TIMEZONE"] == "America/Phoenix"
@@ -168,7 +168,7 @@ def test_build_process_env_prefers_env_file_then_process_env(tmp_path: Path) -> 
     config = _make_config(tmp_path)
     env_file = tmp_path / "team.env"
     env_file.write_text(
-        "NATS_URL=nats://env-file-nats:4222\n"
+        "NATS_URL=tls://env-file-nats:4222\n"
         "DEFAULT_TEAM_ID=env-file-team\n"
         "EXTRA_TOKEN=from-file\n"
         "GOG_KEYRING_PASSWORD=from-file\n"
@@ -186,7 +186,7 @@ def test_build_process_env_prefers_env_file_then_process_env(tmp_path: Path) -> 
         },
     )
 
-    assert process_env["NATS_URL"] == "nats://env-file-nats:4222"
+    assert process_env["NATS_URL"] == "tls://env-file-nats:4222"
     assert process_env["DEFAULT_TEAM_ID"] == "process-team"
     assert process_env["EXTRA_TOKEN"] == "from-process"
     assert process_env["GOG_KEYRING_PASSWORD"] == "from-file"

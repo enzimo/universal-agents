@@ -124,7 +124,7 @@ def _resolve_agent_telemetry_audience(agent: Any) -> tuple[str, str | None]:
 
 def _resolve_collector_base_url(agent: Any) -> str:
     """Resolve the collector base URL from real ``StrandsAgent`` attributes or env fallback (C112)."""
-    activity_client = getattr(agent, "_activity_client", None)
+    activity_client = getattr(agent, "activity_client", None)
     client_settings = getattr(activity_client, "settings", None)
     candidates = (
         getattr(agent, "activity_collector_base_url", None),

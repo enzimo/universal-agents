@@ -80,6 +80,7 @@ from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.replay import LiveReplayRecord, accepted_until
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from custom_transport.send_barrier import before_send
+from runtime_settings.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
 
 _SUBJECT_ROOT = SUBJECT_PREFIX.split("{team}", 1)[0]
 _CURRENT_REPLY_SUBJECT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -308,13 +309,22 @@ class LiveHost:
         """``verify_frame``, reading once from the buckets a certificate or session this host does not hold yet."""
 
         try:
-            return verify_frame(data, trust=self.trust.store, **checks)
+            verified = verify_frame(data, trust=self.trust.store, **checks)
         except FrameRefused as refused:
             curable = refused.code in _CURABLE or (refused.code == "bad_authority"
                                                     and refused.known_at == _TOKEN_ISSUER_AT)
             if not curable or self.fetch_trust is None or not await self.fetch_trust(data):
                 raise
-            return verify_frame(data, trust=self.trust.store, **checks)
+            verified = verify_frame(data, trust=self.trust.store, **checks)
+        if not federation_active() and verified.frame.issuer.installation != self.trust.store.installation:
+            self.logger.warning(
+                "Refusing cross-installation frame while Protocol 1.2 federation is inactive. "
+                "event=federation_traffic_inactive peer=%s kind=%s",
+                verified.frame.issuer.installation,
+                verified.frame.kind,
+            )
+            raise FrameRefused("wrong_sender", FEDERATION_INACTIVE_MESSAGE, at="/issuer/installation")
+        return verified
 
     # -- signing --------------------------------------------------------------------------------
 

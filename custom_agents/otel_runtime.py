@@ -35,6 +35,8 @@ from opentelemetry import trace as trace_api
 
 from env_secrets import get_env_with_file_fallback
 
+LOGGER = logging.getLogger(__name__)
+
 _OTEL_INIT_LOCK = threading.Lock()
 _OTEL_CONFIGURED = False
 _OTEL_CONFIGURATION_KEY: Optional[tuple[Any, ...]] = None
@@ -79,7 +81,8 @@ def sanitize_endpoint_for_log(url: Optional[str]) -> str:
         if port is not None:
             return f"{scheme}://{host_repr}:{port}"
         return f"{scheme}://{host_repr}"
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.debug("Could not parse OTLP endpoint for safe display: %s", exc)
         return "<configured-endpoint>"
 
 

@@ -426,6 +426,7 @@ async def send_task_claim(
         not parent_task_id
         or not route
         or route == agent.id
+        or getattr(meta, "manager_escalation", None) is not None
         or getattr(meta, "requester_type", None) != RequesterType.AGENT_REQUESTER
         or not getattr(meta, "is_response_requested", True)
     ):
@@ -522,7 +523,11 @@ async def send_rejection_claim(
     agent: Any, *, task: Any, header: Any, meta: Any, routing_key: str,
 ) -> None:
     """Announce only unadmitted errors; saved failures already prove their holder."""
-    if not task.parent_task_id or getattr(meta, "requester_type", None) != RequesterType.AGENT_REQUESTER:
+    if (
+        not task.parent_task_id
+        or getattr(meta, "manager_escalation", None) is not None
+        or getattr(meta, "requester_type", None) != RequesterType.AGENT_REQUESTER
+    ):
         return
     persisted, _ = await agent.task_manager.operations_runtime.run(
         partial(_persisted_result_holder, agent), task.task_id, task.parent_task_id,

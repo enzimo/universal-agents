@@ -28,6 +28,7 @@ Implements Phase 4 Section 11A.10 holder-side invariants on top of ``WorkLedger`
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -1518,22 +1519,90 @@ def mark_steering_corrected_assumptions(
     return markers
 
 
-def _blob_owner_for_task(agent: Any, task: WorkLedgerTaskRow) -> BlobOwner:
-    if task.person_ref and task.root_task_id:
-        return BlobOwner(request_id=task.root_task_id, person_ref=task.person_ref)
+def _opaque_person_ref_for_checkpoint(
+    agent: Any,
+    task: WorkLedgerTaskRow,
+    *,
+    authority: Optional[Mapping[str, Any]] = None,
+    schedule_run: Any = None,
+) -> Optional[str]:
+    """Resolve the verified opaque Protocol 1 ``person_ref`` for a running checkpoint blob.
+
+    ``WorkLedgerTaskRow.person_ref`` stores canonical ``owner_person_id`` (C15), whereas
+    ``team_services.blobs`` validates an opaque Protocol 1 ``person_ref`` via
+    ``PeopleDirectory.person_by_ref``. Prefer the active turn's signed token/permit person
+    reference, then map canonical ``person_id`` through the agent's ``PeopleDirectory``.
+    """
+
+    if isinstance(authority, Mapping):
+        token_person = authority.get("person")
+        if isinstance(token_person, str) and token_person.strip():
+            return token_person.strip()
+    if schedule_run is not None:
+        permit = getattr(schedule_run, "permit", None)
+        permit_person = getattr(permit, "person", None) if permit is not None else None
+        if isinstance(permit_person, str) and permit_person.strip():
+            return permit_person.strip()
+
+    candidate = str(task.person_ref or "").strip()
+    if not candidate:
+        return None
+    try:
+        from custom_agents.access_runtime import runtime_access
+
+        access = runtime_access(agent)
+        service = access.service
+        store = service.store if service is not None else None
+        team_id = access.team_id
+    except Exception:  # noqa: BLE001
+        store = None
+        team_id = ""
+    if store is not None and team_id:
+        record = store.team_person(team_id, candidate)
+        if record is not None:
+            resolved = str(getattr(record, "person_ref", "") or "").strip()
+            if resolved:
+                return resolved
+        if store.team_person_by_ref(team_id, candidate) is not None:
+            return candidate
+        return None
+    return candidate
+
+
+async def _blob_owner_for_task(
+    agent: Any,
+    task: WorkLedgerTaskRow,
+    *,
+    authority: Optional[Mapping[str, Any]] = None,
+    schedule_run: Any = None,
+) -> BlobOwner:
+    if task.root_task_id:
+        opaque_person_ref = await asyncio.to_thread(
+            _opaque_person_ref_for_checkpoint,
+            agent,
+            task,
+            authority=authority,
+            schedule_run=schedule_run,
+        )
+        if opaque_person_ref:
+            return BlobOwner(request_id=task.root_task_id, person_ref=opaque_person_ref)
     agent_id = str(getattr(agent, "id", "") or task.owner_agent_id or "agent")
     return BlobOwner(agent_id=agent_id)
 
 
-def _task_info_best_effort(agent: Any, task_id: str) -> Any:
+async def _task_info_best_effort(agent: Any, task_id: str) -> Any:
     manager = getattr(agent, "task_manager", None)
     getter = getattr(manager, "get_task_info", None) if manager is not None else None
-    if callable(getter):
-        try:
-            return getter(task_id)
-        except Exception:  # noqa: BLE001
-            return None
-    return None
+    if not callable(getter):
+        return None
+    ops = getattr(manager, "operations_runtime", None)
+    run_async = getattr(ops, "run", None) if ops is not None else None
+    try:
+        if callable(run_async):
+            return await run_async(getter, task_id)
+        return getter(task_id)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _progress_state_name_for_task(task_info: Any) -> str:
@@ -1568,8 +1637,15 @@ async def run_holder_cutoff_pass(
             req_id = str(task.requester_id or "").strip()
             if req_target not in {"agent", "edge"} or not req_id:
                 continue
-            task_info = _task_info_best_effort(agent, task.task_id)
+            task_info = await _task_info_best_effort(agent, task.task_id)
             if task_info is not None and bool(getattr(task_info, "awaiting_custody", False)):
+                continue
+            if (
+                task_info is not None
+                and getattr(getattr(task_info, "meta", None), "manager_escalation", None) is not None
+            ):
+                # Synthetic lead turns admitted from protocol 1 task.report / task.question have no
+                # team_services task.request custody row and must never emit task.progress or cut-off results.
                 continue
             custody_token = int(getattr(task_info, "custody_token", 0) or 0)
             if custody_token < 1:
@@ -1682,7 +1758,12 @@ async def run_holder_cutoff_pass(
                     steering_seen=steering_seen,
                     checkpoint_interval_seconds=interval,
                     blobs=blobs,
-                    owner=_blob_owner_for_task(agent, task),
+                    owner=await _blob_owner_for_task(
+                        agent,
+                        task,
+                        authority=authority,
+                        schedule_run=schedule_run,
+                    ),
                     now=moment,
                 )
                 if emitted_seq is not None:

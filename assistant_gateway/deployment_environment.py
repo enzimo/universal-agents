@@ -16,9 +16,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Mapping
 
+from runtime_settings.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import normalize_api_request_user_agent
-from runtime_settings.transport import reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    NATS_TLS_CA_CERT_ENV,
+    NATS_TLS_CHECK_HOSTNAME_ENV,
+    NATS_TLS_CLIENT_CERT_ENV,
+    NATS_TLS_CLIENT_KEY_ENV,
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+    validate_nats_endpoints_tls_policy,
+)
 
 if TYPE_CHECKING:
     from assistant_gateway.config import GatewayInstanceConfig
@@ -54,6 +63,25 @@ def _apply_transport(config: "GatewayInstanceConfig", env: Mapping[str, str]) ->
         transport.process_consumer_inactive_threshold_seconds = float(
             env["NATS_PROCESS_CONSUMER_INACTIVE_THRESHOLD_SECONDS"]
         )
+    if env.get(NATS_TLS_CA_CERT_ENV):
+        transport.tls.ca_cert_path = resolve_instance_path(
+            env[NATS_TLS_CA_CERT_ENV], instance_root_path=config.instance_root_path
+        )
+    if env.get(NATS_TLS_CLIENT_CERT_ENV):
+        transport.tls.client_cert_path = resolve_instance_path(
+            env[NATS_TLS_CLIENT_CERT_ENV], instance_root_path=config.instance_root_path
+        )
+    if env.get(NATS_TLS_CLIENT_KEY_ENV):
+        transport.tls.client_key_path = resolve_instance_path(
+            env[NATS_TLS_CLIENT_KEY_ENV], instance_root_path=config.instance_root_path
+        )
+    check_host = _flag(env, NATS_TLS_CHECK_HOSTNAME_ENV)
+    if check_host is not None:
+        transport.tls.check_hostname = check_host
+    if transport.nats_url and transport.nats_url.strip():
+        validate_nats_endpoints_tls_policy((transport.nats_url.strip(),), setting_name="transport.nats_url")
+    if transport.nats_servers:
+        validate_nats_endpoints_tls_policy(transport.nats_servers, setting_name="transport.nats_servers")
 
 
 def _apply_website(config: "GatewayInstanceConfig", env: Mapping[str, str]) -> None:
@@ -81,6 +109,7 @@ def apply_deployment_environment(
 
     reject_removed_public_url_env_vars(env)
     reject_removed_nats_auth_env_vars(env)
+    reject_plaintext_remote_nats_env_vars(env)
     _apply_transport(config, env)
     if env.get("SECURE_TOOL_BROKER_INTERNAL_BASE_URL"):
         config.security_layer.broker_internal_base_url = env["SECURE_TOOL_BROKER_INTERNAL_BASE_URL"]

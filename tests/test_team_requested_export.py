@@ -298,7 +298,7 @@ async def test_the_supervisor_reports_a_killed_export_and_removes_its_half_writt
 
 # --- The export's notices (an external NATS server) -----------------------------------------------
 
-EXTERNAL_NATS = "nats://nats.example.invalid:4222"
+EXTERNAL_NATS = "tls://nats.example.invalid:4222"
 NATS_PASSWORD_VALUE = "external-nats-password-value"
 
 
@@ -327,7 +327,7 @@ def _cannot_describe(_manifest):
     raise RuntimeError("cannot describe")
 
 
-COMPOSE_NATS = "nats://compose.example.invalid:4222"
+COMPOSE_NATS = "tls://compose.example.invalid:4222"
 
 
 @pytest.mark.asyncio

@@ -1717,15 +1717,25 @@ class TaskManager(
     def _export_runtime_state(self) -> Dict[str, Any]:
         return self.runtime_snapshot_coordinator._export_runtime_state()
 
+    # Persist active runtime state through ``RuntimeSnapshotCoordinator``.
+    # Callers may pass ``single_task=True`` (together with ``task_id``) ONLY when
+    # every unsaved change since the previous save belongs to ``tasks[task_id]``,
+    # ``terminalization_records[task_id]``, or newly inserted/updated entries in
+    # ``task_to_plan_id`` / ``task_to_objective_id`` / ``plan_to_objective_id``.
+    # The coordinator's digest guard checks the storage header and all 18
+    # ``MAP_SECTIONS``; mutations to other tasks also require a full save and
+    # are checked in tests via ``UA_VERIFY_SINGLE_TASK_SAVES``.
     def _persist_runtime_state(
         self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
         deferred_admission_task_id: Optional[str] = None,
         replay_admission: Any = None,
         task_id: Optional[str] = None,
         thread_changes: Any = None,
+        work_ledger_changes: Any = None,
         admission_intent_text: Optional[str] = None,
         admission_deadline_at: Optional[str] = None,
         admission_deadline_rule: Optional[str] = None,
+        single_task: bool = False,
     ) -> Any:
         return self.runtime_snapshot_coordinator._persist_runtime_state(
             schedule_admission=schedule_admission,
@@ -1733,9 +1743,11 @@ class TaskManager(
             replay_admission=replay_admission,
             task_id=task_id,
             thread_changes=thread_changes,
+            work_ledger_changes=work_ledger_changes,
             admission_intent_text=admission_intent_text,
             admission_deadline_at=admission_deadline_at,
             admission_deadline_rule=admission_deadline_rule,
+            single_task=single_task,
         )
 
     def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
@@ -2224,7 +2236,7 @@ class TaskManager(
                 },
             )
         else:
-            self._persist_runtime_state(task_id=task_id)
+            self._persist_runtime_state(task_id=task_id, single_task=True)
         self._sync_plan_from_task(task_id, create=True)
         self._emit_activity(
             activity_type=TaskActivityType.PLAN_UPDATED,
@@ -3380,7 +3392,7 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        self._persist_runtime_state(task_id=parent_task_id)
+        self._persist_runtime_state(task_id=parent_task_id, single_task=True)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""
@@ -4398,7 +4410,11 @@ def confirm_protocol1_custody(
             task_id=task_id,
             task_context=task_context,
         )
-        task_manager._persist_runtime_state(task_id=task_id, thread_changes=authority_thread_changes)
+        task_manager._persist_runtime_state(
+            task_id=task_id,
+            thread_changes=authority_thread_changes,
+            single_task=True,
+        )
     except Exception:
         (
             info.protocol1_custody,
@@ -4484,7 +4500,7 @@ def advance_protocol1_custody_sequence(
         return False
     info.custody_sequence = seq
     try:
-        task_manager._persist_runtime_state(task_id=task_id)
+        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         info.custody_sequence = prev_seq
         raise
@@ -4624,7 +4640,7 @@ def mark_protocol1_awaiting_custody(
         record.awaiting_custody_attempts = 0
         record.last_awaiting_custody_attempt_at = None
     try:
-        task_manager._persist_runtime_state(task_id=task_id)
+        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         (
             info.protocol1_custody,
@@ -4655,7 +4671,7 @@ def mark_protocol1_stale_on_confirm(
     prev = info.fail_stale_on_custody_confirmed
     info.fail_stale_on_custody_confirmed = bool(enabled)
     try:
-        task_manager._persist_runtime_state(task_id=task_id)
+        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         info.fail_stale_on_custody_confirmed = prev
         raise

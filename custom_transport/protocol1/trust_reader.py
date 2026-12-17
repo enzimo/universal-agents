@@ -31,7 +31,11 @@ from typing import Any, Iterator, Optional
 from custom_messages.wire.authority_bindings import extract_token_issuer
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore
-from custom_transport.nats_adapter import NatsJwtCredentialSource, NatsTransportConfig
+from custom_transport.nats_adapter import (
+    NatsJwtCredentialSource,
+    NatsTransportConfig,
+    nats_transport_config_from_settings,
+)
 from custom_transport.protocol1.bootstrap import read_bundle
 from custom_transport.protocol1.host_runtime import FORGET_INTERVAL, TRUST_REFRESH_INTERVAL
 from custom_transport.protocol1.identity import HostIdentity
@@ -111,12 +115,9 @@ def trust_reader_transport_config(
     while ``TrustReader`` handles background retries, proactive JWT rotation, and reconnects (C18).
     """
 
-    transport = config.transport
-    servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
-    return NatsTransportConfig(
-        servers=servers,
+    return nats_transport_config_from_settings(
+        config.transport,
         name=f"{config.instance_name}-{reader_id}",
-        subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
         credential_source=credential_source,
         reply_inbox_runtime=reader_id,

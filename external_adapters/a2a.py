@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import secrets
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 from urllib.parse import urlparse
@@ -33,6 +34,9 @@ from external_adapters.base import (
     build_outside_agent_task_request,
     check_outside_party_standing_access,
 )
+from runtime_settings.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
+
+LOGGER = logging.getLogger(__name__)
 
 # Exact bidirectional mapping between A2A 1.0 task states and Protocol 1 states/outcomes.
 A2A_TO_UA_STATE: dict[str, str] = {
@@ -262,6 +266,14 @@ class A2AEdgeAdapter:
         params: Mapping[str, Any],
         session: Optional[aiohttp.ClientSession] = None,
     ) -> ExternalTaskResult:
+        if not federation_active():
+            LOGGER.warning(
+                "Refusing outbound A2A request while Protocol 1.2 federation is inactive. "
+                "event=federation_traffic_inactive peer_id=%s method=%s",
+                agreement.peer_id,
+                method,
+            )
+            raise PermissionError(FEDERATION_INACTIVE_MESSAGE)
         if not agreement.allows_outbound(team_id):
             raise PermissionError(
                 f"External peer {agreement.peer_id!r} is not authorized for outbound work from team {team_id!r}."
@@ -381,6 +393,15 @@ class A2AEdgeAdapter:
         return web.json_response(self._published_card)
 
     async def handle_rpc(self, request: web.Request) -> web.Response:
+        if not federation_active():
+            LOGGER.warning(
+                "Refusing inbound A2A request while Protocol 1.2 federation is inactive. "
+                "event=federation_traffic_inactive"
+            )
+            return web.json_response(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32003, "message": FEDERATION_INACTIVE_MESSAGE}},
+                status=403,
+            )
         agreement = self._authenticate_inbound(request)
         try:
             payload = await request.json()

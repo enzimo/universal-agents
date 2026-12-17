@@ -59,7 +59,7 @@ def postgres_image_args(ssl_dir=None):
             "POSTGRES_PASSWORD=postgres",
             "--env",
             "POSTGRES_USER=postgres",
-            "postgres:16-alpine",
+            "postgres:18-alpine",
         ]
     )
     return args

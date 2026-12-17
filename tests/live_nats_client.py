@@ -16,7 +16,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageMeta
-from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
+from custom_transport.nats_adapter import (
+    NatsTransportAdapter,
+    NatsTransportConfig,
+    nats_transport_config_from_settings,
+)
 from id_generation import new_id_suffix
 from runtime_settings.transport import TransportSettings
 
@@ -69,17 +73,11 @@ def nats_transport_config_from_env(
     """Build the live-test transport with the production NATS auth contract."""
 
     settings = transport if transport is not None else resolve_live_transport_settings()
-    # transport.queues and transport.nats configure protocol 1 streams and operator-mode
-    # credentials rather than a single NATS client connection.
-    values = settings.model_dump(exclude={"type", "nats_url", "nats", "queues"})
-    for source, target in (
-        ("nats_servers", "servers"),
-        ("nats_name", "name"),
-    ):
-        values[target] = values.pop(source)
-    values["servers"] = servers or settings.nats_servers or [settings.nats_url]
-    values.update(overrides)
-    return NatsTransportConfig(**values)
+    return nats_transport_config_from_settings(
+        settings,
+        servers=servers or settings.nats_servers or [settings.nats_url],
+        **overrides,  # type: ignore[arg-type]
+    )
 
 
 def nats_connect_options(config: NatsTransportConfig) -> dict[str, Any]:

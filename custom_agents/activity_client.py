@@ -18,6 +18,8 @@ from custom_agents.otel_runtime import current_trace_context
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from env_secrets import get_env_with_file_fallback
 
+logger = logging.getLogger(__name__)
+
 # Keep serialized JSON batches comfortably under the collector's 1 MiB HTTP body limit
 # even when debug_preview_enabled=true (4 KB previews) and batch_max_events is large.
 DEFAULT_MAX_TELEMETRY_BATCH_BYTES = 768 * 1024
@@ -142,8 +144,8 @@ class ActivityCollectorClient:
                 except asyncio.CancelledError:
                     if current_task is not None and current_task.cancelling():
                         raise
-                except (asyncio.TimeoutError, Exception):
-                    pass
+                except (asyncio.TimeoutError, Exception) as exc:
+                    logger.debug("Activity collector flush on close timed out or failed: %s", exc)
             for task in (self._flush_task, self._telemetry_flush_task):
                 if task is not None and not task.done():
                     task.cancel()
@@ -152,8 +154,8 @@ class ActivityCollectorClient:
                     except asyncio.CancelledError:
                         if current_task is not None and current_task.cancelling():
                             raise
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Activity collector flush task failed during close: %s", exc)
             self._flush_task = None
             self._telemetry_flush_task = None
         finally:

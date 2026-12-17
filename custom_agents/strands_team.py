@@ -479,6 +479,7 @@ def _transport_agent_kwargs(config: dict[str, Any]) -> dict[str, Any]:
             "nats_process_consumer_inactive_threshold_seconds",
             TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         ),
+        "nats_tls": dict(config.get("nats_tls") or {}),
     }
 
 

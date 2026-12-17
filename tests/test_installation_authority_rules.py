@@ -49,7 +49,7 @@ from installation_authority.service import (
     _renewal_refusal,
 )
 from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.transport import QueueSettings
+from runtime_settings.transport import QueueSettings, TransportSettings
 from custom_transport.protocol1.contract_files import transport
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 
@@ -497,11 +497,17 @@ class _Adapter:
 
 
 def _config(tmp_path: Path) -> Any:
-    return SimpleNamespace(layout=InstanceLayout.at(tmp_path), instance_name="test",
-                           manager=SimpleNamespace(team_id="team_one"),
-                           transport=SimpleNamespace(replicas=3, nats_servers=["nats://127.0.0.1:1"], nats_url=None,
-                                                     subject_prefix="team",
-                                                     queues=QueueSettings(partitions=7, max_bytes={"pool": 5 << 20})))
+    return SimpleNamespace(
+        layout=InstanceLayout.at(tmp_path),
+        instance_name="test",
+        manager=SimpleNamespace(team_id="team_one"),
+        transport=TransportSettings(
+            replicas=3,
+            nats_servers=["nats://127.0.0.1:1"],
+            subject_prefix="team",
+            queues=QueueSettings(partitions=7, max_bytes={"pool": 5 << 20}),
+        ),
+    )
 
 
 def _seed_authority_operator_files(layout: InstanceLayout, *, partitions: int = 7) -> None:

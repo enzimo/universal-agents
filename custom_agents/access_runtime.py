@@ -538,6 +538,15 @@ def verified_person_id(agent: Any) -> str | None:
     return person_id
 
 
+def _resolve_verified_person_for_telemetry(agent: Any) -> str | None:
+    return verified_person_id(agent)
+
+
+from custom_agents.telemetry_capture import register_verified_person_resolver as _register_verified_person_resolver  # noqa: E402
+
+_register_verified_person_resolver(_resolve_verified_person_for_telemetry)
+
+
 def verified_meta_person_id(
     agent: Any,
     meta: Any,

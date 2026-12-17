@@ -2,17 +2,67 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal, Union
+import threading
+from typing import Annotated, Any, Callable, Literal, Self, Union
 
 from pydantic import MISSING, AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, TypeAdapter
 
 from custom_messages.wire.values import exact_type, validate_timestamp
 
 
+_WIRE_BUILD_LOCK = threading.RLock()
+
+
 class WireModel(BaseModel):
     """Strict, immutable and closed to unknown fields; fields are read only under their wire names."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, defer_build=True)
+
+    @classmethod
+    def _ensure_built(cls) -> None:
+        if not cls.__pydantic_complete__:
+            with _WIRE_BUILD_LOCK:
+                if not cls.__pydantic_complete__:
+                    cls.model_rebuild()
+
+    @classmethod
+    def model_validate(cls, obj: Any, **kwargs: Any) -> Self:
+        cls._ensure_built()
+        return super().model_validate(obj, **kwargs)
+
+    @classmethod
+    def model_validate_json(cls, json_data: str | bytes | bytearray, **kwargs: Any) -> Self:
+        cls._ensure_built()
+        return super().model_validate_json(json_data, **kwargs)
+
+
+class LazyTypeAdapter:
+    """Thread-safe lazy TypeAdapter deferring schema compilation until first validation."""
+
+    __slots__ = ("_factory", "_adapter")
+
+    def __init__(self, factory: Callable[[], Any]) -> None:
+        self._factory = factory
+        self._adapter: TypeAdapter[Any] | None = None
+
+    def build(self) -> TypeAdapter[Any]:
+        adapter = self._adapter
+        if adapter is not None:
+            return adapter
+        with _WIRE_BUILD_LOCK:
+            adapter = self._adapter
+            if adapter is None:
+                adapter = TypeAdapter(self._factory())
+                if not adapter.pydantic_complete:
+                    adapter.rebuild(force=True)
+                self._adapter = adapter
+            return adapter
+
+    def validate_python(self, instance: Any, /, **kwargs: Any) -> Any:
+        return self.build().validate_python(instance, **kwargs)
+
+    def dump_python(self, instance: Any, /, **kwargs: Any) -> Any:
+        return self.build().dump_python(instance, **kwargs)
 
 
 TokenId = Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')]
@@ -1042,6 +1092,205 @@ class PeerEdge(WireModel):
     finding_refs: Union[Annotated[list[BlobRef], Field(min_length=1, max_length=8)], MISSING] = Field(default=MISSING)
 
 
+class ReplyErrorActionUnavailableWithStatus(WireModel):
+    outcome: Literal['action_unavailable']
+    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorAgentExiting(WireModel):
+    outcome: Literal['agent_exiting']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorAlreadyDecided(WireModel):
+    outcome: Literal['already_decided']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorAlreadyUsed(WireModel):
+    outcome: Literal['already_used']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorApprovalRequiredWithChangeId(WireModel):
+    outcome: Literal['approval_required']
+    change_id: RecordId
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorChangeConflictWithBrief(WireModel):
+    outcome: Literal['change_conflict']
+    case_id: RecordId
+    brief: BlobRef
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorChangedSinceReadRecordVersion(WireModel):
+    outcome: Literal['changed_since_read']
+    current_version: RecordVersion
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorChangedSinceReadSha256(WireModel):
+    outcome: Literal['changed_since_read']
+    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorConfirmationRequired(WireModel):
+    outcome: Literal['confirmation_required']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorContributionNotPending(WireModel):
+    outcome: Literal['contribution_not_pending']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorDirectUserRequestRequired(WireModel):
+    outcome: Literal['direct_user_request_required']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorFeatureOff(WireModel):
+    outcome: Literal['feature_off']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorInvalidRequest(WireModel):
+    outcome: Literal['invalid_request']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorInvalidRequestWithReason(WireModel):
+    outcome: Literal['invalid_request']
+    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorInvalidScope(WireModel):
+    outcome: Literal['invalid_scope']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorLimitReached(WireModel):
+    outcome: Literal['limit_reached']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorMergedWithTarget(WireModel):
+    outcome: Literal['merged']
+    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorMissingSkillsList(WireModel):
+    outcome: Literal['missing_skills']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+    missing_skills: Annotated[list[Annotated[str, StringConstraints(min_length=0, max_length=16384)]], Field(min_length=1, max_length=1000)]
+
+
+class ReplyErrorNeedsPersonDecisionWithCaseId(WireModel):
+    outcome: Literal['needs_person_decision']
+    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorNotAllowed(WireModel):
+    outcome: Literal['not_allowed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorNotFound(WireModel):
+    outcome: Literal['not_found']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorNotOwnRequest(WireModel):
+    outcome: Literal['not_own_request']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorObjectiveLinkRefused(WireModel):
+    outcome: Literal['objective_link_refused']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorPageExistsWithVersion(WireModel):
+    outcome: Literal['page_exists']
+    current_version: RecordVersion
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorPageFrozen(WireModel):
+    outcome: Literal['page_frozen']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorPersonalSpaceUnavailable(WireModel):
+    outcome: Literal['personal_space_unavailable']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorProtocolMismatchDetails(WireModel):
+    outcome: Literal['protocol_mismatch']
+    accepted: ProtocolLabel
+    accepted_contract_sha256: ContractSha256
+    install: Annotated[str, StringConstraints(min_length=1, max_length=500)]
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorQueueChangedWithDigest(WireModel):
+    outcome: Literal['queue_changed']
+    current_digest: RecordVersion
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorRecordBusyWithRetryAt(WireModel):
+    outcome: Literal['record_busy']
+    retry_at: Timestamp
+    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorRepeatsRecentRevision(WireModel):
+    outcome: Literal['repeats_recent_revision']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorRequestClosed(WireModel):
+    outcome: Literal['request_closed']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorRequestClosedWithState(WireModel):
+    outcome: Literal['request_closed']
+    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorRuntimeError(WireModel):
+    outcome: Literal['runtime_error']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorScheduleWorkerPolicyRevisionConflict(WireModel):
+    outcome: Literal['schedule_worker_policy_revision_conflict']
+    current_policy_revision: Count
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorSensitiveContent(WireModel):
+    outcome: Literal['sensitive_content']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
+class ReplyErrorStatusNotSettable(WireModel):
+    outcome: Literal['status_not_settable']
+    message: Union[ShortText, MISSING] = Field(default=MISSING)
+
+
 class Frame(WireModel):
     "Every message between processes is one frame. The signature covers the RFC 8785 canonical JSON of the frame without its signature, after the domain prefix universal-agents/message-frame/v1 and a newline. The issuer's host certificate and agent session are looked up in the receiver's trust store. The body is checked against the schema its kind names in the registry."
 
@@ -1482,16 +1731,6 @@ class AccessWithdrawReplyOk(WireModel):
     decided_state: Union[Literal['handed_down', 'granted', 'denied', 'withdrawn', 'refused'], MISSING] = Field(default=MISSING)
 
 
-class AccessWithdrawReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class AccessWithdrawReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class AgentExitBody(WireModel):
     "Stop an agent after its current step."
 
@@ -1504,11 +1743,6 @@ class AgentExitReplyOk(WireModel):
     state: Literal['exiting', 'already_exiting']
 
 
-class AgentExitReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class AgentPauseBody(WireModel):
     request_id: RecordId
     reason: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
@@ -1517,16 +1751,6 @@ class AgentPauseBody(WireModel):
 class AgentPauseReplyOk(WireModel):
     outcome: Literal['ok']
     state: Literal['paused', 'already_paused']
-
-
-class AgentPauseReplyAgentExiting(WireModel):
-    outcome: Literal['agent_exiting']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class AgentPauseReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class AgentResumeBody(WireModel):
@@ -1539,16 +1763,6 @@ class AgentResumeBody(WireModel):
 class AgentResumeReplyOk(WireModel):
     outcome: Literal['ok']
     state: Literal['resumed', 'not_paused']
-
-
-class AgentResumeReplyAgentExiting(WireModel):
-    outcome: Literal['agent_exiting']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class AgentResumeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class AgentStatusBody(WireModel):
@@ -1600,11 +1814,6 @@ class AgentStatusReplyOk(WireModel):
     diagnostic_json: Union[Annotated[str, StringConstraints(min_length=1, max_length=65536)], MISSING] = Field(default=MISSING)
 
 
-class AgentStatusReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class BlobsRegisterBodyOwnerRequest(WireModel):
     type: Literal['request']
     request_id: RecordId
@@ -1629,16 +1838,6 @@ class BlobsRegisterReplyOk(WireModel):
     outcome: Literal['ok']
     present: bool
     expires_at: Union[Timestamp, MISSING] = Field(default=MISSING)
-
-
-class BlobsRegisterReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class BlobsRegisterReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class CredentialFormRequestBodyTemplateReference(WireModel):
@@ -1896,11 +2095,6 @@ class CustodyDecideReplyOk(WireModel):
     holder: Union[AgentId, MISSING] = Field(default=MISSING)
 
 
-class CustodyDecideReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class CustodyDecideReplyStaleCustody(WireModel):
     outcome: Literal['stale_custody']
     current_custody_token: CustodyToken
@@ -1917,16 +2111,6 @@ class CustodyDecideReplyCustodyWindowOpen(WireModel):
 
 class CustodyDecideReplyLateWorkNotFound(WireModel):
     outcome: Literal['late_work_not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class CustodyDecideReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class CustodyDecideReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -1959,16 +2143,6 @@ class DebugDumpReplyOk(WireModel):
     outcome: Literal['ok']
     enabled: bool
     mode: Literal['always', 'on_error', 'on_budget_warning']
-
-
-class DebugDumpReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class DebugDumpReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class DeliveryReceiptBody(WireModel):
@@ -2046,31 +2220,6 @@ class ExternalPeersDecideReplyOk(WireModel):
     peer: ExternalPeerRecord
 
 
-class ExternalPeersDecideReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersDecideReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersDecideReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersDecideReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersDecideReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ExternalPeersListBody(WireModel):
     "List pending, active, or recent external (A2A/ACP) team peer agreements."
 
@@ -2081,16 +2230,6 @@ class ExternalPeersListBody(WireModel):
 class ExternalPeersListReplyOk(WireModel):
     outcome: Literal['ok']
     peers: Annotated[list[ExternalPeerRecord], Field(max_length=500)]
-
-
-class ExternalPeersListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ExternalPeersProposeBody(WireModel):
@@ -2114,21 +2253,6 @@ class ExternalPeersProposeReplyOk(WireModel):
     peer: ExternalPeerRecord
 
 
-class ExternalPeersProposeReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersProposeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersProposeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ExternalPeersRecommendBody(WireModel):
     "TeamLead attaches a read-only recommendation to a pending external peer proposal."
 
@@ -2144,26 +2268,6 @@ class ExternalPeersRecommendReplyOk(WireModel):
     peer: ExternalPeerRecord
 
 
-class ExternalPeersRecommendReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersRecommendReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersRecommendReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersRecommendReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ExternalPeersRevokeBody(WireModel):
     "Administrator revokes an active external peer agreement."
 
@@ -2176,21 +2280,6 @@ class ExternalPeersRevokeBody(WireModel):
 class ExternalPeersRevokeReplyOk(WireModel):
     outcome: Literal['ok']
     peer: ExternalPeerRecord
-
-
-class ExternalPeersRevokeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersRevokeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ExternalPeersRevokeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class FederationDecideBody(WireModel):
@@ -2209,31 +2298,6 @@ class FederationDecideReplyOk(WireModel):
     pairing: FederationPairingRecord
 
 
-class FederationDecideReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationDecideReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationDecideReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationDecideReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationDecideReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class FederationListBody(WireModel):
     "List pending, active, or recent federation pairings."
 
@@ -2244,16 +2308,6 @@ class FederationListBody(WireModel):
 class FederationListReplyOk(WireModel):
     outcome: Literal['ok']
     pairings: Annotated[list[FederationPairingRecord], Field(max_length=500)]
-
-
-class FederationListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class FederationProposeBody(WireModel):
@@ -2275,11 +2329,6 @@ class FederationProposeReplyOk(WireModel):
     pairing: FederationPairingRecord
 
 
-class FederationProposeReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class FederationProposeReplyInviteInvalid(WireModel):
     outcome: Literal['invite_invalid']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
@@ -2292,16 +2341,6 @@ class FederationProposeReplyInviteExpired(WireModel):
 
 class FederationProposeReplyInviteUsed(WireModel):
     outcome: Literal['invite_used']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationProposeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationProposeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -2320,26 +2359,6 @@ class FederationRecommendReplyOk(WireModel):
     pairing: FederationPairingRecord
 
 
-class FederationRecommendReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationRecommendReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationRecommendReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationRecommendReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class FederationRevokeBody(WireModel):
     "Administrator revokes an active federation agreement with a peer installation."
 
@@ -2353,21 +2372,6 @@ class FederationRevokeReplyOk(WireModel):
     outcome: Literal['ok']
     peer: InstallationId
     revoked_at: Timestamp
-
-
-class FederationRevokeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationRevokeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationRevokeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class FederationInvitesCreateBody(WireModel):
@@ -2387,21 +2391,6 @@ class FederationInvitesCreateReplyOk(WireModel):
     secret: ShortText
 
 
-class FederationInvitesCreateReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesCreateReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesCreateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class FederationInvitesListBody(WireModel):
     "List single-use federation invites (metadata only)."
 
@@ -2412,16 +2401,6 @@ class FederationInvitesListBody(WireModel):
 class FederationInvitesListReplyOk(WireModel):
     outcome: Literal['ok']
     invites: Annotated[list[FederationInviteRecord], Field(max_length=500)]
-
-
-class FederationInvitesListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class FederationInvitesRevokeBody(WireModel):
@@ -2436,26 +2415,6 @@ class FederationInvitesRevokeBody(WireModel):
 class FederationInvitesRevokeReplyOk(WireModel):
     outcome: Literal['ok']
     invite: FederationInviteRecord
-
-
-class FederationInvitesRevokeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesRevokeReplyAlreadyUsed(WireModel):
-    outcome: Literal['already_used']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesRevokeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class FederationInvitesRevokeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HeartbeatItemsAddBody(WireModel):
@@ -2505,47 +2464,6 @@ class HeartbeatItemsAddReplyOk(WireModel):
     warnings: Union[Annotated[list[TextContent], Field(max_length=1000)], MISSING] = Field(default=MISSING)
 
 
-class HeartbeatItemsAddReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyObjectiveLinkRefused(WireModel):
-    outcome: Literal['objective_link_refused']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsAddReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HeartbeatItemsDisableBody(WireModel):
     "The lead disables a heartbeat item."
 
@@ -2560,53 +2478,6 @@ class HeartbeatItemsDisableReplyOk(WireModel):
     warning: Union[Literal['heartbeat_off', 'launcher_missing'], MISSING] = Field(default=MISSING)
 
 
-class HeartbeatItemsDisableReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyObjectiveLinkRefused(WireModel):
-    outcome: Literal['objective_link_refused']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsDisableReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HeartbeatItemsEnableBody(WireModel):
     "The lead enables a heartbeat item."
 
@@ -2619,53 +2490,6 @@ class HeartbeatItemsEnableReplyOk(WireModel):
     outcome: Literal['ok']
     item: HeartbeatReadItem
     warning: Union[Literal['heartbeat_off', 'launcher_missing'], MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyObjectiveLinkRefused(WireModel):
-    outcome: Literal['objective_link_refused']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsEnableReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HeartbeatItemsListBody(WireModel):
@@ -2701,11 +2525,6 @@ class HeartbeatItemsListReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class HeartbeatItemsListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HeartbeatItemsRemoveBody(WireModel):
     "The lead removes a heartbeat item."
 
@@ -2718,53 +2537,6 @@ class HeartbeatItemsRemoveReplyOk(WireModel):
     outcome: Literal['ok']
     heartbeat_item_id: RecordId
     removed: Annotated[Literal[True], BeforeValidator(exact_type(bool))]
-
-
-class HeartbeatItemsRemoveReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyObjectiveLinkRefused(WireModel):
-    outcome: Literal['objective_link_refused']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsRemoveReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HeartbeatItemsUpdateBody(WireModel):
@@ -2783,53 +2555,6 @@ class HeartbeatItemsUpdateReplyOk(WireModel):
     outcome: Literal['ok']
     item: HeartbeatReadItem
     warning: Union[Literal['heartbeat_off', 'launcher_missing'], MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyObjectiveLinkRefused(WireModel):
-    outcome: Literal['objective_link_refused']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HeartbeatItemsUpdateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostJoinBody(WireModel):
@@ -2899,19 +2624,6 @@ class HostJoinReplyDenied(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class HostJoinReplyProtocolMismatch(WireModel):
-    outcome: Literal['protocol_mismatch']
-    accepted: ProtocolLabel
-    accepted_contract_sha256: ContractSha256
-    install: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HostRenewBodyApplicationKeyRotation(WireModel):
     "Both the new application key and its proof are required when rotating. The proof signs the renewal frame as specified in README.md, using the new private key."
 
@@ -2951,19 +2663,6 @@ class HostRenewReplyNeedsApproval(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class HostRenewReplyProtocolMismatch(WireModel):
-    outcome: Literal['protocol_mismatch']
-    accepted: ProtocolLabel
-    accepted_contract_sha256: ContractSha256
-    install: Annotated[str, StringConstraints(min_length=1, max_length=500)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostRenewReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HostInvitesCreateBody(WireModel):
     "Administrator creates a short-lived single-use remote host join invite."
 
@@ -2981,21 +2680,6 @@ class HostInvitesCreateReplyOk(WireModel):
     secret: HostInviteSecret
 
 
-class HostInvitesCreateReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesCreateReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesCreateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HostInvitesListBody(WireModel):
     "Administrator lists remote host join invites (metadata only)."
 
@@ -3006,16 +2690,6 @@ class HostInvitesListBody(WireModel):
 class HostInvitesListReplyOk(WireModel):
     outcome: Literal['ok']
     invites: Annotated[list[HostInviteRecord], Field(max_length=200)]
-
-
-class HostInvitesListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostInvitesRevokeBody(WireModel):
@@ -3030,26 +2704,6 @@ class HostInvitesRevokeBody(WireModel):
 class HostInvitesRevokeReplyOk(WireModel):
     outcome: Literal['ok']
     invite: HostInviteRecord
-
-
-class HostInvitesRevokeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesRevokeReplyAlreadyUsed(WireModel):
-    outcome: Literal['already_used']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesRevokeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostInvitesRevokeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostJoinsDecideBody(WireModel):
@@ -3068,31 +2722,6 @@ class HostJoinsDecideReplyOk(WireModel):
     join: HostJoinRecord
 
 
-class HostJoinsDecideReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsDecideReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsDecideReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsDecideReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsDecideReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HostJoinsListBody(WireModel):
     "List pending and recent remote host join requests."
 
@@ -3103,16 +2732,6 @@ class HostJoinsListBody(WireModel):
 class HostJoinsListReplyOk(WireModel):
     outcome: Literal['ok']
     joins: Annotated[list[HostJoinRecord], Field(max_length=200)]
-
-
-class HostJoinsListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostJoinsRecommendBody(WireModel):
@@ -3128,26 +2747,6 @@ class HostJoinsRecommendBody(WireModel):
 class HostJoinsRecommendReplyOk(WireModel):
     outcome: Literal['ok']
     join: HostJoinRecord
-
-
-class HostJoinsRecommendReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsRecommendReplyAlreadyDecided(WireModel):
-    outcome: Literal['already_decided']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsRecommendReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostJoinsRecommendReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class HostsRetireBody(WireModel):
@@ -3167,23 +2766,8 @@ class HostsRetireReplyOk(WireModel):
     revocation_epoch: Epoch
 
 
-class HostsRetireReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class HostsRetireReplyAlreadyRetired(WireModel):
     outcome: Literal['already_retired']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostsRetireReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class HostsRetireReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3204,21 +2788,6 @@ class IntentSetReplyOk(WireModel):
 class IntentSetReplyChangedSinceRead(WireModel):
     outcome: Literal['changed_since_read']
     current_version: Count
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class IntentSetReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class IntentSetReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class IntentSetReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3332,21 +2901,6 @@ class KnowledgeAddNoteReplyPendingReview(WireModel):
     review_flags: Union[Annotated[list[ReviewFlag], Field(max_length=100)], MISSING] = Field(default=MISSING)
 
 
-class KnowledgeAddNoteReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeAddNoteReplyReviewRequired(WireModel):
     outcome: Literal['review_required']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
@@ -3356,52 +2910,6 @@ class KnowledgeAddNoteReplyReviewRequired(WireModel):
 class KnowledgeAddNoteReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeAddNoteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3429,27 +2937,6 @@ class KnowledgeArchiveReplyPendingReview(WireModel):
     review_flags: Union[Annotated[list[ReviewFlag], Field(max_length=100)], MISSING] = Field(default=MISSING)
 
 
-class KnowledgeArchiveReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyMerged(WireModel):
-    outcome: Literal['merged']
-    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeArchiveReplyReviewRequired(WireModel):
     outcome: Literal['review_required']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
@@ -3459,68 +2946,6 @@ class KnowledgeArchiveReplyReviewRequired(WireModel):
 class KnowledgeArchiveReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyPageFrozen(WireModel):
-    outcome: Literal['page_frozen']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyRepeatsRecentRevision(WireModel):
-    outcome: Literal['repeats_recent_revision']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeArchiveReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3535,21 +2960,6 @@ class KnowledgeCountContributionsReplyOk(WireModel):
     total: Count
 
 
-class KnowledgeCountContributionsReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeCountContributionsReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeCountContributionsReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeFreezeBody(WireModel):
     "A curator freezes a page."
 
@@ -3562,36 +2972,6 @@ class KnowledgeFreezeBody(WireModel):
 class KnowledgeFreezeReplyOk(WireModel):
     outcome: Literal['ok']
     page: Page
-
-
-class KnowledgeFreezeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeFreezeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeFreezeReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeFreezeReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeFreezeReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeFreezeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class KnowledgeHistoryBody(WireModel):
@@ -3636,31 +3016,6 @@ class KnowledgeHistoryReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class KnowledgeHistoryReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeHistoryReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeHistoryReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeHistoryReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeHistoryReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeListBody(WireModel):
     "List knowledge pages."
 
@@ -3692,26 +3047,6 @@ class KnowledgeListReplyOk(WireModel):
     pages: Annotated[list[PageSummary], Field(max_length=50)]
     total: Union[Count, MISSING] = Field(default=MISSING)
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class KnowledgeListContributionsBody(WireModel):
@@ -3750,21 +3085,6 @@ class KnowledgeListContributionsReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class KnowledgeListContributionsReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListContributionsReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeListContributionsReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeMergeBody(WireModel):
     "A curator merges a page into another."
 
@@ -3785,27 +3105,6 @@ class KnowledgeMergeReplyOk(WireModel):
     page: Page
 
 
-class KnowledgeMergeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyMerged(WireModel):
-    outcome: Literal['merged']
-    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeMergeReplyReviewRequired(WireModel):
     outcome: Literal['review_required']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
@@ -3815,58 +3114,6 @@ class KnowledgeMergeReplyReviewRequired(WireModel):
 class KnowledgeMergeReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyPageFrozen(WireModel):
-    outcome: Literal['page_frozen']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeMergeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3891,88 +3138,9 @@ class KnowledgePublishContributionReplyOk(WireModel):
     note: Union[AddedNote, MISSING] = Field(default=MISSING)
 
 
-class KnowledgePublishContributionReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyPageExists(WireModel):
-    outcome: Literal['page_exists']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyMerged(WireModel):
-    outcome: Literal['merged']
-    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgePublishContributionReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyContributionNotPending(WireModel):
-    outcome: Literal['contribution_not_pending']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgePublishContributionReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -3988,31 +3156,6 @@ class KnowledgeReadBody(WireModel):
 class KnowledgeReadReplyOk(WireModel):
     outcome: Literal['ok']
     page: Page
-
-
-class KnowledgeReadReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class KnowledgeReadContributionBody(WireModel):
@@ -4050,26 +3193,6 @@ class KnowledgeReadContributionReplyOk(WireModel):
     contribution: Contribution
 
 
-class KnowledgeReadContributionReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadContributionReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadContributionReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeReadContributionReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeRejectContributionBody(WireModel):
     "A curator rejects a contribution."
 
@@ -4083,39 +3206,9 @@ class KnowledgeRejectContributionReplyOk(WireModel):
     contribution: ContributionSummary
 
 
-class KnowledgeRejectContributionReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRejectContributionReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRejectContributionReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeRejectContributionReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRejectContributionReplyContributionNotPending(WireModel):
-    outcome: Literal['contribution_not_pending']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRejectContributionReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRejectContributionReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -4134,26 +3227,6 @@ class KnowledgeResolveNoteReplyOk(WireModel):
     page: Union[Page, MISSING] = Field(default=MISSING)
 
 
-class KnowledgeResolveNoteReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeResolveNoteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeResolveNoteReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeResolveNoteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeRevertBody(WireModel):
     "Revert a knowledge page to an earlier revision."
 
@@ -4170,83 +3243,9 @@ class KnowledgeRevertReplyOk(WireModel):
     page: Page
 
 
-class KnowledgeRevertReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyPageExists(WireModel):
-    outcome: Literal['page_exists']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyMerged(WireModel):
-    outcome: Literal['merged']
-    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeRevertReplySensitiveContent(WireModel):
     outcome: Literal['sensitive_content']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeRevertReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -4263,36 +3262,6 @@ class KnowledgeUnfreezeReplyOk(WireModel):
     page: Page
 
 
-class KnowledgeUnfreezeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeUnfreezeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeUnfreezeReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeUnfreezeReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeUnfreezeReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeUnfreezeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeWithdrawContributionBody(WireModel):
     "Withdraw one's own contribution."
 
@@ -4303,31 +3272,6 @@ class KnowledgeWithdrawContributionBody(WireModel):
 class KnowledgeWithdrawContributionReplyOk(WireModel):
     outcome: Literal['ok']
     contribution: ContributionSummary
-
-
-class KnowledgeWithdrawContributionReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWithdrawContributionReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWithdrawContributionReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWithdrawContributionReplyContributionNotPending(WireModel):
-    outcome: Literal['contribution_not_pending']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWithdrawContributionReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class KnowledgeWriteBody(WireModel):
@@ -4361,33 +3305,6 @@ class KnowledgeWriteReplyPendingReview(WireModel):
     review_flags: Union[Annotated[list[ReviewFlag], Field(max_length=100)], MISSING] = Field(default=MISSING)
 
 
-class KnowledgeWriteReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyPageExists(WireModel):
-    outcome: Literal['page_exists']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyMerged(WireModel):
-    outcome: Literal['merged']
-    merged_into: Annotated[str, StringConstraints(min_length=1, max_length=240)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeWriteReplyReviewRequired(WireModel):
     outcome: Literal['review_required']
     review_flags: Annotated[list[ReviewFlag], Field(max_length=100)]
@@ -4400,70 +3317,8 @@ class KnowledgeWriteReplySensitiveContent(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class KnowledgeWriteReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyPageFrozen(WireModel):
-    outcome: Literal['page_frozen']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyRepeatsRecentRevision(WireModel):
-    outcome: Literal['repeats_recent_revision']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyPersonalSpaceUnavailable(WireModel):
-    outcome: Literal['personal_space_unavailable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class KnowledgeWriteReplySavedWriteMismatch(WireModel):
     outcome: Literal['saved_write_mismatch']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class KnowledgeWriteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -4573,54 +3428,8 @@ class MemoryCreateReplyOk(WireModel):
     event_id: RecordId
 
 
-class MemoryCreateReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class MemoryCreateReplyCapacityReached(WireModel):
     outcome: Literal['capacity_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryCreateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -4637,58 +3446,6 @@ class MemoryDeleteReplyOk(WireModel):
     outcome: Literal['ok']
     memory_id: Annotated[int, Field(ge=1, le=9007199254740991)]
     event_id: RecordId
-
-
-class MemoryDeleteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryDeleteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class MemoryListBody(WireModel):
@@ -4719,16 +3476,6 @@ class MemoryListReplyOk(WireModel):
     facts: Annotated[list[MemoryListReplyOkFactsItem], Field(max_length=100)]
     total: Count
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
-
-
-class MemoryListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class MemoryReplaceBody(WireModel):
@@ -4765,58 +3512,6 @@ class MemoryReplaceReplyOk(WireModel):
     event_id: RecordId
 
 
-class MemoryReplaceReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryReplaceReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class MemoryShowBody(WireModel):
     "Show one memory fact."
 
@@ -4841,21 +3536,6 @@ class MemoryShowReplyOkFact(WireModel):
 class MemoryShowReplyOk(WireModel):
     outcome: Literal['ok']
     fact: MemoryShowReplyOkFact
-
-
-class MemoryShowReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryShowReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryShowReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class MemoryUndoBody(WireModel):
@@ -4888,55 +3568,9 @@ class MemoryUndoReplyOk(WireModel):
     deleted: bool
 
 
-class MemoryUndoReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class MemoryUndoReplyChangedSinceRead(WireModel):
     outcome: Literal['changed_since_read']
     current_version: Union[RecordVersion, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class MemoryUndoReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -4971,33 +3605,6 @@ class ObjectivesAbandonReplyOk(WireModel):
     receipts: Annotated[list[ObjectivesAbandonReplyOkReceiptsItem], Field(max_length=50)]
 
 
-class ObjectivesAbandonReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesAbandonReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesAbandonReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesAbandonReplyActionUnavailable(WireModel):
-    outcome: Literal['action_unavailable']
-    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesAbandonReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesActivatePlanBodyStepsItem(WireModel):
     title: TextContent
     objective: TextContent
@@ -5018,52 +3625,6 @@ class ObjectivesActivatePlanReplyOk(WireModel):
     metadata_hidden: bool
     ids_available_to_model: bool
     next_action: TextContent
-
-
-class ObjectivesActivatePlanReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesActivatePlanReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesCreateBodySuccessCriteriaItemInline(WireModel):
@@ -5118,62 +3679,6 @@ class ObjectivesCreateReplyOk(WireModel):
     creation_mode: Literal['promote_task', 'spawn_task']
 
 
-class ObjectivesCreateReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyStatusNotSettable(WireModel):
-    outcome: Literal['status_not_settable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesCreateReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesDeleteBody(WireModel):
     "Delete one of the person's Objectives."
 
@@ -5203,33 +3708,6 @@ class ObjectivesDeleteReplyOk(WireModel):
     seen_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
     incomplete: Annotated[list[ObjectivesDeleteReplyOkIncompleteItem], Field(max_length=50)]
     receipts: Annotated[list[ObjectivesDeleteReplyOkReceiptsItem], Field(max_length=50)]
-
-
-class ObjectivesDeleteReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesDeleteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesDeleteReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesDeleteReplyActionUnavailable(WireModel):
-    outcome: Literal['action_unavailable']
-    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesDeleteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesGetBody(WireModel):
@@ -5333,16 +3811,6 @@ class ObjectivesGetReplyOk(WireModel):
     markdown: TextContent
 
 
-class ObjectivesGetReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesGetReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesListBody(WireModel):
     "The person's Objectives."
 
@@ -5412,11 +3880,6 @@ class ObjectivesListReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class ObjectivesListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesPauseBody(WireModel):
     "Pause one of the person's Objectives."
 
@@ -5446,33 +3909,6 @@ class ObjectivesPauseReplyOk(WireModel):
     seen_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
     incomplete: Annotated[list[ObjectivesPauseReplyOkIncompleteItem], Field(max_length=50)]
     receipts: Annotated[list[ObjectivesPauseReplyOkReceiptsItem], Field(max_length=50)]
-
-
-class ObjectivesPauseReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesPauseReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesPauseReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesPauseReplyActionUnavailable(WireModel):
-    outcome: Literal['action_unavailable']
-    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesPauseReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesRecordCheckpointBody(WireModel):
@@ -5528,52 +3964,6 @@ class ObjectivesRecordCheckpointReplyOk(WireModel):
     checkpoint: Annotated[Union[ObjectivesRecordCheckpointReplyOkCheckpointInline, ObjectivesRecordCheckpointReplyOkCheckpointBlob], Field(discriminator='type')]
 
 
-class ObjectivesRecordCheckpointReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesRecordCheckpointReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesResumeBody(WireModel):
     "Resume one of the person's Objectives."
 
@@ -5605,33 +3995,6 @@ class ObjectivesResumeReplyOk(WireModel):
     receipts: Annotated[list[ObjectivesResumeReplyOkReceiptsItem], Field(max_length=50)]
 
 
-class ObjectivesResumeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesResumeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesResumeReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesResumeReplyActionUnavailable(WireModel):
-    outcome: Literal['action_unavailable']
-    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesResumeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesStartTaskBody(WireModel):
     request_id: RecordId
     objective_id: RecordId
@@ -5647,52 +4010,6 @@ class ObjectivesStartTaskReplyOk(WireModel):
     task_id: RecordId
     objective_id: RecordId
     plan_id: Union[RecordId, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStartTaskReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesStopBody(WireModel):
@@ -5726,33 +4043,6 @@ class ObjectivesStopReplyOk(WireModel):
     receipts: Annotated[list[ObjectivesStopReplyOkReceiptsItem], Field(max_length=50)]
 
 
-class ObjectivesStopReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStopReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStopReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStopReplyActionUnavailable(WireModel):
-    outcome: Literal['action_unavailable']
-    current_status: Literal['proposed', 'active', 'paused', 'blocked', 'satisfied', 'failed', 'cancelled', 'abandoned', 'deleting', 'deleted']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesStopReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesUpdateProgressBodyCriterionUpdatesItem(WireModel):
     criterion_id: Union[RecordId, MISSING] = Field(default=MISSING)
     description: Union[TextContent, MISSING] = Field(default=MISSING)
@@ -5780,68 +4070,6 @@ class ObjectivesUpdateProgressReplyOk(WireModel):
     seen_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
     objective: Union[BlobRef, MISSING] = Field(default=MISSING)
     markdown: Union[TextContent, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyStatusNotSettable(WireModel):
-    outcome: Literal['status_not_settable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateProgressReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesUpdateStatusBody(WireModel):
@@ -5878,68 +4106,6 @@ class ObjectivesUpdateStatusReplyOk(WireModel):
     markdown: Union[TextContent, MISSING] = Field(default=MISSING)
     incomplete: Union[Annotated[list[ObjectivesUpdateStatusReplyOkIncompleteItem], Field(max_length=50)], MISSING] = Field(default=MISSING)
     skipped: Union[Annotated[list[ObjectivesUpdateStatusReplyOkSkippedItem], Field(max_length=50)], MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyStatusNotSettable(WireModel):
-    outcome: Literal['status_not_settable']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: Annotated[str, StringConstraints(pattern='^[0-9a-f]{64}$')]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesUpdateStatusReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesWorkProfilesApplyBody(WireModel):
@@ -6135,68 +4301,6 @@ class ObjectivesWorkProfilesApplyReplyOk(WireModel):
     warnings: Union[Annotated[list[TextContent], Field(max_length=1000)], MISSING] = Field(default=MISSING)
 
 
-class ObjectivesWorkProfilesApplyReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyMissingSkills(WireModel):
-    outcome: Literal['missing_skills']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-    missing_skills: Annotated[list[Annotated[str, StringConstraints(min_length=0, max_length=16384)]], Field(min_length=1, max_length=1000)]
-
-
-class ObjectivesWorkProfilesApplyReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesApplyReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesWorkProfilesListBody(WireModel):
     request_id: RecordId
     include_proposals: Union[bool, MISSING] = Field(default=MISSING)
@@ -6306,21 +4410,6 @@ class ObjectivesWorkProfilesListReplyOk(WireModel):
     catalog: Annotated[Union[ObjectivesWorkProfilesListReplyOkCatalogInline, ObjectivesWorkProfilesListReplyOkCatalogBlob], Field(discriminator='type')]
 
 
-class ObjectivesWorkProfilesListReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesListReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesWorkProfilesProposeBodyProfileBudget(WireModel):
     active_seconds: Annotated[int, Field(ge=1, le=9007199254740991)]
     checkpoint_reserve_seconds: Annotated[int, Field(ge=0, le=9007199254740991)]
@@ -6402,31 +4491,6 @@ class ObjectivesWorkProfilesProposeReplyOk(WireModel):
     proposal: Annotated[Union[ObjectivesWorkProfilesProposeReplyOkProposalInline, ObjectivesWorkProfilesProposeReplyOkProposalBlob], Field(discriminator='type')]
 
 
-class ObjectivesWorkProfilesProposeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesProposeReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesProposeReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesProposeReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesProposeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesWorkProfilesRemoveBody(WireModel):
     request_id: RecordId
     task_id: RecordId
@@ -6486,36 +4550,6 @@ class ObjectivesWorkProfilesRemoveReplyOk(WireModel):
     installed_profile: Annotated[Union[ObjectivesWorkProfilesRemoveReplyOkInstalledProfileInline, ObjectivesWorkProfilesRemoveReplyOkInstalledProfileBlob], Field(discriminator='type')]
 
 
-class ObjectivesWorkProfilesRemoveReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesRemoveReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesRemoveReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesRemoveReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesRemoveReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkProfilesRemoveReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class ObjectivesWorkSessionsDisableBody(WireModel):
     request_id: RecordId
     objective_id: RecordId
@@ -6536,62 +4570,6 @@ class ObjectivesWorkSessionsDisableReplyOkPolicyBlob(WireModel):
 class ObjectivesWorkSessionsDisableReplyOk(WireModel):
     outcome: Literal['ok']
     policy: Annotated[Union[ObjectivesWorkSessionsDisableReplyOkPolicyInline, ObjectivesWorkSessionsDisableReplyOkPolicyBlob], Field(discriminator='type')]
-
-
-class ObjectivesWorkSessionsDisableReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsDisableReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesWorkSessionsEnableBody(WireModel):
@@ -6617,68 +4595,6 @@ class ObjectivesWorkSessionsEnableReplyOk(WireModel):
     outcome: Literal['ok']
     policy: Annotated[Union[ObjectivesWorkSessionsEnableReplyOkPolicyInline, ObjectivesWorkSessionsEnableReplyOkPolicyBlob], Field(discriminator='type')]
     warnings: Union[Annotated[list[TextContent], Field(max_length=1000)], MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyConfirmationRequired(WireModel):
-    outcome: Literal['confirmation_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyMissingSkills(WireModel):
-    outcome: Literal['missing_skills']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-    missing_skills: Annotated[list[Annotated[str, StringConstraints(min_length=0, max_length=16384)]], Field(min_length=1, max_length=1000)]
-
-
-class ObjectivesWorkSessionsEnableReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsEnableReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesWorkSessionsStartBody(WireModel):
@@ -6739,57 +4655,6 @@ class ObjectivesWorkSessionsStartReplyOkSessionBlob(WireModel):
 class ObjectivesWorkSessionsStartReplyOk(WireModel):
     outcome: Literal['ok']
     session: Annotated[Union[ObjectivesWorkSessionsStartReplyOkSessionInline, ObjectivesWorkSessionsStartReplyOkSessionBlob], Field(discriminator='type')]
-
-
-class ObjectivesWorkSessionsStartReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyDirectUserRequestRequired(WireModel):
-    outcome: Literal['direct_user_request_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStartReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ObjectivesWorkSessionsStatusBody(WireModel):
@@ -6879,21 +4744,6 @@ class ObjectivesWorkSessionsStatusReplyOk(WireModel):
     snapshot: Annotated[Union[ObjectivesWorkSessionsStatusReplyOkSnapshotInline, ObjectivesWorkSessionsStatusReplyOkSnapshotBlob], Field(discriminator='type')]
 
 
-class ObjectivesWorkSessionsStatusReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStatusReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class ObjectivesWorkSessionsStatusReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class PeopleSetStandingBody(WireModel):
     "Settle a person's work after their standing changed."
 
@@ -6927,11 +4777,6 @@ class PeopleSetStandingReplyOk(WireModel):
 
 class PeopleSetStandingReplyAdministratorRequired(WireModel):
     outcome: Literal['administrator_required']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class PeopleSetStandingReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -6986,21 +4831,6 @@ class RequestsPauseReplyOk(WireModel):
     held: Count
 
 
-class RequestsPauseReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class RequestsPauseReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class RequestsPauseReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class RequestsResumeBody(WireModel):
     "The lead resumes its own request's work."
 
@@ -7012,21 +4842,6 @@ class RequestsResumeBody(WireModel):
 class RequestsResumeReplyOk(WireModel):
     outcome: Literal['ok']
     state: Literal['resumed', 'not_paused']
-
-
-class RequestsResumeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class RequestsResumeReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class RequestsResumeReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class RunContextSignBody(WireModel):
@@ -7050,11 +4865,6 @@ class RunContextSignReplyOk(WireModel):
 
 class RunContextSignReplySignerMissing(WireModel):
     outcome: Literal['signer_missing']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class RunContextSignReplyNotFound(WireModel):
-    outcome: Literal['not_found']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -7151,33 +4961,6 @@ class SchedulesAuthorizeAccessReplyOk(WireModel):
     access: Annotated[Union[SchedulesAuthorizeAccessReplyOkAccessReviewed, SchedulesAuthorizeAccessReplyOkAccessNotNeeded], Field(discriminator='status')]
 
 
-class SchedulesAuthorizeAccessReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesAuthorizeAccessReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesAuthorizeAccessReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesAuthorizeAccessReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesAuthorizeAccessReplyScheduleWorkerPolicyRevisionConflict(WireModel):
-    outcome: Literal['schedule_worker_policy_revision_conflict']
-    current_policy_revision: Count
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesDisableBody(WireModel):
     "Disable a schedule."
 
@@ -7206,59 +4989,6 @@ class SchedulesDisableReplyOk(WireModel):
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
 
 
-class SchedulesDisableReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesDisableReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesGetBody(WireModel):
     "Read complete safe details of one visible schedule, in JSON text pages."
 
@@ -7285,26 +5015,6 @@ class SchedulesGetReplyOk(WireModel):
     detail: SchedulesGetReplyOkDetail
     delivery_ref: Union[DeliveryRef, MISSING] = Field(default=MISSING)
     conversation_id: Union[RecordId, MISSING] = Field(default=MISSING)
-
-
-class SchedulesGetReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesGetReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesGetReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesGetReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesInspectWorkerBody(WireModel):
@@ -7422,27 +5132,6 @@ class SchedulesInspectWorkerReplyOk(WireModel):
     execution_json: Union[Annotated[str, StringConstraints(min_length=0, max_length=16384)], MISSING] = Field(default=MISSING)
     suggested_refresh: Union[SchedulesInspectWorkerReplyOkSuggestedRefresh, MISSING] = Field(default=MISSING)
     repair_instructions: TextContent
-
-
-class SchedulesInspectWorkerReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInspectWorkerReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInspectWorkerReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInspectWorkerReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesInstallBodyUserWorker(WireModel):
@@ -7618,65 +5307,13 @@ class SchedulesInstallReplyOk(WireModel):
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
 
 
-class SchedulesInstallReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesInstallReplyIdInUse(WireModel):
     outcome: Literal['id_in_use']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class SchedulesInstallReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesInstallReplyNotSystemManaged(WireModel):
     outcome: Literal['not_system_managed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesInstallReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -7837,16 +5474,6 @@ class SchedulesListReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class SchedulesListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesPauseBody(WireModel):
     "Pause a schedule until a time."
 
@@ -7862,59 +5489,6 @@ class SchedulesPauseReplyOk(WireModel):
     schedule_id: RecordId
     version: SavedScheduleVersion
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPauseReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesPrepareAccessBody(WireModel):
@@ -7941,27 +5515,6 @@ class SchedulesPrepareAccessReplyOk(WireModel):
     missing_access: Annotated[list[ScheduleWorkerMissingAccess], Field(max_length=64)]
 
 
-class SchedulesPrepareAccessReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPrepareAccessReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPrepareAccessReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesPrepareAccessReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SchedulesRemoveBody(WireModel):
     "Remove a schedule."
 
@@ -7975,59 +5528,6 @@ class SchedulesRemoveReplyOk(WireModel):
     state: Literal['removed']
     schedule_id: RecordId
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesRemoveReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesResumeBody(WireModel):
@@ -8044,59 +5544,6 @@ class SchedulesResumeReplyOk(WireModel):
     schedule_id: RecordId
     version: SavedScheduleVersion
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesResumeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesSetWorkerBody(WireModel):
@@ -8128,71 +5575,6 @@ class SchedulesSetWorkerReplyOk(WireModel):
     summary: TextContent
     version: SavedScheduleVersion
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesSetWorkerReplyScheduleWorkerPolicyRevisionConflict(WireModel):
-    outcome: Literal['schedule_worker_policy_revision_conflict']
-    current_policy_revision: Count
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SchedulesUpdateBodyTimingInterval(WireModel):
@@ -8287,65 +5669,6 @@ class SchedulesUpdateReplyOk(WireModel):
     warnings: Union[TextContent, MISSING] = Field(default=MISSING)
 
 
-class SchedulesUpdateReplyApprovalRequired(WireModel):
-    outcome: Literal['approval_required']
-    change_id: RecordId
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyChangedSinceRead(WireModel):
-    outcome: Literal['changed_since_read']
-    current_version: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyChangeConflict(WireModel):
-    outcome: Literal['change_conflict']
-    case_id: RecordId
-    brief: BlobRef
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    request_state: Union[Annotated[str, StringConstraints(min_length=1, max_length=500)], MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyNeedsPersonDecision(WireModel):
-    outcome: Literal['needs_person_decision']
-    case_id: Union[RecordId, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SchedulesUpdateReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    reason: Annotated[str, StringConstraints(min_length=0, max_length=4096)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SessionsCloseBody(WireModel):
     "A host reports that one of its agents' sessions ended."
 
@@ -8357,16 +5680,6 @@ class SessionsCloseBody(WireModel):
 class SessionsCloseReplyOk(WireModel):
     outcome: Literal['ok']
     ended_at: Timestamp
-
-
-class SessionsCloseReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SessionsCloseReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SessionsOpenBody(WireModel):
@@ -8409,30 +5722,15 @@ class SessionsOpenReplyOk(WireModel):
     session: SessionDocument
 
 
-class SessionsOpenReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SessionsOpenReplyAlreadyPlaced(WireModel):
     outcome: Literal['already_placed']
     host: RuntimeId
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class SessionsOpenReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SessionsOpenReplyPartitionNotOwned(WireModel):
     outcome: Literal['partition_not_owned']
     partition: Partition
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SessionsOpenReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -8446,21 +5744,6 @@ class SessionsRenewBody(WireModel):
 class SessionsRenewReplyOk(WireModel):
     outcome: Literal['ok']
     session: SessionDocument
-
-
-class SessionsRenewReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SessionsRenewReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SessionsRenewReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SharedWorkCheckBody(WireModel):
@@ -8484,21 +5767,6 @@ class SharedWorkCheckReplyOk(WireModel):
     resources: Annotated[list[SharedWorkCheckReplyOkResourcesItem], Field(min_length=1, max_length=8)]
 
 
-class SharedWorkCheckReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkCheckReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkCheckReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkClaimBody(WireModel):
     "Claim up to eight resources for this request, all or none, for one period."
 
@@ -8514,21 +5782,6 @@ class SharedWorkClaimReplyOk(WireModel):
     notes: Annotated[list[CoordinationResourceNotes], Field(max_length=8)]
 
 
-class SharedWorkClaimReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkClaimReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkClaimReplySensitiveContent(WireModel):
-    outcome: Literal['sensitive_content']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkClaimReplyClaimedConflictsItem(WireModel):
     resource: ResourceKey
     claims: Annotated[list[CoordinationSeenClaim], Field(max_length=8)]
@@ -8539,16 +5792,6 @@ class SharedWorkClaimReplyClaimedConflictsItem(WireModel):
 class SharedWorkClaimReplyClaimed(WireModel):
     outcome: Literal['claimed']
     conflicts: Annotated[list[SharedWorkClaimReplyClaimedConflictsItem], Field(min_length=1, max_length=8)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkClaimReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkClaimReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -8566,16 +5809,6 @@ class SharedWorkCountReplyOk(WireModel):
     waiting_in_this_request: Count
 
 
-class SharedWorkCountReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkCountReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkExtendBody(WireModel):
     "Add ten minutes to one of this request's claims, at most twice."
 
@@ -8587,31 +5820,6 @@ class SharedWorkExtendBody(WireModel):
 class SharedWorkExtendReplyOk(WireModel):
     outcome: Literal['ok']
     claim: CoordinationClaim
-
-
-class SharedWorkExtendReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkExtendReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkExtendReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkExtendReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkExtendReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SharedWorkListBody(WireModel):
@@ -8652,16 +5860,6 @@ class SharedWorkListReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class SharedWorkListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkNoteBody(WireModel):
     "Leave a note on a resource for whoever works on it next."
 
@@ -8677,36 +5875,6 @@ class SharedWorkNoteReplyOk(WireModel):
     written_at: Timestamp
 
 
-class SharedWorkNoteReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkNoteReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkNoteReplySensitiveContent(WireModel):
-    outcome: Literal['sensitive_content']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkNoteReplyLimitReached(WireModel):
-    outcome: Literal['limit_reached']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkNoteReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkNoteReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkReleaseBody(WireModel):
     "End one of this request's claims now."
 
@@ -8719,16 +5887,6 @@ class SharedWorkReleaseReplyOk(WireModel):
     outcome: Literal['ok']
     claim_id: RecordId
     released_at: Timestamp
-
-
-class SharedWorkReleaseReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkReleaseReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SharedWorkWaitBodyOnResource(WireModel):
@@ -8757,26 +5915,6 @@ class SharedWorkWaitReplyOk(WireModel):
     holder_waiting_for_person: Union[bool, MISSING] = Field(default=MISSING)
 
 
-class SharedWorkWaitReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkWaitReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkWaitReplySensitiveContent(WireModel):
-    outcome: Literal['sensitive_content']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkWaitReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SharedWorkWaitReplyHoldsClaim(WireModel):
     outcome: Literal['holds_claim']
     claims: Annotated[list[CoordinationOwnSeenClaim], Field(min_length=1, max_length=8)]
@@ -8795,16 +5933,6 @@ class SharedWorkWaitReplyWouldLoop(WireModel):
     holding: Annotated[list[ResourceKey], Field(max_length=8)]
     message: Union[ShortText, MISSING] = Field(default=MISSING)
     holding_total: Count
-
-
-class SharedWorkWaitReplyRequestClosed(WireModel):
-    outcome: Literal['request_closed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SharedWorkWaitReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class SkillsChangedBodyInstall(WireModel):
@@ -8945,13 +6073,6 @@ class StagedChangesApplyReplyNeedsPersonDecision(WireModel):
     note: Union[Annotated[str, StringConstraints(max_length=2000)], MISSING] = Field(default=MISSING)
 
 
-class StagedChangesApplyReplyRecordBusy(WireModel):
-    outcome: Literal['record_busy']
-    retry_at: Timestamp
-    claim: Union[BusyClaim, MISSING] = Field(default=MISSING)
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class StagedChangesApplyReplyRuntimeError(WireModel):
     outcome: Literal['runtime_error']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
@@ -9026,11 +6147,6 @@ class SteeringDecideReplyOk(WireModel):
     unreachable: Annotated[list[RecordId], Field(max_length=100)]
 
 
-class SteeringDecideReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class SteeringDecideReplyHoldExpired(WireModel):
     outcome: Literal['hold_expired']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
@@ -9044,11 +6160,6 @@ class SteeringDecideReplyExtensionUsed(WireModel):
 class SteeringDecideReplyTasksNotCovered(WireModel):
     outcome: Literal['tasks_not_covered']
     task_ids: Annotated[list[RecordId], Field(min_length=1, max_length=100)]
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class SteeringDecideReplyNotOwnRequest(WireModel):
-    outcome: Literal['not_own_request']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -9443,11 +6554,6 @@ class TasksCancelReplyNoMatchingWork(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class TasksCancelReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TasksInventoryBody(WireModel):
     "The person's running work and schedules."
 
@@ -9508,11 +6614,6 @@ class TasksInventoryReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class TasksInventoryReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TasksListBody(WireModel):
     "One agent's task queue."
 
@@ -9544,16 +6645,6 @@ class TasksListReplyOk(WireModel):
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
 
 
-class TasksListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TasksListFinishedBody(WireModel):
     "One agent's finished tasks."
 
@@ -9578,16 +6669,6 @@ class TasksListFinishedReplyOk(WireModel):
     tasks: Annotated[list[TasksListFinishedReplyOkTasksItem], Field(max_length=20)]
     total: Count
     next_offset: Union[Count, MISSING] = Field(default=MISSING)
-
-
-class TasksListFinishedReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksListFinishedReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class TasksProbeBody(WireModel):
@@ -9642,11 +6723,6 @@ class TasksProgressReplyOk(WireModel):
     steering: Union[TasksProgressReplyOkSteering, MISSING] = Field(default=MISSING)
 
 
-class TasksProgressReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TasksPurgeBody(WireModel):
     "Remove every queued task that is not running from an agent's queue."
 
@@ -9670,27 +6746,6 @@ class TasksPurgeReplyOk(WireModel):
     removed: Count
     queue_digest: RecordVersion
     all_confirmed: bool
-
-
-class TasksPurgeReplyQueueChanged(WireModel):
-    outcome: Literal['queue_changed']
-    current_digest: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksPurgeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksPurgeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksPurgeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class TasksRemoveBody(WireModel):
@@ -9719,27 +6774,6 @@ class TasksRemoveReplyOk(WireModel):
     all_confirmed: bool
 
 
-class TasksRemoveReplyQueueChanged(WireModel):
-    outcome: Literal['queue_changed']
-    current_digest: RecordVersion
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksRemoveReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksRemoveReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksRemoveReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TasksSteerBody(WireModel):
     "The person's guidance for a running request; stored before it is accepted."
 
@@ -9764,16 +6798,6 @@ class TasksSteerReplyNotStarted(WireModel):
 
 class TasksSteerReplyRequestFinished(WireModel):
     outcome: Literal['request_finished']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksSteerReplyFeatureOff(WireModel):
-    outcome: Literal['feature_off']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TasksSteerReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
@@ -9804,16 +6828,6 @@ class TeamDeletePersonDataReplyRetryLater(WireModel):
     message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
-class TeamDeletePersonDataReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamDeletePersonDataReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TeamLinksListBody(WireModel):
     "List same-installation team-to-team delegation links."
 
@@ -9824,16 +6838,6 @@ class TeamLinksListBody(WireModel):
 class TeamLinksListReplyOk(WireModel):
     outcome: Literal['ok']
     links: Annotated[list[TeamLinkRecord], Field(max_length=500)]
-
-
-class TeamLinksListReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamLinksListReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class TeamLinksRevokeBody(WireModel):
@@ -9849,21 +6853,6 @@ class TeamLinksRevokeBody(WireModel):
 class TeamLinksRevokeReplyOk(WireModel):
     outcome: Literal['ok']
     link: TeamLinkRecord
-
-
-class TeamLinksRevokeReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamLinksRevokeReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamLinksRevokeReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class TeamLinksSetBody(WireModel):
@@ -9882,21 +6871,6 @@ class TeamLinksSetBody(WireModel):
 class TeamLinksSetReplyOk(WireModel):
     outcome: Literal['ok']
     link: TeamLinkRecord
-
-
-class TeamLinksSetReplyInvalidScope(WireModel):
-    outcome: Literal['invalid_scope']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamLinksSetReplyNotAllowed(WireModel):
-    outcome: Literal['not_allowed']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TeamLinksSetReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class ToolSetupRequestBodySetupSignIn(WireModel):
@@ -9993,16 +6967,6 @@ class TopicsFindThreadsReplyOk(WireModel):
     matches: Annotated[list[TopicsFindThreadsReplyOkMatchesItem], Field(max_length=10)]
 
 
-class TopicsFindThreadsReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TopicsFindThreadsReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TopicsListTagsBody(WireModel):
     "The thread tags in use."
 
@@ -10020,11 +6984,6 @@ class TopicsListTagsReplyOk(WireModel):
     tags: Annotated[list[TopicsListTagsReplyOkTagsItem], Field(max_length=200)]
 
 
-class TopicsListTagsReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
 class TopicsTagThreadBody(WireModel):
     "Tag a thread."
 
@@ -10037,21 +6996,6 @@ class TopicsTagThreadBody(WireModel):
 class TopicsTagThreadReplyOk(WireModel):
     outcome: Literal['ok']
     applied_tags: Annotated[list[Annotated[str, StringConstraints(pattern='^[a-z0-9][a-z0-9_-]{0,63}$')]], Field(max_length=20)]
-
-
-class TopicsTagThreadReplyNotFound(WireModel):
-    outcome: Literal['not_found']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TopicsTagThreadReplyInvalidRequest(WireModel):
-    outcome: Literal['invalid_request']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
-
-
-class TopicsTagThreadReplyRuntimeError(WireModel):
-    outcome: Literal['runtime_error']
-    message: Union[ShortText, MISSING] = Field(default=MISSING)
 
 
 class WaitEndedBodyEndedClaimGranted(WireModel):
@@ -10086,297 +7030,297 @@ class WaitEndedBody(WireModel):
     ended: Annotated[Union[WaitEndedBodyEndedClaimGranted, WaitEndedBodyEndedRequestEnded, WaitEndedBodyEndedRecordRemoved, WaitEndedBodyEndedLimitReached], Field(discriminator='why')]
 
 
-AccessDecisionBodyAdapter = TypeAdapter(AccessDecisionBody)
-AccessRequestBodyAdapter = TypeAdapter(AccessRequestBody)
-AccessResolvedBodyAdapter = TypeAdapter(AccessResolvedBody)
-AccessReviewBodyAdapter = TypeAdapter(AccessReviewBody)
-AccessWithdrawBodyAdapter = TypeAdapter(AccessWithdrawBody)
-AccessWithdrawReplyAdapter = TypeAdapter(Annotated[Union[AccessWithdrawReplyOk, AccessWithdrawReplyNotFound, AccessWithdrawReplyNotOwnRequest], Field(discriminator='outcome')])
-AgentExitBodyAdapter = TypeAdapter(AgentExitBody)
-AgentExitReplyAdapter = TypeAdapter(Annotated[Union[AgentExitReplyOk, AgentExitReplyNotAllowed], Field(discriminator='outcome')])
-AgentPauseBodyAdapter = TypeAdapter(AgentPauseBody)
-AgentPauseReplyAdapter = TypeAdapter(Annotated[Union[AgentPauseReplyOk, AgentPauseReplyAgentExiting, AgentPauseReplyNotAllowed], Field(discriminator='outcome')])
-AgentResumeBodyAdapter = TypeAdapter(AgentResumeBody)
-AgentResumeReplyAdapter = TypeAdapter(Annotated[Union[AgentResumeReplyOk, AgentResumeReplyAgentExiting, AgentResumeReplyNotAllowed], Field(discriminator='outcome')])
-AgentStatusBodyAdapter = TypeAdapter(AgentStatusBody)
-AgentStatusReplyAdapter = TypeAdapter(Annotated[Union[AgentStatusReplyOk, AgentStatusReplyNotAllowed], Field(discriminator='outcome')])
-BlobsRegisterBodyAdapter = TypeAdapter(BlobsRegisterBody)
-BlobsRegisterReplyAdapter = TypeAdapter(Annotated[Union[BlobsRegisterReplyOk, BlobsRegisterReplyNotAllowed, BlobsRegisterReplyRuntimeError], Field(discriminator='outcome')])
-CredentialFormRequestBodyAdapter = TypeAdapter(CredentialFormRequestBody)
-CredentialFormResultBodyAdapter = TypeAdapter(CredentialFormResultBody)
-CustodyConfirmedBodyAdapter = TypeAdapter(CustodyConfirmedBody)
-CustodyDecideBodyAdapter = TypeAdapter(CustodyDecideBody)
-CustodyDecideReplyAdapter = TypeAdapter(Annotated[Union[CustodyDecideReplyOk, CustodyDecideReplyNotFound, CustodyDecideReplyStaleCustody, CustodyDecideReplyCustodyWindowOpen, CustodyDecideReplyLateWorkNotFound, CustodyDecideReplyRequestClosed, CustodyDecideReplyNotOwnRequest, CustodyDecideReplyNotAllowed], Field(discriminator='outcome')])
-CustodyMovedBodyAdapter = TypeAdapter(CustodyMovedBody)
-DebugDumpBodyAdapter = TypeAdapter(DebugDumpBody)
-DebugDumpReplyAdapter = TypeAdapter(Annotated[Union[DebugDumpReplyOk, DebugDumpReplyNotAllowed, DebugDumpReplyRuntimeError], Field(discriminator='outcome')])
-DeliveryReceiptBodyAdapter = TypeAdapter(DeliveryReceiptBody)
-DeliveryRefusedBodyAdapter = TypeAdapter(DeliveryRefusedBody)
-DlqNoticeBodyAdapter = TypeAdapter(DlqNoticeBody)
-ExternalPeersDecideBodyAdapter = TypeAdapter(ExternalPeersDecideBody)
-ExternalPeersDecideReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersDecideReplyOk, ExternalPeersDecideReplyNotFound, ExternalPeersDecideReplyAlreadyDecided, ExternalPeersDecideReplyInvalidScope, ExternalPeersDecideReplyNotAllowed, ExternalPeersDecideReplyRuntimeError], Field(discriminator='outcome')])
-ExternalPeersListBodyAdapter = TypeAdapter(ExternalPeersListBody)
-ExternalPeersListReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersListReplyOk, ExternalPeersListReplyNotAllowed, ExternalPeersListReplyRuntimeError], Field(discriminator='outcome')])
-ExternalPeersProposeBodyAdapter = TypeAdapter(ExternalPeersProposeBody)
-ExternalPeersProposeReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersProposeReplyOk, ExternalPeersProposeReplyInvalidScope, ExternalPeersProposeReplyNotAllowed, ExternalPeersProposeReplyRuntimeError], Field(discriminator='outcome')])
-ExternalPeersRecommendBodyAdapter = TypeAdapter(ExternalPeersRecommendBody)
-ExternalPeersRecommendReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersRecommendReplyOk, ExternalPeersRecommendReplyNotFound, ExternalPeersRecommendReplyAlreadyDecided, ExternalPeersRecommendReplyNotAllowed, ExternalPeersRecommendReplyRuntimeError], Field(discriminator='outcome')])
-ExternalPeersRevokeBodyAdapter = TypeAdapter(ExternalPeersRevokeBody)
-ExternalPeersRevokeReplyAdapter = TypeAdapter(Annotated[Union[ExternalPeersRevokeReplyOk, ExternalPeersRevokeReplyNotFound, ExternalPeersRevokeReplyNotAllowed, ExternalPeersRevokeReplyRuntimeError], Field(discriminator='outcome')])
-FederationDecideBodyAdapter = TypeAdapter(FederationDecideBody)
-FederationDecideReplyAdapter = TypeAdapter(Annotated[Union[FederationDecideReplyOk, FederationDecideReplyNotFound, FederationDecideReplyAlreadyDecided, FederationDecideReplyInvalidScope, FederationDecideReplyNotAllowed, FederationDecideReplyRuntimeError], Field(discriminator='outcome')])
-FederationListBodyAdapter = TypeAdapter(FederationListBody)
-FederationListReplyAdapter = TypeAdapter(Annotated[Union[FederationListReplyOk, FederationListReplyNotAllowed, FederationListReplyRuntimeError], Field(discriminator='outcome')])
-FederationProposeBodyAdapter = TypeAdapter(FederationProposeBody)
-FederationProposeReplyAdapter = TypeAdapter(Annotated[Union[FederationProposeReplyOk, FederationProposeReplyInvalidScope, FederationProposeReplyInviteInvalid, FederationProposeReplyInviteExpired, FederationProposeReplyInviteUsed, FederationProposeReplyNotAllowed, FederationProposeReplyRuntimeError], Field(discriminator='outcome')])
-FederationRecommendBodyAdapter = TypeAdapter(FederationRecommendBody)
-FederationRecommendReplyAdapter = TypeAdapter(Annotated[Union[FederationRecommendReplyOk, FederationRecommendReplyNotFound, FederationRecommendReplyAlreadyDecided, FederationRecommendReplyNotAllowed, FederationRecommendReplyRuntimeError], Field(discriminator='outcome')])
-FederationRevokeBodyAdapter = TypeAdapter(FederationRevokeBody)
-FederationRevokeReplyAdapter = TypeAdapter(Annotated[Union[FederationRevokeReplyOk, FederationRevokeReplyNotFound, FederationRevokeReplyNotAllowed, FederationRevokeReplyRuntimeError], Field(discriminator='outcome')])
-FederationInvitesCreateBodyAdapter = TypeAdapter(FederationInvitesCreateBody)
-FederationInvitesCreateReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesCreateReplyOk, FederationInvitesCreateReplyInvalidScope, FederationInvitesCreateReplyNotAllowed, FederationInvitesCreateReplyRuntimeError], Field(discriminator='outcome')])
-FederationInvitesListBodyAdapter = TypeAdapter(FederationInvitesListBody)
-FederationInvitesListReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesListReplyOk, FederationInvitesListReplyNotAllowed, FederationInvitesListReplyRuntimeError], Field(discriminator='outcome')])
-FederationInvitesRevokeBodyAdapter = TypeAdapter(FederationInvitesRevokeBody)
-FederationInvitesRevokeReplyAdapter = TypeAdapter(Annotated[Union[FederationInvitesRevokeReplyOk, FederationInvitesRevokeReplyNotFound, FederationInvitesRevokeReplyAlreadyUsed, FederationInvitesRevokeReplyNotAllowed, FederationInvitesRevokeReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsAddBodyAdapter = TypeAdapter(HeartbeatItemsAddBody)
-HeartbeatItemsAddReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsAddReplyOk, HeartbeatItemsAddReplyNotFound, HeartbeatItemsAddReplyObjectiveLinkRefused, HeartbeatItemsAddReplyChangeConflict, HeartbeatItemsAddReplyRequestClosed, HeartbeatItemsAddReplyNeedsPersonDecision, HeartbeatItemsAddReplyRecordBusy, HeartbeatItemsAddReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsDisableBodyAdapter = TypeAdapter(HeartbeatItemsDisableBody)
-HeartbeatItemsDisableReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsDisableReplyOk, HeartbeatItemsDisableReplyNotFound, HeartbeatItemsDisableReplyObjectiveLinkRefused, HeartbeatItemsDisableReplyChangedSinceRead, HeartbeatItemsDisableReplyChangeConflict, HeartbeatItemsDisableReplyRequestClosed, HeartbeatItemsDisableReplyNeedsPersonDecision, HeartbeatItemsDisableReplyRecordBusy, HeartbeatItemsDisableReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsEnableBodyAdapter = TypeAdapter(HeartbeatItemsEnableBody)
-HeartbeatItemsEnableReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsEnableReplyOk, HeartbeatItemsEnableReplyNotFound, HeartbeatItemsEnableReplyObjectiveLinkRefused, HeartbeatItemsEnableReplyChangedSinceRead, HeartbeatItemsEnableReplyChangeConflict, HeartbeatItemsEnableReplyRequestClosed, HeartbeatItemsEnableReplyNeedsPersonDecision, HeartbeatItemsEnableReplyRecordBusy, HeartbeatItemsEnableReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsListBodyAdapter = TypeAdapter(HeartbeatItemsListBody)
-HeartbeatItemsListReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsListReplyOk, HeartbeatItemsListReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsRemoveBodyAdapter = TypeAdapter(HeartbeatItemsRemoveBody)
-HeartbeatItemsRemoveReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsRemoveReplyOk, HeartbeatItemsRemoveReplyNotFound, HeartbeatItemsRemoveReplyObjectiveLinkRefused, HeartbeatItemsRemoveReplyChangedSinceRead, HeartbeatItemsRemoveReplyChangeConflict, HeartbeatItemsRemoveReplyRequestClosed, HeartbeatItemsRemoveReplyNeedsPersonDecision, HeartbeatItemsRemoveReplyRecordBusy, HeartbeatItemsRemoveReplyRuntimeError], Field(discriminator='outcome')])
-HeartbeatItemsUpdateBodyAdapter = TypeAdapter(HeartbeatItemsUpdateBody)
-HeartbeatItemsUpdateReplyAdapter = TypeAdapter(Annotated[Union[HeartbeatItemsUpdateReplyOk, HeartbeatItemsUpdateReplyNotFound, HeartbeatItemsUpdateReplyObjectiveLinkRefused, HeartbeatItemsUpdateReplyChangedSinceRead, HeartbeatItemsUpdateReplyChangeConflict, HeartbeatItemsUpdateReplyRequestClosed, HeartbeatItemsUpdateReplyNeedsPersonDecision, HeartbeatItemsUpdateReplyRecordBusy, HeartbeatItemsUpdateReplyRuntimeError], Field(discriminator='outcome')])
-HostJoinBodyAdapter = TypeAdapter(HostJoinBody)
-HostJoinReplyAdapter = TypeAdapter(Annotated[Union[HostJoinReplyOk, HostJoinReplyPending, HostJoinReplyDenied, HostJoinReplyProtocolMismatch, HostJoinReplyNotAllowed], Field(discriminator='outcome')])
-HostRenewBodyAdapter = TypeAdapter(HostRenewBody)
-HostRenewReplyAdapter = TypeAdapter(Annotated[Union[HostRenewReplyOk, HostRenewReplyRevoked, HostRenewReplyNeedsApproval, HostRenewReplyProtocolMismatch, HostRenewReplyNotAllowed], Field(discriminator='outcome')])
-HostInvitesCreateBodyAdapter = TypeAdapter(HostInvitesCreateBody)
-HostInvitesCreateReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesCreateReplyOk, HostInvitesCreateReplyInvalidScope, HostInvitesCreateReplyNotAllowed, HostInvitesCreateReplyRuntimeError], Field(discriminator='outcome')])
-HostInvitesListBodyAdapter = TypeAdapter(HostInvitesListBody)
-HostInvitesListReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesListReplyOk, HostInvitesListReplyNotAllowed, HostInvitesListReplyRuntimeError], Field(discriminator='outcome')])
-HostInvitesRevokeBodyAdapter = TypeAdapter(HostInvitesRevokeBody)
-HostInvitesRevokeReplyAdapter = TypeAdapter(Annotated[Union[HostInvitesRevokeReplyOk, HostInvitesRevokeReplyNotFound, HostInvitesRevokeReplyAlreadyUsed, HostInvitesRevokeReplyNotAllowed, HostInvitesRevokeReplyRuntimeError], Field(discriminator='outcome')])
-HostJoinsDecideBodyAdapter = TypeAdapter(HostJoinsDecideBody)
-HostJoinsDecideReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsDecideReplyOk, HostJoinsDecideReplyNotFound, HostJoinsDecideReplyAlreadyDecided, HostJoinsDecideReplyInvalidScope, HostJoinsDecideReplyNotAllowed, HostJoinsDecideReplyRuntimeError], Field(discriminator='outcome')])
-HostJoinsListBodyAdapter = TypeAdapter(HostJoinsListBody)
-HostJoinsListReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsListReplyOk, HostJoinsListReplyNotAllowed, HostJoinsListReplyRuntimeError], Field(discriminator='outcome')])
-HostJoinsRecommendBodyAdapter = TypeAdapter(HostJoinsRecommendBody)
-HostJoinsRecommendReplyAdapter = TypeAdapter(Annotated[Union[HostJoinsRecommendReplyOk, HostJoinsRecommendReplyNotFound, HostJoinsRecommendReplyAlreadyDecided, HostJoinsRecommendReplyNotAllowed, HostJoinsRecommendReplyRuntimeError], Field(discriminator='outcome')])
-HostsRetireBodyAdapter = TypeAdapter(HostsRetireBody)
-HostsRetireReplyAdapter = TypeAdapter(Annotated[Union[HostsRetireReplyOk, HostsRetireReplyNotFound, HostsRetireReplyAlreadyRetired, HostsRetireReplyNotAllowed, HostsRetireReplyRuntimeError], Field(discriminator='outcome')])
-IntentSetBodyAdapter = TypeAdapter(IntentSetBody)
-IntentSetReplyAdapter = TypeAdapter(Annotated[Union[IntentSetReplyOk, IntentSetReplyChangedSinceRead, IntentSetReplyNotFound, IntentSetReplyRequestClosed, IntentSetReplyNotOwnRequest], Field(discriminator='outcome')])
-KnowledgeAddNoteBodyAdapter = TypeAdapter(KnowledgeAddNoteBody)
-KnowledgeAddNoteReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeAddNoteReplyOk, KnowledgeAddNoteReplyPendingReview, KnowledgeAddNoteReplyNotFound, KnowledgeAddNoteReplyNotAllowed, KnowledgeAddNoteReplyFeatureOff, KnowledgeAddNoteReplyReviewRequired, KnowledgeAddNoteReplySensitiveContent, KnowledgeAddNoteReplyLimitReached, KnowledgeAddNoteReplyPersonalSpaceUnavailable, KnowledgeAddNoteReplyInvalidRequest, KnowledgeAddNoteReplyChangeConflict, KnowledgeAddNoteReplyRequestClosed, KnowledgeAddNoteReplyNeedsPersonDecision, KnowledgeAddNoteReplyRecordBusy, KnowledgeAddNoteReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeArchiveBodyAdapter = TypeAdapter(KnowledgeArchiveBody)
-KnowledgeArchiveReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeArchiveReplyOk, KnowledgeArchiveReplyPendingReview, KnowledgeArchiveReplyNotFound, KnowledgeArchiveReplyNotAllowed, KnowledgeArchiveReplyFeatureOff, KnowledgeArchiveReplyMerged, KnowledgeArchiveReplyReviewRequired, KnowledgeArchiveReplySensitiveContent, KnowledgeArchiveReplyLimitReached, KnowledgeArchiveReplyPageFrozen, KnowledgeArchiveReplyRepeatsRecentRevision, KnowledgeArchiveReplyPersonalSpaceUnavailable, KnowledgeArchiveReplyInvalidRequest, KnowledgeArchiveReplyChangedSinceRead, KnowledgeArchiveReplyChangeConflict, KnowledgeArchiveReplyRequestClosed, KnowledgeArchiveReplyNeedsPersonDecision, KnowledgeArchiveReplyRecordBusy, KnowledgeArchiveReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeCountContributionsBodyAdapter = TypeAdapter(KnowledgeCountContributionsBody)
-KnowledgeCountContributionsReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeCountContributionsReplyOk, KnowledgeCountContributionsReplyNotAllowed, KnowledgeCountContributionsReplyFeatureOff, KnowledgeCountContributionsReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeFreezeBodyAdapter = TypeAdapter(KnowledgeFreezeBody)
-KnowledgeFreezeReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeFreezeReplyOk, KnowledgeFreezeReplyNotFound, KnowledgeFreezeReplyNotAllowed, KnowledgeFreezeReplyFeatureOff, KnowledgeFreezeReplyPersonalSpaceUnavailable, KnowledgeFreezeReplyInvalidRequest, KnowledgeFreezeReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeHistoryBodyAdapter = TypeAdapter(KnowledgeHistoryBody)
-KnowledgeHistoryReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeHistoryReplyOk, KnowledgeHistoryReplyNotFound, KnowledgeHistoryReplyNotAllowed, KnowledgeHistoryReplyFeatureOff, KnowledgeHistoryReplyPersonalSpaceUnavailable, KnowledgeHistoryReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeListBodyAdapter = TypeAdapter(KnowledgeListBody)
-KnowledgeListReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeListReplyOk, KnowledgeListReplyNotAllowed, KnowledgeListReplyFeatureOff, KnowledgeListReplyPersonalSpaceUnavailable, KnowledgeListReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeListContributionsBodyAdapter = TypeAdapter(KnowledgeListContributionsBody)
-KnowledgeListContributionsReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeListContributionsReplyOk, KnowledgeListContributionsReplyNotAllowed, KnowledgeListContributionsReplyFeatureOff, KnowledgeListContributionsReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeMergeBodyAdapter = TypeAdapter(KnowledgeMergeBody)
-KnowledgeMergeReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeMergeReplyOk, KnowledgeMergeReplyNotFound, KnowledgeMergeReplyNotAllowed, KnowledgeMergeReplyFeatureOff, KnowledgeMergeReplyMerged, KnowledgeMergeReplyReviewRequired, KnowledgeMergeReplySensitiveContent, KnowledgeMergeReplyPageFrozen, KnowledgeMergeReplyPersonalSpaceUnavailable, KnowledgeMergeReplyInvalidRequest, KnowledgeMergeReplyChangedSinceRead, KnowledgeMergeReplyChangeConflict, KnowledgeMergeReplyRequestClosed, KnowledgeMergeReplyNeedsPersonDecision, KnowledgeMergeReplyRecordBusy, KnowledgeMergeReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgePublishContributionBodyAdapter = TypeAdapter(KnowledgePublishContributionBody)
-KnowledgePublishContributionReplyAdapter = TypeAdapter(Annotated[Union[KnowledgePublishContributionReplyOk, KnowledgePublishContributionReplyNotFound, KnowledgePublishContributionReplyNotAllowed, KnowledgePublishContributionReplyFeatureOff, KnowledgePublishContributionReplyPageExists, KnowledgePublishContributionReplyMerged, KnowledgePublishContributionReplySensitiveContent, KnowledgePublishContributionReplyPersonalSpaceUnavailable, KnowledgePublishContributionReplyContributionNotPending, KnowledgePublishContributionReplyInvalidRequest, KnowledgePublishContributionReplyChangedSinceRead, KnowledgePublishContributionReplyChangeConflict, KnowledgePublishContributionReplyRequestClosed, KnowledgePublishContributionReplyNeedsPersonDecision, KnowledgePublishContributionReplyRecordBusy, KnowledgePublishContributionReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeReadBodyAdapter = TypeAdapter(KnowledgeReadBody)
-KnowledgeReadReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeReadReplyOk, KnowledgeReadReplyNotFound, KnowledgeReadReplyNotAllowed, KnowledgeReadReplyFeatureOff, KnowledgeReadReplyPersonalSpaceUnavailable, KnowledgeReadReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeReadContributionBodyAdapter = TypeAdapter(KnowledgeReadContributionBody)
-KnowledgeReadContributionReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeReadContributionReplyOk, KnowledgeReadContributionReplyNotFound, KnowledgeReadContributionReplyNotAllowed, KnowledgeReadContributionReplyFeatureOff, KnowledgeReadContributionReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeRejectContributionBodyAdapter = TypeAdapter(KnowledgeRejectContributionBody)
-KnowledgeRejectContributionReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeRejectContributionReplyOk, KnowledgeRejectContributionReplyNotFound, KnowledgeRejectContributionReplyNotAllowed, KnowledgeRejectContributionReplyFeatureOff, KnowledgeRejectContributionReplySensitiveContent, KnowledgeRejectContributionReplyContributionNotPending, KnowledgeRejectContributionReplyInvalidRequest, KnowledgeRejectContributionReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeResolveNoteBodyAdapter = TypeAdapter(KnowledgeResolveNoteBody)
-KnowledgeResolveNoteReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeResolveNoteReplyOk, KnowledgeResolveNoteReplyNotFound, KnowledgeResolveNoteReplyNotAllowed, KnowledgeResolveNoteReplyFeatureOff, KnowledgeResolveNoteReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeRevertBodyAdapter = TypeAdapter(KnowledgeRevertBody)
-KnowledgeRevertReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeRevertReplyOk, KnowledgeRevertReplyNotFound, KnowledgeRevertReplyNotAllowed, KnowledgeRevertReplyFeatureOff, KnowledgeRevertReplyPageExists, KnowledgeRevertReplyMerged, KnowledgeRevertReplySensitiveContent, KnowledgeRevertReplyPersonalSpaceUnavailable, KnowledgeRevertReplyInvalidRequest, KnowledgeRevertReplyChangedSinceRead, KnowledgeRevertReplyChangeConflict, KnowledgeRevertReplyRequestClosed, KnowledgeRevertReplyNeedsPersonDecision, KnowledgeRevertReplyRecordBusy, KnowledgeRevertReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeUnfreezeBodyAdapter = TypeAdapter(KnowledgeUnfreezeBody)
-KnowledgeUnfreezeReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeUnfreezeReplyOk, KnowledgeUnfreezeReplyNotFound, KnowledgeUnfreezeReplyNotAllowed, KnowledgeUnfreezeReplyFeatureOff, KnowledgeUnfreezeReplyPersonalSpaceUnavailable, KnowledgeUnfreezeReplyInvalidRequest, KnowledgeUnfreezeReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeWithdrawContributionBodyAdapter = TypeAdapter(KnowledgeWithdrawContributionBody)
-KnowledgeWithdrawContributionReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeWithdrawContributionReplyOk, KnowledgeWithdrawContributionReplyNotFound, KnowledgeWithdrawContributionReplyNotAllowed, KnowledgeWithdrawContributionReplyFeatureOff, KnowledgeWithdrawContributionReplyContributionNotPending, KnowledgeWithdrawContributionReplyRuntimeError], Field(discriminator='outcome')])
-KnowledgeWriteBodyAdapter = TypeAdapter(KnowledgeWriteBody)
-KnowledgeWriteReplyAdapter = TypeAdapter(Annotated[Union[KnowledgeWriteReplyOk, KnowledgeWriteReplyPendingReview, KnowledgeWriteReplyNotFound, KnowledgeWriteReplyNotAllowed, KnowledgeWriteReplyFeatureOff, KnowledgeWriteReplyPageExists, KnowledgeWriteReplyMerged, KnowledgeWriteReplyReviewRequired, KnowledgeWriteReplySensitiveContent, KnowledgeWriteReplyLimitReached, KnowledgeWriteReplyPageFrozen, KnowledgeWriteReplyRepeatsRecentRevision, KnowledgeWriteReplyPersonalSpaceUnavailable, KnowledgeWriteReplySavedWriteMismatch, KnowledgeWriteReplyInvalidRequest, KnowledgeWriteReplyChangedSinceRead, KnowledgeWriteReplyChangeConflict, KnowledgeWriteReplyRequestClosed, KnowledgeWriteReplyNeedsPersonDecision, KnowledgeWriteReplyRecordBusy, KnowledgeWriteReplyRuntimeError], Field(discriminator='outcome')])
-LedgerFactBodyAdapter = TypeAdapter(LedgerFactBody)
-MemoryCreateBodyAdapter = TypeAdapter(MemoryCreateBody)
-MemoryCreateReplyAdapter = TypeAdapter(Annotated[Union[MemoryCreateReplyOk, MemoryCreateReplyNotAllowed, MemoryCreateReplyNotFound, MemoryCreateReplyCapacityReached, MemoryCreateReplyInvalidRequest, MemoryCreateReplyChangeConflict, MemoryCreateReplyRequestClosed, MemoryCreateReplyNeedsPersonDecision, MemoryCreateReplyRecordBusy, MemoryCreateReplyRuntimeError], Field(discriminator='outcome')])
-MemoryDeleteBodyAdapter = TypeAdapter(MemoryDeleteBody)
-MemoryDeleteReplyAdapter = TypeAdapter(Annotated[Union[MemoryDeleteReplyOk, MemoryDeleteReplyNotAllowed, MemoryDeleteReplyNotFound, MemoryDeleteReplyInvalidRequest, MemoryDeleteReplyChangedSinceRead, MemoryDeleteReplyChangeConflict, MemoryDeleteReplyRequestClosed, MemoryDeleteReplyNeedsPersonDecision, MemoryDeleteReplyRecordBusy, MemoryDeleteReplyRuntimeError], Field(discriminator='outcome')])
-MemoryListBodyAdapter = TypeAdapter(MemoryListBody)
-MemoryListReplyAdapter = TypeAdapter(Annotated[Union[MemoryListReplyOk, MemoryListReplyNotAllowed, MemoryListReplyRuntimeError], Field(discriminator='outcome')])
-MemoryReplaceBodyAdapter = TypeAdapter(MemoryReplaceBody)
-MemoryReplaceReplyAdapter = TypeAdapter(Annotated[Union[MemoryReplaceReplyOk, MemoryReplaceReplyNotAllowed, MemoryReplaceReplyNotFound, MemoryReplaceReplyInvalidRequest, MemoryReplaceReplyChangedSinceRead, MemoryReplaceReplyChangeConflict, MemoryReplaceReplyRequestClosed, MemoryReplaceReplyNeedsPersonDecision, MemoryReplaceReplyRecordBusy, MemoryReplaceReplyRuntimeError], Field(discriminator='outcome')])
-MemoryShowBodyAdapter = TypeAdapter(MemoryShowBody)
-MemoryShowReplyAdapter = TypeAdapter(Annotated[Union[MemoryShowReplyOk, MemoryShowReplyNotAllowed, MemoryShowReplyNotFound, MemoryShowReplyRuntimeError], Field(discriminator='outcome')])
-MemoryUndoBodyAdapter = TypeAdapter(MemoryUndoBody)
-MemoryUndoReplyAdapter = TypeAdapter(Annotated[Union[MemoryUndoReplyOk, MemoryUndoReplyNotAllowed, MemoryUndoReplyNotFound, MemoryUndoReplyInvalidRequest, MemoryUndoReplyChangedSinceRead, MemoryUndoReplyChangeConflict, MemoryUndoReplyRequestClosed, MemoryUndoReplyNeedsPersonDecision, MemoryUndoReplyRecordBusy, MemoryUndoReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesAbandonBodyAdapter = TypeAdapter(ObjectivesAbandonBody)
-ObjectivesAbandonReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesAbandonReplyOk, ObjectivesAbandonReplyNotFound, ObjectivesAbandonReplyNotAllowed, ObjectivesAbandonReplyChangedSinceRead, ObjectivesAbandonReplyActionUnavailable, ObjectivesAbandonReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesActivatePlanBodyAdapter = TypeAdapter(ObjectivesActivatePlanBody)
-ObjectivesActivatePlanReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesActivatePlanReplyOk, ObjectivesActivatePlanReplyNotFound, ObjectivesActivatePlanReplyFeatureOff, ObjectivesActivatePlanReplyInvalidRequest, ObjectivesActivatePlanReplyChangeConflict, ObjectivesActivatePlanReplyRequestClosed, ObjectivesActivatePlanReplyNeedsPersonDecision, ObjectivesActivatePlanReplyRecordBusy, ObjectivesActivatePlanReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesCreateBodyAdapter = TypeAdapter(ObjectivesCreateBody)
-ObjectivesCreateReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesCreateReplyOk, ObjectivesCreateReplyNotFound, ObjectivesCreateReplyFeatureOff, ObjectivesCreateReplyStatusNotSettable, ObjectivesCreateReplyConfirmationRequired, ObjectivesCreateReplyChangeConflict, ObjectivesCreateReplyRequestClosed, ObjectivesCreateReplyNeedsPersonDecision, ObjectivesCreateReplyRecordBusy, ObjectivesCreateReplyRuntimeError, ObjectivesCreateReplyInvalidRequest], Field(discriminator='outcome')])
-ObjectivesDeleteBodyAdapter = TypeAdapter(ObjectivesDeleteBody)
-ObjectivesDeleteReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesDeleteReplyOk, ObjectivesDeleteReplyNotFound, ObjectivesDeleteReplyNotAllowed, ObjectivesDeleteReplyChangedSinceRead, ObjectivesDeleteReplyActionUnavailable, ObjectivesDeleteReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesGetBodyAdapter = TypeAdapter(ObjectivesGetBody)
-ObjectivesGetReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesGetReplyOk, ObjectivesGetReplyNotFound, ObjectivesGetReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesListBodyAdapter = TypeAdapter(ObjectivesListBody)
-ObjectivesListReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesListReplyOk, ObjectivesListReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesPauseBodyAdapter = TypeAdapter(ObjectivesPauseBody)
-ObjectivesPauseReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesPauseReplyOk, ObjectivesPauseReplyNotFound, ObjectivesPauseReplyNotAllowed, ObjectivesPauseReplyChangedSinceRead, ObjectivesPauseReplyActionUnavailable, ObjectivesPauseReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesRecordCheckpointBodyAdapter = TypeAdapter(ObjectivesRecordCheckpointBody)
-ObjectivesRecordCheckpointReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesRecordCheckpointReplyOk, ObjectivesRecordCheckpointReplyNotFound, ObjectivesRecordCheckpointReplyFeatureOff, ObjectivesRecordCheckpointReplyInvalidRequest, ObjectivesRecordCheckpointReplyChangeConflict, ObjectivesRecordCheckpointReplyRequestClosed, ObjectivesRecordCheckpointReplyNeedsPersonDecision, ObjectivesRecordCheckpointReplyRecordBusy, ObjectivesRecordCheckpointReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesResumeBodyAdapter = TypeAdapter(ObjectivesResumeBody)
-ObjectivesResumeReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesResumeReplyOk, ObjectivesResumeReplyNotFound, ObjectivesResumeReplyNotAllowed, ObjectivesResumeReplyChangedSinceRead, ObjectivesResumeReplyActionUnavailable, ObjectivesResumeReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesStartTaskBodyAdapter = TypeAdapter(ObjectivesStartTaskBody)
-ObjectivesStartTaskReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesStartTaskReplyOk, ObjectivesStartTaskReplyNotFound, ObjectivesStartTaskReplyFeatureOff, ObjectivesStartTaskReplyInvalidRequest, ObjectivesStartTaskReplyChangeConflict, ObjectivesStartTaskReplyRequestClosed, ObjectivesStartTaskReplyNeedsPersonDecision, ObjectivesStartTaskReplyRecordBusy, ObjectivesStartTaskReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesStopBodyAdapter = TypeAdapter(ObjectivesStopBody)
-ObjectivesStopReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesStopReplyOk, ObjectivesStopReplyNotFound, ObjectivesStopReplyNotAllowed, ObjectivesStopReplyChangedSinceRead, ObjectivesStopReplyActionUnavailable, ObjectivesStopReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesUpdateProgressBodyAdapter = TypeAdapter(ObjectivesUpdateProgressBody)
-ObjectivesUpdateProgressReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesUpdateProgressReplyOk, ObjectivesUpdateProgressReplyNotFound, ObjectivesUpdateProgressReplyFeatureOff, ObjectivesUpdateProgressReplyStatusNotSettable, ObjectivesUpdateProgressReplyConfirmationRequired, ObjectivesUpdateProgressReplyChangedSinceRead, ObjectivesUpdateProgressReplyChangeConflict, ObjectivesUpdateProgressReplyRequestClosed, ObjectivesUpdateProgressReplyNeedsPersonDecision, ObjectivesUpdateProgressReplyRecordBusy, ObjectivesUpdateProgressReplyRuntimeError, ObjectivesUpdateProgressReplyInvalidRequest], Field(discriminator='outcome')])
-ObjectivesUpdateStatusBodyAdapter = TypeAdapter(ObjectivesUpdateStatusBody)
-ObjectivesUpdateStatusReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesUpdateStatusReplyOk, ObjectivesUpdateStatusReplyNotFound, ObjectivesUpdateStatusReplyFeatureOff, ObjectivesUpdateStatusReplyStatusNotSettable, ObjectivesUpdateStatusReplyConfirmationRequired, ObjectivesUpdateStatusReplyChangedSinceRead, ObjectivesUpdateStatusReplyChangeConflict, ObjectivesUpdateStatusReplyRequestClosed, ObjectivesUpdateStatusReplyNeedsPersonDecision, ObjectivesUpdateStatusReplyRecordBusy, ObjectivesUpdateStatusReplyRuntimeError, ObjectivesUpdateStatusReplyInvalidRequest], Field(discriminator='outcome')])
-ObjectivesWorkProfilesApplyBodyAdapter = TypeAdapter(ObjectivesWorkProfilesApplyBody)
-ObjectivesWorkProfilesApplyReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkProfilesApplyReplyOk, ObjectivesWorkProfilesApplyReplyNotFound, ObjectivesWorkProfilesApplyReplyFeatureOff, ObjectivesWorkProfilesApplyReplyInvalidRequest, ObjectivesWorkProfilesApplyReplyDirectUserRequestRequired, ObjectivesWorkProfilesApplyReplyConfirmationRequired, ObjectivesWorkProfilesApplyReplyMissingSkills, ObjectivesWorkProfilesApplyReplyChangeConflict, ObjectivesWorkProfilesApplyReplyRequestClosed, ObjectivesWorkProfilesApplyReplyNeedsPersonDecision, ObjectivesWorkProfilesApplyReplyRecordBusy, ObjectivesWorkProfilesApplyReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkProfilesListBodyAdapter = TypeAdapter(ObjectivesWorkProfilesListBody)
-ObjectivesWorkProfilesListReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkProfilesListReplyOk, ObjectivesWorkProfilesListReplyFeatureOff, ObjectivesWorkProfilesListReplyInvalidRequest, ObjectivesWorkProfilesListReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkProfilesProposeBodyAdapter = TypeAdapter(ObjectivesWorkProfilesProposeBody)
-ObjectivesWorkProfilesProposeReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkProfilesProposeReplyOk, ObjectivesWorkProfilesProposeReplyNotFound, ObjectivesWorkProfilesProposeReplyFeatureOff, ObjectivesWorkProfilesProposeReplyInvalidRequest, ObjectivesWorkProfilesProposeReplyDirectUserRequestRequired, ObjectivesWorkProfilesProposeReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkProfilesRemoveBodyAdapter = TypeAdapter(ObjectivesWorkProfilesRemoveBody)
-ObjectivesWorkProfilesRemoveReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkProfilesRemoveReplyOk, ObjectivesWorkProfilesRemoveReplyNotFound, ObjectivesWorkProfilesRemoveReplyFeatureOff, ObjectivesWorkProfilesRemoveReplyInvalidRequest, ObjectivesWorkProfilesRemoveReplyDirectUserRequestRequired, ObjectivesWorkProfilesRemoveReplyConfirmationRequired, ObjectivesWorkProfilesRemoveReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkSessionsDisableBodyAdapter = TypeAdapter(ObjectivesWorkSessionsDisableBody)
-ObjectivesWorkSessionsDisableReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkSessionsDisableReplyOk, ObjectivesWorkSessionsDisableReplyNotFound, ObjectivesWorkSessionsDisableReplyFeatureOff, ObjectivesWorkSessionsDisableReplyInvalidRequest, ObjectivesWorkSessionsDisableReplyDirectUserRequestRequired, ObjectivesWorkSessionsDisableReplyConfirmationRequired, ObjectivesWorkSessionsDisableReplyChangeConflict, ObjectivesWorkSessionsDisableReplyRequestClosed, ObjectivesWorkSessionsDisableReplyNeedsPersonDecision, ObjectivesWorkSessionsDisableReplyRecordBusy, ObjectivesWorkSessionsDisableReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkSessionsEnableBodyAdapter = TypeAdapter(ObjectivesWorkSessionsEnableBody)
-ObjectivesWorkSessionsEnableReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkSessionsEnableReplyOk, ObjectivesWorkSessionsEnableReplyNotFound, ObjectivesWorkSessionsEnableReplyFeatureOff, ObjectivesWorkSessionsEnableReplyInvalidRequest, ObjectivesWorkSessionsEnableReplyDirectUserRequestRequired, ObjectivesWorkSessionsEnableReplyConfirmationRequired, ObjectivesWorkSessionsEnableReplyMissingSkills, ObjectivesWorkSessionsEnableReplyChangeConflict, ObjectivesWorkSessionsEnableReplyRequestClosed, ObjectivesWorkSessionsEnableReplyNeedsPersonDecision, ObjectivesWorkSessionsEnableReplyRecordBusy, ObjectivesWorkSessionsEnableReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkSessionsStartBodyAdapter = TypeAdapter(ObjectivesWorkSessionsStartBody)
-ObjectivesWorkSessionsStartReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkSessionsStartReplyOk, ObjectivesWorkSessionsStartReplyNotFound, ObjectivesWorkSessionsStartReplyFeatureOff, ObjectivesWorkSessionsStartReplyInvalidRequest, ObjectivesWorkSessionsStartReplyDirectUserRequestRequired, ObjectivesWorkSessionsStartReplyChangeConflict, ObjectivesWorkSessionsStartReplyRequestClosed, ObjectivesWorkSessionsStartReplyNeedsPersonDecision, ObjectivesWorkSessionsStartReplyRecordBusy, ObjectivesWorkSessionsStartReplyRuntimeError], Field(discriminator='outcome')])
-ObjectivesWorkSessionsStatusBodyAdapter = TypeAdapter(ObjectivesWorkSessionsStatusBody)
-ObjectivesWorkSessionsStatusReplyAdapter = TypeAdapter(Annotated[Union[ObjectivesWorkSessionsStatusReplyOk, ObjectivesWorkSessionsStatusReplyNotFound, ObjectivesWorkSessionsStatusReplyInvalidRequest, ObjectivesWorkSessionsStatusReplyRuntimeError], Field(discriminator='outcome')])
-PeopleSetStandingBodyAdapter = TypeAdapter(PeopleSetStandingBody)
-PeopleSetStandingReplyAdapter = TypeAdapter(Annotated[Union[PeopleSetStandingReplyOk, PeopleSetStandingReplyAdministratorRequired, PeopleSetStandingReplyRuntimeError], Field(discriminator='outcome')])
-PersonNotifyBodyAdapter = TypeAdapter(PersonNotifyBody)
-QuestionClosedBodyAdapter = TypeAdapter(QuestionClosedBody)
-RequestsPauseBodyAdapter = TypeAdapter(RequestsPauseBody)
-RequestsPauseReplyAdapter = TypeAdapter(Annotated[Union[RequestsPauseReplyOk, RequestsPauseReplyNotFound, RequestsPauseReplyRequestClosed, RequestsPauseReplyNotOwnRequest], Field(discriminator='outcome')])
-RequestsResumeBodyAdapter = TypeAdapter(RequestsResumeBody)
-RequestsResumeReplyAdapter = TypeAdapter(Annotated[Union[RequestsResumeReplyOk, RequestsResumeReplyNotFound, RequestsResumeReplyRequestClosed, RequestsResumeReplyNotOwnRequest], Field(discriminator='outcome')])
-RunContextSignBodyAdapter = TypeAdapter(RunContextSignBody)
-RunContextSignReplyAdapter = TypeAdapter(Annotated[Union[RunContextSignReplyOk, RunContextSignReplySignerMissing, RunContextSignReplyNotFound, RunContextSignReplyClaimNotHeld, RunContextSignReplyScheduleStopped, RunContextSignReplyScheduledJobMismatch, RunContextSignReplyHeartbeatItemNotFound, RunContextSignReplyOwnerInactive, RunContextSignReplyCheckFailed], Field(discriminator='outcome')])
-SchedulesAuthorizeAccessBodyAdapter = TypeAdapter(SchedulesAuthorizeAccessBody)
-SchedulesAuthorizeAccessReplyAdapter = TypeAdapter(Annotated[Union[SchedulesAuthorizeAccessReplyOk, SchedulesAuthorizeAccessReplyNotFound, SchedulesAuthorizeAccessReplyNotAllowed, SchedulesAuthorizeAccessReplyInvalidRequest, SchedulesAuthorizeAccessReplyRuntimeError, SchedulesAuthorizeAccessReplyScheduleWorkerPolicyRevisionConflict], Field(discriminator='outcome')])
-SchedulesDisableBodyAdapter = TypeAdapter(SchedulesDisableBody)
-SchedulesDisableReplyAdapter = TypeAdapter(Annotated[Union[SchedulesDisableReplyOk, SchedulesDisableReplyApprovalRequired, SchedulesDisableReplyNotFound, SchedulesDisableReplyNotAllowed, SchedulesDisableReplyChangedSinceRead, SchedulesDisableReplyChangeConflict, SchedulesDisableReplyRequestClosed, SchedulesDisableReplyNeedsPersonDecision, SchedulesDisableReplyRecordBusy, SchedulesDisableReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesGetBodyAdapter = TypeAdapter(SchedulesGetBody)
-SchedulesGetReplyAdapter = TypeAdapter(Annotated[Union[SchedulesGetReplyOk, SchedulesGetReplyNotFound, SchedulesGetReplyNotAllowed, SchedulesGetReplyInvalidRequest, SchedulesGetReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesInspectWorkerBodyAdapter = TypeAdapter(SchedulesInspectWorkerBody)
-SchedulesInspectWorkerReplyAdapter = TypeAdapter(Annotated[Union[SchedulesInspectWorkerReplyOk, SchedulesInspectWorkerReplyNotFound, SchedulesInspectWorkerReplyNotAllowed, SchedulesInspectWorkerReplyInvalidRequest, SchedulesInspectWorkerReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesInstallBodyAdapter = TypeAdapter(Annotated[Union[SchedulesInstallBodyUser, SchedulesInstallBodySystem], Field(discriminator='management_class')])
-SchedulesInstallReplyAdapter = TypeAdapter(Annotated[Union[SchedulesInstallReplyOk, SchedulesInstallReplyInvalidRequest, SchedulesInstallReplyIdInUse, SchedulesInstallReplyNotAllowed, SchedulesInstallReplyNotFound, SchedulesInstallReplyNotSystemManaged, SchedulesInstallReplyChangedSinceRead, SchedulesInstallReplyChangeConflict, SchedulesInstallReplyRequestClosed, SchedulesInstallReplyNeedsPersonDecision, SchedulesInstallReplyRecordBusy, SchedulesInstallReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesListBodyAdapter = TypeAdapter(SchedulesListBody)
-SchedulesListReplyAdapter = TypeAdapter(Annotated[Union[SchedulesListReplyOk, SchedulesListReplyNotAllowed, SchedulesListReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesPauseBodyAdapter = TypeAdapter(SchedulesPauseBody)
-SchedulesPauseReplyAdapter = TypeAdapter(Annotated[Union[SchedulesPauseReplyOk, SchedulesPauseReplyApprovalRequired, SchedulesPauseReplyNotFound, SchedulesPauseReplyNotAllowed, SchedulesPauseReplyChangedSinceRead, SchedulesPauseReplyChangeConflict, SchedulesPauseReplyRequestClosed, SchedulesPauseReplyNeedsPersonDecision, SchedulesPauseReplyRecordBusy, SchedulesPauseReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesPrepareAccessBodyAdapter = TypeAdapter(SchedulesPrepareAccessBody)
-SchedulesPrepareAccessReplyAdapter = TypeAdapter(Annotated[Union[SchedulesPrepareAccessReplyOk, SchedulesPrepareAccessReplyNotFound, SchedulesPrepareAccessReplyNotAllowed, SchedulesPrepareAccessReplyInvalidRequest, SchedulesPrepareAccessReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesRemoveBodyAdapter = TypeAdapter(SchedulesRemoveBody)
-SchedulesRemoveReplyAdapter = TypeAdapter(Annotated[Union[SchedulesRemoveReplyOk, SchedulesRemoveReplyApprovalRequired, SchedulesRemoveReplyNotFound, SchedulesRemoveReplyNotAllowed, SchedulesRemoveReplyChangedSinceRead, SchedulesRemoveReplyChangeConflict, SchedulesRemoveReplyRequestClosed, SchedulesRemoveReplyNeedsPersonDecision, SchedulesRemoveReplyRecordBusy, SchedulesRemoveReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesResumeBodyAdapter = TypeAdapter(SchedulesResumeBody)
-SchedulesResumeReplyAdapter = TypeAdapter(Annotated[Union[SchedulesResumeReplyOk, SchedulesResumeReplyApprovalRequired, SchedulesResumeReplyNotFound, SchedulesResumeReplyNotAllowed, SchedulesResumeReplyChangedSinceRead, SchedulesResumeReplyChangeConflict, SchedulesResumeReplyRequestClosed, SchedulesResumeReplyNeedsPersonDecision, SchedulesResumeReplyRecordBusy, SchedulesResumeReplyRuntimeError], Field(discriminator='outcome')])
-SchedulesSetWorkerBodyAdapter = TypeAdapter(SchedulesSetWorkerBody)
-SchedulesSetWorkerReplyAdapter = TypeAdapter(Annotated[Union[SchedulesSetWorkerReplyOk, SchedulesSetWorkerReplyApprovalRequired, SchedulesSetWorkerReplyNotFound, SchedulesSetWorkerReplyNotAllowed, SchedulesSetWorkerReplyChangedSinceRead, SchedulesSetWorkerReplyChangeConflict, SchedulesSetWorkerReplyRequestClosed, SchedulesSetWorkerReplyNeedsPersonDecision, SchedulesSetWorkerReplyRecordBusy, SchedulesSetWorkerReplyRuntimeError, SchedulesSetWorkerReplyInvalidRequest, SchedulesSetWorkerReplyScheduleWorkerPolicyRevisionConflict], Field(discriminator='outcome')])
-SchedulesUpdateBodyAdapter = TypeAdapter(SchedulesUpdateBody)
-SchedulesUpdateReplyAdapter = TypeAdapter(Annotated[Union[SchedulesUpdateReplyOk, SchedulesUpdateReplyApprovalRequired, SchedulesUpdateReplyNotFound, SchedulesUpdateReplyNotAllowed, SchedulesUpdateReplyChangedSinceRead, SchedulesUpdateReplyChangeConflict, SchedulesUpdateReplyRequestClosed, SchedulesUpdateReplyNeedsPersonDecision, SchedulesUpdateReplyRecordBusy, SchedulesUpdateReplyRuntimeError, SchedulesUpdateReplyInvalidRequest], Field(discriminator='outcome')])
-SessionsCloseBodyAdapter = TypeAdapter(SessionsCloseBody)
-SessionsCloseReplyAdapter = TypeAdapter(Annotated[Union[SessionsCloseReplyOk, SessionsCloseReplyNotFound, SessionsCloseReplyRuntimeError], Field(discriminator='outcome')])
-SessionsOpenBodyAdapter = TypeAdapter(SessionsOpenBody)
-SessionsOpenReplyAdapter = TypeAdapter(Annotated[Union[SessionsOpenReplyOk, SessionsOpenReplyNotAllowed, SessionsOpenReplyAlreadyPlaced, SessionsOpenReplyLimitReached, SessionsOpenReplyPartitionNotOwned, SessionsOpenReplyRuntimeError], Field(discriminator='outcome')])
-SessionsRenewBodyAdapter = TypeAdapter(SessionsRenewBody)
-SessionsRenewReplyAdapter = TypeAdapter(Annotated[Union[SessionsRenewReplyOk, SessionsRenewReplyNotFound, SessionsRenewReplyNotAllowed, SessionsRenewReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkCheckBodyAdapter = TypeAdapter(SharedWorkCheckBody)
-SharedWorkCheckReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkCheckReplyOk, SharedWorkCheckReplyNotAllowed, SharedWorkCheckReplyInvalidRequest, SharedWorkCheckReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkClaimBodyAdapter = TypeAdapter(SharedWorkClaimBody)
-SharedWorkClaimReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkClaimReplyOk, SharedWorkClaimReplyNotAllowed, SharedWorkClaimReplyInvalidRequest, SharedWorkClaimReplySensitiveContent, SharedWorkClaimReplyClaimed, SharedWorkClaimReplyRequestClosed, SharedWorkClaimReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkCountBodyAdapter = TypeAdapter(SharedWorkCountBody)
-SharedWorkCountReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkCountReplyOk, SharedWorkCountReplyNotAllowed, SharedWorkCountReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkExtendBodyAdapter = TypeAdapter(SharedWorkExtendBody)
-SharedWorkExtendReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkExtendReplyOk, SharedWorkExtendReplyNotAllowed, SharedWorkExtendReplyNotFound, SharedWorkExtendReplyLimitReached, SharedWorkExtendReplyRequestClosed, SharedWorkExtendReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkListBodyAdapter = TypeAdapter(SharedWorkListBody)
-SharedWorkListReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkListReplyOk, SharedWorkListReplyNotAllowed, SharedWorkListReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkNoteBodyAdapter = TypeAdapter(SharedWorkNoteBody)
-SharedWorkNoteReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkNoteReplyOk, SharedWorkNoteReplyNotAllowed, SharedWorkNoteReplyInvalidRequest, SharedWorkNoteReplySensitiveContent, SharedWorkNoteReplyLimitReached, SharedWorkNoteReplyRequestClosed, SharedWorkNoteReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkReleaseBodyAdapter = TypeAdapter(SharedWorkReleaseBody)
-SharedWorkReleaseReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkReleaseReplyOk, SharedWorkReleaseReplyNotFound, SharedWorkReleaseReplyRuntimeError], Field(discriminator='outcome')])
-SharedWorkWaitBodyAdapter = TypeAdapter(SharedWorkWaitBody)
-SharedWorkWaitReplyAdapter = TypeAdapter(Annotated[Union[SharedWorkWaitReplyOk, SharedWorkWaitReplyNotAllowed, SharedWorkWaitReplyInvalidRequest, SharedWorkWaitReplySensitiveContent, SharedWorkWaitReplyNotFound, SharedWorkWaitReplyHoldsClaim, SharedWorkWaitReplyNothingToWaitFor, SharedWorkWaitReplyWouldLoop, SharedWorkWaitReplyRequestClosed, SharedWorkWaitReplyRuntimeError], Field(discriminator='outcome')])
-SkillsChangedBodyAdapter = TypeAdapter(Annotated[Union[SkillsChangedBodyInstall, SkillsChangedBodyUninstall], Field(discriminator='operation')])
-StagedChangesApplyBodyAdapter = TypeAdapter(StagedChangesApplyBody)
-StagedChangesApplyReplyAdapter = TypeAdapter(Annotated[Union[StagedChangesApplyReplyOk, StagedChangesApplyReplyFailed, StagedChangesApplyReplyWaiting, StagedChangesApplyReplyAgreementRequired, StagedChangesApplyReplyAlreadyApplied, StagedChangesApplyReplyNotFound, StagedChangesApplyReplyNotAllowed, StagedChangesApplyReplyDenied, StagedChangesApplyReplyWithdrawn, StagedChangesApplyReplyChangedSinceRead, StagedChangesApplyReplyChangeConflict, StagedChangesApplyReplyRequestClosed, StagedChangesApplyReplyNeedsPersonDecision, StagedChangesApplyReplyRecordBusy, StagedChangesApplyReplyRuntimeError, StagedChangesApplyReplyRefused], Field(discriminator='outcome')])
-SteeringDecideBodyAdapter = TypeAdapter(SteeringDecideBody)
-SteeringDecideReplyAdapter = TypeAdapter(Annotated[Union[SteeringDecideReplyOk, SteeringDecideReplyNotFound, SteeringDecideReplyHoldExpired, SteeringDecideReplyExtensionUsed, SteeringDecideReplyTasksNotCovered, SteeringDecideReplyNotOwnRequest], Field(discriminator='outcome')])
-TaskAccountBodyAdapter = TypeAdapter(TaskAccountBody)
-TaskAnswerBodyAdapter = TypeAdapter(TaskAnswerBody)
-TaskClaimedBodyAdapter = TypeAdapter(TaskClaimedBody)
-TaskHandbackBodyAdapter = TypeAdapter(TaskHandbackBody)
-TaskProbeBodyAdapter = TypeAdapter(TaskProbeBody)
-TaskProbeReplyAdapter = TypeAdapter(Annotated[Union[TaskProbeReplyOk], Field(discriminator='outcome')])
-TaskProgressBodyAdapter = TypeAdapter(TaskProgressBody)
-TaskQuestionBodyAdapter = TypeAdapter(TaskQuestionBody)
-TaskReportBodyAdapter = TypeAdapter(TaskReportBody)
-TaskRequestBodyAdapter = TypeAdapter(TaskRequestBody)
-TaskResultBodyAdapter = TypeAdapter(TaskResultBody)
-TaskSteerBodyAdapter = TypeAdapter(TaskSteerBody)
-TaskStopBodyAdapter = TypeAdapter(TaskStopBody)
-TasksCancelBodyAdapter = TypeAdapter(TasksCancelBody)
-TasksCancelReplyAdapter = TypeAdapter(Annotated[Union[TasksCancelReplyOk, TasksCancelReplyNoMatchingWork, TasksCancelReplyRuntimeError], Field(discriminator='outcome')])
-TasksInventoryBodyAdapter = TypeAdapter(TasksInventoryBody)
-TasksInventoryReplyAdapter = TypeAdapter(Annotated[Union[TasksInventoryReplyOk, TasksInventoryReplyRuntimeError], Field(discriminator='outcome')])
-TasksListBodyAdapter = TypeAdapter(TasksListBody)
-TasksListReplyAdapter = TypeAdapter(Annotated[Union[TasksListReplyOk, TasksListReplyNotAllowed, TasksListReplyRuntimeError], Field(discriminator='outcome')])
-TasksListFinishedBodyAdapter = TypeAdapter(TasksListFinishedBody)
-TasksListFinishedReplyAdapter = TypeAdapter(Annotated[Union[TasksListFinishedReplyOk, TasksListFinishedReplyNotAllowed, TasksListFinishedReplyRuntimeError], Field(discriminator='outcome')])
-TasksProbeBodyAdapter = TypeAdapter(TasksProbeBody)
-TasksProbeReplyAdapter = TypeAdapter(Annotated[Union[TasksProbeReplyOk], Field(discriminator='outcome')])
-TasksProgressBodyAdapter = TypeAdapter(TasksProgressBody)
-TasksProgressReplyAdapter = TypeAdapter(Annotated[Union[TasksProgressReplyOk, TasksProgressReplyNotAllowed], Field(discriminator='outcome')])
-TasksPurgeBodyAdapter = TypeAdapter(TasksPurgeBody)
-TasksPurgeReplyAdapter = TypeAdapter(Annotated[Union[TasksPurgeReplyOk, TasksPurgeReplyQueueChanged, TasksPurgeReplyNotFound, TasksPurgeReplyNotAllowed, TasksPurgeReplyRuntimeError], Field(discriminator='outcome')])
-TasksRemoveBodyAdapter = TypeAdapter(TasksRemoveBody)
-TasksRemoveReplyAdapter = TypeAdapter(Annotated[Union[TasksRemoveReplyOk, TasksRemoveReplyQueueChanged, TasksRemoveReplyNotFound, TasksRemoveReplyNotAllowed, TasksRemoveReplyRuntimeError], Field(discriminator='outcome')])
-TasksSteerBodyAdapter = TypeAdapter(TasksSteerBody)
-TasksSteerReplyAdapter = TypeAdapter(Annotated[Union[TasksSteerReplyOk, TasksSteerReplyNotStarted, TasksSteerReplyRequestFinished, TasksSteerReplyFeatureOff, TasksSteerReplyNotAllowed], Field(discriminator='outcome')])
-TeamDeletePersonDataBodyAdapter = TypeAdapter(TeamDeletePersonDataBody)
-TeamDeletePersonDataReplyAdapter = TypeAdapter(Annotated[Union[TeamDeletePersonDataReplyOk, TeamDeletePersonDataReplyRetryLater, TeamDeletePersonDataReplyNotAllowed, TeamDeletePersonDataReplyRuntimeError], Field(discriminator='outcome')])
-TeamLinksListBodyAdapter = TypeAdapter(TeamLinksListBody)
-TeamLinksListReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksListReplyOk, TeamLinksListReplyNotAllowed, TeamLinksListReplyRuntimeError], Field(discriminator='outcome')])
-TeamLinksRevokeBodyAdapter = TypeAdapter(TeamLinksRevokeBody)
-TeamLinksRevokeReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksRevokeReplyOk, TeamLinksRevokeReplyNotFound, TeamLinksRevokeReplyNotAllowed, TeamLinksRevokeReplyRuntimeError], Field(discriminator='outcome')])
-TeamLinksSetBodyAdapter = TypeAdapter(TeamLinksSetBody)
-TeamLinksSetReplyAdapter = TypeAdapter(Annotated[Union[TeamLinksSetReplyOk, TeamLinksSetReplyInvalidScope, TeamLinksSetReplyNotAllowed, TeamLinksSetReplyRuntimeError], Field(discriminator='outcome')])
-ToolSetupRequestBodyAdapter = TypeAdapter(ToolSetupRequestBody)
-ToolSetupResultBodyAdapter = TypeAdapter(ToolSetupResultBody)
-TopicsFindThreadsBodyAdapter = TypeAdapter(TopicsFindThreadsBody)
-TopicsFindThreadsReplyAdapter = TypeAdapter(Annotated[Union[TopicsFindThreadsReplyOk, TopicsFindThreadsReplyInvalidRequest, TopicsFindThreadsReplyRuntimeError], Field(discriminator='outcome')])
-TopicsListTagsBodyAdapter = TypeAdapter(TopicsListTagsBody)
-TopicsListTagsReplyAdapter = TypeAdapter(Annotated[Union[TopicsListTagsReplyOk, TopicsListTagsReplyRuntimeError], Field(discriminator='outcome')])
-TopicsTagThreadBodyAdapter = TypeAdapter(TopicsTagThreadBody)
-TopicsTagThreadReplyAdapter = TypeAdapter(Annotated[Union[TopicsTagThreadReplyOk, TopicsTagThreadReplyNotFound, TopicsTagThreadReplyInvalidRequest, TopicsTagThreadReplyRuntimeError], Field(discriminator='outcome')])
-WaitEndedBodyAdapter = TypeAdapter(WaitEndedBody)
-AgentStateAdapter = TypeAdapter(AgentState)
-AgentSessionStateAdapter = TypeAdapter(AgentSessionState)
-AgreementStateAdapter = TypeAdapter(AgreementState)
-BlockListStateAdapter = TypeAdapter(BlockListState)
-CertificateStateAdapter = TypeAdapter(CertificateState)
-HostStateAdapter = TypeAdapter(HostState)
-PartitionOwnerStateAdapter = TypeAdapter(PartitionOwnerState)
-PlacementStateAdapter = TypeAdapter(PlacementState)
-RevocationsStateAdapter = TypeAdapter(RevocationsState)
-TeamLinkStateAdapter = TypeAdapter(TeamLinkState)
-TeamViewStateAdapter = TypeAdapter(Annotated[Union[TeamViewStateRoster, TeamViewStateTask, TeamViewStateRequest, TeamViewStateObjective, TeamViewStateTopologies], Field(discriminator='entry')])
+AccessDecisionBodyAdapter = LazyTypeAdapter(lambda: AccessDecisionBody)
+AccessRequestBodyAdapter = LazyTypeAdapter(lambda: AccessRequestBody)
+AccessResolvedBodyAdapter = LazyTypeAdapter(lambda: AccessResolvedBody)
+AccessReviewBodyAdapter = LazyTypeAdapter(lambda: AccessReviewBody)
+AccessWithdrawBodyAdapter = LazyTypeAdapter(lambda: AccessWithdrawBody)
+AccessWithdrawReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[AccessWithdrawReplyOk, ReplyErrorNotFound, ReplyErrorNotOwnRequest], Field(discriminator='outcome')])
+AgentExitBodyAdapter = LazyTypeAdapter(lambda: AgentExitBody)
+AgentExitReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[AgentExitReplyOk, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+AgentPauseBodyAdapter = LazyTypeAdapter(lambda: AgentPauseBody)
+AgentPauseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[AgentPauseReplyOk, ReplyErrorAgentExiting, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+AgentResumeBodyAdapter = LazyTypeAdapter(lambda: AgentResumeBody)
+AgentResumeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[AgentResumeReplyOk, ReplyErrorAgentExiting, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+AgentStatusBodyAdapter = LazyTypeAdapter(lambda: AgentStatusBody)
+AgentStatusReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[AgentStatusReplyOk, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+BlobsRegisterBodyAdapter = LazyTypeAdapter(lambda: BlobsRegisterBody)
+BlobsRegisterReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[BlobsRegisterReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+CredentialFormRequestBodyAdapter = LazyTypeAdapter(lambda: CredentialFormRequestBody)
+CredentialFormResultBodyAdapter = LazyTypeAdapter(lambda: CredentialFormResultBody)
+CustodyConfirmedBodyAdapter = LazyTypeAdapter(lambda: CustodyConfirmedBody)
+CustodyDecideBodyAdapter = LazyTypeAdapter(lambda: CustodyDecideBody)
+CustodyDecideReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[CustodyDecideReplyOk, ReplyErrorNotFound, CustodyDecideReplyStaleCustody, CustodyDecideReplyCustodyWindowOpen, CustodyDecideReplyLateWorkNotFound, ReplyErrorRequestClosed, ReplyErrorNotOwnRequest, CustodyDecideReplyNotAllowed], Field(discriminator='outcome')])
+CustodyMovedBodyAdapter = LazyTypeAdapter(lambda: CustodyMovedBody)
+DebugDumpBodyAdapter = LazyTypeAdapter(lambda: DebugDumpBody)
+DebugDumpReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[DebugDumpReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+DeliveryReceiptBodyAdapter = LazyTypeAdapter(lambda: DeliveryReceiptBody)
+DeliveryRefusedBodyAdapter = LazyTypeAdapter(lambda: DeliveryRefusedBody)
+DlqNoticeBodyAdapter = LazyTypeAdapter(lambda: DlqNoticeBody)
+ExternalPeersDecideBodyAdapter = LazyTypeAdapter(lambda: ExternalPeersDecideBody)
+ExternalPeersDecideReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ExternalPeersDecideReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ExternalPeersListBodyAdapter = LazyTypeAdapter(lambda: ExternalPeersListBody)
+ExternalPeersListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ExternalPeersListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ExternalPeersProposeBodyAdapter = LazyTypeAdapter(lambda: ExternalPeersProposeBody)
+ExternalPeersProposeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ExternalPeersProposeReplyOk, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ExternalPeersRecommendBodyAdapter = LazyTypeAdapter(lambda: ExternalPeersRecommendBody)
+ExternalPeersRecommendReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ExternalPeersRecommendReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ExternalPeersRevokeBodyAdapter = LazyTypeAdapter(lambda: ExternalPeersRevokeBody)
+ExternalPeersRevokeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ExternalPeersRevokeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationDecideBodyAdapter = LazyTypeAdapter(lambda: FederationDecideBody)
+FederationDecideReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationDecideReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationListBodyAdapter = LazyTypeAdapter(lambda: FederationListBody)
+FederationListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationProposeBodyAdapter = LazyTypeAdapter(lambda: FederationProposeBody)
+FederationProposeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationProposeReplyOk, ReplyErrorInvalidScope, FederationProposeReplyInviteInvalid, FederationProposeReplyInviteExpired, FederationProposeReplyInviteUsed, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationRecommendBodyAdapter = LazyTypeAdapter(lambda: FederationRecommendBody)
+FederationRecommendReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationRecommendReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationRevokeBodyAdapter = LazyTypeAdapter(lambda: FederationRevokeBody)
+FederationRevokeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationRevokeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationInvitesCreateBodyAdapter = LazyTypeAdapter(lambda: FederationInvitesCreateBody)
+FederationInvitesCreateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationInvitesCreateReplyOk, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationInvitesListBodyAdapter = LazyTypeAdapter(lambda: FederationInvitesListBody)
+FederationInvitesListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationInvitesListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+FederationInvitesRevokeBodyAdapter = LazyTypeAdapter(lambda: FederationInvitesRevokeBody)
+FederationInvitesRevokeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[FederationInvitesRevokeReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyUsed, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsAddBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsAddBody)
+HeartbeatItemsAddReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsAddReplyOk, ReplyErrorNotFound, ReplyErrorObjectiveLinkRefused, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsDisableBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsDisableBody)
+HeartbeatItemsDisableReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsDisableReplyOk, ReplyErrorNotFound, ReplyErrorObjectiveLinkRefused, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsEnableBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsEnableBody)
+HeartbeatItemsEnableReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsEnableReplyOk, ReplyErrorNotFound, ReplyErrorObjectiveLinkRefused, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsListBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsListBody)
+HeartbeatItemsListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsListReplyOk, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsRemoveBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsRemoveBody)
+HeartbeatItemsRemoveReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsRemoveReplyOk, ReplyErrorNotFound, ReplyErrorObjectiveLinkRefused, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HeartbeatItemsUpdateBodyAdapter = LazyTypeAdapter(lambda: HeartbeatItemsUpdateBody)
+HeartbeatItemsUpdateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HeartbeatItemsUpdateReplyOk, ReplyErrorNotFound, ReplyErrorObjectiveLinkRefused, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostJoinBodyAdapter = LazyTypeAdapter(lambda: HostJoinBody)
+HostJoinReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostJoinReplyOk, HostJoinReplyPending, HostJoinReplyDenied, ReplyErrorProtocolMismatchDetails, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+HostRenewBodyAdapter = LazyTypeAdapter(lambda: HostRenewBody)
+HostRenewReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostRenewReplyOk, HostRenewReplyRevoked, HostRenewReplyNeedsApproval, ReplyErrorProtocolMismatchDetails, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+HostInvitesCreateBodyAdapter = LazyTypeAdapter(lambda: HostInvitesCreateBody)
+HostInvitesCreateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostInvitesCreateReplyOk, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostInvitesListBodyAdapter = LazyTypeAdapter(lambda: HostInvitesListBody)
+HostInvitesListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostInvitesListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostInvitesRevokeBodyAdapter = LazyTypeAdapter(lambda: HostInvitesRevokeBody)
+HostInvitesRevokeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostInvitesRevokeReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyUsed, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostJoinsDecideBodyAdapter = LazyTypeAdapter(lambda: HostJoinsDecideBody)
+HostJoinsDecideReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostJoinsDecideReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostJoinsListBodyAdapter = LazyTypeAdapter(lambda: HostJoinsListBody)
+HostJoinsListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostJoinsListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostJoinsRecommendBodyAdapter = LazyTypeAdapter(lambda: HostJoinsRecommendBody)
+HostJoinsRecommendReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostJoinsRecommendReplyOk, ReplyErrorNotFound, ReplyErrorAlreadyDecided, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+HostsRetireBodyAdapter = LazyTypeAdapter(lambda: HostsRetireBody)
+HostsRetireReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[HostsRetireReplyOk, ReplyErrorNotFound, HostsRetireReplyAlreadyRetired, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+IntentSetBodyAdapter = LazyTypeAdapter(lambda: IntentSetBody)
+IntentSetReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[IntentSetReplyOk, IntentSetReplyChangedSinceRead, ReplyErrorNotFound, ReplyErrorRequestClosed, ReplyErrorNotOwnRequest], Field(discriminator='outcome')])
+KnowledgeAddNoteBodyAdapter = LazyTypeAdapter(lambda: KnowledgeAddNoteBody)
+KnowledgeAddNoteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeAddNoteReplyOk, KnowledgeAddNoteReplyPendingReview, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, KnowledgeAddNoteReplyReviewRequired, KnowledgeAddNoteReplySensitiveContent, ReplyErrorLimitReached, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeArchiveBodyAdapter = LazyTypeAdapter(lambda: KnowledgeArchiveBody)
+KnowledgeArchiveReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeArchiveReplyOk, KnowledgeArchiveReplyPendingReview, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorMergedWithTarget, KnowledgeArchiveReplyReviewRequired, KnowledgeArchiveReplySensitiveContent, ReplyErrorLimitReached, ReplyErrorPageFrozen, ReplyErrorRepeatsRecentRevision, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeCountContributionsBodyAdapter = LazyTypeAdapter(lambda: KnowledgeCountContributionsBody)
+KnowledgeCountContributionsReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeCountContributionsReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeFreezeBodyAdapter = LazyTypeAdapter(lambda: KnowledgeFreezeBody)
+KnowledgeFreezeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeFreezeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeHistoryBodyAdapter = LazyTypeAdapter(lambda: KnowledgeHistoryBody)
+KnowledgeHistoryReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeHistoryReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeListBodyAdapter = LazyTypeAdapter(lambda: KnowledgeListBody)
+KnowledgeListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeListReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeListContributionsBodyAdapter = LazyTypeAdapter(lambda: KnowledgeListContributionsBody)
+KnowledgeListContributionsReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeListContributionsReplyOk, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeMergeBodyAdapter = LazyTypeAdapter(lambda: KnowledgeMergeBody)
+KnowledgeMergeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeMergeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorMergedWithTarget, KnowledgeMergeReplyReviewRequired, KnowledgeMergeReplySensitiveContent, ReplyErrorPageFrozen, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgePublishContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgePublishContributionBody)
+KnowledgePublishContributionReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgePublishContributionReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPageExistsWithVersion, ReplyErrorMergedWithTarget, KnowledgePublishContributionReplySensitiveContent, ReplyErrorPersonalSpaceUnavailable, ReplyErrorContributionNotPending, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeReadBodyAdapter = LazyTypeAdapter(lambda: KnowledgeReadBody)
+KnowledgeReadReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeReadReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeReadContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgeReadContributionBody)
+KnowledgeReadContributionReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeReadContributionReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeRejectContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgeRejectContributionBody)
+KnowledgeRejectContributionReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeRejectContributionReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, KnowledgeRejectContributionReplySensitiveContent, ReplyErrorContributionNotPending, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeResolveNoteBodyAdapter = LazyTypeAdapter(lambda: KnowledgeResolveNoteBody)
+KnowledgeResolveNoteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeResolveNoteReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeRevertBodyAdapter = LazyTypeAdapter(lambda: KnowledgeRevertBody)
+KnowledgeRevertReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeRevertReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPageExistsWithVersion, ReplyErrorMergedWithTarget, KnowledgeRevertReplySensitiveContent, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeUnfreezeBodyAdapter = LazyTypeAdapter(lambda: KnowledgeUnfreezeBody)
+KnowledgeUnfreezeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeUnfreezeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPersonalSpaceUnavailable, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeWithdrawContributionBodyAdapter = LazyTypeAdapter(lambda: KnowledgeWithdrawContributionBody)
+KnowledgeWithdrawContributionReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeWithdrawContributionReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorContributionNotPending, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+KnowledgeWriteBodyAdapter = LazyTypeAdapter(lambda: KnowledgeWriteBody)
+KnowledgeWriteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[KnowledgeWriteReplyOk, KnowledgeWriteReplyPendingReview, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorFeatureOff, ReplyErrorPageExistsWithVersion, ReplyErrorMergedWithTarget, KnowledgeWriteReplyReviewRequired, KnowledgeWriteReplySensitiveContent, ReplyErrorLimitReached, ReplyErrorPageFrozen, ReplyErrorRepeatsRecentRevision, ReplyErrorPersonalSpaceUnavailable, KnowledgeWriteReplySavedWriteMismatch, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+LedgerFactBodyAdapter = LazyTypeAdapter(lambda: LedgerFactBody)
+MemoryCreateBodyAdapter = LazyTypeAdapter(lambda: MemoryCreateBody)
+MemoryCreateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryCreateReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, MemoryCreateReplyCapacityReached, ReplyErrorInvalidRequest, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+MemoryDeleteBodyAdapter = LazyTypeAdapter(lambda: MemoryDeleteBody)
+MemoryDeleteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryDeleteReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+MemoryListBodyAdapter = LazyTypeAdapter(lambda: MemoryListBody)
+MemoryListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+MemoryReplaceBodyAdapter = LazyTypeAdapter(lambda: MemoryReplaceBody)
+MemoryReplaceReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryReplaceReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, ReplyErrorInvalidRequest, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+MemoryShowBodyAdapter = LazyTypeAdapter(lambda: MemoryShowBody)
+MemoryShowReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryShowReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+MemoryUndoBodyAdapter = LazyTypeAdapter(lambda: MemoryUndoBody)
+MemoryUndoReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[MemoryUndoReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, ReplyErrorInvalidRequest, MemoryUndoReplyChangedSinceRead, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesAbandonBodyAdapter = LazyTypeAdapter(lambda: ObjectivesAbandonBody)
+ObjectivesAbandonReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesAbandonReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadSha256, ReplyErrorActionUnavailableWithStatus, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesActivatePlanBodyAdapter = LazyTypeAdapter(lambda: ObjectivesActivatePlanBody)
+ObjectivesActivatePlanReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesActivatePlanReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesCreateBodyAdapter = LazyTypeAdapter(lambda: ObjectivesCreateBody)
+ObjectivesCreateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesCreateReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorStatusNotSettable, ReplyErrorConfirmationRequired, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError, ReplyErrorInvalidRequest], Field(discriminator='outcome')])
+ObjectivesDeleteBodyAdapter = LazyTypeAdapter(lambda: ObjectivesDeleteBody)
+ObjectivesDeleteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesDeleteReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadSha256, ReplyErrorActionUnavailableWithStatus, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesGetBodyAdapter = LazyTypeAdapter(lambda: ObjectivesGetBody)
+ObjectivesGetReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesGetReplyOk, ReplyErrorNotFound, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesListBodyAdapter = LazyTypeAdapter(lambda: ObjectivesListBody)
+ObjectivesListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesListReplyOk, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesPauseBodyAdapter = LazyTypeAdapter(lambda: ObjectivesPauseBody)
+ObjectivesPauseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesPauseReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadSha256, ReplyErrorActionUnavailableWithStatus, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesRecordCheckpointBodyAdapter = LazyTypeAdapter(lambda: ObjectivesRecordCheckpointBody)
+ObjectivesRecordCheckpointReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesRecordCheckpointReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesResumeBodyAdapter = LazyTypeAdapter(lambda: ObjectivesResumeBody)
+ObjectivesResumeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesResumeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadSha256, ReplyErrorActionUnavailableWithStatus, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesStartTaskBodyAdapter = LazyTypeAdapter(lambda: ObjectivesStartTaskBody)
+ObjectivesStartTaskReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesStartTaskReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesStopBodyAdapter = LazyTypeAdapter(lambda: ObjectivesStopBody)
+ObjectivesStopReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesStopReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadSha256, ReplyErrorActionUnavailableWithStatus, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesUpdateProgressBodyAdapter = LazyTypeAdapter(lambda: ObjectivesUpdateProgressBody)
+ObjectivesUpdateProgressReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesUpdateProgressReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorStatusNotSettable, ReplyErrorConfirmationRequired, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError, ReplyErrorInvalidRequest], Field(discriminator='outcome')])
+ObjectivesUpdateStatusBodyAdapter = LazyTypeAdapter(lambda: ObjectivesUpdateStatusBody)
+ObjectivesUpdateStatusReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesUpdateStatusReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorStatusNotSettable, ReplyErrorConfirmationRequired, ReplyErrorChangedSinceReadSha256, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError, ReplyErrorInvalidRequest], Field(discriminator='outcome')])
+ObjectivesWorkProfilesApplyBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkProfilesApplyBody)
+ObjectivesWorkProfilesApplyReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkProfilesApplyReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorConfirmationRequired, ReplyErrorMissingSkillsList, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkProfilesListBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkProfilesListBody)
+ObjectivesWorkProfilesListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkProfilesListReplyOk, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkProfilesProposeBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkProfilesProposeBody)
+ObjectivesWorkProfilesProposeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkProfilesProposeReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkProfilesRemoveBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkProfilesRemoveBody)
+ObjectivesWorkProfilesRemoveReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkProfilesRemoveReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorConfirmationRequired, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkSessionsDisableBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkSessionsDisableBody)
+ObjectivesWorkSessionsDisableReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkSessionsDisableReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorConfirmationRequired, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkSessionsEnableBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkSessionsEnableBody)
+ObjectivesWorkSessionsEnableReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkSessionsEnableReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorConfirmationRequired, ReplyErrorMissingSkillsList, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkSessionsStartBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkSessionsStartBody)
+ObjectivesWorkSessionsStartReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkSessionsStartReplyOk, ReplyErrorNotFound, ReplyErrorFeatureOff, ReplyErrorInvalidRequest, ReplyErrorDirectUserRequestRequired, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ObjectivesWorkSessionsStatusBodyAdapter = LazyTypeAdapter(lambda: ObjectivesWorkSessionsStatusBody)
+ObjectivesWorkSessionsStatusReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[ObjectivesWorkSessionsStatusReplyOk, ReplyErrorNotFound, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+PeopleSetStandingBodyAdapter = LazyTypeAdapter(lambda: PeopleSetStandingBody)
+PeopleSetStandingReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[PeopleSetStandingReplyOk, PeopleSetStandingReplyAdministratorRequired, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+PersonNotifyBodyAdapter = LazyTypeAdapter(lambda: PersonNotifyBody)
+QuestionClosedBodyAdapter = LazyTypeAdapter(lambda: QuestionClosedBody)
+RequestsPauseBodyAdapter = LazyTypeAdapter(lambda: RequestsPauseBody)
+RequestsPauseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[RequestsPauseReplyOk, ReplyErrorNotFound, ReplyErrorRequestClosed, ReplyErrorNotOwnRequest], Field(discriminator='outcome')])
+RequestsResumeBodyAdapter = LazyTypeAdapter(lambda: RequestsResumeBody)
+RequestsResumeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[RequestsResumeReplyOk, ReplyErrorNotFound, ReplyErrorRequestClosed, ReplyErrorNotOwnRequest], Field(discriminator='outcome')])
+RunContextSignBodyAdapter = LazyTypeAdapter(lambda: RunContextSignBody)
+RunContextSignReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[RunContextSignReplyOk, RunContextSignReplySignerMissing, ReplyErrorNotFound, RunContextSignReplyClaimNotHeld, RunContextSignReplyScheduleStopped, RunContextSignReplyScheduledJobMismatch, RunContextSignReplyHeartbeatItemNotFound, RunContextSignReplyOwnerInactive, RunContextSignReplyCheckFailed], Field(discriminator='outcome')])
+SchedulesAuthorizeAccessBodyAdapter = LazyTypeAdapter(lambda: SchedulesAuthorizeAccessBody)
+SchedulesAuthorizeAccessReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesAuthorizeAccessReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorInvalidRequestWithReason, ReplyErrorRuntimeError, ReplyErrorScheduleWorkerPolicyRevisionConflict], Field(discriminator='outcome')])
+SchedulesDisableBodyAdapter = LazyTypeAdapter(lambda: SchedulesDisableBody)
+SchedulesDisableReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesDisableReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesGetBodyAdapter = LazyTypeAdapter(lambda: SchedulesGetBody)
+SchedulesGetReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesGetReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesInspectWorkerBodyAdapter = LazyTypeAdapter(lambda: SchedulesInspectWorkerBody)
+SchedulesInspectWorkerReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesInspectWorkerReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorInvalidRequestWithReason, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesInstallBodyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesInstallBodyUser, SchedulesInstallBodySystem], Field(discriminator='management_class')])
+SchedulesInstallReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesInstallReplyOk, ReplyErrorInvalidRequest, SchedulesInstallReplyIdInUse, ReplyErrorNotAllowed, ReplyErrorNotFound, SchedulesInstallReplyNotSystemManaged, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesListBodyAdapter = LazyTypeAdapter(lambda: SchedulesListBody)
+SchedulesListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesPauseBodyAdapter = LazyTypeAdapter(lambda: SchedulesPauseBody)
+SchedulesPauseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesPauseReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesPrepareAccessBodyAdapter = LazyTypeAdapter(lambda: SchedulesPrepareAccessBody)
+SchedulesPrepareAccessReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesPrepareAccessReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorInvalidRequestWithReason, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesRemoveBodyAdapter = LazyTypeAdapter(lambda: SchedulesRemoveBody)
+SchedulesRemoveReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesRemoveReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesResumeBodyAdapter = LazyTypeAdapter(lambda: SchedulesResumeBody)
+SchedulesResumeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesResumeReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SchedulesSetWorkerBodyAdapter = LazyTypeAdapter(lambda: SchedulesSetWorkerBody)
+SchedulesSetWorkerReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesSetWorkerReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError, ReplyErrorInvalidRequestWithReason, ReplyErrorScheduleWorkerPolicyRevisionConflict], Field(discriminator='outcome')])
+SchedulesUpdateBodyAdapter = LazyTypeAdapter(lambda: SchedulesUpdateBody)
+SchedulesUpdateReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SchedulesUpdateReplyOk, ReplyErrorApprovalRequiredWithChangeId, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorChangedSinceReadRecordVersion, ReplyErrorChangeConflictWithBrief, ReplyErrorRequestClosedWithState, ReplyErrorNeedsPersonDecisionWithCaseId, ReplyErrorRecordBusyWithRetryAt, ReplyErrorRuntimeError, ReplyErrorInvalidRequestWithReason], Field(discriminator='outcome')])
+SessionsCloseBodyAdapter = LazyTypeAdapter(lambda: SessionsCloseBody)
+SessionsCloseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SessionsCloseReplyOk, ReplyErrorNotFound, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SessionsOpenBodyAdapter = LazyTypeAdapter(lambda: SessionsOpenBody)
+SessionsOpenReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SessionsOpenReplyOk, ReplyErrorNotAllowed, SessionsOpenReplyAlreadyPlaced, ReplyErrorLimitReached, SessionsOpenReplyPartitionNotOwned, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SessionsRenewBodyAdapter = LazyTypeAdapter(lambda: SessionsRenewBody)
+SessionsRenewReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SessionsRenewReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkCheckBodyAdapter = LazyTypeAdapter(lambda: SharedWorkCheckBody)
+SharedWorkCheckReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkCheckReplyOk, ReplyErrorNotAllowed, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkClaimBodyAdapter = LazyTypeAdapter(lambda: SharedWorkClaimBody)
+SharedWorkClaimReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkClaimReplyOk, ReplyErrorNotAllowed, ReplyErrorInvalidRequest, ReplyErrorSensitiveContent, SharedWorkClaimReplyClaimed, ReplyErrorRequestClosed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkCountBodyAdapter = LazyTypeAdapter(lambda: SharedWorkCountBody)
+SharedWorkCountReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkCountReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkExtendBodyAdapter = LazyTypeAdapter(lambda: SharedWorkExtendBody)
+SharedWorkExtendReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkExtendReplyOk, ReplyErrorNotAllowed, ReplyErrorNotFound, ReplyErrorLimitReached, ReplyErrorRequestClosed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkListBodyAdapter = LazyTypeAdapter(lambda: SharedWorkListBody)
+SharedWorkListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkNoteBodyAdapter = LazyTypeAdapter(lambda: SharedWorkNoteBody)
+SharedWorkNoteReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkNoteReplyOk, ReplyErrorNotAllowed, ReplyErrorInvalidRequest, ReplyErrorSensitiveContent, ReplyErrorLimitReached, ReplyErrorRequestClosed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkReleaseBodyAdapter = LazyTypeAdapter(lambda: SharedWorkReleaseBody)
+SharedWorkReleaseReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkReleaseReplyOk, ReplyErrorNotFound, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SharedWorkWaitBodyAdapter = LazyTypeAdapter(lambda: SharedWorkWaitBody)
+SharedWorkWaitReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SharedWorkWaitReplyOk, ReplyErrorNotAllowed, ReplyErrorInvalidRequest, ReplyErrorSensitiveContent, ReplyErrorNotFound, SharedWorkWaitReplyHoldsClaim, SharedWorkWaitReplyNothingToWaitFor, SharedWorkWaitReplyWouldLoop, ReplyErrorRequestClosed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+SkillsChangedBodyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SkillsChangedBodyInstall, SkillsChangedBodyUninstall], Field(discriminator='operation')])
+StagedChangesApplyBodyAdapter = LazyTypeAdapter(lambda: StagedChangesApplyBody)
+StagedChangesApplyReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[StagedChangesApplyReplyOk, StagedChangesApplyReplyFailed, StagedChangesApplyReplyWaiting, StagedChangesApplyReplyAgreementRequired, StagedChangesApplyReplyAlreadyApplied, StagedChangesApplyReplyNotFound, StagedChangesApplyReplyNotAllowed, StagedChangesApplyReplyDenied, StagedChangesApplyReplyWithdrawn, StagedChangesApplyReplyChangedSinceRead, StagedChangesApplyReplyChangeConflict, StagedChangesApplyReplyRequestClosed, StagedChangesApplyReplyNeedsPersonDecision, ReplyErrorRecordBusyWithRetryAt, StagedChangesApplyReplyRuntimeError, StagedChangesApplyReplyRefused], Field(discriminator='outcome')])
+SteeringDecideBodyAdapter = LazyTypeAdapter(lambda: SteeringDecideBody)
+SteeringDecideReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[SteeringDecideReplyOk, ReplyErrorNotFound, SteeringDecideReplyHoldExpired, SteeringDecideReplyExtensionUsed, SteeringDecideReplyTasksNotCovered, ReplyErrorNotOwnRequest], Field(discriminator='outcome')])
+TaskAccountBodyAdapter = LazyTypeAdapter(lambda: TaskAccountBody)
+TaskAnswerBodyAdapter = LazyTypeAdapter(lambda: TaskAnswerBody)
+TaskClaimedBodyAdapter = LazyTypeAdapter(lambda: TaskClaimedBody)
+TaskHandbackBodyAdapter = LazyTypeAdapter(lambda: TaskHandbackBody)
+TaskProbeBodyAdapter = LazyTypeAdapter(lambda: TaskProbeBody)
+TaskProbeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TaskProbeReplyOk], Field(discriminator='outcome')])
+TaskProgressBodyAdapter = LazyTypeAdapter(lambda: TaskProgressBody)
+TaskQuestionBodyAdapter = LazyTypeAdapter(lambda: TaskQuestionBody)
+TaskReportBodyAdapter = LazyTypeAdapter(lambda: TaskReportBody)
+TaskRequestBodyAdapter = LazyTypeAdapter(lambda: TaskRequestBody)
+TaskResultBodyAdapter = LazyTypeAdapter(lambda: TaskResultBody)
+TaskSteerBodyAdapter = LazyTypeAdapter(lambda: TaskSteerBody)
+TaskStopBodyAdapter = LazyTypeAdapter(lambda: TaskStopBody)
+TasksCancelBodyAdapter = LazyTypeAdapter(lambda: TasksCancelBody)
+TasksCancelReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksCancelReplyOk, TasksCancelReplyNoMatchingWork, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksInventoryBodyAdapter = LazyTypeAdapter(lambda: TasksInventoryBody)
+TasksInventoryReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksInventoryReplyOk, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksListBodyAdapter = LazyTypeAdapter(lambda: TasksListBody)
+TasksListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksListFinishedBodyAdapter = LazyTypeAdapter(lambda: TasksListFinishedBody)
+TasksListFinishedReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksListFinishedReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksProbeBodyAdapter = LazyTypeAdapter(lambda: TasksProbeBody)
+TasksProbeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksProbeReplyOk], Field(discriminator='outcome')])
+TasksProgressBodyAdapter = LazyTypeAdapter(lambda: TasksProgressBody)
+TasksProgressReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksProgressReplyOk, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+TasksPurgeBodyAdapter = LazyTypeAdapter(lambda: TasksPurgeBody)
+TasksPurgeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksPurgeReplyOk, ReplyErrorQueueChangedWithDigest, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksRemoveBodyAdapter = LazyTypeAdapter(lambda: TasksRemoveBody)
+TasksRemoveReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksRemoveReplyOk, ReplyErrorQueueChangedWithDigest, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TasksSteerBodyAdapter = LazyTypeAdapter(lambda: TasksSteerBody)
+TasksSteerReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TasksSteerReplyOk, TasksSteerReplyNotStarted, TasksSteerReplyRequestFinished, ReplyErrorFeatureOff, ReplyErrorNotAllowed], Field(discriminator='outcome')])
+TeamDeletePersonDataBodyAdapter = LazyTypeAdapter(lambda: TeamDeletePersonDataBody)
+TeamDeletePersonDataReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TeamDeletePersonDataReplyOk, TeamDeletePersonDataReplyRetryLater, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TeamLinksListBodyAdapter = LazyTypeAdapter(lambda: TeamLinksListBody)
+TeamLinksListReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TeamLinksListReplyOk, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TeamLinksRevokeBodyAdapter = LazyTypeAdapter(lambda: TeamLinksRevokeBody)
+TeamLinksRevokeReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TeamLinksRevokeReplyOk, ReplyErrorNotFound, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TeamLinksSetBodyAdapter = LazyTypeAdapter(lambda: TeamLinksSetBody)
+TeamLinksSetReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TeamLinksSetReplyOk, ReplyErrorInvalidScope, ReplyErrorNotAllowed, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+ToolSetupRequestBodyAdapter = LazyTypeAdapter(lambda: ToolSetupRequestBody)
+ToolSetupResultBodyAdapter = LazyTypeAdapter(lambda: ToolSetupResultBody)
+TopicsFindThreadsBodyAdapter = LazyTypeAdapter(lambda: TopicsFindThreadsBody)
+TopicsFindThreadsReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TopicsFindThreadsReplyOk, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TopicsListTagsBodyAdapter = LazyTypeAdapter(lambda: TopicsListTagsBody)
+TopicsListTagsReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TopicsListTagsReplyOk, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+TopicsTagThreadBodyAdapter = LazyTypeAdapter(lambda: TopicsTagThreadBody)
+TopicsTagThreadReplyAdapter = LazyTypeAdapter(lambda: Annotated[Union[TopicsTagThreadReplyOk, ReplyErrorNotFound, ReplyErrorInvalidRequest, ReplyErrorRuntimeError], Field(discriminator='outcome')])
+WaitEndedBodyAdapter = LazyTypeAdapter(lambda: WaitEndedBody)
+AgentStateAdapter = LazyTypeAdapter(lambda: AgentState)
+AgentSessionStateAdapter = LazyTypeAdapter(lambda: AgentSessionState)
+AgreementStateAdapter = LazyTypeAdapter(lambda: AgreementState)
+BlockListStateAdapter = LazyTypeAdapter(lambda: BlockListState)
+CertificateStateAdapter = LazyTypeAdapter(lambda: CertificateState)
+HostStateAdapter = LazyTypeAdapter(lambda: HostState)
+PartitionOwnerStateAdapter = LazyTypeAdapter(lambda: PartitionOwnerState)
+PlacementStateAdapter = LazyTypeAdapter(lambda: PlacementState)
+RevocationsStateAdapter = LazyTypeAdapter(lambda: RevocationsState)
+TeamLinkStateAdapter = LazyTypeAdapter(lambda: TeamLinkState)
+TeamViewStateAdapter = LazyTypeAdapter(lambda: Annotated[Union[TeamViewStateRoster, TeamViewStateTask, TeamViewStateRequest, TeamViewStateObjective, TeamViewStateTopologies], Field(discriminator='entry')])

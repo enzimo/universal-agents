@@ -518,6 +518,7 @@ class UniversalAgent(BaseModel):
         default=TRANSPORT_DEFAULTS.process_consumer_inactive_threshold_seconds.value,
         gt=0,
     )
+    nats_tls: Dict[str, Any] = Field(default_factory=dict)
 
     # Queue mappings
     named_agent_type_queue_map: Dict[str, str] = Field(
@@ -1484,6 +1485,7 @@ class UniversalAgent(BaseModel):
             nats_process_consumer_inactive_threshold_seconds=(
                 self.nats_process_consumer_inactive_threshold_seconds
             ),
+            nats_tls=self.nats_tls,
         )
 
         self._strands_model = self._configure_model()
@@ -1725,6 +1727,16 @@ class UniversalAgent(BaseModel):
     @staticmethod
     def _task_response_history_transport_copy(*args, **kwargs):
         return delegation_runtime._task_response_history_transport_copy(*args, **kwargs)
+
+    @property
+    def activity_client(self) -> Optional[ActivityCollectorClient]:
+        """Public read-only accessor for the agent's activity collector client."""
+        return self._activity_client
+
+    @property
+    def telemetry_capture_settings(self) -> Optional[Any]:
+        """Public read-only accessor for the agent's telemetry capture settings."""
+        return self._telemetry_capture_settings
 
     def emit_telemetry_turn(self, turn: Dict[str, Any]) -> None:
         """Best-effort enqueue of a per-turn telemetry record into the isolated turn buffer."""
@@ -2646,9 +2658,10 @@ class UniversalAgent(BaseModel):
             return
         try:
             effective_is_exiting = is_exiting or self._should_exit.is_set()
+            status = await self.get_self_status_async(is_exiting=effective_is_exiting)
             await self._agent_state_io.run(
                 self._agent_state_store.upsert,
-                self.get_self_status(is_exiting=effective_is_exiting),
+                status,
             )
         except Exception as exc:
             # The liveness rules read this row's time; the next refresh, at most
@@ -4893,23 +4906,18 @@ class UniversalAgent(BaseModel):
         register_confirmation_timeout_handback_hook()
         await self._connect_nats()
 
-    def get_self_status(
+    def _assemble_self_status(
         self,
-        info_type: ControlType = ControlType.STATUS_REQUEST_BASIC,
-        is_exiting=False,
+        *,
+        info_type: ControlType,
+        is_exiting: bool,
+        current_task_id: Optional[str],
+        pressure_snapshot: Dict[str, Any],
+        pressure_error: Optional[str],
+        current_task_status: Any,
     ) -> AgentStatus:
-        """
-        Generates an AgentStatus message containing the agent's current status.
-
-        Args:
-            info_type (ControlType, optional): The desired level of information.
-            is_exiting (bool, optional): If True, indicates that the agent is exiting.
-
-        Returns:
-            AgentStatus: A message containing the agent's status information.
-        """
         status_metrics = self._build_status_metrics()
-        diagnostic_dict = {
+        diagnostic_dict: Dict[str, Any] = {
             "user_routing_key": self.user_input_queue_name,
             "self_routing_key": self.id,
             "memory_graph_enabled": self.memory_graph_enabled,
@@ -4938,20 +4946,10 @@ class UniversalAgent(BaseModel):
             diagnostic_dict["skill_catalog_refresh_error"] = (
                 self._skill_catalog_runtime_state.last_error
             )
-
-        pressure_snapshot: Dict[str, Any] = {}
-        try:
-            from custom_tools.providers.diagnostics import (
-                build_runtime_pressure_snapshot,
-            )
-
-            if self.task_manager.current_task_id:
-                pressure_snapshot = build_runtime_pressure_snapshot(
-                    self, self.task_manager.current_task_id
-                )
-                diagnostic_dict["runtime_pressure"] = pressure_snapshot
-        except Exception as exc:
-            diagnostic_dict["runtime_pressure_error"] = str(exc)
+        if pressure_snapshot:
+            diagnostic_dict["runtime_pressure"] = pressure_snapshot
+        if pressure_error:
+            diagnostic_dict["runtime_pressure_error"] = pressure_error
 
         # Get tool names - handle both function-based tools and class-based tools
         tool_names = []
@@ -4987,7 +4985,7 @@ class UniversalAgent(BaseModel):
             top_level_queue_depth=status_metrics["top_level_queue_depth"],
             waiting_top_level_task_count=status_metrics["waiting_top_level_task_count"],
             deferred_message_count=status_metrics["deferred_message_count"],
-            current_task_id=pressure_snapshot.get("current_task_id"),
+            current_task_id=pressure_snapshot.get("current_task_id") or current_task_id,
             current_task_age_seconds=pressure_snapshot.get("task_age_seconds"),
             context_window_tokens=pressure_snapshot.get("context_window_tokens"),
             estimated_context_tokens=pressure_snapshot.get("estimated_context_tokens"),
@@ -5009,14 +5007,12 @@ class UniversalAgent(BaseModel):
         )
 
         if info_type == ControlType.STATUS_REQUEST_FULL:
-            diagnostic_dict["current_task_id"] = self.task_manager.current_task_id
+            diagnostic_dict["current_task_id"] = current_task_id
             # Several turns may run at once (custom_agents.execution_lanes).
             diagnostic_dict["running_task_ids"] = running_turn_task_ids(self)
             diagnostic_dict["execution_lanes"] = self._execution_lanes.held_lanes()
-            if self.task_manager.current_task_id:
-                diagnostic_dict["current_task_status"] = self.task_manager.get_task(
-                    task_id=diagnostic_dict["current_task_id"]
-                ).task_state
+            if current_task_status is not None:
+                diagnostic_dict["current_task_status"] = current_task_status
 
             diagnostic_dict["model_temperature"] = self.temperature
             diagnostic_dict["uptime"] = self._format_uptime()
@@ -5036,6 +5032,83 @@ class UniversalAgent(BaseModel):
 
         agent_status.diagnostic = diagnostic_dict
         return agent_status
+
+    def get_self_status(
+        self,
+        info_type: ControlType = ControlType.STATUS_REQUEST_BASIC,
+        is_exiting=False,
+    ) -> AgentStatus:
+        """Generates an AgentStatus message containing the agent's current status (sync tool path)."""
+
+        current_task_id = self.task_manager.current_task_id
+        pressure_snapshot: Dict[str, Any] = {}
+        pressure_error: Optional[str] = None
+        try:
+            from custom_tools.providers.diagnostics import (
+                build_runtime_pressure_snapshot,
+            )
+
+            if current_task_id:
+                pressure_snapshot = build_runtime_pressure_snapshot(
+                    self, current_task_id
+                )
+        except Exception as exc:
+            pressure_error = str(exc)
+
+        current_task_status = None
+        if info_type == ControlType.STATUS_REQUEST_FULL and current_task_id:
+            current_task = self.task_manager.get_task(task_id=current_task_id)
+            if current_task is not None:
+                current_task_status = current_task.task_state
+
+        return self._assemble_self_status(
+            info_type=info_type,
+            is_exiting=bool(is_exiting),
+            current_task_id=current_task_id,
+            pressure_snapshot=pressure_snapshot,
+            pressure_error=pressure_error,
+            current_task_status=current_task_status,
+        )
+
+    async def get_self_status_async(
+        self,
+        info_type: ControlType = ControlType.STATUS_REQUEST_BASIC,
+        is_exiting: bool = False,
+    ) -> AgentStatus:
+        """Async variant of ``get_self_status`` safe to call on the agent's owning event loop."""
+
+        current_task_id = self.task_manager.current_task_id
+        pressure_snapshot: Dict[str, Any] = {}
+        pressure_error: Optional[str] = None
+        try:
+            from custom_tools.providers.diagnostics import (
+                build_runtime_pressure_snapshot_async,
+            )
+
+            if current_task_id:
+                pressure_snapshot = await build_runtime_pressure_snapshot_async(
+                    self, current_task_id
+                )
+        except Exception as exc:
+            pressure_error = str(exc)
+
+        current_task_status = None
+        if info_type == ControlType.STATUS_REQUEST_FULL and current_task_id:
+            current_task = await self.task_manager.operations_runtime.run(
+                self.task_manager.get_task,
+                task_id=current_task_id,
+            )
+            if current_task is not None:
+                current_task_status = current_task.task_state
+
+        return self._assemble_self_status(
+            info_type=info_type,
+            is_exiting=bool(is_exiting),
+            current_task_id=current_task_id,
+            pressure_snapshot=pressure_snapshot,
+            pressure_error=pressure_error,
+            current_task_status=current_task_status,
+        )
 
     async def _handle_task_query_message(self, *args, **kwargs):
         return await task_message_runtime._handle_task_query_message(

@@ -38,7 +38,7 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from runtime_settings.instance_layout import InstanceLayout, resolve_instance_path
 from team_transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
@@ -73,6 +73,7 @@ from assistant_gateway.config import (
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
+from runtime_settings.secrets_source import resolve_launch_env_file_path
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
@@ -82,7 +83,15 @@ from runtime_settings.security import (
     removed_signing_key_env_names,
 )
 from runtime_settings.services import reject_removed_web_service_env_vars
-from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS, reject_removed_nats_auth_env_vars
+from runtime_settings.transport import (
+    NATS_TLS_CA_CERT_ENV,
+    NATS_TLS_CHECK_HOSTNAME_ENV,
+    NATS_TLS_CLIENT_CERT_ENV,
+    NATS_TLS_CLIENT_KEY_ENV,
+    REMOVED_NATS_AUTH_ENV_VARS,
+    reject_plaintext_remote_nats_env_vars,
+    reject_removed_nats_auth_env_vars,
+)
 from assistant_gateway.config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
@@ -435,30 +444,18 @@ def resolve_env_file_path(
     reports it.
     """
 
-    if config.launch.secrets_from_environment:
-        if explicit_env_path:
-            raise ValueError(
-                f"An env file was given ({explicit_env_path}), but launch.secrets_source is "
-                "environment, so secrets come only from environment variables and Docker secrets. "
-                "Remove --env (or TEAM_ASSISTANT_ENV_FILE), or set launch.secrets_source to env_file."
-            )
-        if report_ignored_env_file:
-            _warn_ignored_team_env(config)
-        return None
-    raw_path = explicit_env_path or config.launch.env_file_path
-    if not raw_path:
-        return None
-    env_path = Path(raw_path).expanduser().resolve()
-    if not env_path.exists():
-        if explicit_env_path:
-            raise FileNotFoundError(f"Explicit env file does not exist: {env_path}")
-        LOGGER.warning(
+    resolved = resolve_launch_env_file_path(
+        secrets_source=config.launch.secrets_source,
+        configured_env_file_path=config.launch.env_file_path,
+        explicit_env_path=explicit_env_path,
+        instance_root=config.instance_root_path,
+        on_missing_configured=lambda env_path: LOGGER.warning(
             "Configured env file does not exist at %s; continuing without it.", env_path
-        )
-        return None
-    if not env_path.is_file():
-        raise ValueError(f"Env path is not a file: {env_path}")
-    return env_path
+        ),
+    )
+    if config.launch.secrets_from_environment and report_ignored_env_file:
+        _warn_ignored_team_env(config)
+    return resolved
 
 
 def warn_missing_environment_secrets(
@@ -635,6 +632,14 @@ def build_instance_env_defaults(
         env_defaults["INTERNAL_WEBSITE_DOCS_ROOT"] = internal_website.docs_root
     if internal_website.skills_dir:
         env_defaults["INTERNAL_WEBSITE_SKILLS_DIR"] = internal_website.skills_dir
+    if config.transport.tls.ca_cert_path:
+        env_defaults[NATS_TLS_CA_CERT_ENV] = config.transport.tls.ca_cert_path
+    if config.transport.tls.client_cert_path:
+        env_defaults[NATS_TLS_CLIENT_CERT_ENV] = config.transport.tls.client_cert_path
+    if config.transport.tls.client_key_path:
+        env_defaults[NATS_TLS_CLIENT_KEY_ENV] = config.transport.tls.client_key_path
+    if not config.transport.tls.check_hostname:
+        env_defaults[NATS_TLS_CHECK_HOSTNAME_ENV] = "false"
     env_defaults["SECURE_TOOL_BROKER_INTERNAL_BASE_URL"] = broker_internal_base_url
     explicit_security_fields = getattr(config.security_layer, "model_fields_set", set())
     if (
@@ -867,6 +872,7 @@ def build_process_env(
     reject_removed_secure_cli_env_var(runtime_env)
     reject_removed_web_service_env_vars(runtime_env)
     reject_removed_nats_auth_env_vars(runtime_env)
+    reject_plaintext_remote_nats_env_vars(runtime_env)
     if not allow_legacy_signing_keys:
         reject_removed_signing_key_env_vars(runtime_env)
     materialize_secret_file_envs(runtime_env)
@@ -874,6 +880,18 @@ def build_process_env(
     process_env.update(env_file_values)
     process_env.update(ambient_env)
     materialize_secret_file_envs(process_env)
+    reject_plaintext_remote_nats_env_vars(process_env)
+    for tls_env_key in (
+        NATS_TLS_CA_CERT_ENV,
+        NATS_TLS_CLIENT_CERT_ENV,
+        NATS_TLS_CLIENT_KEY_ENV,
+    ):
+        resolved_tls = resolve_instance_path(
+            process_env.get(tls_env_key),
+            instance_root_path=config.instance_root_path,
+        )
+        if resolved_tls is not None:
+            process_env[tls_env_key] = resolved_tls
     # This convenience value must reflect the final env precedence, not the instance defaults.
     explicit_website_base_url = str(
         runtime_env.get("INTERNAL_WEBSITE_BASE_URL") or ""
@@ -1896,6 +1914,44 @@ def build_activity_collector_command(
     from activity_collector.binary import build_telemetry_serve_command
 
     return build_telemetry_serve_command()
+
+
+async def exec_or_run_telemetry_serve(
+    command: list[str],
+    child_env: dict[str, str],
+) -> None:
+    """Run ``ua-telemetry serve`` directly (``os.execve`` on POSIX, supervised subprocess otherwise)."""
+    import asyncio
+
+    if os.name == "posix":
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execve(command[0], command, child_env)
+
+    proc = await asyncio.create_subprocess_exec(*command, env=child_env)
+    try:
+        returncode = await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        raise
+    if returncode != 0:
+        raise RuntimeError(f"ua-telemetry serve exited with status {returncode}.")
+
+
+def run_telemetry_cli_subprocess(
+    binary: Path,
+    forwarded: list[str],
+    child_env: dict[str, str],
+) -> int:
+    """Execute the ``ua-telemetry`` CLI binary with the prepared environment."""
+    proc = subprocess.run([str(binary), *forwarded], env=child_env, check=False)
+    return int(proc.returncode)
 
 
 def build_activity_collector_restart_refresher(

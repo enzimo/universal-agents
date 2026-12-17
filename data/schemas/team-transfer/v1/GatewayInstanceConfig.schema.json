@@ -3198,6 +3198,55 @@
       "title": "NatsAccountSettings",
       "type": "object"
     },
+    "NatsTlsSettings": {
+      "additionalProperties": false,
+      "description": "``transport.tls``: TLS certificate settings for ``tls://`` NATS endpoints.\n\nWhen connecting to an external NATS server with a private CA certificate, set\n``ca_cert_path`` (or ``NATS_TLS_CA_CERT``) to the PEM CA bundle. Set both\n``client_cert_path`` and ``client_key_path`` for mTLS. When every configured\nendpoint is loopback ``nats://``, these settings are ignored so local loopback\nconnections do not force TLS.",
+      "properties": {
+        "ca_cert_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ca Cert Path"
+        },
+        "check_hostname": {
+          "default": true,
+          "title": "Check Hostname",
+          "type": "boolean"
+        },
+        "client_cert_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client Cert Path"
+        },
+        "client_key_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Client Key Path"
+        }
+      },
+      "title": "NatsTlsSettings",
+      "type": "object"
+    },
     "NetworkSettings": {
       "properties": {
         "public_origin": {
@@ -4483,6 +4532,9 @@
           "default": "",
           "title": "Subject Prefix",
           "type": "string"
+        },
+        "tls": {
+          "$ref": "#/$defs/NatsTlsSettings"
         },
         "type": {
           "default": "nats",

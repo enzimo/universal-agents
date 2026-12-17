@@ -63,49 +63,10 @@
       "additionalProperties": false
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "protocol_mismatch"
-        },
-        "accepted": {
-          "$ref": "../common.schema.json#/$defs/protocol_label"
-        },
-        "accepted_contract_sha256": {
-          "description": "The contract digest the installation authority runs, so a host that runs the same label can see that its contract differs (README, \"Versions\").",
-          "$ref": "../common.schema.json#/$defs/contract_sha256"
-        },
-        "install": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 500
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome",
-        "accepted",
-        "accepted_contract_sha256",
-        "install"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_protocol_mismatch_details"
     },
     {
-      "type": "object",
-      "properties": {
-        "outcome": {
-          "const": "not_allowed"
-        },
-        "message": {
-          "$ref": "../common.schema.json#/$defs/short_text"
-        }
-      },
-      "required": [
-        "outcome"
-      ],
-      "additionalProperties": false
+      "$ref": "../common.schema.json#/$defs/reply_error_not_allowed"
     }
   ]
 }

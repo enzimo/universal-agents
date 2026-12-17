@@ -2160,7 +2160,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
         current.owner_person_id = verified_owner
         if received_attachments is not None:
             current.received_request_attachments = received_attachments
-        self.task_manager._persist_runtime_state()
+        self.task_manager._persist_runtime_state(task_id=task_id, single_task=True)
         if getattr(updated_meta, "conversation_id", None):
             record_task_conversation_history(
                 task_manager=self.task_manager,

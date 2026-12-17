@@ -31,6 +31,7 @@ from custom_transport.nats_adapter import (
     NatsJwtCredentialSource,
     NatsTransportAdapter,
     NatsTransportConfig,
+    nats_transport_config_from_settings,
 )
 from custom_transport.protocol1.bootstrap import BootstrapError, read_bundle
 from custom_transport.protocol1.host_keys import KeyFileError, load_authority_keys, load_host_keys
@@ -73,12 +74,9 @@ def transport_config(
 ) -> NatsTransportConfig:
     """The authority's NATS connection: the instance's servers, JWT credential source, and reply inbox."""
 
-    transport = config.transport
-    servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
-    return NatsTransportConfig(
-        servers=servers,
+    return nats_transport_config_from_settings(
+        config.transport,
         name=f"{config.instance_name}-installation-authority",
-        subject_prefix=transport.subject_prefix,
         # It uses protocol 1's streams and buckets only, not the team's old work streams.
         jetstream_enabled=False,
         credential_source=credential_source,
@@ -94,12 +92,9 @@ def system_transport_config(
 ) -> NatsTransportConfig:
     """The authority's bundled-server ``$SYS`` NATS connection for instant revocation."""
 
-    transport = config.transport
-    servers = list(transport.nats_servers or ([transport.nats_url] if transport.nats_url else []))
-    return NatsTransportConfig(
-        servers=servers,
+    return nats_transport_config_from_settings(
+        config.transport,
         name=f"{config.instance_name}-installation-authority-sys",
-        subject_prefix=transport.subject_prefix,
         jetstream_enabled=False,
         credential_source=credential_source,
         reply_inbox_runtime=sys_runtime,

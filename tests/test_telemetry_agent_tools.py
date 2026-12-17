@@ -95,7 +95,7 @@ def _fake_agent(
         agent_type=named_agent_type,
         access_role=access_role,
         activity_collector_base_url=activity_collector_base_url,
-        _activity_client=activity_client,
+        activity_client=activity_client,
         _activity_collector_agent_query_token=token_override,
         task_manager=tm,
         test_task_id="task_active" if meta is not None else None,

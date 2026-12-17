@@ -95,13 +95,9 @@ def _timestamp(value: Any) -> Optional[str]:
     return format_timestamp(moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc))
 
 
-def status_reply(agent: Any, *, full: bool) -> dict[str, Any]:
-    """The ``agent.status`` answer from the agent's own status (module docstring)."""
-
+def _format_status_reply(status: Any, *, full: bool) -> dict[str, Any]:
     import re
 
-    status = agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL if full else
-                                   ControlType.STATUS_REQUEST_BASIC)
     reply: dict[str, Any] = {
         "outcome": "ok", "agent_type": str(status.named_agent_type), "is_lead": bool(status.is_team_lead),
         "paused": bool(status.is_paused), "executing": bool(status.is_executing),
@@ -149,6 +145,26 @@ def status_reply(agent: Any, *, full: bool) -> dict[str, Any]:
     return reply
 
 
+def status_reply(agent: Any, *, full: bool) -> dict[str, Any]:
+    """The ``agent.status`` answer from the agent's own status (module docstring)."""
+
+    status = agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL if full else
+                                   ControlType.STATUS_REQUEST_BASIC)
+    return _format_status_reply(status, full=full)
+
+
+async def status_reply_async(agent: Any, *, full: bool) -> dict[str, Any]:
+    """Async ``agent.status`` answer safe on the agent's owning event loop."""
+
+    info_type = ControlType.STATUS_REQUEST_FULL if full else ControlType.STATUS_REQUEST_BASIC
+    async_getter = getattr(agent, "get_self_status_async", None)
+    if callable(async_getter):
+        status = await async_getter(info_type=info_type)
+    else:
+        status = agent.get_self_status(info_type=info_type)
+    return _format_status_reply(status, full=full)
+
+
 async def agent_status(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     full = verified.raw["body"]["level"] == "full"
     if full and not _from_lead(verified):
@@ -157,7 +173,7 @@ async def agent_status(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
 
     # As the status request did: a skill change this agent missed is picked up before it answers.
     await repair_agent_skill_catalog(agent, reason="agent_status_request")
-    return status_reply(agent, full=full)
+    return await status_reply_async(agent, full=full)
 
 
 def _exiting(agent: Any) -> bool:

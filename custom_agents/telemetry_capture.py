@@ -26,7 +26,7 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 from uuid import uuid4
 
 from custom_agents.otel_runtime import current_trace_context
@@ -658,6 +658,17 @@ def _lookup_active_task_and_info(
     return resolved_task_id, resolved_info, active_meta
 
 
+_VERIFIED_PERSON_RESOLVER: Optional[Callable[[Any], Optional[str]]] = None
+
+
+def register_verified_person_resolver(
+    resolver: Callable[[Any], Optional[str]],
+) -> None:
+    """Register the verified-person lookup callback from ``custom_agents.access_runtime``."""
+    global _VERIFIED_PERSON_RESOLVER
+    _VERIFIED_PERSON_RESOLVER = resolver
+
+
 def resolve_telemetry_visibility(
     agent: Any,
     *,
@@ -692,10 +703,16 @@ def resolve_telemetry_visibility(
     if resolved_info is not None:
         verified_owner = _clean_optional_str(getattr(resolved_info, "owner_person_id", None))
     elif agent is not None:
-        from custom_agents.access_runtime import verified_person_id
+        resolver = _VERIFIED_PERSON_RESOLVER
+        if resolver is None:
+            LOGGER.warning(
+                "Verified person resolver is not registered during telemetry visibility resolution; failing closed. "
+                "event=telemetry_visibility_lookup_failed stage=verified_person_id"
+            )
+            return "private_unowned", None
 
         try:
-            verified_owner = _clean_optional_str(verified_person_id(agent))
+            verified_owner = _clean_optional_str(resolver(agent))
         except Exception as exc:  # noqa: BLE001 - F2: fail closed immediately on verification errors
             LOGGER.warning(
                 "Verified person identity lookup failed during telemetry visibility resolution; failing closed. "
@@ -1263,7 +1280,7 @@ def build_ua_trace_attributes(
 def get_agent_capture_settings(agent: Any) -> TelemetryCaptureSettings:
     """Resolve ``TelemetryCaptureSettings`` from ``agent`` with safe defaults."""
 
-    existing = getattr(agent, "_telemetry_capture_settings", None)
+    existing = getattr(agent, "telemetry_capture_settings", None)
     if isinstance(existing, TelemetryCaptureSettings):
         return existing
     return TelemetryCaptureSettings(

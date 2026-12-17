@@ -13,7 +13,8 @@ import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -22,9 +23,15 @@ if TYPE_CHECKING:
 
 from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.jetstream_account import reported_bytes, request_account_info
+from custom_transport.tls_policy import prepare_nats_tls_options
 from custom_transport.unexpected_close import (
     UnexpectedCloseHandler,
     format_error_summary,
+)
+from runtime_settings.transport import (
+    TransportSettings,
+    is_local_nats_endpoint,
+    nats_endpoint_host,
 )
 
 # Bounded attempt count for the initial connect() handshake so unreachable
@@ -248,13 +255,28 @@ async def bootstrap_join_connection(
     connect_timeout: Optional[float] = None,
     max_connect_attempts: int = 10,
     retry_delay_seconds: float = 0.25,
+    tls_ca_cert_path: Optional[Path | str] = None,
+    tls_client_cert_path: Optional[Path | str] = None,
+    tls_client_key_path: Optional[Path | str] = None,
+    tls_check_hostname: bool = True,
 ) -> AsyncIterator[Any]:
     """Open a short-lived ``joining_host`` NATS connection on ``_INBOX.<runtime>.join`` and always close it.
 
     Enforces contract README line 1687: a joined host never reuses ``_INBOX.<runtime>.join.>``
-    after ``host.join`` completes. Boundedly retries transient TCP/connect errors while NATS
-    is starting (C16), while failing immediately on credential refusals.
+    after ``host.join`` completes. Enforces remote NATS TLS policy before opening any socket
+    and fails immediately on plaintext non-loopback endpoints or missing CA certificates.
+    Boundedly retries transient TCP/connect errors while NATS is starting (C16), while failing
+    immediately on credential refusals.
     """
+
+    validated_servers, tls_context = prepare_nats_tls_options(
+        servers,
+        ca_cert_path=tls_ca_cert_path,
+        client_cert_path=tls_client_cert_path,
+        client_key_path=tls_client_key_path,
+        check_hostname=tls_check_hostname,
+        allow_loopback_plaintext=True,
+    )
 
     from nats.aio.client import Client as NatsClient
 
@@ -271,7 +293,7 @@ async def bootstrap_join_connection(
                 auth_refused = True
 
         kwargs: dict[str, Any] = {
-            "servers": list(servers),
+            "servers": list(validated_servers),
             "allow_reconnect": False,
             "inbox_prefix": f"_INBOX.{runtime}.join".encode("ascii"),
             "user_jwt_cb": source.user_jwt_cb,
@@ -282,6 +304,8 @@ async def bootstrap_join_connection(
             kwargs["name"] = name
         if connect_timeout is not None:
             kwargs["connect_timeout"] = connect_timeout
+        if tls_context is not None:
+            kwargs["tls"] = tls_context
         candidate = NatsClient()
         try:
             await candidate.connect(**kwargs)
@@ -328,6 +352,7 @@ class _ConnectionLifecycle:
     last_reconnect_log_attempt: int = 0
     fatal_error: Optional[BaseException] = None
     force_close_task: Optional[asyncio.Task[Any]] = None
+    tls_enabled: bool = False
 
 
 def _make_operator_nats_client(
@@ -537,6 +562,11 @@ class NatsTransportConfig:
     max_reconnect_attempts: int = -1
     initial_connect_max_reconnect_attempts: int = DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS
     reconnect_time_wait_seconds: float = DEFAULT_RECONNECT_TIME_WAIT_SECONDS
+    # Optional TLS settings applied when servers use tls:// (ignored on loopback-only nats://).
+    tls_ca_cert_path: Optional[Path] = None
+    tls_client_cert_path: Optional[Path] = None
+    tls_client_key_path: Optional[Path] = None
+    tls_check_hostname: bool = True
 
     def __post_init__(self) -> None:
         # nats-py only evicts unreachable servers when max_reconnect_attempts > 0;
@@ -545,6 +575,222 @@ class NatsTransportConfig:
             raise ValueError("initial_connect_max_reconnect_attempts must be at least 1.")
         if self.reconnect_time_wait_seconds < 0:
             raise ValueError("reconnect_time_wait_seconds must be non-negative.")
+
+
+def _optional_path(value: Optional[Path | str]) -> Optional[Path]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return Path(text) if text else None
+
+
+_UNREADABLE_SERVER_ENDPOINT = "<unreadable>"
+
+
+def _server_endpoint_text(raw: Any) -> str:
+    """Normalize a NATS URL string, ParseResult, or URL-like object without leaking credentials."""
+
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.strip()
+    if getattr(raw, "hostname", None):
+        return _strip_url_credentials(raw)
+    if hasattr(raw, "geturl"):
+        return str(raw.geturl()).strip()
+    return _UNREADABLE_SERVER_ENDPOINT
+
+
+def _disallowed_plaintext_hosts(nc: Any, *, tls_enabled: bool) -> list[str]:
+    """Return non-loopback hosts reported on a plaintext client's connected or discovered servers."""
+
+    if tls_enabled or nc is None:
+        return []
+    candidates: list[str] = []
+    connected = getattr(nc, "connected_url", None)
+    if connected is not None:
+        candidates.append(_server_endpoint_text(connected))
+    discovered = getattr(nc, "discovered_servers", None)
+    if discovered:
+        for item in discovered:
+            candidates.append(_server_endpoint_text(item))
+    disallowed: list[str] = []
+    for text in candidates:
+        if not text:
+            continue
+        if text == _UNREADABLE_SERVER_ENDPOINT:
+            if _UNREADABLE_SERVER_ENDPOINT not in disallowed:
+                disallowed.append(_UNREADABLE_SERVER_ENDPOINT)
+            continue
+        if not is_local_nats_endpoint(text):
+            host = nats_endpoint_host(text)
+            if host not in disallowed:
+                disallowed.append(host)
+    return disallowed
+
+
+def _plaintext_cluster_refusal_error(hosts: Sequence[str]) -> ValueError:
+    joined = ", ".join(hosts)
+    return ValueError(
+        f"Plaintext loopback NATS connection received non-loopback server address(es) ({joined}); "
+        "refusing to connect or reconnect across machines without TLS. "
+        "Set no_advertise: true in the NATS server cluster block, or switch all NATS servers to tls://."
+    )
+
+
+@dataclass(frozen=True)
+class NatsTlsOptions:
+    """Typed NATS TLS client options passed into ``nats_transport_config_from_settings``."""
+
+    ca_cert_path: Optional[Path] = None
+    client_cert_path: Optional[Path] = None
+    client_key_path: Optional[Path] = None
+    check_hostname: bool = True
+
+    @classmethod
+    def from_transport_settings(cls, transport: TransportSettings) -> "NatsTlsOptions":
+        tls = transport.tls
+        return cls(
+            ca_cert_path=_optional_path(tls.ca_cert_path),
+            client_cert_path=_optional_path(tls.client_cert_path),
+            client_key_path=_optional_path(tls.client_key_path),
+            check_hostname=bool(tls.check_hostname),
+        )
+
+    @classmethod
+    def from_mapping(cls, raw: Optional[Mapping[str, Any]]) -> "NatsTlsOptions":
+        if raw is None:
+            return cls()
+        if not isinstance(raw, Mapping):
+            raise TypeError(
+                f"NatsTlsOptions.from_mapping expects a mapping, got {type(raw).__name__}."
+            )
+        unknown = set(raw) - {
+            "ca_cert_path",
+            "client_cert_path",
+            "client_key_path",
+            "check_hostname",
+        }
+        if unknown:
+            raise ValueError(
+                f"Unrecognized NATS TLS option key(s): {', '.join(sorted(unknown))}."
+            )
+        return cls(
+            ca_cert_path=_optional_path(raw.get("ca_cert_path")),
+            client_cert_path=_optional_path(raw.get("client_cert_path")),
+            client_key_path=_optional_path(raw.get("client_key_path")),
+            check_hostname=bool(raw.get("check_hostname", True)),
+        )
+
+
+def nats_transport_config_from_settings(
+    transport: TransportSettings | NatsTlsOptions,
+    *,
+    servers: Optional[Iterable[str]] = None,
+    name: Optional[str] = None,
+    subject_prefix: Optional[str] = None,
+    jetstream_enabled: Optional[bool] = None,
+    storage: Optional[str] = None,
+    replicas: Optional[int] = None,
+    ack_wait_seconds: Optional[float] = None,
+    max_deliver: Optional[int] = None,
+    duplicate_window_seconds: Optional[float] = None,
+    work_max_age_seconds: Optional[float] = None,
+    process_consumer_inactive_threshold_seconds: Optional[float] = None,
+    credential_source: Optional[NatsJwtCredentialSource] = None,
+    reply_inbox_runtime: Optional[str] = None,
+    connect_timeout: Optional[float] = None,
+    max_reconnect_attempts: int = -1,
+    initial_connect_max_reconnect_attempts: int = DEFAULT_INITIAL_CONNECT_MAX_RECONNECT_ATTEMPTS,
+    reconnect_time_wait_seconds: float = DEFAULT_RECONNECT_TIME_WAIT_SECONDS,
+) -> NatsTransportConfig:
+    """Shared factory building ``NatsTransportConfig`` from ``TransportSettings`` or ``NatsTlsOptions``."""
+
+    kwargs: dict[str, Any] = {
+        "credential_source": credential_source,
+        "reply_inbox_runtime": reply_inbox_runtime,
+        "connect_timeout": connect_timeout,
+        "max_reconnect_attempts": max_reconnect_attempts,
+        "initial_connect_max_reconnect_attempts": initial_connect_max_reconnect_attempts,
+        "reconnect_time_wait_seconds": reconnect_time_wait_seconds,
+    }
+    if isinstance(transport, TransportSettings):
+        tls = NatsTlsOptions.from_transport_settings(transport)
+        kwargs["servers"] = (
+            list(servers)
+            if servers is not None
+            else list(
+                transport.nats_servers
+                or ([transport.nats_url] if transport.nats_url else ["nats://127.0.0.1:4222"])
+            )
+        )
+        kwargs["name"] = transport.nats_name if name is None else name
+        kwargs["subject_prefix"] = str(
+            transport.subject_prefix if subject_prefix is None else subject_prefix
+        )
+        kwargs["jetstream_enabled"] = bool(
+            transport.jetstream_enabled if jetstream_enabled is None else jetstream_enabled
+        )
+        kwargs["storage"] = str(transport.storage if storage is None else storage)
+        kwargs["replicas"] = int(transport.replicas if replicas is None else replicas)
+        kwargs["ack_wait_seconds"] = float(
+            transport.ack_wait_seconds if ack_wait_seconds is None else ack_wait_seconds
+        )
+        kwargs["max_deliver"] = int(
+            transport.max_deliver if max_deliver is None else max_deliver
+        )
+        kwargs["duplicate_window_seconds"] = float(
+            transport.duplicate_window_seconds
+            if duplicate_window_seconds is None
+            else duplicate_window_seconds
+        )
+        kwargs["work_max_age_seconds"] = (
+            transport.work_max_age_seconds
+            if work_max_age_seconds is None
+            else work_max_age_seconds
+        )
+        kwargs["process_consumer_inactive_threshold_seconds"] = float(
+            transport.process_consumer_inactive_threshold_seconds
+            if process_consumer_inactive_threshold_seconds is None
+            else process_consumer_inactive_threshold_seconds
+        )
+    elif isinstance(transport, NatsTlsOptions):
+        tls = transport
+        if servers is None:
+            raise ValueError(
+                "servers must be passed explicitly when building NatsTransportConfig from NatsTlsOptions."
+            )
+        kwargs["servers"] = list(servers)
+        optional_overrides = {
+            "name": name,
+            "subject_prefix": subject_prefix,
+            "jetstream_enabled": jetstream_enabled,
+            "storage": storage,
+            "replicas": replicas,
+            "ack_wait_seconds": ack_wait_seconds,
+            "max_deliver": max_deliver,
+            "duplicate_window_seconds": duplicate_window_seconds,
+            "work_max_age_seconds": work_max_age_seconds,
+            "process_consumer_inactive_threshold_seconds": (
+                process_consumer_inactive_threshold_seconds
+            ),
+        }
+        for key, value in optional_overrides.items():
+            if value is not None:
+                kwargs[key] = value
+    else:
+        raise TypeError(
+            "nats_transport_config_from_settings expects TransportSettings or NatsTlsOptions, "
+            f"got {type(transport).__name__}."
+        )
+
+    return NatsTransportConfig(
+        **kwargs,
+        tls_ca_cert_path=tls.ca_cert_path,
+        tls_client_cert_path=tls.client_cert_path,
+        tls_client_key_path=tls.client_key_path,
+        tls_check_hostname=tls.check_hostname,
+    )
 
 
 class NatsTransportAdapter:
@@ -783,6 +1029,15 @@ class NatsTransportAdapter:
         return self._nc
 
     async def connect(self) -> None:
+        validated_servers, tls_context = prepare_nats_tls_options(
+            self.config.servers,
+            ca_cert_path=self.config.tls_ca_cert_path,
+            client_cert_path=self.config.tls_client_cert_path,
+            client_key_path=self.config.tls_client_key_path,
+            check_hostname=self.config.tls_check_hostname,
+            allow_loopback_plaintext=True,
+        )
+
         try:
             from nats.aio.client import Client as NatsClient
         except (
@@ -792,7 +1047,10 @@ class NatsTransportAdapter:
                 "NATS transport selected, but nats-py is not installed. Install requirements.txt first."
             ) from exc
 
-        lifecycle = _ConnectionLifecycle()
+        uses_tls = tls_context is not None or any(
+            (urlsplit(ep).scheme or "").lower() == "tls" for ep in validated_servers
+        )
+        lifecycle = _ConnectionLifecycle(tls_enabled=uses_tls)
         self._lifecycle = lifecycle
         with self._stopped_receivers_lock:
             self._stopped_receivers.clear()
@@ -806,11 +1064,14 @@ class NatsTransportAdapter:
         async def _reconnected_cb() -> None:
             await self._handle_nats_reconnected(lifecycle)
 
+        async def _discovered_server_cb() -> None:
+            await self._handle_nats_discovered_server(lifecycle)
+
         async def _closed_cb() -> None:
             await self._handle_nats_closed(lifecycle)
 
         kwargs: dict[str, Any] = {
-            "servers": self.config.servers,
+            "servers": list(validated_servers),
             # Keep the initial handshake bounded so unreachable servers or wrong
             # credentials at startup fail cleanly; once connected, switch to
             # config.max_reconnect_attempts (default -1, unlimited).
@@ -819,8 +1080,11 @@ class NatsTransportAdapter:
             "error_cb": _error_cb,
             "disconnected_cb": _disconnected_cb,
             "reconnected_cb": _reconnected_cb,
+            "discovered_server_cb": _discovered_server_cb,
             "closed_cb": _closed_cb,
         }
+        if tls_context is not None:
+            kwargs["tls"] = tls_context
         if self.config.name:
             kwargs["name"] = self.config.name
         if self._credential_source is not None:
@@ -851,6 +1115,9 @@ class NatsTransportAdapter:
         lifecycle.connecting_client = nc
         try:
             await nc.connect(**kwargs)
+            disallowed = _disallowed_plaintext_hosts(nc, tls_enabled=uses_tls)
+            if disallowed:
+                raise _plaintext_cluster_refusal_error(disallowed)
         except BaseException:
             lifecycle.deliberate_close = True
             with contextlib.suppress(Exception):
@@ -1086,6 +1353,30 @@ class NatsTransportAdapter:
             last_error,
         )
 
+    async def _handle_nats_discovered_server(
+        self, lifecycle: _ConnectionLifecycle
+    ) -> None:
+        if (
+            self._lifecycle is not lifecycle
+            or lifecycle.tls_enabled
+            or lifecycle.aborting
+            or lifecycle.deliberate_close
+            or self._closing
+        ):
+            return
+        nc = self._nc or lifecycle.connecting_client
+        disallowed = _disallowed_plaintext_hosts(nc, tls_enabled=False)
+        if disallowed and nc is not None:
+            err = _plaintext_cluster_refusal_error(disallowed)
+            self._logger.error(
+                "Plaintext loopback NATS connection discovered non-loopback cluster peer(s); closing. "
+                "event=nats_plaintext_discovered_remote_refused client_name=%s hosts=%s error=%s",
+                self.config.name or "",
+                ",".join(disallowed),
+                err,
+            )
+            self._close_unexpectedly(lifecycle, nc, err)
+
     async def _handle_nats_reconnected(self, lifecycle: _ConnectionLifecycle) -> None:
         if (
             self._lifecycle is not lifecycle
@@ -1095,6 +1386,19 @@ class NatsTransportAdapter:
         ):
             return
         nc = self._nc
+        if not lifecycle.tls_enabled and nc is not None:
+            disallowed = _disallowed_plaintext_hosts(nc, tls_enabled=False)
+            if disallowed:
+                err = _plaintext_cluster_refusal_error(disallowed)
+                self._logger.error(
+                    "Plaintext loopback NATS connection reconnected to non-loopback server(s); closing. "
+                    "event=nats_plaintext_reconnect_remote_refused client_name=%s hosts=%s error=%s",
+                    self.config.name or "",
+                    ",".join(disallowed),
+                    err,
+                )
+                self._close_unexpectedly(lifecycle, nc, err)
+                return
         lifecycle.reconnecting = False
         lifecycle.disconnected_logged = False
         lifecycle.auth_refusals_since_connected = 0
