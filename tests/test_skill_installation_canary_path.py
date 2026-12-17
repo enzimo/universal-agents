@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import agent_requests
 from custom_agents.team_skill_changes import reload_runtime_skills_after_change
 from tests.live_skill_installation_canary import DEFAULT_BINARY, _lead, _told, recording_team_events

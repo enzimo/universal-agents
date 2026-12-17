@@ -16,7 +16,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -34,7 +34,6 @@ from custom_agents.lead_steering_runtime import (
     request_priority_steering_turn,
 )
 from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
-from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_safety import next_ready_task
 from custom_messages.contracts.routing_v1 import (
@@ -140,7 +139,6 @@ def _make_confirmed_p1_agent(
         _protocol1_team_custody_repo=custody_repo,
     )
     agent._consume_stop_reason = lambda tid: agent._stop_reasons_by_task_id.pop(tid, None)
-    agent._cancel_task_tree_locally = MethodType(UniversalAgent._cancel_task_tree_locally, agent)
     return agent, tm, custody_repo, db_path
 
 
@@ -186,7 +184,7 @@ async def test_c31_confirmed_stop_keeps_unarchived_on_send_error_and_recovers_af
     settings = _sqlite_settings(tmp_path, "c31_crash.db")
     tm2 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm2.set_owner_identity("worker_c31", "WorkerC31", TEAM_ID, "Researcher")
-    assert tm2.restore_runtime_state() is not None
+    assert tm2.runtime_snapshot_coordinator.restore_runtime_state() is not None
 
     rec2 = tm2.execution_state.terminalization_records.get("task_c31_confirmed")
     assert rec2 is not None and rec2.requester_notified is False

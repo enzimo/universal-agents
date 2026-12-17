@@ -15,6 +15,7 @@ This module intentionally has zero imports from ``custom_agents`` or other
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import shlex
@@ -288,14 +289,23 @@ def lookup_pending_aar_review_for_lesson(
 
     tasks = getattr(agent, "task_manager", None)
     runtime = getattr(tasks, "operations_runtime", None) if tasks is not None else None
-    if tasks is None or runtime is None or not hasattr(tasks, "get_after_action_report_review"):
+    if tasks is None or runtime is None:
+        return None, None
+    aar_coord = getattr(tasks, "after_action_report_coordinator", None)
+    if aar_coord is None:
+        logging.getLogger(__name__).warning(
+            "TaskManager is missing after_action_report_coordinator while looking up pending AAR review. "
+            "event=aar_lookup_missing_coordinator review_id=%s report_id=%s",
+            review_id,
+            report_id,
+        )
         return None, None
     review = None
     if review_id:
-        review = runtime.run_sync(tasks.get_after_action_report_review, review_id, person_id=person_id)
+        review = runtime.run_sync(tasks.after_action_report_coordinator.get_after_action_report_review, review_id, person_id=person_id)
     if review is None and report_id:
         review = runtime.run_sync(
-            tasks.get_after_action_report_review_by_report_id, report_id, person_id=person_id
+            tasks.after_action_report_coordinator.get_after_action_report_review_by_report_id, report_id, person_id=person_id
         )
     if review is None:
         return None, {

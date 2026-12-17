@@ -765,7 +765,7 @@ class _BrokerGateEnv:
             standard_grants as real_standard_grants,
         )
         from custom_agents import access_runtime
-        from runtime_settings.instance_layout import InstanceLayout
+        from ua_kernel.instance_layout import InstanceLayout
         from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
 
         self._access_runtime = access_runtime

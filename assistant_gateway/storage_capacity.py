@@ -149,7 +149,7 @@ from assistant_gateway.storage_usage import readable_bytes
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, bundled_free_and_stored_needed
 from custom_transport.nats_adapter import JetStreamAccountUsage
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 
 if TYPE_CHECKING:
@@ -674,7 +674,7 @@ class StorageLevels:
         return self._entries
 
     def _save(self, entries: dict[str, dict[Level, datetime]]) -> None:
-        from custom_agents.governance.authorized_operations import atomic_write_bytes
+        from ua_kernel.atomic_io import atomic_write_bytes
 
         content = _StorageLevelsFile(levels=entries).model_dump_json(indent=2) + "\n"
         try:

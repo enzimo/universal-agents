@@ -30,7 +30,7 @@ from custom_tools.providers.context_memory import (
     get_conversation_turns,
 )
 from custom_tools.runtime_context import _agent_ctx
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import set_agent_ref

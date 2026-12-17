@@ -16,7 +16,7 @@ from access_control.changes import ChangeApproval
 from access_control.decisions import HandDownRefused
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import apply_starter_profile
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
 from custom_agents.governance.authorized_operations import model_digest

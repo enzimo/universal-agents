@@ -42,7 +42,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_catalog.catalog import load_catalog
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal, agent_role_resolver
@@ -113,7 +113,7 @@ from custom_messages.enums import (
     SystemScheduleKind,
 )
 from custom_messages.wire.frame import COMMAND_BINDING
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
@@ -125,9 +125,9 @@ from storage.team_custody_repository import TeamCustodyRepository
 from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
 from team_services.tasks import TeamTaskStopper
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind
+from ua_kernel.knowledge.vocabulary import ActorKind
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.pinned_memory_repository import create_pinned_memory_repository
@@ -204,9 +204,16 @@ def _verified_standing_frame(
     roles: tuple[str, ...] = ("gateway",),
     binding: str = COMMAND_BINDING,
 ) -> Any:
+    from custom_messages.contracts.common_v1 import contract_sha256
+    from tests.team_services_support import make_test_verified_frame
+
     cert = SimpleNamespace(installation="install_test", runtime="gateway-1", teams=(TEAM,), roles=roles)
+    idem_key = f"people.set_standing:{body['request_id']}"
+    digest = contract_sha256(dict(body))
     frame = SimpleNamespace(
         kind="people.set_standing",
+        idempotency_key=idem_key,
+        body_digest=digest,
         issuer=SimpleNamespace(installation="install_test", team=TEAM, runtime="gateway-1"),
     )
     authority = None
@@ -216,17 +223,18 @@ def _verified_standing_frame(
             person=actor_person_ref,
         )
         authority = SimpleNamespace(token=token, certificate=cert)
-    from custom_messages.contracts.common_v1 import contract_sha256
-
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        "people.set_standing",
+        dict(body),
         frame=frame,
         raw={
             "body": dict(body),
-            "idempotency_key": f"people.set_standing:{body['request_id']}",
-            "body_digest": contract_sha256(dict(body)),
+            "idempotency_key": idem_key,
+            "body_digest": digest,
         },
         certificate=cert,
         authority=authority,
+        strict=False,
     )
 
 
@@ -562,11 +570,11 @@ def _give_work(world: World, person_id: str) -> dict[str, str]:
             now=START,
         )
     )
-    objective = world.tasks.create_objective(
+    objective = world.tasks.objective_coordinator.create_objective(
         task_id=root.task_id, title="Keep going", desired_outcome="Done", why="Needed", horizon=ObjectiveHorizon.RECURRING
     )
     assert objective is not None and objective.owner_canonical_user_id == person_id
-    world.tasks.update_objective_status(objective.objective_id, ObjectiveStatus.ACTIVE, summary="Started.")
+    world.tasks.objective_coordinator.update_objective_status(objective.objective_id, ObjectiveStatus.ACTIVE, summary="Started.")
     world.schedules.add(_schedule(f"sched_{person_id}", person_id))
     world.schedules.add(_schedule(f"sched_{person_id}_usermem", person_id, kind=SystemScheduleKind.MEMORY_REVIEW_USERMEM))
     create_pinned_memory_repository(world.tasks.storage_settings).create_usermem(
@@ -688,7 +696,7 @@ def test_disable_stops_work_and_deletes_schedules_but_keeps_data(world: World) -
     assert world.tasks.is_execution_cancelled(ids["task"])
     assert world.schedules.get_scheduled_message(f"sched_{MIA}") is None
     assert world.schedules.get_scheduled_message(f"sched_{MIA}_usermem") is None
-    assert world.tasks.get_objective(ids["objective"]).status is ObjectiveStatus.PAUSED
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]).status is ObjectiveStatus.PAUSED
     assert world.access.get_request(f"request_{MIA}").status is AccessRequestStatus.WITHDRAWN
     # Data kept.
     assert _usermem(world, MIA) and world.conversations.get_thread(f"conv_{MIA}") is not None
@@ -723,7 +731,7 @@ def test_remove_deletes_at_once_and_holds_the_folder_memory_and_conversations(wo
     assert world.access.get_request(f"request_{MIA}") is None
     assert world.access.notices_for(TEAM, person_id=MIA, roles=()) == []
     assert world.access.profile_choice(TEAM, MIA) is None
-    assert world.tasks.get_objective(ids["objective"]) is None
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]) is None
     assert _rows(world, "memory_review_jobs", "1=1") == 0
     assert _rows(world, "completed_tasks", "owner_canonical_user_id = ?", MIA) == 0
     # Held: out of the tables agents read, and the folder out of workspaces/.
@@ -987,7 +995,7 @@ def test_removal_deletes_the_persons_records_under_objective_lifecycle_lock(
     world.remove(ADAM, MIA)
 
     assert deleted_objectives == [(ids["objective"], [ids["objective"]])]
-    assert world.tasks.get_objective(ids["objective"]) is None
+    assert world.tasks.objective_coordinator.get_objective(ids["objective"]) is None
 
 
 _TEST_DELIVERY_REF_SECRET = b"test-delivery-ref-secret-key-32b"

@@ -177,7 +177,7 @@ from assistant_gateway.application.website_services import (
 )
 from assistant_gateway.application.workspace_browser import WebsiteWorkspaceBrowser
 from assistant_gateway.command_composition import build_gateway_command_application
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     DEFAULT_AVAILABLE_MESSAGE_TEMPLATE,
     DEFAULT_UNAVAILABLE_MESSAGE_TEMPLATE,
     GatewayInstanceConfig,
@@ -212,7 +212,7 @@ from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     GatewayTeamServices,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     DeliveryRepository,
     IdentityRepository,
     RequestRepository,
@@ -876,7 +876,7 @@ def _resolve_admin_targets(
 ) -> tuple[Any, ...]:
     """Resolve one active chat session per active team administrator on this gateway (C33, C36)."""
 
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
     from custom_messages.contracts.access_v2 import PersonStanding
     from storage.access_repository import AccessRepository

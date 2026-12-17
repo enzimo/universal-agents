@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 
 from assistant_gateway.application.proactive_delivery import GatewayProactiveTarget
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.delivery import (
     GatewayDeliveryPolicy,
     GatewayQuietHoursPolicy,

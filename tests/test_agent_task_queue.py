@@ -103,7 +103,7 @@ async def test_explicit_queue_pause_survives_recovery_and_does_not_mask_a_later_
 
     restored = TaskManager(db_path=agent.task_manager._db_path)
     restored.set_owner_identity("lead", "Lead", "team", "TeamArchitect")
-    assert restored.restore_runtime_state()
+    assert restored.runtime_snapshot_coordinator.restore_runtime_state()
     agent.task_manager = restored
     assert has_explicit_queue_pause(agent.task_manager, "queued")
     await _preserve_or_requeue_recovered_pause(

@@ -50,7 +50,7 @@ from installation_authority.joins import (
     public_key_fingerprint_sha256,
 )
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
 
 
@@ -355,7 +355,7 @@ async def test_decision_125_host_join_paths_and_admin_inbox_handlers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import nats
-    from runtime_settings import protocol_features
+    from ua_kernel import protocol_features
 
     # Exercise the underlying Decision 125 engine explicitly; default-inactive refusal
     # is verified in tests/test_phase04_protocol_features_inactive.py.

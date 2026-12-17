@@ -29,9 +29,9 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from pydantic import ValidationError
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import FolderIdError
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import (
     CREDENTIAL_KEY_PATTERN,
     AccessLevel,
@@ -67,13 +67,14 @@ from secure_tool_broker.credential_links import (
     active_links_for_credential,
     tool_display_name,
 )
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     credential_max_file_bytes,
     notify_on_agent_capture_enabled,
 )
 from secure_tool_broker.sealbox_cli import safe_key_component
 from secure_tool_broker.task_files import LocatedTaskFile, TaskFileRejected, locate_task_file
-from secure_tools.chat_commands import ACCOUNTS_COMMAND, LINK_COMMAND, link_command
+from secure_tools.chat_commands import LINK_COMMAND, link_command
+from ua_kernel.chat_commands import ACCOUNTS_COMMAND
 from secure_tools.providers import ToolContext, ToolResult
 
 if TYPE_CHECKING:

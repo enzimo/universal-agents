@@ -31,7 +31,7 @@ from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, request_subject, serving_subject
 from custom_transport.protocol1 import trust_state
 from custom_transport.protocol1.trust_state import DAMAGED_MARK, TRUST_STATE_FILENAME, PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests import message_contract_support as fixtures
 from tests.protocol1_receiver_support import example_identity as example_identity
 

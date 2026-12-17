@@ -31,7 +31,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from env_secrets import PROCESS_OPENSHELL_CLI, environment_for
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     TEAM_DIRNAME,
     USERS_DIRNAME,

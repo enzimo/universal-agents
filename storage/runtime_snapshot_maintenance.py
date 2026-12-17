@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterator
 from uuid import uuid4
 
-from storage.backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot

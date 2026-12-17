@@ -16,7 +16,7 @@ from storage.pinned_memory_repository import create_pinned_memory_repository
 def new_instance(tmp_path: Path, name: str, team_id: str, memory: dict[str, Any] | None = None) -> tuple[Path, Any]:
     """A saved ``instance_config.yaml`` of this version, as onboarding writes it."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     root = tmp_path / name
     config = GatewayInstanceConfig.create(instance_name=name, instance_root=str(root), team_id=team_id, timezone="UTC")

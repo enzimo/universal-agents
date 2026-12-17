@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 import copy
-from typing import Any, Dict, Mapping, Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import BaseModel, Field, field_validator
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     SUPPORTED_STORAGE_BACKENDS,
 )
-from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, STORAGE_DEFAULTS
+from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, RETENTION_DEFAULTS, STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.common import _normalized_optional_string
+
+if TYPE_CHECKING:
+    from storage.config import StorageSettings
 
 
 ACTIVITY_COLLECTOR_USER_TOKEN_ENV = "ACTIVITY_COLLECTOR_USER_TOKEN"
@@ -21,6 +26,17 @@ ACTIVITY_COLLECTOR_ADMIN_TOKEN_ENV = "ACTIVITY_COLLECTOR_ADMIN_TOKEN"
 
 
 ACTIVITY_COLLECTOR_INGEST_TOKEN_ENV = "ACTIVITY_COLLECTOR_INGEST_TOKEN"
+
+
+ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV = "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"
+
+
+
+# Shared preview size bounds matching Rust ActivityCollectorRuntimeManifestV1 (C121(3)).
+PREVIEW_MAX_CHARS_MIN = 64
+PREVIEW_MAX_CHARS_MAX = 2_048
+DEBUG_PREVIEW_MAX_CHARS_MIN = 512
+DEBUG_PREVIEW_MAX_CHARS_MAX = 4_096
 
 
 class CollectorSqliteStorageSettings(BaseModel):
@@ -42,7 +58,7 @@ class CollectorStorageSettings(BaseModel):
 
     @field_validator("backend")
     @classmethod
-    def _validate_backend(cls, value: str) -> str:
+    def _validate_backend(_cls, value: str) -> str:
         normalized = str(value or STORAGE_DEFAULTS.backend.value).strip().lower()
         if normalized == STORAGE_BACKEND_POSTGRESQL_ALIAS:
             normalized = STORAGE_BACKEND_POSTGRES
@@ -75,11 +91,15 @@ class ActivityCollectorSettings(BaseModel):
     admin_url_path: str = ACTIVITY_COLLECTOR_DEFAULTS.admin_url_path.value
     otel_trace_base_url: Optional[str] = None
     ingest_token_env_var: str = ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value
+    preview_max_chars: int = ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value
+    debug_preview_enabled: bool = ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value
+    debug_preview_max_chars: int = ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value
+    otlp_ingest_enabled: bool = ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value
     storage: CollectorStorageSettings = Field(default_factory=CollectorStorageSettings)
 
     @field_validator("base_url", "otel_trace_base_url", mode="before")
     @classmethod
-    def _normalize_optional_url(cls, value: Any) -> Optional[str]:
+    def _normalize_optional_url(_cls, value: Any) -> Optional[str]:
         normalized = _normalized_optional_string(value)
         if not normalized:
             return None
@@ -87,13 +107,13 @@ class ActivityCollectorSettings(BaseModel):
 
     @field_validator("bind_host", mode="before")
     @classmethod
-    def _normalize_bind_host(cls, value: Any) -> str:
+    def _normalize_bind_host(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         return normalized or ACTIVITY_COLLECTOR_DEFAULTS.bind_host.value
 
     @field_validator("user_url_path", "admin_url_path", mode="before")
     @classmethod
-    def _normalize_url_path(cls, value: Any) -> str:
+    def _normalize_url_path(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         if not normalized:
             normalized = "/"
@@ -103,13 +123,13 @@ class ActivityCollectorSettings(BaseModel):
 
     @field_validator("ingest_token_env_var", mode="before")
     @classmethod
-    def _normalize_ingest_token_env_var(cls, value: Any) -> str:
+    def _normalize_ingest_token_env_var(_cls, value: Any) -> str:
         normalized = str(value or "").strip()
         return normalized or ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value
 
     @field_validator("bind_port", mode="before")
     @classmethod
-    def _normalize_bind_port(cls, value: Any) -> int:
+    def _normalize_bind_port(_cls, value: Any) -> int:
         try:
             parsed = int(value)
         except (TypeError, ValueError) as exc:
@@ -129,7 +149,7 @@ class ActivityCollectorSettings(BaseModel):
         mode="before",
     )
     @classmethod
-    def _normalize_float_settings(cls, value: Any, info: Any) -> float:
+    def _normalize_float_settings(_cls, value: Any, info: Any) -> float:
         try:
             parsed = float(value)
         except (TypeError, ValueError) as exc:
@@ -142,9 +162,15 @@ class ActivityCollectorSettings(BaseModel):
             )
         return parsed
 
-    @field_validator("batch_max_events", "max_buffered_events", mode="before")
+    @field_validator(
+        "batch_max_events",
+        "max_buffered_events",
+        "preview_max_chars",
+        "debug_preview_max_chars",
+        mode="before",
+    )
     @classmethod
-    def _normalize_int_settings(cls, value: Any, info: Any) -> int:
+    def _normalize_int_settings(_cls, value: Any, info: Any) -> int:
         try:
             parsed = int(value)
         except (TypeError, ValueError) as exc:
@@ -162,6 +188,20 @@ class ActivityCollectorSettings(BaseModel):
         if info.field_name == "max_buffered_events" and parsed > 100_000:
             raise ValueError(
                 "activity_collector.max_buffered_events must be at most 100000."
+            )
+        if info.field_name == "preview_max_chars" and (
+            parsed < PREVIEW_MAX_CHARS_MIN or parsed > PREVIEW_MAX_CHARS_MAX
+        ):
+            raise ValueError(
+                f"activity_collector.preview_max_chars must be between "
+                f"{PREVIEW_MAX_CHARS_MIN} and {PREVIEW_MAX_CHARS_MAX}."
+            )
+        if info.field_name == "debug_preview_max_chars" and (
+            parsed < DEBUG_PREVIEW_MAX_CHARS_MIN or parsed > DEBUG_PREVIEW_MAX_CHARS_MAX
+        ):
+            raise ValueError(
+                f"activity_collector.debug_preview_max_chars must be between "
+                f"{DEBUG_PREVIEW_MAX_CHARS_MIN} and {DEBUG_PREVIEW_MAX_CHARS_MAX}."
             )
         return parsed
 
@@ -195,6 +235,13 @@ class ActivityCollectorSettings(BaseModel):
         self, *, env: Optional[Mapping[str, str]] = None
     ) -> Optional[str]:
         return get_env_with_file_fallback(self.ingest_token_env_var, env=env)
+
+    def resolve_agent_query_token(
+        self, *, env: Optional[Mapping[str, str]] = None
+    ) -> Optional[str]:
+        return get_env_with_file_fallback(
+            ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV, env=env
+        )
 
     def require_user_token(self, *, env: Optional[Mapping[str, str]] = None) -> str:
         token = self.resolve_user_token(env=env)
@@ -236,5 +283,18 @@ class OTelSettings(BaseModel):
 
     @field_validator("otlp_endpoint", "service_name", mode="before")
     @classmethod
-    def _normalize_optional_strings(cls, value: Any) -> Optional[str]:
+    def _normalize_optional_strings(_cls, value: Any) -> Optional[str]:
         return _normalized_optional_string(value)
+
+
+@dataclass(frozen=True)
+class CollectorRuntimeSettings:
+    """Resolved settings consumed by the standalone activity collector."""
+
+    activity_collector: ActivityCollectorSettings
+    storage: StorageSettings
+    team_id: str
+    state_dir: Path | None = None
+    activity_events_days: int = RETENTION_DEFAULTS.activity_events_days.value
+    retention_record_path: Path | None = None
+    retention_grace_state_path: Path | None = None

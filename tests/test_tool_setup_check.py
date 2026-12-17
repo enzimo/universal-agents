@@ -38,7 +38,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from access_control.identity import IdentityRejected
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from custom_tools.tool_setup_check import check_tools
 from tests.task_work_support import set_agent_ref
 from secure_tool_broker import executors, x_sign_in

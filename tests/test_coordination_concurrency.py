@@ -33,7 +33,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal, MessageMetaType
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     CODE_CONFLICT,
     KnowledgeActor,
     KnowledgeError,
@@ -41,7 +41,7 @@ from knowledge_base.records import (
     PageDraft,
     PageKey,
 )
-from knowledge_base.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
+from ua_kernel.knowledge.vocabulary import ActorKind, ChangeKind, KnowledgeSpace, PageStatus
 from storage.change_ledger import (
     ChangeRefused,
     ChangeType,

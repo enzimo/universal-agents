@@ -45,8 +45,11 @@ from custom_agents.work_ledger import (
     derive_standin_state,
     work_ledger_for_agent,
 )
+from pydantic import MISSING
+
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, wire_optional
+from custom_messages.wire.models import TaskReportBody, TaskResultBody
 from default_values import AGENT_DEFAULTS
 from id_generation import new_id
 from storage.team_custody_repository import TeamCustodyRepository
@@ -86,14 +89,32 @@ def _utc(moment: datetime) -> datetime:
     return moment.astimezone(timezone.utc)
 
 
-def _extract_result_preview(body: Mapping[str, Any]) -> tuple[Optional[str], Optional[str]]:
+def _extract_result_preview(body: Any) -> tuple[Optional[str], Optional[str]]:
     """Extract ``(outcome_state, answer_preview)`` from a ``task.result`` wire body."""
 
+    if isinstance(body, TaskResultBody):
+        outcome = body.outcome
+        state = str(outcome.state or "").strip() or None
+        preview: Optional[str] = None
+        answer = wire_optional(getattr(outcome, "answer", MISSING))
+        if answer is not None:
+            text = wire_optional(getattr(answer, "text", MISSING))
+            if isinstance(text, str) and text.strip():
+                preview = text.strip()[:500]
+        if preview is None:
+            failure = wire_optional(getattr(outcome, "failure", MISSING))
+            if failure is not None:
+                msg = wire_optional(getattr(failure, "message", MISSING))
+                if isinstance(msg, str) and msg.strip():
+                    preview = msg.strip()[:500]
+        return state, preview
+    if not isinstance(body, Mapping):
+        return None, None
     outcome = body.get("outcome")
     if not isinstance(outcome, Mapping):
         return None, None
     state = str(outcome.get("state") or "").strip() or None
-    preview: Optional[str] = None
+    preview = None
     answer = outcome.get("answer")
     if isinstance(answer, Mapping):
         text = answer.get("text")
@@ -108,7 +129,17 @@ def _extract_result_preview(body: Mapping[str, Any]) -> tuple[Optional[str], Opt
     return state, preview
 
 
-def _extract_report_summary(body: Mapping[str, Any]) -> Optional[str]:
+def _extract_report_summary(body: Any) -> Optional[str]:
+    if isinstance(body, TaskReportBody):
+        if isinstance(body.summary, str) and body.summary.strip():
+            return body.summary.strip()[:300]
+        kind_obj = body.kind
+        text = wire_optional(getattr(kind_obj, "text", MISSING)) or wire_optional(getattr(kind_obj, "message", MISSING))
+        if isinstance(text, str) and text.strip():
+            return text.strip()[:300]
+        return None
+    if not isinstance(body, Mapping):
+        return None
     summary = body.get("summary")
     if isinstance(summary, str) and summary.strip():
         return summary.strip()[:300]
@@ -289,13 +320,12 @@ def handle_requester_late_work_arrival(
             reason="sender_is_not_former_holder",
         )
 
-    body = verified.raw.get("body")
-    body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
+    typed_body = verified.body
     outcome_state: Optional[str] = None
     answer_preview: Optional[str] = None
     summary: Optional[str] = None
     if kind == "task.result":
-        outcome_state, answer_preview = _extract_result_preview(body_map)
+        outcome_state, answer_preview = _extract_result_preview(typed_body)
         # C34: A cancelled task.result from a holder displaced by adoption or stop (or after
         # the task/stand-in is already resolved/terminal) is a closed stop ack, never new late work.
         standin_resolved = bool(
@@ -332,7 +362,7 @@ def handle_requester_late_work_arrival(
             + (f": {answer_preview[:160]}" if answer_preview else "")
         )
     else:
-        summary = _extract_report_summary(body_map) or f"Late task.report from former holder {cleaned_sender}"
+        summary = _extract_report_summary(typed_body) or f"Late task.report from former holder {cleaned_sender}"
 
     # 2. Check >7-day abandonment boundary via shared evaluate_standin_state rule (C36).
     if _standin_is_abandoned(

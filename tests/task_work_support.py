@@ -285,8 +285,6 @@ class TurnHost(SimpleNamespace):
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
 
-    _set_active_execution_context = _Agent._set_active_execution_context
-    _clear_active_execution_context = _Agent._clear_active_execution_context
     _history_task_id_for_content = _Agent._history_task_id_for_content
     del _Agent
 

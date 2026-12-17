@@ -84,14 +84,14 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, Receiver, Unsupported, utc_now
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -1933,7 +1933,7 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
         # personal memory, conversation turn, and owned UA1_BLOBS object while Alice is ACTIVE!
         from access_control.held_person_folders import restore_folder
         from custom_transport.protocol1.blobs import BlobDeleted
-        from runtime_settings.instance_layout import person_folder_name
+        from ua_kernel.instance_layout import person_folder_name
         from storage.pinned_memory_repository import create_pinned_memory_repository
         from tests.memory_support import SYSTEM_MEMORY_WRITER
 

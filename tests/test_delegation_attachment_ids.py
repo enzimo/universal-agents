@@ -62,7 +62,7 @@ from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskHistoryType, TaskSteeringType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.task_work_support import use_agent
 from tests.test_conversation_attachment_prompt import _focused_task
 from tests.conversation_attachment_support import ANN, CONVERSATION, _admit, _answer, _lead
@@ -86,6 +86,7 @@ from tests.test_turn_files_recording import (  # noqa: F401  (autouse fixtures)
     _upload,
     _verify_keys,
 )
+from custom_agents import turn_action_outbox_runtime
 
 pytestmark = pytest.mark.integration
 
@@ -194,7 +195,8 @@ async def _run_turn(agent: Any, task_id: str, actions: list[Any]) -> Any:
     manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, NOW)
     use_agent(agent, task_id)
     info = manager.get_task_info(task_id)
-    return await agent._execute_turn_decision_outbox(
+    return await turn_action_outbox_runtime._execute_turn_decision_outbox(
+        agent,
         decision=StructuredAgentTurnDecision(actions=actions),
         incoming_content=info.task,
         incoming_header=info.header,

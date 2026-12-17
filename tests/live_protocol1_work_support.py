@@ -27,7 +27,7 @@ from assistant_gateway.attachments import (
     read_outgoing_attachment_bytes,
     stage_verified_blob_attachment,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
     create_gateway_protocol1_work_bridge,
@@ -60,7 +60,7 @@ from custom_messages.wire.queues import (
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, LiveReplayRecord, utc_now
 from storage.access_repository import AccessRepository
@@ -458,7 +458,7 @@ async def start_live_team_services_custody(
     """Start a real ``TeamWorkInbox`` + ``TeamCustodyService`` + ``TaskOperations`` on ``svc.team``."""
 
     from access_control.people_directory import PeopleDirectory
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from custom_transport.protocol1.live import Unsupported
     from custom_transport.protocol1.state_records import StateRecords
     from storage.runtime_state_repository import create_runtime_state_repository
@@ -1290,7 +1290,7 @@ async def publish_live_protocol1_task_request(
     from custom_agents.protocol1_delegation import build_delegated_task_request_body
     from custom_messages.enums import MessageMetaType
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from tests.broker_access_support import broker_person_ref
 
     gw_identity = broker_gateway_identity(team_id)
@@ -1407,7 +1407,7 @@ async def publish_live_protocol1_task_answer(
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import MessageMetaType
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from tests.broker_access_support import broker_person_ref
 
     identity = broker_gateway_identity(team_id)
@@ -1457,7 +1457,7 @@ async def publish_live_protocol1_tool_setup_result(
     """Publish a real signed protocol 1 ``tool.setup.result`` from the test gateway onto live JetStream."""
 
     from assistant_gateway.protocol1_work import build_tool_setup_result_body
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
 
     identity = broker_gateway_identity(team_id)
     body = build_tool_setup_result_body(result)
@@ -1482,7 +1482,7 @@ async def publish_live_protocol1_credential_form_result(
     """Publish a real signed protocol 1 ``credential.form.result`` from the test gateway onto live JetStream."""
 
     from assistant_gateway.protocol1_work import build_credential_form_result_body
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
 
     identity = broker_gateway_identity(team_id)
     body = build_credential_form_result_body(result)
@@ -1512,7 +1512,7 @@ async def publish_live_protocol1_task_question(
     """Publish a real signed agent-to-agent protocol 1 ``task.question`` onto live JetStream."""
 
     from custom_agents.protocol1_work import build_task_question_body
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
 
     worker_identity = live_agent_identity(team_id, sender_agent_id, is_lead=False, agent_type="WebResearchAgent")
     broker_people_store().register(team_id, person_id, roles=("member",))
@@ -1547,7 +1547,7 @@ async def publish_live_protocol1_task_steer(
 ) -> None:
     """Publish a real signed protocol 1 ``task.steer`` from ``team_services`` onto ``work.control.<agent>``."""
 
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
 
     ts_identity = broker_scheduler_identity(team_id)
     body: dict[str, Any] = {

@@ -28,8 +28,8 @@ from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository

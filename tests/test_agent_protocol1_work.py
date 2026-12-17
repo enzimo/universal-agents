@@ -53,9 +53,9 @@ from custom_messages.wire.partitions import arrival_subject
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from custom_transport.protocol1.joining import HostProfile
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import (
@@ -2310,8 +2310,8 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
     from custom_agents.task_manager import TaskManager
     from custom_messages.wire.frame import ReplayKey, VerifiedAuthority, VerifiedFrame, frame_digest
     from custom_messages.wire.models import AuthorityToken, Frame
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_receiver import DurableDelivery
     from tests.broker_access_support import broker_gateway_identity, signed_task_token
     from tests.change_approval_support import use_signed_contexts
     from tests.test_task_admission_feedback import _protocol1_task_request_delivery
@@ -2421,11 +2421,13 @@ async def test_c41_parallel_thread_starts_while_main_lane_busy_full_queue_and_an
             authority=token_dict,
             issued_at=answer_stored_at,
         )
+        from custom_messages.wire.frame import body_model as _ans_body_model
+
         ans_raw = json.loads(answer_signed.frame_bytes.decode("utf-8"))
         ans_frame = Frame.model_validate(ans_raw)
         ans_verified = VerifiedFrame(
             frame=ans_frame,
-            body=ans_raw["body"],
+            body=_ans_body_model(ans_frame.kind)[0].validate_python(ans_raw["body"]),
             certificate=gw_identity.certificate,
             session=None,
             authority=VerifiedAuthority(token=AuthorityToken.model_validate(token_dict), certificate=gw_identity.certificate),
@@ -2602,7 +2604,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
     from unittest.mock import AsyncMock
 
     from custom_agents.agent_host import AgentProcessHost, _HostedAgent, agent_record_state
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     async def _noop_drain(_agent: Any, _reason: str, *, cause: str = "other_message_contract") -> None:
         return None
@@ -2812,7 +2814,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_messages.wire.frame import Receiver, verify_frame
     from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+    from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
     from storage.access_repository import AccessRepository
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -3142,10 +3144,10 @@ async def test_f7_f8_host_outbox_scope_survives_restart_and_lead_replay_scope_de
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.wire.partitions import agent_partition
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from custom_transport.protocol1.live import LiveHost
     from nats.js.errors import APIError
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
 
@@ -3319,7 +3321,7 @@ async def test_f14_agent_outbox_on_expired_closes_waiting_question_and_enqueues_
     from unittest.mock import AsyncMock
     from custom_agents.protocol1_work import handle_agent_outbox_expired
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from nats.js.errors import APIError
     from tests.test_turn_action_outbox import _make_agent
 
@@ -3519,7 +3521,7 @@ async def test_f14_c76_agent_outbox_expired_uses_live_session_omits_expired_auth
     """F14 / C76: after lead restart (lead -> lead-2), expired task.result signs follow-up person.notify with live session, omits expired authority, and retries if no session is open yet."""
     from unittest.mock import AsyncMock
     from custom_agents.protocol1_work import handle_agent_outbox_expired
-    from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+    from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from nats.js.errors import APIError
     from tests.test_protocol1_trust_kernel import example_identity
     from tests.test_turn_action_outbox import _make_agent
@@ -3633,7 +3635,7 @@ async def test_f14_c77_agent_host_work_upkeep_prunes_departed_worker_replay_rows
     """F14 / C77: AgentProcessHost._run_work_upkeep reclaims expired replay-ledger rows of departed ephemeral workers and pre-F8 leads without touching unexpired or other-team rows."""
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
     from custom_transport.protocol1.live import utc_now
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     now = utc_now()
@@ -3899,7 +3901,7 @@ async def test_agent_protocol1_bridge_dispatches_access_decision_and_threads_tak
     on the agent loop, threads taken_over_from_agent_id (C01), and records replay."""
 
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from tests import message_contract_support as contract_fixtures
     from tests.test_protocol1_trust_kernel import example_identity
 

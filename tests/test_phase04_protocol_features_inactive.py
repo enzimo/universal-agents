@@ -16,7 +16,7 @@ from aiohttp.test_utils import make_mocked_request
 from nats.js.errors import KeyNotFoundError
 
 import assistant_cli
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.website_handlers.federation import WebsiteFederationHandlers
 from assistant_gateway.interactive_apps.website_handlers.host_joins import WebsiteHostJoinsHandlers
 from custom_messages.wire.frame import Receiver
@@ -36,8 +36,8 @@ from installation_authority.service import (
     CertificateRequest,
     InstallationAuthority,
 )
-from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.protocol_features import (
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.protocol_features import (
     FEDERATION_INACTIVE_MESSAGE,
     REMOTE_HOSTS_INACTIVE_MESSAGE,
     federation_active,
@@ -136,15 +136,33 @@ def _verified_frame(
     idempotency_key: str = "idem-1",
     certificate: Any = None,
 ) -> Any:
+    from pydantic import ValidationError
+
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
+    from custom_messages.wire.models import ApplicationKey
+
     cert = certificate or SimpleNamespace(runtime=runtime, roles=roles)
-    return SimpleNamespace(
-        frame=SimpleNamespace(
+    adapter, _ = body_model(kind)
+    try:
+        typed = adapter.validate_python(body)
+    except ValidationError:
+        full = dict(body)
+        if kind == "host.join" and isinstance(full.get("application_key"), dict):
+            full["application_key"] = ApplicationKey.model_construct(**full["application_key"])
+        typed = adapter._factory().model_construct(**full)
+    return VerifiedFrame(
+        frame=SimpleNamespace(  # type: ignore[arg-type]
             kind=kind,
             idempotency_key=idempotency_key,
             issuer=SimpleNamespace(runtime=runtime),
         ),
+        body=typed,
         raw={"body": body},
         certificate=cert,
+        session=None,
+        authority=None,
+        replay_key=ReplayKey("inst", runtime, 1, idempotency_key),
+        frame_digest="d",
     )
 
 
@@ -164,7 +182,7 @@ async def test_authority_refuses_remote_joins_renewals_and_approvals_while_keepi
     """C04 + C32 + A4: Remote joins, invites, approvals, and stale approved remote renewals are refused
     with REMOTE_HOSTS_INACTIVE_MESSAGE; turning REMOTE_HOSTS_ACTIVE on lets the exact same renewal succeed;
     local expected hosts still join and renew normally."""
-    from runtime_settings import protocol_features
+    from ua_kernel import protocol_features
 
     authority, layout, _auth_keys, local_keys = _make_authority(tmp_path)
     remote_keys, _ = host_keys.ensure_host_keys(layout, "remote-laptop-1")
@@ -711,7 +729,7 @@ def test_docs_and_skill_template_truthfully_document_inactive_status() -> None:
     """A4 + C05 + C30 + C31 + C33: AGENTS.md, README_ARCHITECTURE.md, permissions.md, SKILL.md,
     and the .mjs UI modules reflect the exact inactive status, name only the four unenforced
     runtime components (never calling the three running team_services modules unwired), keep
-    active team_link rules, and stay in sync with runtime_settings.protocol_features."""
+    active team_link rules, and stay in sync with ua_kernel.protocol_features."""
     agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     arch_md = (REPO_ROOT / "README_ARCHITECTURE.md").read_text(encoding="utf-8")
     perms_md = (REPO_ROOT / "user_docs_source" / "permissions.md").read_text(encoding="utf-8")

@@ -39,7 +39,6 @@ from __future__ import annotations
 import html
 import json
 import logging
-import os
 import re
 import secrets
 from datetime import datetime, timezone
@@ -49,7 +48,7 @@ from urllib.parse import urlparse
 
 from strands import tool
 
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_tools import file_access
 from custom_tools.call_arg_rules import is_report_site_kind, normalize_site_kind
 from custom_tools.path_policy import PathPolicyError
@@ -57,8 +56,7 @@ from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats
 from custom_tools.work_report.render_report import upgrade as upgrade_report_stats
 from custom_tools.workspace_scope import current_workspace_scope, runtime_layout
-from runtime_settings.network import compose_public_base_url
-from default_values import INTERACTIVE_APP_DEFAULTS, NETWORK_DEFAULTS
+from runtime_settings.network import website_base_url
 from user_docs.published_sites import (
     MAX_SITE_FILE_BYTES,
     SITE_CHAT_SIGN_IN_PATH,
@@ -287,22 +285,6 @@ def _record_to_update(
             )
         return _failure("input_validation", "site_not_found", f"Generated site does not exist: {site_id}")
     return record
-
-
-def website_base_url() -> str:
-    """The internal website's address people open (workflow pages, generated sites)."""
-
-    return (
-        os.getenv("INTERNAL_WEBSITE_BASE_URL")
-        or compose_public_base_url(
-            os.getenv("NETWORK_PUBLIC_ORIGIN") or NETWORK_DEFAULTS.public_origin.value,
-            int(
-                os.getenv("INTERNAL_WEBSITE_PUBLIC_PORT")
-                or INTERACTIVE_APP_DEFAULTS.internal_website_public_port.value
-                or INTERACTIVE_APP_DEFAULTS.internal_website_bind_port.value
-            ),
-        )
-    ).rstrip("/")
 
 
 def _current_task_context() -> dict[str, Any]:

@@ -80,7 +80,7 @@ from custom_tools.tool_script_context import tool_script_call
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_tools.web_research_artifact_tools import web_artifact_inspect
 from id_generation import new_id
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     AutomationScheduleKind,
@@ -94,7 +94,7 @@ from runtime_hosting.execution_contracts import (
     SSHDelegationBoundsV1,
     ssh_interaction_resource_digest,
 )
-from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.execution_control_repository import create_execution_control_repository
@@ -294,18 +294,7 @@ class _HookTestEnv:
             review_map[record.review_id] = updated
             return updated
 
-        task_manager = SimpleNamespace(
-            storage_settings=self.storage,
-            current_task_id=task_id,
-            operations_runtime=_SyncRuntime(),
-            get_task_info=lambda _tid: SimpleNamespace(meta=meta),
-            get_after_action_report_review=lambda rid, person_id=None: review_map.get(rid),
-            get_after_action_report_review_by_report_id=lambda rep, person_id=None: None,
-            resolve_after_action_report_review=_resolve_review,
-            task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_kw: None),
-            add_task_terminal_callback=lambda _cb: None,
-            add_task_release_callback=lambda _cb: None,
-        )
+        task_manager = SimpleNamespace(storage_settings=self.storage, current_task_id=task_id, operations_runtime=_SyncRuntime(), get_task_info=lambda _tid: SimpleNamespace(meta=meta), task_archive_repository=SimpleNamespace(get_archived_task=lambda *_a, **_kw: None), add_task_terminal_callback=lambda _cb: None, add_task_release_callback=lambda _cb: None, after_action_report_coordinator=SimpleNamespace(get_after_action_report_review=lambda rid, person_id=None: review_map.get(rid), get_after_action_report_review_by_report_id=lambda rep, person_id=None: None, resolve_after_action_report_review=_resolve_review))
         bind_task(task_id)
         agent = SimpleNamespace(
             id=f"agent-{agent_type}-{task_id}",
@@ -1815,7 +1804,7 @@ def test_e2e_file_and_publishing_tools_and_bidirectional_folder_parity(
     monkeypatch.setattr(folder_access, "decide_folder_use", _spy_decide_folder)
     set_agent_ref(agent)
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     cfg = GatewayInstanceConfig.create(
         instance_name="parity-test",
@@ -1994,7 +1983,7 @@ def test_structural_folder_planners_and_c12_c13_invariants() -> None:
     assert "require lasting access" in permissions_doc
 
     # C16: shared validate_sudo_call_args is used by both broker and planner; no private import.
-    from runtime_hosting.execution_contracts import SSHSecretRecipe
+    from custom_messages.contracts.execution_v1 import SSHSecretRecipe
     from runtime_hosting.ssh_operations import validate_sudo_call_args
 
     assert not hasattr(call_access_checks, "_RECIPE_REQUIRED_FIELD")
@@ -2410,7 +2399,7 @@ def test_f1_duplicate_call_tool_shell_and_timed_waits_through_real_strands_agent
 def _configure_routable_notify_agent(env: _HookTestEnv, agent: SimpleNamespace) -> list[Any]:
     """Attach an instance config, interactive gateway context, and capture sink so notify_user runs end-to-end."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE, GatewayContext
 
     cfg = GatewayInstanceConfig.create(
@@ -4695,7 +4684,7 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
         standard_grants as real_standard_grants,
     )
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import DONE, settle
+    from custom_messages.records.tool_setup_runs import DONE, settle
     from custom_tools.providers.tool_setup import set_up_tools
     from custom_tools.runtime_context import task_work
     from secure_tool_broker.access_gate import BrokerAccessGate
@@ -5226,7 +5215,7 @@ def test_f1_set_up_tools_planner_skips_broker_check_only_for_stored_run_and_fail
     import logging
     from types import SimpleNamespace
 
-    from custom_agents.tool_setup_runs import ToolSetupRunV1, run_id_for
+    from custom_messages.records.tool_setup_runs import ToolSetupRunV1, run_id_for
     from custom_tools.providers.tool_setup import set_up_tools
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 

@@ -6,7 +6,7 @@ from typing import Any
 
 import aiohttp
 
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )

@@ -74,6 +74,17 @@ class _LeadMiniTaskManager:
             human_interaction_blockers={},
         )
         self._logger = logging.getLogger("test.cp8.lead_tm")
+        self.runtime_operations_coordinator = SimpleNamespace(
+            resolve_root_task_id=self._resolve_root_task_id,
+            get_active_runtime_lease=lambda _task_id: None,
+        )
+        self.plan_coordinator = SimpleNamespace(
+            is_plan_execution_root_active=lambda _task_id: False,
+            is_final_review_pending=lambda _task_id: False,
+        )
+        self.runtime_snapshot_coordinator = SimpleNamespace(
+            _persist_runtime_state=lambda *, task_id=None: None,
+        )
 
     def get_task_info(self, task_id: str) -> Any:
         return self._tasks.get(task_id)
@@ -81,7 +92,7 @@ class _LeadMiniTaskManager:
     def get_locally_executable_task_infos(self) -> list[Any]:
         return list(self._tasks.values())
 
-    def resolve_root_task_id(self, task_id: str) -> str:
+    def _resolve_root_task_id(self, task_id: str) -> str:
         info = self._tasks.get(task_id)
         if info is not None and getattr(info.task, "parent_task_id", None):
             return str(info.task.parent_task_id)
@@ -108,9 +119,6 @@ class _LeadMiniTaskManager:
     def get_pending_recoverable_pause(self, _task_id: str) -> Any:
         return None
 
-    def get_active_runtime_lease(self, _task_id: str) -> Any:
-        return None
-
     def has_pending_subtasks(self, _task_id: str) -> bool:
         return False
 
@@ -118,12 +126,6 @@ class _LeadMiniTaskManager:
         return False
 
     def is_waiting_on_task_query(self, _task_id: str) -> bool:
-        return False
-
-    def is_plan_execution_root_active(self, _task_id: str) -> bool:
-        return False
-
-    def is_final_review_pending(self, _task_id: str) -> bool:
         return False
 
     def update_main_task_state(self, task_id: str, new_state: ProgressState, _ts: str) -> None:
@@ -148,10 +150,6 @@ class _LeadMiniTaskManager:
         else:
             q.append(task_id)
         return True
-
-    def _persist_runtime_state(self, *, task_id: Optional[str] = None) -> None:
-        _ = task_id
-        return None
 
     def _check_queue_backlog_warning(self) -> None:
         return None
@@ -848,7 +846,6 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         paused=False,
         task_manager=real_tm,
         process_llm_interaction=_fake_process_llm_interaction,
-        _announce_execution_state=AsyncMock(return_value=None),
         _refresh_self_agent_state=AsyncMock(return_value=None),
         _finalize_conversation_turn=AsyncMock(return_value=None),
         _notify_context_after_turn=AsyncMock(return_value=None),
@@ -1185,11 +1182,14 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         task_manager=tm,
         _interrupted_turn_sessions={"root_f7": _make_session()},
         _pending_interrupt_responses={"root_f7": _make_steering()},
-        _set_active_execution_context=lambda _tid: SimpleNamespace(is_requested=lambda: False),
-        _clear_active_execution_context=lambda: None,
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.f7"),
     )
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, _tid: SimpleNamespace(is_requested=lambda: False),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
 
     # 1. Steering arrives while root_f7 is paused on a local blocker: returns False (blocked)
     #    but records priority_requested so it is NOT stranded once the blocker clears!

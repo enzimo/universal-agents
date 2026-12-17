@@ -15,8 +15,8 @@ from custom_messages.records.objectives import (
 )
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.objectives import ObjectivesSection, owner_scope
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
@@ -103,7 +103,7 @@ def _old_instance(tmp_path: Path) -> Path:
 
 
 def test_open_objectives_and_their_work_setup_arrive_for_imported_people(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     out = tmp_path / "team.uatransfer"
     export_team(

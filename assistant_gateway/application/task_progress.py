@@ -34,7 +34,7 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.message_types import TASK_PROGRESS_STATUS_MESSAGE_TYPE
+from ua_kernel.gateway_domain.message_types import TASK_PROGRESS_STATUS_MESSAGE_TYPE
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 
 # The status reply while the gateway's connection to the message server is

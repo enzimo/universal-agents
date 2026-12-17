@@ -731,7 +731,7 @@ class WorkerPoolController:
     ) -> Optional[ConsumerQueueState]:
         if host is not None:
             from custom_agents.agent_requests import host_loop_runner
-            from custom_transport.protocol1.durable_outbox import jetstream_for_host
+            from protocol1_durable.durable_outbox import jetstream_for_host
 
             runner = host_loop_runner(host)
 

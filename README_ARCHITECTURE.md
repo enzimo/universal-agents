@@ -567,7 +567,7 @@ command's reply (its own message types), a /link result, the answer to "?",
 and the answer to a message sent while a request runs (source kind
 `gateway_guidance_answer`, because the team's own pause that asks for a reply
 shares its message type). They are listed once in
-`assistant_gateway.domain.sessions` (`SNOOZE_SILENT_SOURCE_KINDS`,
+`ua_kernel.gateway_domain.sessions` (`SNOOZE_SILENT_SOURCE_KINDS`,
 `SNOOZE_SILENT_MESSAGE_TYPES`); anything not listed wakes the thread, the
 safe side when a new kind of message appears. Opening a woke thread sends
 `clear_woke`, not `restore`: the gateway judges the stored placement by the
@@ -638,7 +638,7 @@ live with the request (`gateway_requests.agent_types_json`); the thread keeps a 
 (`gateway_sessions.agent_trail_json`: the last six entries, whether older ones exist, and
 every agent type that worked in it) because the thread list is read every two seconds and
 may only use index lookups. The copy is a pure function of the requests
-(`assistant_gateway.domain.agent_trail`), rebuilt from them in the same transaction
+(`ua_kernel.gateway_domain.agent_trail`), rebuilt from them in the same transaction
 whenever a request's agents change and after history cleanup, under the store's write
 lock (BEGIN IMMEDIATE on SQLite) and with the session row locked `FOR UPDATE` on
 PostgreSQL before the requests are read, so two writers of one thread take turns and
@@ -892,7 +892,7 @@ batched pruning. `ScheduleWorkerRepository.prune` runs at most once per hour
 from `ScheduleWorkerController.prune_if_due` (with a 60-second catch-up cadence
 while an upgrade backlog remains), never on every 5-second supervision tick:
 it backfills legacy rows in bounded batches, closes unfinished receipts older
-than 7 days (`access_control.identity.DEFAULT_CONTEXT_LIFETIME`) as
+than 7 days (`ua_kernel.identity_defaults.DEFAULT_CONTEXT_LIFETIME`) as
 `state="expired"`, deletes finished receipts older than
 `agent.schedule_workers.retention_days` (14 days by default) for both live and
 deleted schedules in bounded 500-row transactions while strictly keeping
@@ -1699,7 +1699,7 @@ knowledge base), plus task history:
   changes, which stay private to that person until reviewed (pending
   contributions); credentials and identity numbers are never stored, and contact
   details or text from the person's own memories are flagged for review
-  (`knowledge_base/sensitive_content.py`). The service scans page names and tags
+  (`ua_kernel/knowledge/sensitive_content.py`). The service scans page names and tags
   before and after normalization, as well as page text, change descriptions
   and decision reasons, so metadata cannot bypass these rules. A new page the
   person publishes keeps its proposed name, which the Knowledge page shows beside
@@ -2290,7 +2290,7 @@ visibility, model prose, task assignment, or a self-reported role does not grant
 authority.
 
 Every file an instance keeps sits under one instance root, split by who may
-touch it (`runtime_settings/instance_layout.py`): `control/` for team control
+touch it (`ua_kernel/instance_layout.py`): `control/` for team control
 files and skills, `dbs/` for databases, `state/` for runtime records, and
 `workspaces/` as the only area agents work in (`users/<person>`, `team`,
 `agents`). Only the root is configurable; every other path is derived, so no
@@ -2305,7 +2305,7 @@ for every signed-in person, with roles from the real session: members see their
 own folder and the shared `team/` folder, administrators also see `agents/`,
 and nobody sees another person's folder. Readable files can be streamed without
 the 5 MB preview cap through `/api/web-chat/workspace/download` (opened through
-`access_control.safe_open` off the event loop), and agents can return
+`ua_kernel.safe_open` off the event loop), and agents can return
 authenticated download and Workspace Files links with `workspace_file_link`
 (`fn:files`, level `read`). Folders outside the instance reach agents only as data
 folders, which administrators register in the access store
@@ -2368,7 +2368,7 @@ another person shared with the task's person, the read-only skill folders,
 never control files, runtime records, another person's unshared folder or a
 sensitive name), asks the access service for a folder
 decision when authorization is on, and then opens that real location through
-`access_control/safe_open.py`. `safe_open` walks from a trusted root one
+`ua_kernel/safe_open.py`. `safe_open` walks from a trusted root one
 component at a time with `O_NOFOLLOW`, refuses multiply linked regular files,
 and creates files with `O_EXCL`, so a link planted beforehand or swapped
 in after the check makes the open fail. A write that replaces a file writes a
@@ -2629,7 +2629,7 @@ three full days elapse. Status displays a grace-period note
   `execution_interactive_sessions`), refreshing artifact mtime before
   verification on dedup reuse in `FilesystemArtifactStore.put_bytes()`, sweeping
   only unreferenced regular files older than `mark_started_at - 24h` via
-  `access_control.safe_open` (no symlinks, TOCTOU identity check, atomic empty
+  `ua_kernel.safe_open` (no symlinks, TOCTOU identity check, atomic empty
   shard cleanup); and prunes internal bookkeeping tables (`delegated_tasks`/waits
   7d, finished/redispatched `worker_task_handbacks` 30d,
   `runtime_task_cancellations` 30d, ended task-bound `access_grants`/uses 90d
@@ -2655,12 +2655,19 @@ three full days elapse. Status displays a grace-period note
   invites (30d), and revoked/expired `gateway_user_web_tokens` (90d), while
   never touching `gateway_transcript_messages`, `gateway_requests`, or active
   unexpired tokens.
-- **Activity collector** (`storage/activity_collector_repository.py`,
-  `activity_collector/service.py`): stops writing duplicate `full_event_json`
+- **Activity collector / Rust telemetry (`rust/ua-telemetry`, launched via
+  `activity_collector/binary.py`)**: stops writing duplicate `full_event_json`
   (storing `""` while reconstructing from scalar columns + `details_json` and
-  reading legacy `full_event_json` rows seamlessly), and prunes `activity_events`
-  older than `retention.activity_events_days` (default 45d) on a 6-hourly
-  background task.
+  reading legacy 0.9/0.10 `full_event_json` rows seamlessly), and prunes
+  `activity_events`, `telemetry_turns`, `telemetry_actions` (including redacted
+  and admin debug previews), and `telemetry_spans` older than
+  `retention.activity_events_days` (default 45d) on a 6-hourly single-flight
+  background loop that respects the 3-day manager grace anchor in
+  `state/retention_run_manager.json` and writes
+  `state/retention_run_activity_collector.json` atomically. Telemetry previews
+  follow this 45-day retention schedule rather than per-person chat clean-up
+  (there is no delete-by-owner path). Declarative rules in
+  `storage/retention_rules.py` match the Rust retention tables 1-to-1.
 - **Adapter client ledger** (`assistant_gateway/adapter_host/client_state.py`,
   `runtime.py`): prunes accepted inbox rows and completed, acknowledged delivery
   rows older than 7 days on startup and once daily.
@@ -2793,7 +2800,7 @@ blocked folder or file below it (or a file block naming the folder itself) is
 left out entirely and the result says so, rather than exposing the blocked
 part. Before mounting, `custom_agents/code_access.py` walks every granted
 folder from its trusted root (`workspaces/` or the registered data folder)
-with `access_control.safe_open.open_directory`: folders reached through a
+with `ua_kernel.safe_open.open_directory`: folders reached through a
 symbolic link, non-directories (code mounts are folders only), and folders the
 runtime itself cannot open are skipped with a warning and a sandbox note. As
 independent layers, `custom_tools/code_sandbox.py` (`sandbox_policy`) drops
@@ -4177,10 +4184,12 @@ chat list and the tab cannot disagree; changes stay in chat, where the
 administrator check and the notices already are. The Accounts route runs the
 whole read through `website_handlers.off_loop`, including the person's current
 membership, so slow identity or account storage cannot stop the other chats
-that share the gateway's event loop. The chat
-commands people are told to send (`/link`, `/accounts`, `/setup`, `/auth model
-me`) are named once in `secure_tools.chat_commands`, which the gateway, the
-broker and the agents' runtime all build their hints from. Everything that
+that share the gateway's event loop. The `/accounts` command and its
+share/private wording are named once in `ua_kernel.chat_commands`, while
+`/link`, `/setup`, `/auth model me`, and `/upgrade` are named in
+`secure_tools.chat_commands` (which uses account-link enums from
+`custom_messages`); the gateway, the broker, and the agents' runtime build
+their hints from these two modules. Everything that
 picks or reports an account asks the same `TeamAccountSharing`: the broker's
 gate drops the team from a private tool's owners, the link form refuses the
 team's account for it (`account_link_team_private`), the setup status reports a
@@ -4244,7 +4253,7 @@ a person's own account or a block.
 tool it starts the person's own sign-in in the broker; for a linked-credential
 tool it opens the link form; for a tool with no account the broker replies that
 there is nothing to link. The sign-in tools are listed in
-`secure_tools/auth_methods.py` (`SIGN_IN_TOOLS`: `cli:github`, `cli:google`,
+`ua_kernel/auth_methods.py` (`SIGN_IN_TOOLS`: `cli:github`, `cli:google`,
 `cli:x`, each with its sign-in methods and whether it also takes a team link).
 Rationale: the list sits next to the broker's sign-in method names rather than
 in the tool catalog because the broker needs code for each sign-in
@@ -4352,7 +4361,7 @@ person which command to run or asking whether to start:
    `procedure:tool_setup`, reached only through `fn:tool_setup`), the person's
    sign-in with the account name, their own and the team's links, and the
    team's sign-in app. The person always comes from the signed task context.
-3. The plan (`custom_agents/tool_setup_runs.py`) turns the gaps and the tool's
+3. The plan (`custom_messages/records/tool_setup_runs.py`) turns the gaps and the tool's
    catalog `setup` data into pieces with no per-tool code: access requests,
    the worker's access, sign-ins, account links, the team's sign-in app, and
    steps done outside Universal Agents (`ToolSetupSpecV1.external_steps`),
@@ -4724,7 +4733,7 @@ tool checks the schedule belongs to the person in the signed task context
 (`access_control/ownership.py`); the schedule store needs no permit for it. A
 schedule the runtime manages (memory review, heartbeat, Objective work
 sessions) is never changed on an agent's say-so, because the store requires an
-exact permit for its control state (`custom_agents/schedule_management.py`).
+exact permit for its control state (`storage/schedule_permits.py`).
 The tool stages the exact change (`system_schedule` on the platform tool
 `fn:system_schedules`), a person approves it in the Inbox (its agreement with
 authorization off), and `apply_change` rebuilds the change from the stored
@@ -4803,7 +4812,7 @@ requires keyword-only `verified_approval=True` and rejects caller `path` params
 and built-in `template_id` collisions, `load_credential_templates` ignores any
 override attempting to shadow a built-in template ID, and both template loading
 and team transfer export/import resolve paths without following symlinks on the
-target or below `instance_root` (`access_control.safe_open` and
+target or below `instance_root` (`ua_kernel.safe_open` and
 `secure_tool_broker.private_files.write_private_file`).
 
 Catalog entries saved by older versions with `source: env` are no longer
@@ -4860,7 +4869,7 @@ or clear one, and non-Sealbox write sources refuse an expiry
     never host paths), requires a `BrokerAccessGate` and checks folder write
     access (`access_gate.decide_folder_for_context`, returning
     `capture_folder_check_unavailable` on backend/storage errors), then reads
-    the file once through `access_control.safe_open.opened_file` (no symlinks,
+    the file once through `ua_kernel.safe_open.opened_file` (no symlinks,
     regular UTF-8 files only, non-empty, capped at the broker's 256 KiB
     credential file limit).
   - *Required bounded expiry*: an agent-stored secret must not outlive its
@@ -5204,7 +5213,7 @@ page, the gateway, agents and models still never see what is typed.
   success page, built by the same functions as the submission's answer, so the
   card shrinks to its note instead of showing an error until it expires. A
   failed token form opened again says the page did not finish and names the
-  command that opens a new one (`secure_tools.auth_methods.page_command`). A
+  command that opens a new one (`ua_kernel.auth_methods.page_command`). A
   form whose body was still arriving when the other view finished gets that
   ending too. Closing `/upgrade` after a plain failed export reads as declined;
   after a success, or an outcome the broker does not know, as finished.
@@ -6362,7 +6371,7 @@ The id must be one the task may use. The record's path is resolved (links in
 it are followed) and must lie inside an upload folder; the file is then opened
 from that folder one path component at a time without following links, so a
 link put in its place after the check is refused (`custom_tools.task_uploads`,
-`access_control.safe_open`). A turn's direct image input reads its images the
+`ua_kernel.safe_open`). A turn's direct image input reads its images the
 same way. A file that cannot be opened says why: `unknown_attachment_id`
 (with the files the task may use), `upload_unavailable` (deleted, or this
 host cannot read it: any error checking it other than "not found", such as
@@ -6977,7 +6986,7 @@ every settings writer uses `<instance_root>/instance_config.yaml`. Running
 processes load it with `GatewayInstanceConfig.load_for_process`, which applies
 what the deployment supplies through the environment (NATS servers and
 credentials, the public origin, the website listener) in memory
-(`assistant_gateway.deployment_environment`); the Docker bundle's own
+(`runtime_settings.deployment_environment`); the Docker bundle's own
 PostgreSQL address is applied by the storage resolvers
 (`TEAM_BUNDLED_POSTGRES_ADDRESS`). Writers load the file as stored
 (`load_saved`), change only their own fields and save, so no deployment detail
@@ -7646,7 +7655,7 @@ the desktop app never offers an older version.
   only while no record exists (the launcher's own upgrade after a check that
   passed on an instance that was not ready yet leaves the same backup).
 - **Configuration files** carry a `schema_version` and are upgraded one version
-  at a time (`assistant_gateway.config.migrate_instance_config_file`,
+  at a time (`runtime_settings.instance_config.migrate_instance_config_file`,
   `config_loader.migrate_config_file`); startup offers the upgrade or names the
   `migrate-config` command.
 - **What cannot carry over**, such as work still running in an old format, is
@@ -7719,13 +7728,13 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   (`secure_tool_broker.team_export_page`); the gateway never sees the
   passphrase. The page keeps the passphrase in broker memory and writes a
   request without any secret under `InstanceLayout.team_export_requests_dir`
-  (`team_transfer.export_requests`). The supervisor
+  (`ua_kernel.transfer.export_requests`). The supervisor
   (`docker/launch_headless.py`, `TeamExportRunner`) takes it and starts
   `team export-requested` with its full environment, because only the
   supervisor holds the broker root (for the `operator` token) and every
   operator secret the export carries. That process collects the passphrase
   once through an operator-only `/v1/transfer/` route
-  (`secure_tool_broker.defaults.TEAM_EXPORT_PASSPHRASE_ROUTE`) with a token
+  (`ua_kernel.broker_defaults.TEAM_EXPORT_PASSPHRASE_ROUTE`) with a token
   for that one collection, writes the archive into
   `InstanceLayout.exports_dir` and reports the result to the page with the
   same token, so no other process can end the export; the gateway watches the
@@ -7768,7 +7777,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   for an export copied into
   `InstanceLayout.import_dir`) both run `team_transfer.review_session`: the
   same selection, edits, schedule confirmation, validated digest and import,
-  with readable record names from `team_transfer.titles`. Each page decides who
+  with readable record names from `ua_kernel.transfer.titles`. Each page decides who
   may call it: the loopback page by host and printed token, onboarding by the
   export's passphrase, which gives one browser tab a token sent only as a
   header. Onboarding also asks where secrets come from
@@ -7825,7 +7834,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   because section versions alone do not identify a suitable intermediate
   release.
 - **Fresh first batch, same ids.** Import creates the instance (the same first
-  steps as onboarding, `assistant_gateway.instance_secrets`) and keeps team,
+  steps as onboarding, `runtime_settings.instance_secrets`) and keeps team,
   person, schedule and grant ids (a team id that does not fit is the one
   exception, below). Person schedules are signed again with the
   new gateway key. Chat sessions keep their keys, and each chat continues in
@@ -7850,7 +7859,7 @@ finish-import | export-requested`; guide: `user_docs_source/team-transfer.md`).
   batches require a pre-batch backup restore: writers do not share a transaction
   across stores.
 - **A new team id for a team whose id does not fit** (owner's decision 103,
-  `team_transfer.team_ids` for the mapping and its rename rule,
+  `ua_kernel.team_ids` for the mapping and its rename rule,
   `team_transfer.team_id_choice` for choosing it). 0.9 built team ids from the
   assistant's name with no cap, and protocol 1 carries the team id in every message address (at most
   24 characters), while an instance never changes its own id. So a first
@@ -8062,7 +8071,7 @@ custody holder checks run against `team_services_task_custody` and `UA1_TEAM_VIE
 | # | 0.9 behavior | Protocol 1 home | Primary verification |
 | ---: | --- | --- | --- |
 | 1 | Pull-only mailboxes & worker pools | `custom_agents.protocol1_work` (`agent~`/`control~` + `pool~` `WHEN_READY` pull consumers) | `tests/test_live_delegation_custody.py`, `tests/test_live_phase3_parity.py` |
-| 2 | Ack timing & `+WPI` keepalive | `custom_transport.protocol1.durable_receiver` (`_dispatch_with_wpi`, post-admission/post-turn ack) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_step7b_stops_handbacks.py` |
+| 2 | Ack timing & `+WPI` keepalive | `protocol1_durable.durable_receiver` (`_dispatch_with_wpi`, post-admission/post-turn ack) | `tests/test_protocol1_durable_receiver.py`, `tests/test_live_step7b_stops_handbacks.py` |
 | 3 | Admission classes (slot-exempt, pause-exempt, ungated control) | Separate `control~<agent>` always-ready queue (Decision 54) and `svc.team`/`ctl.agent.*` request/reply | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
 | 4 | Record before publish; withdraw by sequence; stop claimed holder | `team_services.stream_withdrawal` (Decision 53) and `team_services.tasks.TeamTaskStopper` (`task.stop` to holder) | `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_step8_gateway_ops.py` |
 | 5 | Team custody & prior-holder redispatch guard | `team_services.custody` + `storage.team_custody_repository` (`custody.confirmed`, `body.reassignment` prior-holder check) | `tests/test_live_delegation_custody.py`, `tests/test_live_step7b_stops_handbacks.py`, `tests/test_live_phase3_parity.py` |
@@ -8639,7 +8648,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   `.undo` (`team_services.memory`), which the gateway sent the team lead's process as a
   durable `ManagerMemoryCommand` until phase 2. They run the same memory service on the
   same database, with the team lead's memory settings (its agent type's overrides
-  included, `assistant_gateway.runtime_config.lead_memory_config`), in a worker thread so
+  included, `runtime_settings.runtime_config.lead_memory_config`), in a worker thread so
   the lock and upkeep keep running. Memory commands run side by side (at most 16 at once,
   `LiveHost.serve`): the store's write lock and the stored outcomes order them, and a slow
   database must not hold up the session renewals queued behind them. The person comes
@@ -8830,9 +8839,9 @@ answer (`task.answer`), notice (`person.notify`), delivery receipt (`delivery.re
 credential and manual-signup forms (`credential.form.request` and `credential.form.result`),
 and tool setup (`tool.setup.request` and `tool.setup.result`) travel as signed protocol 1
 durable frames through persistent SQLite/PostgreSQL outboxes
-(`custom_transport.protocol1.durable_outbox`, sign-once saved bytes, copy-first to
+(`protocol1_durable.durable_outbox`, sign-once saved bytes, copy-first to
 `UA1_TEAM_WORK_<team>`, backoff on JetStream `10077`) and pull receivers
-(`custom_transport.protocol1.durable_receiver` on `PullRunner(bind_only=True)` with
+(`protocol1_durable.durable_receiver` on `PullRunner(bind_only=True)` with
 atomic domain + replay-ledger transactions in `storage.protocol1_replay_ledger`).
 When an agent-signed `pending_sign` outbox row belongs to a retired, unknown, or
 non-local agent ID that will never obtain a signing session on the host (never
@@ -9982,7 +9991,7 @@ frames, and adds zero-turn fixed-message reminders:
   changes) and `custody_window_open` enforcement (overridable only by an authorized gateway
   command carrying `warning_shown="both_holders_may_act"`). TeamLead controls
   `reassign_subtask_custody` and `decide_late_work` live in `fn:custody` using short `S<n>` labels.
-- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `custom_transport.protocol1.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
+- **Reconnect control-queue ordering & 7-day boundaries (`custom_agents.protocol1_reconnect_barrier`, `protocol1_durable.durable_receiver`, `custom_transport.nats_adapter`, `custom_agents.agent_host`):**
   `ReconnectControlBarrier` observes the existing continuous `control~<agent>`
   `Protocol1DurableReceiver` (no second consumer), reads its arm-time target strictly from
   `CONSUMER.INFO` (`consumer_watermark`, marshaled onto the host JetStream loop when awaited from
@@ -10100,7 +10109,7 @@ frames, and adds zero-turn fixed-message reminders:
   snippet (flushing on whitespace-terminated sentence/paragraph boundaries or
   forced message/tool boundaries), caps snippets at `180` characters, and
   sanitizes every chunk with a rolling raw look-back window through
-  `knowledge_base.sensitive_content.SensitiveContentRules` (dropping and
+  `ua_kernel.knowledge.sensitive_content.SensitiveContentRules` (dropping and
   suppressing the remainder of the model message on any blocked secret or
   sensitive finding without logging raw text). After scanning and look-back
   updates, `_truncate_thinking_text` normalizes excessive ellipsis punctuation
@@ -10115,21 +10124,49 @@ frames, and adds zero-turn fixed-message reminders:
   updates do not emit duplicate `WAITING_ON_AGENT` / `WAITING_ON_USER` events
   while genuine wait-kind switches and resumed delegation rounds still emit once
   (cleared on non-WAITING transitions, task release, and `_forget_task`).
-- **Activity Collector isolation and conversation-progress read (`storage/activity_collector_repository.py`, `activity_collector/service.py`):**
-  All team-wide `/api/user/*` and `/api/admin/*` activity listings exclude
-  `TaskActivityType.THINKING`, and ingests consisting solely of excluded types
-  skip dashboard SSE `_broadcast_refresh()` fan-out. A dedicated endpoint
-  `GET /api/user/conversation-progress` queries indexed `top_level_task_id`
-  rows in SQL (`list_lead_progress_events` and `summarize_root_delegations`) to
-  return TeamLead-only condensed steps (including TeamLead `DELEGATED` events
-  where `parent_task_id == root`), defensively collapsing consecutive
-  `WAITING_ON_AGENT` duplicates while preserving the earliest step id and
-  `created_at` timestamp, and direct-child delegation counts unaffected by
-  chatty worker events. **Residual collector-token boundary:** because
-  `/api/user/conversation-progress` shares `ACTIVITY_COLLECTOR_USER_TOKEN` with
-  other `/api/user/*` endpoints, any holder of that token can query it directly;
-  Web Chat browsers never receive the collector token and always read through
-  the owner-scoped gateway endpoint below.
+- **Rust Telemetry & Activity Collector (`rust/ua-telemetry`, `activity_collector/binary.py`, `custom_agents/telemetry_capture.py`, `custom_tools/providers/telemetry.py`):**
+  The standalone Rust binary `ua-telemetry` completely replaces the retired
+  Python collector with SQLite WAL + PostgreSQL (libpq-compatible DSN, TLS
+  `sslmode`, `search_path`, and advisory schema-setup lock) parity, monotonic
+  cross-table `telemetry_seq` watermarks for immutable `through_sequence`
+  analysis scopes, and in-place 0.9/0.10 upgrade compatibility (`ua-telemetry
+  schema --dialect sqlite|postgres`). Python capture hooks (`turn.py`,
+  `activity_callbacks.py`, `access_runtime.py`, `activity_client.py` with
+  isolated activity vs. telemetry buffers) emit per-turn raw token/cache/
+  reasoning/latency/failover records (explicit `usage_status`: `observed`,
+  `partial`, `missing` — no dollar pricing tables) and correlated tool-action
+  lifecycle events unified on `step_tool_call_id` (`action_id`) with
+  `SensitiveContentRules` + Rust defense-in-depth redaction (`preview_max_chars`
+  default 512 chars; admin opt-in `debug_preview` up to 4 KB). When `otel.enabled`
+  is true and no external `otel.otlp_endpoint` or
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is configured, `otel_runtime.py`
+  auto-routes traces locally to `{activity_collector.base_url}/v1/traces` with
+  gzip compression, SDK content redaction, and in-memory bearer auth (never via
+  `OTEL_EXPORTER_OTLP_HEADERS` and never sent to external endpoints); `ua-telemetry`
+  stores metadata-only spans in `telemetry_spans` with strict attribute allowlists
+  and message-event stripping. All team-wide `/api/user/*` and `/api/admin/*`
+  activity listings and upgraded dashboards exclude `TaskActivityType.THINKING`,
+  and ingests consisting solely of excluded types skip dashboard SSE
+  `_broadcast_refresh()` fan-out. Four separate bearer tokens with constant-time
+  SHA-256 verification enforce strict audience boundaries: write-only
+  `ACTIVITY_COLLECTOR_INGEST_TOKEN`, `ACTIVITY_COLLECTOR_USER_TOKEN`,
+  `ACTIVITY_COLLECTOR_ADMIN_TOKEN`, and `ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN`
+  for read-only `fn:telemetry` agent tools (`/api/agent/telemetry/person/*`
+  for verified-person callers via `verified_person_id`, `/api/agent/telemetry/system/*`
+  aggregate-only for `InternalImprovementAgent`, failing closed on unverified
+  claims or verification errors). Operators inspect telemetry via `ua-telemetry`
+  or `assistant_cli telemetry` (`summary`, `timeline`, `actions`, `usage`,
+  `observations`, `traces`, `trace`, `scope`, `doctor`, `backup`). A dedicated
+  endpoint `GET /api/user/conversation-progress` queries indexed
+  `top_level_task_id` rows in SQL to return TeamLead-only condensed steps
+  (including TeamLead `DELEGATED` events where `parent_task_id == root`),
+  defensively collapsing consecutive `WAITING_ON_AGENT` duplicates while
+  preserving the earliest step id and `created_at` timestamp, and direct-child
+  delegation counts unaffected by chatty worker events. **Residual collector-token
+  boundary:** because `/api/user/conversation-progress` shares
+  `ACTIVITY_COLLECTOR_USER_TOKEN` with other `/api/user/*` endpoints, any holder
+  of that token can query it directly; Web Chat browsers never receive the
+  collector token and always read through the owner-scoped gateway endpoint below.
 - **Owner-scoped gateway endpoint (`assistant_gateway/application/web_chat_live_progress.py`, `assistant_gateway/application/task_progress.py`, `assistant_gateway/http_activity_source.py`, `assistant_gateway/interactive_apps/website_handlers/conversation.py`):**
   `GET /api/web-chat/sessions/{session_key}/live-progress` requires a signed-in
   Web Chat session (`401` otherwise), enforces canonical owner access (`404` on
@@ -10178,7 +10215,7 @@ frames, and adds zero-turn fixed-message reminders:
 
 ## Remote Hosts, Protocol 1.1 Pairing, Remote Access, and Custody Windows
 
-> **Current release status (disabled in this release; no setting turns it on):** Non-loopback NATS TLS enforcement (`tls://`, `transport.tls.*` / `NATS_TLS_*`) is **active today**. Remote host pairing, invites, remote host joins, and renewals of remote hosts are **disabled at admission** (`runtime_settings/protocol_features.py`: `remote_hosts_active() == False`; no configuration setting enables them). `team_services/process.py` already constructs and runs `TeamBlockListPublisher` (`team_services/block_list.py`), `TaskAccessListBuilder`/`TaskAccessListNotifier` (`team_services/access_lists.py`, calling `certificate_tools` in `access_control/remote_access.py`), and `CustodyWindowRenewalService` (`team_services/custody_renewal.py`), but no worker process enforces those records yet because `RemoteAccessDecider` (`access_control/remote_access.py`) and `HostCustodyWindowGuard` (`custom_agents/custody_window_guard.py`) have no production callers. The authority (`installation_authority/service.py`), Gateway Inbox HTTP routes (`website_handlers/host_joins.py`), CLI (`assistant_cli.py hosts`), and advisory tool (`recommend_host_join`) refuse new remote joins, invites, approvals, recommendations, and renewals of previously approved remote hosts cleanly (`event=remote_host_admission_inactive`); read-only listing via the CLI and deny/revoke/retire cleanup through the running authority API remain available.
+> **Current release status (disabled in this release; no setting turns it on):** Non-loopback NATS TLS enforcement (`tls://`, `transport.tls.*` / `NATS_TLS_*`) is **active today**. Remote host pairing, invites, remote host joins, and renewals of remote hosts are **disabled at admission** (`ua_kernel/protocol_features.py`: `remote_hosts_active() == False`; no configuration setting enables them). `team_services/process.py` already constructs and runs `TeamBlockListPublisher` (`team_services/block_list.py`), `TaskAccessListBuilder`/`TaskAccessListNotifier` (`team_services/access_lists.py`, calling `certificate_tools` in `access_control/remote_access.py`), and `CustodyWindowRenewalService` (`team_services/custody_renewal.py`), but no worker process enforces those records yet because `RemoteAccessDecider` (`access_control/remote_access.py`) and `HostCustodyWindowGuard` (`custom_agents/custody_window_guard.py`) have no production callers. The authority (`installation_authority/service.py`), Gateway Inbox HTTP routes (`website_handlers/host_joins.py`), CLI (`assistant_cli.py hosts`), and advisory tool (`recommend_host_join`) refuse new remote joins, invites, approvals, recommendations, and renewals of previously approved remote hosts cleanly (`event=remote_host_admission_inactive`); read-only listing via the CLI and deny/revoke/retire cleanup through the running authority API remain available.
 
 Protocol `1.1` extends Protocol `1.0` additively so worker hosts can run on
 remote machines (including laptops and intermittent hosts) without opening
@@ -10254,7 +10291,7 @@ direct database connections or widening trust boundaries:
 
 ### Protocol 1.2 Outside Participants: Federation, Team Links, and External Adapters
 
-> **Current release status (federation and external peers disabled in this release; no setting turns them on; same-installation team links active):** Same-installation signed `team_link.<from_team>.<to_team>` delegation (lead/team_services only) is **active today**. Cross-installation federation pairing and external A2A/ACP peer pairing and traffic are **disabled** (`runtime_settings/protocol_features.py`: `federation_active() == False`; no configuration setting enables them) because `FederationQuotaTracker` (`team_services/federation_quotas.py`) and `A2AEdgeAdapter` (`external_adapters/a2a.py`) have no production callers yet. Proposals, approvals, invites, recommendations, cross-installation frames arriving at `LiveHost.verify`, and inbound/outbound A2A adapter calls are refused cleanly (`event=federation_admission_inactive`, `event=federation_traffic_inactive`); read-only listing via the CLI and deny/revoke cleanup through the running authority API remain available.
+> **Current release status (federation and external peers disabled in this release; no setting turns them on; same-installation team links active):** Same-installation signed `team_link.<from_team>.<to_team>` delegation (lead/team_services only) is **active today**. Cross-installation federation pairing and external A2A/ACP peer pairing and traffic are **disabled** (`ua_kernel/protocol_features.py`: `federation_active() == False`; no configuration setting enables them) because `FederationQuotaTracker` (`team_services/federation_quotas.py`) and `A2AEdgeAdapter` (`external_adapters/a2a.py`) have no production callers yet. Proposals, approvals, invites, recommendations, cross-installation frames arriving at `LiveHost.verify`, and inbound/outbound A2A adapter calls are refused cleanly (`event=federation_admission_inactive`, `event=federation_traffic_inactive`); read-only listing via the CLI and deny/revoke cleanup through the running authority API remain available.
 
 - **Additive Protocol `1.2` message contract (`contracts/messages/v1/`):**
   Extends `state/agreement.schema.json` with optional `contract_sha256`,

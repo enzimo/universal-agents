@@ -41,7 +41,7 @@ import tarfile
 from typing import Any
 
 from access_control.sensitive_paths import is_sensitive_path
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     SSHSecretRecipe,
     SSHTargetPlatform,
     parse_ssh_secret_recipe,

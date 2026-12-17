@@ -8,8 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import to_jsonable_python
 from runtime_settings.execution import ExecutionSSHTargetSettings
 from secure_tool_broker.mcp_config import BrokerMCPConfig
-from storage.backends import STORAGE_BACKEND_SQLITE
-from runtime_hosting.execution_contracts import ExecutionProfileV1
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
+from custom_messages.contracts.execution_v1 import ExecutionProfileV1
 
 
 RUNTIME_MANIFEST_SCHEMA_VERSION: Literal[1] = 1
@@ -153,6 +153,15 @@ class ActivityCollectorRuntimeManifestV1(HashedRuntimeManifestModel):
     user_token: RuntimeSecretReferenceV1
     admin_token: RuntimeSecretReferenceV1
     ingest_token: RuntimeSecretReferenceV1
+    agent_query_token: RuntimeSecretReferenceV1 | None = None
+    state_dir: str | None = None
+    retention_record_path: str | None = None
+    retention_grace_state_path: str | None = None
+    activity_events_days: int = Field(ge=0)
+    preview_max_chars: int = Field(default=512, ge=64, le=2_048)
+    debug_preview_enabled: bool = False
+    debug_preview_max_chars: int = Field(default=4_096, ge=512, le=4_096)
+    otlp_ingest_enabled: bool = True
 
     @model_validator(mode="after")
     def _verify_content_hash(self) -> Self:

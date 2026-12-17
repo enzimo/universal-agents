@@ -85,7 +85,7 @@ class _AgentRefScope:
 
 class _FakeToolRegistry:
     def __init__(self, initial: list[Any] | None = None) -> None:
-        from custom_tools.provider_contract import tool_name
+        from ua_kernel.provider_contract import tool_name
 
         self.registry: dict[str, Any] = {}
         self.dynamic_tools: dict[str, Any] = {}
@@ -93,7 +93,7 @@ class _FakeToolRegistry:
             self.registry[tool_name(item)] = item
 
     def register_dynamic_tool(self, tool_obj: Any) -> None:
-        from custom_tools.provider_contract import tool_name
+        from ua_kernel.provider_contract import tool_name
 
         name = tool_name(tool_obj)
         self.dynamic_tools[name] = tool_obj
@@ -319,8 +319,11 @@ async def test_notify_user_withheld_from_tool_index_call_tool_and_grant_sync_aut
 
 
 def _verified_worker_frame(kind: str, body: dict[str, Any]) -> Any:
-    return SimpleNamespace(
-        raw={"body": body},
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        kind,
+        body,
         frame=SimpleNamespace(
             kind=kind,
             message_id="01928f3a-7b2c-7220-8000-000000000301",
@@ -778,9 +781,26 @@ def _make_fake_verified_answer(
     text: str = "Deploy to US-East",
     selected_choice_ids: list[str] | None = None,
     bound_root_id: str | None = None,
+    text_file: dict[str, Any] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> Any:
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    ans_body: dict[str, Any] = {
+        "question_id": lead_question_id,
+        "task_id": root_task_id,
+        "text": text,
+        "selected_choice_ids": list(selected_choice_ids or ["opt_b"]),
+    }
+    if text_file is not None:
+        ans_body["text_file"] = text_file
+    if attachments is not None:
+        ans_body["attachments"] = attachments
+    return make_test_verified_frame(
+        "task.answer",
+        ans_body,
         frame=SimpleNamespace(
+            kind="task.answer",
             message_id=message_id,
             issuer=SimpleNamespace(runtime="gw-runtime", agent=None),
         ),
@@ -793,14 +813,6 @@ def _make_fake_verified_answer(
                 )
             )
         ),
-        raw={
-            "body": {
-                "question_id": lead_question_id,
-                "task_id": root_task_id,
-                "text": text,
-                "selected_choice_ids": list(selected_choice_ids or ["opt_b"]),
-            }
-        },
     )
 
 
@@ -826,7 +838,7 @@ async def test_relay_worker_question_to_person_routes_strictly_to_person_and_ret
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from custom_agents.label_intent import LabelIntentError
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     db_path = tmp_path / "lead_relay.db"
     root_tid, worker_tid, worker_qid = "task-root-relay-1", "task-sub-relay-1", "q-worker-relay-1"
@@ -1152,26 +1164,26 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
     coord_waits = [w for w in reopened_ledger.list_waits(open_only=True) if w.wait_kind == COORDINATION_WAIT_KIND]
     assert len(coord_waits) == 1 and coord_waits[0].target_id == dep_sub_tid
 
+    from tests.team_services_support import make_test_verified_frame
+
     text_file_ref = {
-        "blob_id": "blob_long_s1",
-        "bucket": "UA1_BLOBS",
-        "sha256": "b" * 64,
-        "size_bytes": 90000,
+        "sha256": "b" * 43,
+        "size": 90000,
         "media_type": "text/plain",
         "name": "s1_answer.txt",
     }
-    verified_s1_done = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-s1-file-done"),
-        raw={
-            "body": {
-                "task_id": dep_sub_tid,
-                "outcome": {
-                    "state": "completed",
-                    "custody_token": 1,
-                    "answer": {"form": "file", "text_file": text_file_ref},
-                },
-            }
+    verified_s1_done = make_test_verified_frame(
+        "task.result",
+        {
+            "task_id": dep_sub_tid,
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "file", "text_file": text_file_ref},
+            },
         },
+        frame=SimpleNamespace(kind="task.result", message_id="msg-s1-file-done"),
     )
 
     # C13: While asking subtask S2 is handed_back, S1's task.result is NEVER deferred; record pending_delivery
@@ -1225,9 +1237,18 @@ async def test_coordination_wait_link_delivers_on_subtask_arrival_survives_resta
     await link_coordination_wait_to_subtask(
         lead_fail, question_ref="Q1", dependency_subtask_label="S1", current_task_id=root_tid
     )
-    verified_s1_failed = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-s1-failed"),
-        raw={"body": {"task_id": dep_sub_tid, "outcome": {"state": "failed", "custody_token": 1}}},
+    verified_s1_failed = make_test_verified_frame(
+        "task.result",
+        {
+            "task_id": dep_sub_tid,
+            "sequence": 1,
+            "outcome": {
+                "state": "failed",
+                "custody_token": 1,
+                "failure": {"category": "error", "message": "failed"},
+            },
+        },
+        frame=SimpleNamespace(kind="task.result", message_id="msg-s1-failed"),
     )
     assert (
         await deliver_coordination_waits_for_subtask(
@@ -1291,9 +1312,9 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
         root_task_id=root_tid,
         text="Proceed with EU-West",
         selected_choice_ids=["opt_a"],
+        text_file=file_blob,
+        attachments=[att_wire],
     )
-    verified.raw["body"]["text_file"] = file_blob
-    verified.raw["body"]["attachments"] = [att_wire]
     assert await try_forward_relayed_task_answer(
         bridge=bridge1, verified=verified, custody_repo=custody_hb, sender_is_gateway=True
     )
@@ -1322,9 +1343,12 @@ async def test_c13_redispatch_consumes_pending_answer_and_replacement_claim_uses
         lead2, relay_question_label="Q1", current_task_id=root_tid, lead_question_id="q-lead-c13-b"
     )
     verified2 = _make_fake_verified_answer(
-        lead_question_id="q-lead-c13-b", root_task_id=root_tid, text="Use US-East", selected_choice_ids=["opt_b"]
+        lead_question_id="q-lead-c13-b",
+        root_task_id=root_tid,
+        text="Use US-East",
+        selected_choice_ids=["opt_b"],
+        attachments=[att_wire],
     )
-    verified2.raw["body"]["attachments"] = [att_wire]
     assert await try_forward_relayed_task_answer(
         bridge=bridge2, verified=verified2, custody_repo=custody_hb, sender_is_gateway=True
     )
@@ -1351,7 +1375,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
 ) -> None:
     """C14: Escalation task completes cleanly through complete_task and leaves_task_open is False."""
 
-    from custom_agents.turn_action_outbox_runtime import _comms_message_from_turn_action, _execute_turn_action_record
+    from custom_agents.turn_action_outbox_runtime import _execute_turn_action_record
     from custom_agents.turn_work_notes import action_starts_wait, decision_finishes_task, leaves_task_open
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
@@ -1399,16 +1423,16 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
             "task_manager": SimpleNamespace(
                 runtime_state_store=ledger._repository,
                 operations_runtime=_DirectOps(),
-                get_turn_action_record=lambda rid: record if rid == action_id else None,
                 complete_task=lambda tid, _ts: (completed.append(tid), [fake_batch])[1],
                 get_task_info=lambda tid: SimpleNamespace(state="completed") if tid in completed else None,
-                mark_turn_action_record=lambda rid, **kw: marked.append((rid, str(kw.get("status")))),
+                runtime_operations_coordinator=SimpleNamespace(
+                    get_turn_action_record=lambda rid: record if rid == action_id else None,
+                    mark_turn_action_record=lambda rid, **kw: marked.append((rid, str(kw.get("status")))),
+                ),
             ),
             "_logger": logging.getLogger("test_c14"),
-            "_comms_message_from_turn_action": lambda act: _comms_message_from_turn_action(None, act),
             "_apply_runtime_content_defaults": _identity_defaults,
             "_validate_task_turn_llm_output": lambda **_kw: None,
-            "_parsed_comms_routing_snapshot": lambda _msg, _hdr: {},
             "_validate_outbound_request_routing": lambda **_kw: None,
             "_suppress_post_activation_plan_bypass": _none_async,
         }
@@ -1717,18 +1741,19 @@ async def test_f2_relayed_answer_and_coordination_after_handback_reclaim_deliver
         "blob": {"sha256": "b" * 43, "size": 55, "media_type": "text/plain", "name": "spec.txt"},
     }
     text_file = {"sha256": "c" * 43, "size": 9999, "media_type": "text/plain", "name": "answer.txt"}
-    verified_ans = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-ans-f2"),
-        raw={
-            "body": {
-                "question_id": "q-lead-f2",
-                "task_id": root_tid,
-                "text": "Proceed with CSV format.",
-                "text_file": text_file,
-                "attachments": [att],
-                "selected_choice_ids": ["csv"],
-            }
+    from tests.team_services_support import make_test_verified_frame
+
+    verified_ans = make_test_verified_frame(
+        "task.answer",
+        {
+            "question_id": "q-lead-f2",
+            "task_id": root_tid,
+            "text": "Proceed with CSV format.",
+            "text_file": text_file,
+            "attachments": [att],
+            "selected_choice_ids": ["csv"],
         },
+        frame=SimpleNamespace(kind="task.answer", message_id="msg-ans-f2"),
         authority=None,
     )
     assert await try_forward_relayed_task_answer(
@@ -1789,18 +1814,19 @@ async def test_f2_relayed_answer_and_coordination_after_handback_reclaim_deliver
         "kind": "document",
         "blob": {"sha256": "d" * 43, "size": 42, "media_type": "text/csv", "name": "dep.csv"},
     }
-    verified_dep_res = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-dep-f2"),
-        raw={
-            "body": {
-                "task_id": dep_tid,
-                "outcome": {
-                    "state": "completed",
-                    "answer": {"form": "text", "text": "Dependency S1 output ready."},
-                    "artifacts": [dep_att],
-                },
-            }
+    verified_dep_res = make_test_verified_frame(
+        "task.result",
+        {
+            "task_id": dep_tid,
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Dependency S1 output ready."},
+                "artifacts": [dep_att],
+            },
         },
+        frame=SimpleNamespace(kind="task.result", message_id="msg-dep-f2"),
     )
     assert (
         await deliver_coordination_waits_for_subtask(
@@ -2028,9 +2054,12 @@ async def test_c48_handback_before_relay_link_and_immediate_coordination_answer_
     await relay_worker_question_to_person(
         lead_r, relay_question_label="Q1", current_task_id=root_tid, lead_question_id="q-lead-c48", bridge=bridge_r
     )
-    verified_ans = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-ans-c48"),
-        raw={"body": {"question_id": "q-lead-c48", "task_id": root_tid, "text": "Use JSON."}},
+    from tests.team_services_support import make_test_verified_frame
+
+    verified_ans = make_test_verified_frame(
+        "task.answer",
+        {"question_id": "q-lead-c48", "task_id": root_tid, "text": "Use JSON."},
+        frame=SimpleNamespace(kind="task.answer", message_id="msg-ans-c48"),
         authority=None,
     )
     assert await try_forward_relayed_task_answer(
@@ -2051,14 +2080,18 @@ async def test_c48_handback_before_relay_link_and_immediate_coordination_answer_
             lead_l, question_ref="Q1", dependency_subtask_label="S1", current_task_id=root_tid
         )
     )["linked"] is True
-    verified_dep = SimpleNamespace(
-        frame=SimpleNamespace(message_id="msg-dep-c48"),
-        raw={
-            "body": {
-                "task_id": dep_tid,
-                "outcome": {"state": "completed", "answer": {"form": "text", "text": "S1 done."}},
-            }
+    verified_dep = make_test_verified_frame(
+        "task.result",
+        {
+            "task_id": dep_tid,
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "S1 done."},
+            },
         },
+        frame=SimpleNamespace(kind="task.result", message_id="msg-dep-c48"),
     )
     assert (
         await deliver_coordination_waits_for_subtask(

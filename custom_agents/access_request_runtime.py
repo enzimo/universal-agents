@@ -498,7 +498,7 @@ async def handle_access_decision(
     # C02: Check task_info and in-flight custody takeover BEFORE calling on_access_decided so a
     # set_up_tools run is deferred while adoption restores task_info instead of being stopped.
     if task_info is None and pending_holder is not None:
-        from custom_transport.protocol1.durable_receiver import DeferDelivery
+        from protocol1_durable.durable_receiver import DeferDelivery
 
         logger.info(
             "Deferring access.decision while custody takeover adoption is in flight. "
@@ -587,7 +587,7 @@ async def _resume_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_request(current_info, request.request_id)
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
+            from protocol1_durable.durable_receiver import DeferDelivery
 
             logger.info(
                 "Deferring early access.decision while the executing task stages its access wait. "

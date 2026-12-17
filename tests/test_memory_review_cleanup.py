@@ -177,7 +177,10 @@ async def test_maintenance_waits_for_no_worker_when_one_is_live_and_stops_when_n
 
     lead.bootstrap_config = {"canonical_user_id": "schedule-owner"}
     schedule = prepare_internal_improvement_schedule_for_manager(lead, build_internal_improvement_schedule(lead))
-    lead._probe_live_named_agent_type.side_effect = [SimpleNamespace(self_id="running-worker")]
+    from unittest.mock import AsyncMock
+
+    probe = AsyncMock(side_effect=[SimpleNamespace(self_id="running-worker")])
+    monkeypatch.setattr("custom_agents.delegation_runtime._probe_live_named_agent_type", probe)
     assert await ensure_maintenance_worker(lead, schedule, "due-now")
     assert lead.starts == []
 
@@ -192,5 +195,5 @@ async def test_maintenance_waits_for_no_worker_when_one_is_live_and_stops_when_n
             return SimpleNamespace(status="refused", reason="the team's worker limit is reached")
 
     monkeypatch.setattr(agent_instantiation_service, "AgentInstantiationService", _Refused)
-    lead._probe_live_named_agent_type.side_effect = [None]
+    probe.side_effect = [None]
     assert not await ensure_maintenance_worker(lead, schedule, "due-now")

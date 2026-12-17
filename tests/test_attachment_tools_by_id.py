@@ -60,7 +60,7 @@ from custom_tools.task_uploads import (
 )
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.blobs import BlobDeleted
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys, use_broker_authority_verifier
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, _admit, _answer, _lead, _payload
@@ -399,7 +399,7 @@ async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversatio
     restarted = _lead(tmp_path, layout)
     restarted._blob_store = blobs
     restarted._conversation_store = None
-    assert restarted.task_manager.restore_runtime_state() is not None
+    assert restarted.task_manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     use_agent(restarted, TASK)
 
     inspected = _inspect(pan.attachment_id)

@@ -47,7 +47,7 @@ from custom_messages.wire.frame import (
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.identity import HostIdentity, IdentityError
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     JS_ERR_STREAM_FULL,
     OUTBOX_BACKOFF_SECONDS,
     PERIODIC_WARNING_INTERVAL_SECONDS,
@@ -610,7 +610,7 @@ def test_outbox_size_header_and_kind_guardrails_and_prune(tmp_path: Path) -> Non
         )
 
     # Patch MAX_FRAME_BYTES locally to verify DurableFrameTooLarge triggers cleanly.
-    import custom_transport.protocol1.durable_outbox as outbox_mod
+    import protocol1_durable.durable_outbox as outbox_mod
 
     orig_max = outbox_mod.MAX_FRAME_BYTES
     try:
@@ -952,7 +952,7 @@ def test_outbox_idempotency_index_and_lookup_helpers(tmp_path: Path) -> None:
     """C06 / C07: idempotency index exists and lookup helpers distinguish active vs published entries."""
 
     import sqlite3
-    from custom_transport.protocol1.durable_outbox import IdempotentOutboxEntry
+    from protocol1_durable.durable_outbox import IdempotentOutboxEntry
 
     db_path = tmp_path / "outbox_idem.db"
     repo = _sqlite_repo(tmp_path, "outbox_idem.db")
@@ -1245,7 +1245,7 @@ def test_c01_replay_ledger_unchanged_retry_deduplicates_and_tampered_content_con
     verify_frame + Protocol1ReplayLedger (NEW then DUPLICATE), while tampered body under the same
     message_id is refused as 'replayed' (CONFLICT)."""
 
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
 
     store = fixtures.trust_store()
     old_cert, old_session, old_identity = _lead_store_bundle(store)

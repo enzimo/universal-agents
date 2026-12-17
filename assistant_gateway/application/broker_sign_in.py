@@ -3,7 +3,7 @@
 Two chat commands open these pages, and both go through ``GatewayBrokerSignIns``:
 
 - ``/link <tool>`` for a tool a person signs in to (``cli:github``,
-  ``cli:google``, ``cli:x``; ``secure_tools.auth_methods.SIGN_IN_TOOLS``);
+  ``cli:google``, ``cli:x``; ``ua_kernel.auth_methods.SIGN_IN_TOOLS``);
 - ``/auth`` for what is not a tool's account: the team's sign-in apps
   (``/auth google team_client``, ``/auth x team_client``) and the password
   managers the broker reads saved credentials from (``/auth bitwarden``).
@@ -35,8 +35,8 @@ from custom_messages.contracts.model_keys_v1 import (
     PERSONAL_MODEL_KEY_METHOD,
     TEAM_MODEL_KEY_METHOD,
 )
-from secure_tools.auth_methods import TEAM_CLIENT_METHOD
-from team_transfer.export_requests import TEAM_EXPORT_PAGE_METHOD, TEAM_EXPORT_PAGE_PROVIDER
+from ua_kernel.auth_methods import TEAM_CLIENT_METHOD
+from ua_kernel.transfer.export_requests import TEAM_EXPORT_PAGE_METHOD, TEAM_EXPORT_PAGE_PROVIDER
 
 LOGGER = logging.getLogger(__name__)
 

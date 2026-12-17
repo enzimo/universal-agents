@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_transfer.onboarding_import import create_team_import_extension
 from team_transfer.review import text_digest
 from tests.test_team_transfer_review import PASSPHRASE, backup as backup

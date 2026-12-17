@@ -59,7 +59,7 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_manager import TaskManager, confirm_protocol1_custody_from_row
 from custom_agents.task_terminalization_runtime import finish_terminal_task_without_reply
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_STOPPED,
     RUN_WAITING,
@@ -1301,7 +1301,7 @@ async def test_gap2_archiving_stop_requested_task_withdraws_foreign_waiting_requ
         assert info is not None
         info.task.task_state.append((ProgressState.FAILED, GAP2_NOW.isoformat()))
         info.state = ProgressState.FAILED
-        tm._persist_runtime_state()
+        tm.runtime_snapshot_coordinator._persist_runtime_state()
 
         assert confirm_protocol1_custody_from_row(tm, task_id, stop_row) is not None
         # Before archive, confirm-time cleanup still leaves foreign request waiting (PR #280 test_c21).

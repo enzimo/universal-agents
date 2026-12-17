@@ -8,7 +8,7 @@ from typing import Any
 from strands import tool
 
 from custom_messages.solution_variation import SolutionVariationStatus
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._runtime import _require_manager_tool
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 

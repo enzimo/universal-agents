@@ -49,7 +49,8 @@ from custom_messages.wire.authority_bindings import (
 from custom_messages.wire.frame import ReplayKey, VerifiedFrame
 from custom_messages.wire.refusals import FrameRefused
 from storage.access_repository import AccessRepository
-from storage.change_ledger import RequestState, open_request
+from storage.change_ledger import open_request
+from storage.change_ledger_schema import RequestState
 from storage.config import StorageSettings
 from storage.coordination_repository import (
     NoteState,
@@ -117,6 +118,7 @@ def _make_verified(
     bound_type: str = "root_task",
     has_authority: bool = True,
     team_id: str = TEAM,
+    validate_body: bool = True,
 ) -> VerifiedFrame:
     body_digest = sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     idem_suffix = str(body.get("request_id") or "019a0000-0000-7000-8000-000000000001")
@@ -124,6 +126,7 @@ def _make_verified(
     frame = SimpleNamespace(
         message_id="019a0000-0000-7000-8000-000000000001",
         idempotency_key=idem_key,
+        body_digest=body_digest,
         kind=kind,
         issued_at="2026-12-07T19:00:00.000Z",
         expires_at="2026-12-07T19:05:00.000Z",
@@ -141,9 +144,17 @@ def _make_verified(
                 schedule_id=schedule_id,
             )
         )
+    from custom_messages.wire.frame import body_model
+
+    adapter = body_model(kind)[0]
+    typed_body = (
+        adapter.validate_python(body)
+        if validate_body
+        else adapter._factory().model_construct(**body)
+    )
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=body,
+        body=typed_body,
         raw={"kind": kind, "body": body, "idempotency_key": idem_key, "body_digest": body_digest},
         replay_key=ReplayKey(installation="inst_1", runtime="rt_1", membership_epoch=1, message_id=idem_key),
         frame_digest="0" * 64,
@@ -853,7 +864,7 @@ def test_cp4_check_access_first_and_real_cedar_folder_and_private_record_denials
         ops = SharedWorkOperations(coord, _people(), custody, access_service=access_service, clock=lambda: NOW)
 
         # 1. Invalid and duplicate resource keys -> invalid_request.
-        bad = _check(ops, "task_a", ["bad_key"])
+        bad = _check(ops, "task_a", ["bad_key"], validate_body=False)
         assert bad["outcome"] == "invalid_request"
         dup = _check(ops, "task_a", ["file:team/a.md", "file:team/a.md"])
         assert dup["outcome"] == "invalid_request"
@@ -1258,7 +1269,8 @@ def test_cp5_claim_extend_release_note_rules_and_idempotency(tmp_path: Path) -> 
     assert bob_claim["outcome"] == "ok"
 
     # 10. Closing req_a via real close_request ends its claims (C27) and refuses later claim/extend/note/wait with request_closed.
-    from storage.change_ledger import RequestState, close_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request
 
     with coord.connect() as conn:
         conn.begin_write()
@@ -1370,7 +1382,7 @@ def test_cp5_extend_checks_live_access_and_release_handles_expired_claim(tmp_pat
 def test_cp4_cp5_handlers_on_postgres() -> None:
     import os
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,
@@ -1490,7 +1502,8 @@ def test_cp6_unknown_person_release_answers_not_found_without_error_c28(
 def _run_c27_close_request_lifecycle(settings: StorageSettings, dialect: Any) -> None:
     """C27: close_request ends active claims, starts 1-day note TTL (+23h visible, +25h gone, +8d pruned), and wakes waiters."""
 
-    from storage.change_ledger import RequestState, close_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request
     from storage.coordination_repository import (
         RESOURCE_NOTES_TABLE,
         WORK_CLAIMS_TABLE,
@@ -2044,7 +2057,7 @@ def test_cp6_postgres_close_request_and_concurrency_races_c10_c19_c27_c29() -> N
     import os
     import threading
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,
@@ -2449,7 +2462,7 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
 ) -> None:
     """C31: real TeamCustodyService & CustodyOperations drive SharedWorkOperations hooks across all 4 cases."""
 
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.coordination_repository import WORK_CLAIMS_TABLE, WORK_WAITS_TABLE
     from storage.protocol1_durable_repository import NewDurableOutboxEntry, Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
@@ -2601,7 +2614,12 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
             "task.result",
             {
                 "task_id": "task_a_child",
-                "outcome": {"state": "completed", "custody_token": child_row.custody_token},
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": child_row.custody_token,
+                    "answer": {"form": "text", "text": "Child done"},
+                },
                 "summary": "Child done",
             },
             agent_id="agent_a_w1",
@@ -2643,7 +2661,9 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
                 "handback_id": "hb_c31_1",
                 "custody_token": c_row.custody_token,
                 "disposition": "not_started",
+                "launch_id": "launch_c31_1",
                 "reason": "Shutting down cleanly",
+                "actions": [],
             },
             agent_id="agent_c1",
             msg_id="019a0000-0000-7000-8000-00000000c312",
@@ -2688,7 +2708,12 @@ async def test_cp7_custody_service_and_custody_operations_shared_work_hooks(
             "task.result",
             {
                 "task_id": "root_a",
-                "outcome": {"state": "completed", "custody_token": a_row.custody_token},
+                "sequence": 1,
+                "outcome": {
+                    "state": "completed",
+                    "custody_token": a_row.custody_token,
+                    "answer": {"form": "text", "text": "Root A done"},
+                },
                 "summary": "Root A done",
             },
             agent_id="agent_a1",
@@ -2805,7 +2830,8 @@ def test_cp7_repeat_terminal_close_skips_coordination_cleanup_c32(
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
     from storage import coordination_repository as coord_mod
-    from storage.change_ledger import RequestState, close_request, record_task_request_state
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, record_task_request_state
 
     settings = _settings(tmp_path, "cp7_c32.db")
     coord = create_coordination_repository(settings)
@@ -2943,9 +2969,11 @@ def test_cp7_tasks_inventory_claims_and_waiting_for(tmp_path: Path) -> None:
         coordination_repository=coord,
         clock=lambda: NOW,
     )
+    from custom_messages.wire.models import TasksInventoryBody
+
     reply = task_ops._build_inventory(
         CommandPerson(ALICE, TEAM, ("member",)),
-        {"offset": 0, "limit": 20, "child_offset": 0, "child_limit": 20},
+        TasksInventoryBody(request_id="req_inv_1", offset=0, limit=20, child_offset=0, child_limit=20),
     )
     assert reply["outcome"] == "ok"
     by_root = {r["root_task_id"]: r for r in reply["roots"]}
@@ -2977,7 +3005,7 @@ def test_cp7_covered_team_services_record_busy_replies(tmp_path: Path) -> None:
 
     from custom_messages.enums import ChangeRefusal
     from custom_messages.wire.frame import body_model
-    from knowledge_base.records import KnowledgeError
+    from custom_messages.records.knowledge import KnowledgeError
     from storage.change_ledger import ChangeRefused
     from team_services.knowledge import _ledger_refusal_details
     from team_services.memory import MemoryOperations
@@ -3042,7 +3070,7 @@ def test_c33_postgres_first_claim_serializes_with_empty_team_id_delete() -> None
     import threading
     import time
 
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
     from storage.config import PostgresStorageSettings, StorageSettings
     from storage.coordination_repository import (
         COORDINATION_LOCKS_TABLE,
@@ -3213,7 +3241,7 @@ async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_ca
     but may NOT release another task's claim."""
 
     from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.coordination_repository import (
         WORK_CLAIMS_TABLE,
         WORK_WAITS_TABLE,
@@ -3308,7 +3336,12 @@ async def test_c43_subtask_completion_keeps_request_claim_and_terminal_holder_ca
     def _result_delivery(task_id: str, agent_id: str, state: str, msg_id: str) -> DurableDelivery:
         row = custody_repo.get(TEAM, task_id)
         assert row is not None
-        body = {"task_id": task_id, "outcome": {"state": state, "custody_token": row.custody_token}, "summary": state}
+        outcome: dict[str, Any] = {"state": state, "custody_token": row.custody_token}
+        if state == "completed":
+            outcome["answer"] = {"form": "text", "text": state}
+        elif state == "cancelled":
+            outcome["reason"] = "stopped"
+        body = {"task_id": task_id, "sequence": 1, "outcome": outcome, "summary": state}
         vf = _make_verified(
             kind="task.result", body=body, agent_id=agent_id, root_task_id="root_b", request_id="req_b", person_ref=BOB_REF
         )
@@ -3481,7 +3514,8 @@ def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
 
     from custom_messages.enums import ObjectiveStatus
     from custom_messages.records.objectives import ObjectiveRecord
-    from storage.change_ledger import RequestState, close_request, open_request
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, open_request
     from storage.coordination_repository import (
         WORK_CLAIMS_TABLE,
         WORK_WAITS_TABLE,
@@ -3631,7 +3665,16 @@ def test_pr298_f6_f8_f9_f12_f15_service_regressions(tmp_path: Path) -> None:
             ends_by=clock() + timedelta(minutes=30),
         )
         conn.commit()
-    lst = _list(ops, "task_a", agent_id="ag_a", root_task_id="root_a", request_id="root_a", person_ref=ALICE_REF)
+    lst = _list(
+        ops,
+        "task_a",
+        offset=0,
+        limit=50,
+        agent_id="ag_a",
+        root_task_id="root_a",
+        request_id="root_a",
+        person_ref=ALICE_REF,
+    )
     assert lst["outcome"] == "ok"
     assert [w["wait_id"] for w in lst["this_request"]["waits"][:2]] == ["wait_f15_new", "wait_f15_old"]
 

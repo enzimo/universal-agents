@@ -19,7 +19,7 @@ from custom_agents.context_engine.thread_renderer import (
 from custom_agents.conversation_compaction.base import ConversationCompactionConfig
 from custom_agents.conversation_compaction.heuristic_compactor import HeuristicSlidingWindowCompactor
 from custom_agents.conversation_compaction.noop_compactor import NoOpConversationCompactor
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOT_APPLICABLE,
 )
 from custom_agents.conversation_runtime import (
@@ -321,7 +321,6 @@ def _dummy_lead_agent(sent: list[dict[str, object]], *, logger_name: str = "test
         named_agent_type_queue_map={},
         memory_config={},
         _logger=logging.getLogger(logger_name),
-        _verify_delegation_target=AsyncMock(return_value=True),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))),
     )
     dummy_lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
@@ -778,6 +777,10 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
         return meta
 
     monkeypatch.setattr("custom_agents.strands_agent.sign_memory_review", _fake_sign)
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
 
     dummy_lead = _dummy_lead_agent(sent, logger_name="test_dispatch")
 
@@ -879,6 +882,10 @@ def test_dispatched_fact_summary_task_admitted_by_real_conversation_store_withou
     monkeypatch.setattr(
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
+    )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
     )
     dummy_lead = _dummy_lead_agent(sent, logger_name="test_real_dispatch")
     asyncio.run(
@@ -1067,6 +1074,10 @@ def test_memory_review_turns_are_hidden_from_rendered_context_and_preserve_base_
     monkeypatch.setattr(
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
+    )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
     )
     dummy_lead = _dummy_lead_agent(sent, logger_name="test_c22_dispatch")
 
@@ -1602,7 +1613,6 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         user_name_postfix="user",
         memory_config={},
         _logger=logging.getLogger("test_p1_bridge"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         _protocol1_work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
         _protocol1_host=None,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
@@ -1642,8 +1652,11 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
             follows_task_id=call_kw.get("follows_task_id"),
             delivery_mode=call_kw["delivery_mode"],
         )
+        from custom_messages.wire.frame import body_model as _wire_body_model
+
         verified = VerifiedFrame(
             frame=SimpleNamespace(
+                kind="task.request",
                 message_id=f"01928f3a-7b2c-7000-8000-00000000000{idx}",
                 idempotency_key=f"task.request:p1_{idx}",
                 issuer=SimpleNamespace(
@@ -1657,7 +1670,7 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
                 ),
             ),
             raw={"body": body},
-            body=body,
+            body=_wire_body_model("task.request")[0].validate_python(body),
             replay_key=f"rk_{idx}",
             frame_digest=f"fd_{idx}",
             certificate=None,
@@ -1921,6 +1934,10 @@ def test_quiet_timer_turn_with_post_turn_fact_summary_prunes_both_threads(
         "custom_agents.strands_agent.sign_memory_review",
         lambda _agent, meta, *, person_id, review_job_id: meta,
     )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
     dummy_lead = _dummy_lead_agent(sent, logger_name="test_gr1")
     asyncio.run(
         UniversalAgent._publish_memory_review_task(dummy_lead, job_ref, dict(job_ref.payload), f"{TEAM}_MemReviewAgent")
@@ -1978,7 +1995,7 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
     from custom_messages.contracts.runtime_v1 import MEM_REVIEW_AGENT_TYPE
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, RoutingType
     from custom_messages.wire.frame import Receiver
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from storage.protocol1_replay_ledger import ReplayStatus
     from storage.team_custody_repository import (
         NewTaskCustodyRequest,

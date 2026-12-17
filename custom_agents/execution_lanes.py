@@ -130,7 +130,7 @@ def lane_for_task(manager: Any, task_id: str | None) -> str:
 
     if not task_id or not getattr(manager, "parallel_lanes_enabled", False):
         return MAIN_LANE
-    root_task_id = manager.resolve_root_task_id(task_id) or task_id
+    root_task_id = manager.runtime_operations_coordinator.resolve_root_task_id(task_id) or task_id
     root = manager.get_task_info(root_task_id)
     if root is None or not runs_in_parallel_lane(manager, root):
         return MAIN_LANE

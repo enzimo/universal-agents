@@ -209,7 +209,7 @@ class ScheduleWriter:
     def _binding(self, document: dict[str, Any]) -> None:
         """Through the repository's guarded ``configure``, as the first revision, not waiting for review."""
 
-        from custom_agents.schedule_management import schedule_control_state_digest
+        from storage.schedule_permits import schedule_control_state_digest
         from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 
         binding = ScheduleWorkerBindingV1.model_validate(document).model_copy(

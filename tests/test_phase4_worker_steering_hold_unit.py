@@ -42,7 +42,7 @@ from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteeri
 from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
 from custom_messages.wire.encoding import format_timestamp
 from custom_tools.runtime_context import task_work
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from default_values import MAX_STEERING_HOLD_SECONDS
 
 

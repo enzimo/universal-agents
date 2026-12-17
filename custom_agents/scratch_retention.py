@@ -28,8 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from old_file_cleanup import (
     SECONDS_PER_DAY,
     SKIPPED_NOT_FILE_OR_FOLDER,
@@ -39,7 +39,7 @@ from old_file_cleanup import (
     remove_old_files,
     retention_cutoff,
 )
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     SCRATCH_DIRNAME,
     USERS_DIRNAME,

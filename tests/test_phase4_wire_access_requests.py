@@ -458,8 +458,8 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     )
     from custom_messages.wire.frame import body_model
     from custom_messages.wire.refusals import FrameRefused
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_receiver import DeliveryRefused
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from storage.team_custody_repository import TeamCustodyRepository
@@ -637,6 +637,30 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
     assert dup_status is ReplayStatus.DUPLICATE
     assert len(js.published) == count_before
 
+    # 1b. Omitted optional reason uses the default text (never "MISSING")
+    no_reason_body = {
+        "request_id": "ar_wait_no_reason",
+        "task_id": "sub-1",
+        "what": {
+            "type": "access",
+            "target": {"kind": "tool", "id": site_tool.tool_id},
+            "level": "read",
+            "lifetime": "task",
+            "hand_on": False,
+        },
+    }
+    body_model("access.request")[0].validate_python(no_reason_body)
+    d_no_reason = _fake_delivery(
+        kind="access.request",
+        body=no_reason_body,
+        cert_roles=("worker_host",),
+        person_ref="pref_alice",
+    )
+    assert (await svc.handle_access_request(d_no_reason)) is ReplayStatus.NEW
+    stored_no_reason = repo.get_request("ar_wait_no_reason")
+    assert stored_no_reason is not None
+    assert stored_no_reason.reason == "Access requested by task."
+
     # 2. Lead holds an automatic delegable grant -> immediate handed_down + access_requested + access_decided facts (no access.review)
     lead_grant = GrantV1(
         grant_id="g_lead_handon",
@@ -758,8 +782,8 @@ async def test_gateway_access_review_wire_and_poll_c04_dedup(tmp_path: Path) -> 
     from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
     from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
     from custom_messages.contracts.access_v2 import AccessLevel
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_receiver import DeliveryRefused
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -929,7 +953,7 @@ async def test_agent_bridge_send_access_request_bounded_wait_and_withdraw(tmp_pa
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_messages.wire.frame import body_model
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from tests.test_protocol1_trust_kernel import example_identity
@@ -1054,10 +1078,10 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
     from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
     from custom_tools.providers.access import (
         ACCESS_REQUEST_INTERRUPT_NAME,
-        ACCESS_TOOL_NAMES,
         request_access,
         withdraw_access_request,
     )
+    from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
     from custom_tools.runtime_context import set_agent_ref
 
     cedar_bin = _require_cedar()
@@ -1270,7 +1294,7 @@ async def test_c29_handed_down_wakes_live_waiter_even_with_production_control_ha
     from custom_agents.protocol1_control_work import Protocol1ControlCoordinator
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
     from custom_messages.wire.refusals import FrameRefused
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -1374,7 +1398,7 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
     import json
     from datetime import timedelta
 
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from storage.team_custody_repository import TeamCustodyRepository
@@ -1477,12 +1501,20 @@ async def test_c30_c31_c33_team_access_request_authority_crash_recovery_and_auth
             cert_roles=("worker_host",),
         )
         if bound_root is not None or person_ref is not None:
-            d.verified.authority = SimpleNamespace(  # type: ignore[attr-defined]
-                token=SimpleNamespace(
-                    person=person_ref,
-                    schedule_id=None,
-                    bound_to=SimpleNamespace(type="root_task", id=bound_root) if bound_root else None,
-                )
+            from dataclasses import replace as dc_replace
+
+            d = dc_replace(
+                d,
+                verified=dc_replace(
+                    d.verified,
+                    authority=SimpleNamespace(  # type: ignore[arg-type]
+                        token=SimpleNamespace(
+                            person=person_ref,
+                            schedule_id=None,
+                            bound_to=SimpleNamespace(type="root_task", id=bound_root) if bound_root else None,
+                        )
+                    ),
+                ),
             )
         return d
 
@@ -1634,7 +1666,7 @@ def test_c36_cross_thread_handed_down_wakes_idle_agent_loop_immediately(tmp_path
     import time
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -2225,7 +2257,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         TargetKind,
         TargetRefV1,
     )
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.access_repository import AccessRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
@@ -2381,9 +2413,12 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         replay_ledger=replay,
         clock=lambda: now,
     )
+    from dataclasses import replace as dc_replace
+    from pydantic import MISSING
+
     resolved_d = _fake_delivery(
         kind="access.resolved",
-        body={"request_id": "areq_stale_f4", "choice": "approve"},
+        body={"request_id": "areq_stale_f4", "decision_id": "adec_stale_f4", "choice": "approve"},
         cert_roles=("gateway",),
         issuer_runtime="gw-1",
         issuer_agent=None,
@@ -2392,18 +2427,20 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         audience_id=TEAM,
     )
     resolved_d.verified.certificate.runtime = "gw-1"  # type: ignore[attr-defined]
-    resolved_d.verified.authority = SimpleNamespace(  # type: ignore[attr-defined]
-        certificate=resolved_d.verified.certificate,
-        token=SimpleNamespace(
-            person="pref_alice",
-            schedule_id=None,
-            bound_to=SimpleNamespace(type="access_request", id="areq_stale_f4"),
+    resolved_d = dc_replace(
+        resolved_d,
+        verified=dc_replace(
+            resolved_d.verified,
+            authority=SimpleNamespace(  # type: ignore[arg-type]
+                certificate=resolved_d.verified.certificate,
+                token=SimpleNamespace(
+                    person="pref_alice",
+                    schedule_id=MISSING,
+                    bound_to=SimpleNamespace(type="access_request", id="areq_stale_f4"),
+                ),
+            ),
         ),
     )
-    # Bypass _verify_authority_token's exact MISSING check on schedule_id by using pydantic.MISSING.
-    from pydantic import MISSING
-
-    resolved_d.verified.authority.token.schedule_id = MISSING  # type: ignore[attr-defined]
     st = await dec_svc.handle_access_resolved(resolved_d)
     assert st is ReplayStatus.NEW
     frames = [json.loads(p.decode("utf-8")) for _s, p in js.published]
@@ -2425,7 +2462,7 @@ async def test_f5_atomic_waiter_pop_delivers_fast_terminal_decision_to_on_access
     import asyncio
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
     from tests.test_protocol1_trust_kernel import example_identity
@@ -2975,7 +3012,7 @@ async def test_team_access_request_service_reuses_waiting_card_and_rewrites_term
     from access_control.requests import AccessRequests
     from access_catalog.catalog import load_catalog
     from custom_messages.contracts.access_v2 import AccessReviewChoice
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.access_repository import AccessRepository
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus

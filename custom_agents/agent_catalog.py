@@ -28,7 +28,7 @@ from custom_messages.contracts.runtime_v1 import (
     MEM_REVIEW_AGENT_TYPE,
     TEAM_ARCHITECT_AGENT_TYPE,
 )
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENT_BUNDLES_DIRNAME,
     AGENT_DEFINITIONS_DIRNAME,
     InstanceLayout,
@@ -57,7 +57,7 @@ BUILTIN_AGENT_CATALOG_PATH = (
 )
 BUILTIN_AGENT_BUNDLE_ROOT = RELEASE_DEFINITION_ROOT / "agent_bundles"
 # Team-written definitions live in control/, which only trusted provisioning
-# and operators write (runtime_settings.instance_layout).
+# and operators write (ua_kernel.instance_layout).
 TEAM_AGENT_DEFINITION_DIRS = (AGENT_DEFINITIONS_DIRNAME, AGENT_BUNDLES_DIRNAME)
 BUNDLE_CATALOG_FILENAMES = ("agent.yaml", "agents.yaml", "catalog.yaml")
 _TEMPLATE_PATTERN = re.compile(r"{{\s*([A-Za-z_][A-Za-z0-9_]*)\s*}}")
@@ -537,7 +537,7 @@ def _hydrate_tools(agent_type: str, role: str, default_tools: Iterable[str]) -> 
     (``custom_agents.tool_sync.startup_tools``).
     """
 
-    from custom_tools.provider_contract import tool_name
+    from ua_kernel.provider_contract import tool_name
     from custom_tools.registry import ALL_PROVIDER_TOOLS
 
     catalog = builtin_tool_catalog()

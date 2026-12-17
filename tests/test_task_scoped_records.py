@@ -170,7 +170,7 @@ def test_remove_task_leaves_no_task_scoped_records(tmp_path, ending):
     _fill_every_field(manager, "root", other="keep")
     _fill_every_field(manager, "sub", other="root")
     _fill_every_field(manager, "keep", other="keep")
-    manager._persist_runtime_state()
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
     now = _iso()
     {
         "complete": lambda: manager.complete_task("root", now),
@@ -205,15 +205,15 @@ def test_takeover_keeps_task_records_from_custody_source(tmp_path, caplog, handi
     # Leftovers from an earlier release: A's snapshot still has records for T.
     first.task_state.runtime_resume_directives["T"] = "A-NOTE"
     first.task_state.partial_tool_call_limit_overrides["T"] = 2
-    (first if handing_back_saves_last else second)._persist_runtime_state()
-    (second if handing_back_saves_last else first)._persist_runtime_state()
+    (first if handing_back_saves_last else second).runtime_snapshot_coordinator._persist_runtime_state()
+    (second if handing_back_saves_last else first).runtime_snapshot_coordinator._persist_runtime_state()
 
     replacement = _manager(tmp_path, "worker_r", "Researcher")
     # The order runtime_recovery reads them in: most recently saved first.
     order = [row.owner_agent_id for row in replacement.runtime_state_store.peek_task_runtime_by_role("team", "Researcher")]
     assert order == (["worker_a", "worker_c"] if handing_back_saves_last else ["worker_c", "worker_a"])
     with caplog.at_level(logging.WARNING):
-        replacement.restore_runtime_state_for_owner_ids(order)
+        replacement.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(order)
     assert replacement.task_state.runtime_resume_directives.get("T") == "C-NOTE"
     assert "T" not in replacement.task_state.partial_tool_call_limit_overrides
     assert replacement.count_recoverable_pauses("T") == 0

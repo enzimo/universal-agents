@@ -136,11 +136,11 @@ async def _runtime_work_root_summary(agent: Any, root: Any) -> RuntimeWorkSummar
         session_key=None,
         conversation_id=getattr(root.meta, "conversation_id", None),
         objective_id=await task_manager.operations_runtime.run(
-            task_manager.get_task_objective_id, root_task_id
+            task_manager.objective_coordinator.get_task_objective_id, root_task_id
         ),
         objective_work_session_id=getattr(root.meta, "objective_work_session_id", None),
         plan_id=await task_manager.operations_runtime.run(
-            task_manager.get_task_plan_id, root_task_id
+            task_manager.plan_coordinator.get_task_plan_id, root_task_id
         ),
         latest_activity_at=latest_activity_at,
         latest_activity=latest_activity,
@@ -163,7 +163,7 @@ async def _runtime_work_roots(agent: Any, canonical_user_id: str) -> list[Any]:
             continue
         root_task_id = (
             await task_manager.operations_runtime.run(
-                task_manager.resolve_root_task_id, task_info.task.task_id
+                task_manager.runtime_operations_coordinator.resolve_root_task_id, task_info.task.task_id
             )
             or task_info.task.task_id
         )

@@ -43,7 +43,7 @@ from uuid import uuid4
 import pytest
 from nats.js.api import AckPolicy, ConsumerConfig, StreamConfig
 
-from access_control.people import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
 from assistant_gateway.application.delivery_projection import (
@@ -61,11 +61,11 @@ from assistant_gateway.application.secure_results import (
     SecureResultPublisher,
 )
 from assistant_gateway.application.tool_setup import GatewayToolSetups
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayToolSetupResultDispatch,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     RUN_STATE_RUNNING,
     TOOL_SETUP_STATUS_WAITING,
@@ -108,8 +108,8 @@ from custom_transport.protocol1.blobs import BlobDeleted, BlobNotFound, BlobOwne
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter, dlq_stream_name
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now
@@ -121,7 +121,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import SqliteStorageSettings, StorageSettings

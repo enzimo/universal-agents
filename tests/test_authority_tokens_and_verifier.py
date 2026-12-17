@@ -55,7 +55,7 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_reader import TrustReader
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests import message_contract_support as fixtures
 
 INSTALLATION = "install_example"

@@ -30,7 +30,7 @@ import pytest
 # Runtime composition installs the cycle-free catalog lookup the services use.
 from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
 from access_control.entities import agent_type_id
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.conversation_runtime import ensure_task_conversation_context
 from custom_agents.history_cleanup import (

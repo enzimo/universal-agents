@@ -49,7 +49,7 @@ from access_control.ownership import (
     private_access,
 )
 from access_control.people_directory import PeopleDirectory
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,
@@ -102,7 +102,7 @@ from custom_messages.wire.sizes import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from id_generation import new_id
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
@@ -590,39 +590,6 @@ class _TeamObjectiveManager:
     def get_objective(self, objective_id: str) -> Optional[ObjectiveRecord]:
         return self.objective_coordinator.get_objective(objective_id)
 
-    def get_user_owned_objective(
-        self,
-        objective_id: str,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        adopt_live_custody: bool = True,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.get_user_owned_objective(
-            objective_id,
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            adopt_live_custody=adopt_live_custody,
-        )
-
-    def list_user_owned_objectives(
-        self,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        limit: int = 500,
-        include_closed: bool = False,
-    ) -> list[ObjectiveRecord]:
-        return self.objective_coordinator.list_user_owned_objectives(
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            limit=limit,
-            include_closed=include_closed,
-        )
-
-    def update_objective_status(self, *args: Any, **kwargs: Any) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.update_objective_status(*args, **kwargs)
-
 
 @dataclass(frozen=True)
 class _PreparedControl:
@@ -767,14 +734,17 @@ class ObjectiveOperations:
         if caller.reason or (not caller.from_lead_host and caller.person is None):
             return _message_reply("runtime_error", caller.reason or "Authenticated person required.")
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        offset = max(0, int(body.get("offset", 0)))
-        limit = max(1, min(int(body.get("limit", 100)), 100))
-        statuses = {str(s) for s in body.get("statuses") or () if str(s)}
-        horizons = {str(h) for h in body.get("horizons") or () if str(h)}
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import ObjectivesListBody
+
+        body = verified.require_body(ObjectivesListBody)
+        request_id = body.request_id
+        offset = max(0, int(wire_optional(body.offset, 0)))
+        limit = max(1, min(int(wire_optional(body.limit, 100)), 100))
+        statuses = {str(s) for s in (wire_optional(body.statuses) or ()) if str(s)}
+        horizons = {str(h) for h in (wire_optional(body.horizons) or ()) if str(h)}
         # C18: Contract defaults include_closed to True for gateway callers and False for lead_host callers.
-        raw_include_closed = body.get("include_closed")
+        raw_include_closed = wire_optional(body.include_closed)
         default_include_closed = not caller.from_lead_host
         explicit_include_closed = (
             default_include_closed if raw_include_closed is None else bool(raw_include_closed)
@@ -839,7 +809,7 @@ class ObjectiveOperations:
             )
             page: list[tuple[ObjectiveRecord, Optional[PlanRecord], Optional[str]]] = []
             for entry in listed:
-                record = self._manager.get_objective(entry.objective_id)
+                record = self._manager.objective_coordinator.get_objective(entry.objective_id)
                 if record is None:
                     continue
                 plan = (
@@ -873,7 +843,7 @@ class ObjectiveOperations:
             )
             if not decision.allowed:
                 continue
-            adopted = self._manager.get_user_owned_objective(
+            adopted = self._manager.objective_coordinator.get_user_owned_objective(
                 candidate.objective_id,
                 owner_canonical_user_id=person.person_id,
                 team_id=self._team_id,
@@ -1242,11 +1212,25 @@ class ObjectiveOperations:
             reply = _message_reply("not_allowed", check.reason)
             return await asyncio.to_thread(once.final, reply) if once is not None else reply
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        objective_id = str(body["objective_id"])
-        seen_version = str(body["seen_version"])
-        reason = str(body.get("reason") or "").strip() or None
+        from pydantic import MISSING
+
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import (
+            ObjectivesAbandonBody,
+            ObjectivesDeleteBody,
+            ObjectivesPauseBody,
+            ObjectivesResumeBody,
+            ObjectivesStopBody,
+        )
+
+        body = verified.require_body(
+            (ObjectivesPauseBody, ObjectivesResumeBody, ObjectivesStopBody, ObjectivesAbandonBody, ObjectivesDeleteBody)
+        )
+        request_id = body.request_id
+        objective_id = body.objective_id
+        seen_version = body.seen_version
+        raw_reason = wire_optional(getattr(body, "reason", MISSING))
+        reason = str(raw_reason or "").strip() or None
         kind = verified.frame.kind
 
         try:
@@ -1368,7 +1352,7 @@ class ObjectiveOperations:
         """Check ownership, digest, and allowed action, then apply lifecycle under the cross-process lock."""
 
         with self._objective_repository.objective_lifecycle_lock(self._team_id, objective_id):
-            objective = self._manager.get_user_owned_objective(
+            objective = self._manager.objective_coordinator.get_user_owned_objective(
                 objective_id,
                 owner_canonical_user_id=person.person_id,
                 team_id=self._team_id,
@@ -1520,7 +1504,7 @@ class ObjectiveOperations:
                 updated = self._manager.objective_coordinator.change_objective(objective_id, note_waiting)
                 return updated or fallback
 
-            deleted = self._manager.update_objective_status(
+            deleted = self._manager.objective_coordinator.update_objective_status(
                 objective_id,
                 ObjectiveStatus.DELETED,
                 summary=(
@@ -1561,7 +1545,7 @@ class ObjectiveOperations:
         """Pause/stop all running personal Objectives owned by ``person_id`` under ``objective_lifecycle_lock``."""
 
         objectives = await asyncio.to_thread(
-            self._manager.list_user_owned_objectives,
+            self._manager.objective_coordinator.list_user_owned_objectives,
             owner_canonical_user_id=person_id,
             team_id=self._team_id,
             limit=1000,
@@ -1637,7 +1621,7 @@ class ObjectiveOperations:
         actor_principal_id: str,
     ) -> Optional[ObjectiveLifecycleOutcome]:
         with self._objective_repository.objective_lifecycle_lock(self._team_id, objective_id):
-            objective = self._manager.get_user_owned_objective(
+            objective = self._manager.objective_coordinator.get_user_owned_objective(
                 objective_id,
                 owner_canonical_user_id=owner.person_id,
                 team_id=self._team_id,

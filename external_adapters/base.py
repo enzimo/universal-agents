@@ -177,14 +177,6 @@ def check_outside_party_standing_access(
     return None
 
 
-def default_adapter_registry() -> AdapterRegistry:
-    from external_adapters.a2a import A2AEdgeAdapter
-
-    registry = AdapterRegistry()
-    registry.register("a2a", A2AEdgeAdapter)
-    return registry
-
-
 __all__ = [
     "AdapterDirection",
     "AdapterProtocol",
@@ -195,6 +187,5 @@ __all__ = [
     "ExternalTeamAdapter",
     "build_outside_agent_task_request",
     "check_outside_party_standing_access",
-    "default_adapter_registry",
     "hash_bearer_token",
 ]

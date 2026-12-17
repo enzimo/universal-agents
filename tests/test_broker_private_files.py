@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from secure_tool_broker import credential_transfer, private_files
 from secure_tool_broker.credential_state import write_private_broker_file
 

@@ -87,7 +87,7 @@ async def wake_parent_for_decision(agent: Any, *, parent_task_id: str, directive
     async with agent._execution_scope(await lane_of(agent, parent_task_id)):
         resumed = await run(
             partial(
-                manager.try_transition_task_state,
+                manager.runtime_operations_coordinator.try_transition_task_state,
                 parent_task_id,
                 allowed_from={ProgressState.WAITING},
                 to_state=ProgressState.IN_PROGRESS,

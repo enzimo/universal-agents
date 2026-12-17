@@ -36,7 +36,7 @@ import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
 from assistant_gateway.application.delivery_projection import (
@@ -49,8 +49,8 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.domain.protocol1_ports import GatewayTaskRequestDispatch
+from runtime_settings.instance_config import GatewayInstanceConfig
+from ua_kernel.gateway_domain.protocol1_ports import GatewayTaskRequestDispatch
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from assistant_gateway.protocol1_work import (
     GatewayProtocol1WorkBridge,
@@ -113,8 +113,8 @@ from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_partitions import draw_agent_id
 from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
@@ -122,14 +122,15 @@ from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
-from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
 from custom_transport.protocol1.team_agents import TeamAgent
 from team_services.team_view import TeamViewWriter
 from tests.nats_operator_support import OperatorAccount
@@ -1049,7 +1050,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             )
             assert del_route == w1_id
 
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=root_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_delegations=(
@@ -1141,7 +1142,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             )
             assert q_route == lead_id
 
-            w1_h["task_manager"]._persist_runtime_state(
+            w1_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=sub_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_questions=(
@@ -1182,7 +1183,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             assert "Relation: specialist worker on your team" in lead_q_sender
 
             # 4. Lead answers worker_1's question (task.answer on 'down' edge) over live NATS.
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=root_task_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_questions=(
@@ -1371,7 +1372,7 @@ async def test_live_operator_mode_disallowed_edges_refused_and_direct_schedule_r
                 person_ref=ADA_REF,
                 issued=utc_now(),
             )
-            lead_h["task_manager"]._persist_runtime_state(
+            lead_h["task_manager"].runtime_snapshot_coordinator._persist_runtime_state(
                 task_id=del_root_id,
                 thread_changes=ThreadRecordChanges(
                     upsert_delegations=(

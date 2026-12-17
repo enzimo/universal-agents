@@ -24,11 +24,7 @@ from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 
 def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
     listener: dict[str, object] = {}
-    manager = SimpleNamespace(
-        set_custody_lost_listener=lambda callback: listener.update(callback=callback),
-        get_task_info=lambda task_id: object() if task_id in held else None,
-        fail_task=AsyncMock(),
-    )
+    manager = SimpleNamespace(get_task_info=lambda task_id: object() if task_id in held else None, fail_task=AsyncMock(), runtime_snapshot_coordinator=SimpleNamespace(set_custody_lost_listener=lambda callback: listener.update(callback=callback)))
     return SimpleNamespace(
         id="worker_a",
         _logger=logging.getLogger("custody-release-test"),

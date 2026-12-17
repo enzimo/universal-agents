@@ -26,7 +26,7 @@ from custom_messages.contracts.common_v1 import (
     utc_now,
 )
 from id_generation import new_id_suffix
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 LOGGER = logging.getLogger(__name__)

@@ -25,7 +25,13 @@ from custom_agents.task_wait_reasons import (
 )
 from custom_agents.task_human_interaction_blockers import ANSWER_HELD_AT_KEY, ANSWER_HELD_BY_KEY
 from custom_agents.timed_waits import TIMED_WAIT_KIND, WAIT_TOOL_NAME, timed_wait_record
-from custom_agents.tool_setup_runs import RUN_FINISHED, RUN_STOPPED, RUN_WAITING, RunPieceV1, ToolSetupRunV1
+from custom_messages.records.tool_setup_runs import (
+    RUN_FINISHED,
+    RUN_STOPPED,
+    RUN_WAITING,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import (
     BATCH_WAITING_EXTERNAL_RESULT,

@@ -17,12 +17,12 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationOperation,
-    agent_tool_authority_mode,
     build_schedule_mutation_permit,
     is_system_managed_schedule,
 )
+from custom_agents.schedule_management import agent_tool_authority_mode
 from custom_agents.schedule_store import (
     schedule_claim_scope_for_agent,
     schedule_record_digest,
@@ -272,7 +272,7 @@ def _install_objective_work_schedule(
             next_run_at=schedule.next_fire_at,
         )
         agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.link_schedule_to_objective,
+            agent.task_manager.objective_coordinator.link_schedule_to_objective,
             policy.objective_id,
             schedule_id,
             managed_by_objective=False,

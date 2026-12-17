@@ -11,6 +11,7 @@ from runtime_settings.code_sandbox_contract import CODE_SANDBOX_MODES, CODE_SAND
 from default_values import SECURITY_LAYER_DEFAULTS
 from runtime_settings.common import _normalized_optional_string
 from runtime_settings.values import parse_bool_env_value
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
 
 
 class CodeExecutionSecuritySettings(BaseModel):
@@ -398,18 +399,6 @@ def reject_removed_tool_credential_env_vars(env: Mapping[str, str] | None = None
         raise ValueError("Removed tool credential variable(s) are set. " + " ".join(problems))
 
 
-# Task-context signing keys that used to live in team.env or Docker secrets.
-# From 0.10, only host certificates issued by the installation authority sign
-# protocol 1 authority tokens (gateway for people's requests, team services as
-# scheduler for scheduled runs and permits), and verifiers read host
-# certificates and revocations from UA1_CERTS.
-REMOVED_SIGNING_KEY_ENV_VARS: tuple[str, ...] = (
-    "ACCESS_GATEWAY_SIGNING_KEY",
-    "ACCESS_SCHEDULER_SIGNING_KEY",
-    "ACCESS_CONTEXT_VERIFY_KEYS",
-)
-
-
 def removed_signing_key_env_names() -> tuple[str, ...]:
     """All 6 removed task-context signing-key variable names (base and ``_FILE`` forms)."""
 
@@ -768,3 +757,25 @@ class SecurityLayerSettings(BaseModel):
                 "security_layer.bitwarden_server_url must be an absolute http(s) URL."
             )
         return normalized.rstrip("/")
+
+
+def resolve_broker_credentials_dir(
+    raw_path: str | None, *, instance_root: str | Path | None = None
+) -> Path:
+    base = (
+        Path(instance_root).expanduser().resolve()
+        if instance_root
+        else Path.cwd().resolve()
+    )
+    default_dir = str(SECURITY_LAYER_DEFAULTS.broker_credentials_dir.value)
+    raw = str(raw_path or default_dir).strip()
+    target = Path(raw).expanduser()
+    if not target.is_absolute():
+        target = base / target
+    return target.resolve()
+
+
+def security_layer_mode() -> str:
+    """Active security-layer mode from environment, defaulting to broker."""
+
+    return os.getenv("SECURITY_LAYER_MODE", SECURITY_LAYER_MODE_BROKER).strip().lower()

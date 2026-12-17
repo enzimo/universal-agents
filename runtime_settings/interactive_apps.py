@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from default_values import INTERACTIVE_APP_DEFAULTS
-from assistant_gateway.interactive_apps.identifiers import (
+from runtime_settings.interactive_app_identifiers import (
     BUILTIN_DISCORD_PLUGIN_ID,
     BUILTIN_INTERACTIVE_APP_PLUGIN_IDS,
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,

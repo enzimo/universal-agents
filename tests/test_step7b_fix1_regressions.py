@@ -46,7 +46,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_transport.protocol1.durable_receiver import DeferDelivery
+from protocol1_durable.durable_receiver import DeferDelivery
 from instance_upgrades.gateway_work import (
     GatewayWorkUpgradeIssue,
     _UpgradeContext,
@@ -361,6 +361,8 @@ def _make_admission(receiver_scope: str, message_id: str, *, kind: str = "task.r
 
 
 def _make_hb_delivery(task_id: str, handback_id: str, launch_id: str, message_id: str) -> Any:
+    from tests.team_services_support import make_test_verified_frame
+
     hb_body = {
         "task_id": task_id,
         "handback_id": handback_id,
@@ -369,14 +371,14 @@ def _make_hb_delivery(task_id: str, handback_id: str, launch_id: str, message_id
         "reason": "lease_lost",
         "actions": [],
     }
-    verified = SimpleNamespace(
+    verified = make_test_verified_frame(
+        "task.handback",
+        hb_body,
         frame=SimpleNamespace(
             kind="task.handback",
             message_id=message_id,
-            body=hb_body,
             issuer=SimpleNamespace(agent="worker_1", runtime="rt_w1", session="sess_w1"),
         ),
-        raw={"body": hb_body},
         certificate=SimpleNamespace(roles=("worker_host",)),
         session=SimpleNamespace(agent_id="worker_1", agent_type="Researcher", agent_role="worker", role="worker"),
     )
@@ -1216,10 +1218,15 @@ async def test_f19_custody_decide_refuses_departed_person_task(tmp_path: Path) -
             "to": {"target": "agent", "agent": "worker_2"},
         },
     }
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "custody.decide",
+        decide_body,
         frame=SimpleNamespace(
             kind="custody.decide",
-            body=decide_body,
+            idempotency_key="idem_dec_f19",
+            body_digest="bd_f19",
             issuer=SimpleNamespace(agent="worker_2", runtime="rt_2", session="sess_2"),
             message_id="msg_dec_f19",
         ),
@@ -2109,16 +2116,22 @@ async def test_c57_con2_interleaved_task_steer_during_admit_request_is_applied(
     decoded_req = _make_decoded_req("t_con2")
     req_adm = _make_admission("agent:team_con2:worker_1", "msg_req_con2", tag="req_con2")
 
-    steer_body = {"task_id": "t_con2", "steer_id": "steer_con2_1", "action": {"type": "hold", "reason": "wait"}}
-    steer_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    steer_body = {
+        "task_id": "t_con2",
+        "steer_id": "steer_con2_1",
+        "action": {"type": "hold"},
+    }
+    steer_verified = make_test_verified_frame(
+        "task.steer",
+        steer_body,
         frame=SimpleNamespace(
             kind="task.steer",
             message_id="msg_steer_con2",
-            body=steer_body,
             issuer=SimpleNamespace(agent="lead_1", runtime="rt_lead", session="sess_lead"),
             expires_at=(NOW + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
         ),
-        raw={"body": steer_body},
         certificate=SimpleNamespace(roles=("lead_host",)),
         session=SimpleNamespace(agent="lead_1", agent_type="TeamArchitect", role="lead", agent_role="lead"),
         authority=None,
@@ -2748,21 +2761,24 @@ def test_c57_f16_scheduler_restarted_lead_accepts_token_ge_2_when_occurrence_age
         logger=logging.getLogger("test.c57.f16s"),
         custody_repository=repo,
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "run_context.sign",
+        {
+            "request_id": "req_sched_restarted",
+            "schedule_id": "sched_restarted",
+            "scheduled_job_id": "sched_restarted",
+            "conversation_id": "conv_sched_restarted",
+            "claim_purpose": "lead_handback_redispatch",
+            "root_task_id": "t_restarted_1",
+        },
         frame=SimpleNamespace(
+            kind="run_context.sign",
             issuer=SimpleNamespace(agent="lead_2", runtime="rt_lead_2", session="sess_lead_2"),
         ),
         certificate=SimpleNamespace(roles=("lead_host",)),
         session=SimpleNamespace(agent="lead_2", agent_role="lead"),
-        raw={
-            "body": {
-                "request_id": "req_sched_restarted",
-                "schedule_id": "sched_restarted",
-                "scheduled_job_id": "sched_restarted",
-                "claim_purpose": "lead_handback_redispatch",
-                "root_task_id": "t_restarted_1",
-            }
-        },
     )
     reply = ops.answer(verified)
     assert reply["outcome"] == "ok"
@@ -3154,8 +3170,21 @@ async def test_c59_f19_inactive_person_custody_decide_logs_warning(
         people=people_stub,
         clock=lambda: NOW + timedelta(minutes=10),
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    dec_body = {
+        "request_id": "req_f19_log",
+        "task_id": "t_inact_log",
+        "seen_custody_token": 1,
+        "decision": {"type": "reassign", "to": {"target": "pool", "pool": "Researcher"}},
+    }
+    verified = make_test_verified_frame(
+        "custody.decide",
+        dec_body,
         frame=SimpleNamespace(
+            kind="custody.decide",
+            idempotency_key="idem_f19_log",
+            body_digest="digest_f19_log",
             issuer=SimpleNamespace(agent="lead_1", runtime="rt_lead", session="sess_lead"),
         ),
         certificate=SimpleNamespace(roles=("lead_host",)),
@@ -3164,11 +3193,7 @@ async def test_c59_f19_inactive_person_custody_decide_logs_warning(
         raw={
             "idempotency_key": "idem_f19_log",
             "body_digest": "digest_f19_log",
-            "body": {
-                "task_id": "t_inact_log",
-                "seen_custody_token": 1,
-                "decision": {"type": "reassign", "to": {"target": "pool", "agent_type": "Researcher"}},
-            },
+            "body": dec_body,
         },
     )
     with caplog.at_level(logging.WARNING):

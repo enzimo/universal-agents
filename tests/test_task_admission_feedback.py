@@ -64,8 +64,8 @@ def _protocol1_task_request_delivery(
         frame_digest,
     )
     from custom_messages.wire.models import AuthorityToken, Frame
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from tests.broker_access_support import broker_gateway_identity
 
@@ -100,11 +100,13 @@ def _protocol1_task_request_delivery(
         issued_at=now,
     )
     raw = json.loads(signed.frame_bytes.decode("utf-8"))
+    from custom_messages.wire.frame import body_model
+
     frame = Frame.model_validate(raw)
     parsed_token = AuthorityToken.model_validate(token_dict)
     verified = VerifiedFrame(
         frame=frame,
-        body=raw["body"],
+        body=body_model(frame.kind)[0].validate_python(raw["body"]),
         certificate=gw_identity.certificate,
         session=None,
         authority=VerifiedAuthority(
@@ -312,7 +314,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     stored_at = now - timedelta(minutes=1)
 
     from access_control.ownership import request_context_id
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     task_id = "task_d52_expired_at_store"
     token_dict = root_task_token(
@@ -361,7 +363,7 @@ async def test_c56_queue_pressure_and_safety_notices_skip_missing_delivery_ref_w
     AgentProtocol1WorkBridge or starve queue-pressure/safety notices for other owners."""
     from unittest.mock import AsyncMock as _AsyncMock
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
     from custom_agents.task_queue_safety import QUEUE_NOTICE_EVENT
 

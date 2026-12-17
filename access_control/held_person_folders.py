@@ -12,7 +12,7 @@ purges it (``custom_agents.person_departure_runtime``).
 Why a move and not a copy: one ``rename`` of the folder entry is atomic and
 recoverable (moving it back restores exactly what was there), and nothing
 inside the folder is opened, so a link an agent planted inside is moved as a
-link and never followed (``access_control.safe_open.move_directory``). The
+link and never followed (``ua_kernel.safe_open.move_directory``). The
 purge deletes the held folder with ``shutil.rmtree``, which on Linux walks by
 file descriptor and removes links without following them.
 
@@ -33,9 +33,9 @@ import logging
 from collections.abc import Iterable
 from pathlib import Path
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from old_file_cleanup import OldFilesRemoved, remove_listed_file
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     HELD_PEOPLE_DIRNAME,
     STATE_DIRNAME,
     USERS_DIRNAME,
@@ -106,7 +106,7 @@ def purge_folder(layout: InstanceLayout, person_id: str) -> bool:
     """Delete the held folder for good; False when nothing is held."""
 
     # Opens every parent folder without following links, so a link planted in
-    # the path can never redirect the deletion (access_control.safe_open).
+    # the path can never redirect the deletion (ua_kernel.safe_open).
     if not safe_open.remove_directory(layout.root, _held_parts(person_id)):
         return False
     logger.info(

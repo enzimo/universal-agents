@@ -47,7 +47,7 @@ from secure_tool_broker.form_claims import (
     finish_form_submission,
     run_claimed_form_thread,
 )
-from secure_tools.auth_methods import SIGN_IN_STATUS_COMMAND
+from ua_kernel.auth_methods import SIGN_IN_STATUS_COMMAND
 from secure_tools.broker_pages import SIGN_IN_FINAL_STATUSES, SIGN_IN_MAY_REMAIN_FIELD, SIGN_IN_STATUS_DECLINED
 
 # Why a Decline was not applied to a sign-in page (event=broker_auth_decline_ignored reason=...).

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_SCHEDULE, private_access
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     ScheduleMutationPermit,

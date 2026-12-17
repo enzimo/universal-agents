@@ -24,7 +24,7 @@ from aiohttp import web
 
 from secure_tool_broker.account_links import STATUS_PENDING as ACCOUNT_LINK_PENDING, AccountLinkSession
 from secure_tool_broker.auth_flows import BrokerAuthSession
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tools.broker_pages import SIGN_IN_STATUS_ERROR
 
 LOGGER = logging.getLogger(__name__)

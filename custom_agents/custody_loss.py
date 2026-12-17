@@ -80,7 +80,7 @@ def install_custody_listeners(agent: Any, *, interrupt_turn: InterruptTurn) -> N
     def messages_lost(count: int) -> None:
         loop.call_soon_threadsafe(_report_released_messages, agent, count)
 
-    agent.task_manager.set_custody_lost_listener(tasks_lost)
+    agent.task_manager.runtime_snapshot_coordinator.set_custody_lost_listener(tasks_lost)
     agent.deferred_inbox.on_custody_lost = messages_lost
 
 

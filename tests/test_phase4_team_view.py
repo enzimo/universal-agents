@@ -1496,7 +1496,7 @@ async def test_a3_c09_gateway_offline_cached_status_fallback_and_frozen_freshnes
         GatewayTaskProgressSettings,
     )
     from assistant_gateway.application.team_commands import TeamServicesUnavailable
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
     from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 
     env = _setup_writer_env(tmp_path)
@@ -2458,7 +2458,7 @@ async def test_f7_gateway_offline_fallback_checks_active_person_and_handles_reso
         GatewayTaskProgressSettings,
     )
     from assistant_gateway.application.team_commands import TeamServicesUnavailable
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
     from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 
     env = _setup_writer_env(tmp_path)

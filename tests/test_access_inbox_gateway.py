@@ -32,7 +32,7 @@ from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.account_links import AccountLinkForm
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
 )

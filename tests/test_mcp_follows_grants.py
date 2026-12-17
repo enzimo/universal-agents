@@ -56,7 +56,7 @@ from access_control.decisions import AccessService, HandDownRefused
 from access_control.entities import PersonPrincipal, agent_role_resolver
 from access_control.proposals import ACCESS_PROPOSAL_KIND, ProposalApplier
 from access_control.requests import AccessRequests
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.tool_sync import GrantToolSync, startup_tools
 from custom_messages.contracts.access_v2 import (

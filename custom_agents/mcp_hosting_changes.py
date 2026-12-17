@@ -312,7 +312,7 @@ class HostedMCPServerChangeService:
         )
 
     def _config(self) -> Any:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured = str(getattr(self.agent, "instance_config_path", "") or "").strip()
         if not configured:

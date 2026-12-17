@@ -89,7 +89,7 @@ from instance_upgrades.adapter_host_files import (
     NamedElsewhere,
     upgrade_adapter_host_files,
 )
-from assistant_gateway.adapter_host.domain import AdapterInboxRecord, AdapterUploadRecord
+from ua_kernel.adapter_host.domain import AdapterInboxRecord, AdapterUploadRecord
 from assistant_gateway.adapter_host.service import AdapterHostApplicationService
 from assistant_gateway.contracts.adapter_host_v1 import (
     ADAPTER_HOST_PROTOCOL_VERSION,
@@ -97,7 +97,7 @@ from assistant_gateway.contracts.adapter_host_v1 import (
     ChannelInboundMessageV1,
     encode_adapter_host_message_v1,
 )
-from assistant_gateway.domain.request_state import HeldGuidanceRecord
+from ua_kernel.gateway_domain.request_state import HeldGuidanceRecord
 from custom_agents.conversation_attachments import (
     UNRECORDED_TURNS_NOTE,
     TaskAttachments,
@@ -107,7 +107,7 @@ from custom_agents.conversation_store import ConversationStore
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, TaskSteeringType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.interactive_apps import AdapterHostSettings
 from storage.adapter_host_repository import create_adapter_host_repository
 from storage.config import StorageSettings, resolve_storage_settings
@@ -3996,7 +3996,7 @@ def test_upload_retention_deletes_the_moved_file_by_when_it_was_sent(instance: _
 
 
 def test_the_operator_command_runs_the_step_on_a_saved_instance(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="upgradetest", instance_root=str(tmp_path / "instance"), team_id="team_test", timezone="UTC"

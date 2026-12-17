@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from knowledge_base.records import CODE_WRITE_MISMATCH, KnowledgeError, KnowledgeWriteKey
+from custom_messages.records.knowledge import CODE_WRITE_MISMATCH, KnowledgeError, KnowledgeWriteKey
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository

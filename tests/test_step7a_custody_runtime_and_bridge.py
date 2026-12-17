@@ -66,8 +66,8 @@ from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -1227,7 +1227,7 @@ async def test_durable_receiver_handles_handler_frame_refused_and_custody_token_
     """Handler-raised FrameRefused dead-letters immediately with exact reason; _task_custody_version_for prefers custody_token."""
 
     from custom_agents.protocol1_work import _task_custody_version_for
-    from custom_transport.protocol1.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
 
     clock = _FakeClock(NOW)
     env = _build_identities(tmp_path / "trust", clock)
@@ -2488,6 +2488,7 @@ async def test_c29_late_attempt1_custody_after_seq0_timeout_ignored_once_attempt
 @pytest.mark.asyncio
 async def test_f7_custody_coordinator_routes_task_manager_mutations_through_operations_runtime(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F7 (CON-1/GEN-6/FA-11): Protocol1CustodyCoordinator runs all TaskManager reads and mutations
     inside task_manager.operations_runtime (BlockingIOLane), never directly on the event loop."""
@@ -2511,13 +2512,13 @@ async def test_f7_custody_coordinator_routes_task_manager_mutations_through_oper
     )
 
     inside_flags: list[bool] = []
-    orig_persist = manager._persist_runtime_state
+    orig_persist = manager.runtime_snapshot_coordinator._persist_runtime_state
 
     def _spy_persist(*args: Any, **kwargs: Any) -> None:
         inside_flags.append(manager.operations_runtime.inside_operation())
         orig_persist(*args, **kwargs)
 
-    manager._persist_runtime_state = _spy_persist  # type: ignore[method-assign]
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", _spy_persist)
 
     coordinator = Protocol1CustodyCoordinator(
         agent_id="worker_1",
@@ -3176,7 +3177,7 @@ async def test_f22_confirmation_keeps_pool_root_gated_during_finalization_and_re
     on_before_confirm or on_confirmed do not advance custody_sequence/_high_water_sequence."""
 
     from access_control.authority_verifier import AuthorityTokenVerifier
-    from access_control.people import PERSON_ROLE_MEMBER
+    from ua_kernel.person_roles import PERSON_ROLE_MEMBER
     from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from custom_agents.task_queue_safety import next_ready_task
     from storage.access_repository import AccessRepository

@@ -58,7 +58,7 @@ from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import HostProfile, JoinRefused
 from installation_authority.expected_hosts import edge_conflict_for_host, read_expected_hosts
 from release_version import release_version
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 GATEWAY_RUNTIME = "gateway"
 GATEWAY_ROLE = "gateway"

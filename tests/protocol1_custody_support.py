@@ -33,13 +33,13 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
+from custom_messages.wire.frame import Receiver, ReplayKey, VerifiedFrame, sign_frame, verify_frame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, PROTOCOL
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobNotFound, BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import DurableDelivery
 from custom_transport.protocol1.identity import HostIdentity, HostKeys
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.state_records import StateRecords
@@ -57,6 +57,7 @@ from team_services.team_view import TeamViewTaskWriter
 from team_services.work_inbox import TeamWorkInbox
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.protocol1_receiver_support import INSTALLATION, TEAM, _FakeClock
+from tests.team_services_support import make_test_verified_frame
 
 NOW = FIXTURE_NOW
 PARTITIONS = DEFAULT_PARTITION_COUNT
@@ -395,7 +396,18 @@ class MiniTaskManager:
             return str(info.task.parent_task_id)
         return self._parents.get(task_id)
 
-    def resolve_root_task_id(self, task_id: str) -> str:
+    @property
+    def runtime_operations_coordinator(self) -> Any:
+        return SimpleNamespace(
+            resolve_root_task_id=self._resolve_root_task_id,
+            get_turn_action_batch=lambda _batch_id: None,
+        )
+
+    @property
+    def runtime_snapshot_coordinator(self) -> Any:
+        return SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
+
+    def _resolve_root_task_id(self, task_id: str) -> str:
         cur = task_id
         while cur in self._parents and self._parents[cur] in self.task_state.tasks:
             cur = self._parents[cur]
@@ -436,9 +448,6 @@ class MiniTaskManager:
         _ = task_id
         return None
 
-    def _persist_runtime_state(self) -> None:
-        return None
-
     def _check_queue_backlog_warning(self) -> None:
         return None
 
@@ -477,10 +486,6 @@ class MiniTaskManager:
     def get_task_from_db(self, task_id: str, **kwargs: Any) -> Any:
         _ = kwargs
         return self._archived.get(task_id)
-
-    def get_turn_action_batch(self, batch_id: str) -> Any:
-        _ = batch_id
-        return None
 
 
 def make_session_doc(
@@ -1068,7 +1073,6 @@ def make_real_agent(
         _active_turn_handle=None,
         _should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _request_subtask_stop=AsyncMock(return_value=True),
         _send_task_error_response=AsyncMock(),
     )
 
@@ -1706,38 +1710,49 @@ def make_verified_frame_stub(
     session: Any = None,
     authority: Any = None,
     raw: Optional[dict[str, Any]] = None,
+    body: Optional[dict[str, Any]] = None,
     team: str = TEAM,
     installation: str = INSTALLATION,
-) -> SimpleNamespace:
-    """Build a ``VerifiedFrame``-compatible ``SimpleNamespace`` for unit tests."""
+) -> VerifiedFrame:
+    """Build a ``VerifiedFrame`` with a typed ``WireModel`` body for unit tests."""
 
-    return SimpleNamespace(
-        frame=SimpleNamespace(
-            kind=kind,
+    raw_doc = raw if raw is not None else {}
+    body_dict = (
+        dict(body)
+        if body is not None
+        else (dict(raw_doc["body"]) if isinstance(raw_doc.get("body"), dict) else {})
+    )
+    frame_ns = SimpleNamespace(
+        kind=kind,
+        team=team,
+        message_id=message_id,
+        idempotency_key=idempotency_key,
+        issued_at=issued_at,
+        expires_at=expires_at,
+        issuer=SimpleNamespace(
+            installation=installation,
             team=team,
-            message_id=message_id,
-            idempotency_key=idempotency_key,
-            issued_at=issued_at,
-            expires_at=expires_at,
-            issuer=SimpleNamespace(
-                installation=installation,
-                team=team,
-                runtime=runtime,
-                membership_epoch=membership_epoch,
-                agent=agent,
-            ),
+            runtime=runtime,
+            membership_epoch=membership_epoch,
+            agent=agent,
         ),
-        replay_key=SimpleNamespace(
+    )
+    return make_test_verified_frame(
+        kind,
+        body_dict,
+        frame=frame_ns,
+        certificate=certificate,
+        session=session,
+        authority=authority,
+        raw=raw_doc,
+        replay_key=ReplayKey(
             installation=installation,
             runtime=runtime,
             membership_epoch=membership_epoch,
             message_id=message_id,
         ),
         frame_digest=frame_digest or f"dig_{message_id}",
-        certificate=certificate,
-        session=session,
-        authority=authority,
-        raw=raw if raw is not None else {},
+        strict=False,
     )
 
 
@@ -1810,6 +1825,7 @@ def make_signed_delivery_stub(
         ),
         authority=auth_ns,
         raw=json.loads(signed.frame_text),
+        body=body,
     )
     return DurableDelivery(
         verified=verified,

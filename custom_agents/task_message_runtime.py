@@ -209,7 +209,7 @@ async def _fail_delegated_subtask_after_pause_resolution(
     if subtask_info is None:
         return
     transitioned = await self.task_manager.operations_runtime.run(
-        self.task_manager.try_transition_task_state,
+        self.task_manager.runtime_operations_coordinator.try_transition_task_state,
         subtask_info.task.task_id,
         allowed_from={
             ProgressState.NOT_STARTED,
@@ -1084,7 +1084,7 @@ async def _handle_task_query_for_parent(
         and not from_runtime_mailbox
     ):
         root_task_id = task_query_response_root_task_id(
-            self.task_manager.resolve_root_task_id, task_query_msg
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, task_query_msg
         )
         if await self.task_manager.operations_runtime.run(
             self._runtime_coordinator().defer_envelope_if_blocked,
@@ -1278,7 +1278,9 @@ async def _handle_task_query_for_parent(
                 if original_query is not None and original_query.allowed_decisions
                 else self._runtime_pause_allowed_decisions(recoverable_trigger)
             )
-            decision = self._parse_runtime_pause_decision(
+            from custom_agents.runtime_budget_policy import parse_runtime_pause_decision
+
+            decision = parse_runtime_pause_decision(
                 task_query_msg.message,
                 allowed_decisions=allowed_decisions,
             )
@@ -1380,7 +1382,10 @@ async def _handle_task_query_for_parent(
                     == RecoverablePauseTrigger.PROVIDER_OVERLOADED
                     else "Requester stopped the task after a runtime budget pause."
                 )
-                await self._cancel_task_tree_locally(
+                from custom_agents.control_runtime import cancel_task_tree_locally
+
+                await cancel_task_tree_locally(
+                    self,
                     task_info=parent_task_info,
                     reason=cancel_reason,
                     signal_pending_subtasks=True,
@@ -1484,7 +1489,7 @@ async def _handle_task_query_for_parent(
                 isinstance(result, Task)
                 and result.answer
                 and not await self.task_manager.operations_runtime.run(
-                    self.task_manager.is_final_review_pending, parent_task_id
+                    self.task_manager.plan_coordinator.is_final_review_pending, parent_task_id
                 )
             ):
                 if await self.task_manager.operations_runtime.run(
@@ -1706,7 +1711,7 @@ async def _verify_task_request_context(
         from access_control.authority_verifier import REFUSAL_REVOCATIONS_NOT_CURRENT
 
         if exc.code == REFUSAL_REVOCATIONS_NOT_CURRENT:
-            from custom_transport.protocol1.durable_receiver import (
+            from protocol1_durable.durable_receiver import (
                 DEFAULT_REVOCATIONS_PAUSE_SECONDS,
                 DeferDelivery,
             )
@@ -1923,7 +1928,7 @@ async def _handle_task_request(
             isinstance(source_queue_name, str) and source_queue_name.startswith("protocol1:")
         )
         if from_protocol1_receiver:
-            from custom_transport.protocol1.durable_receiver import DeliveryRefused
+            from protocol1_durable.durable_receiver import DeliveryRefused
 
             raise DeliveryRefused(
                 "edge_not_allowed",
@@ -2160,7 +2165,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
         current.owner_person_id = verified_owner
         if received_attachments is not None:
             current.received_request_attachments = received_attachments
-        self.task_manager._persist_runtime_state(task_id=task_id, single_task=True)
+        self.task_manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
         if getattr(updated_meta, "conversation_id", None):
             record_task_conversation_history(
                 task_manager=self.task_manager,
@@ -2293,7 +2298,7 @@ async def _check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
             lanes = getattr(self, "_execution_lanes", None)
             mark_announced = getattr(lanes, "mark_announced", None)
             if not callable(mark_announced) or mark_announced(lane):
-                await self._announce_execution_state()
+                await self._refresh_self_agent_state()
             task_result: Union[
                 Task,
                 TaskQuery,
@@ -2394,7 +2399,7 @@ async def _apply_task_processing_result(
             if await self.task_manager.operations_runtime.run(
                 self.task_manager.get_task_info, task_id
             ) is not None and not await self.task_manager.operations_runtime.run(
-                self.task_manager.is_final_review_pending, task_id
+                self.task_manager.plan_coordinator.is_final_review_pending, task_id
             ):
                 task_info = await self.task_manager.operations_runtime.run(
                     self.task_manager.update_task_result,
@@ -2590,7 +2595,7 @@ async def _handle_task_response(
 
     if not from_runtime_mailbox:
         root_task_id = task_response_root_task_id(
-            self.task_manager.resolve_root_task_id, sub_task_response
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, sub_task_response
         )
         if await self.task_manager.operations_runtime.run(
             self._runtime_coordinator().defer_envelope_if_blocked,
@@ -2713,11 +2718,13 @@ async def _handle_task_response(
         ]
         if non_coord_history:
             history_source = sub_task_response.model_copy(update={"execution_history": non_coord_history})
+            from custom_agents import delegation_runtime
+
             subtask_info = await self.task_manager.operations_runtime.run(
                 self.task_manager.update_task_result,
                 subtask_info.task.task_id,
                 TaskResultUpdate(
-                    execution_history=self._task_response_history_transport_copy(
+                    execution_history=delegation_runtime._task_response_history_transport_copy(
                         history_source
                     )
                 ),
@@ -2737,7 +2744,7 @@ async def _handle_task_response(
         self.task_manager.is_terminal_state, next_state
     ):
         transitioned = await self.task_manager.operations_runtime.run(
-            self.task_manager.try_transition_task_state,
+            self.task_manager.runtime_operations_coordinator.try_transition_task_state,
             subtask_id,
             allowed_from={
                 ProgressState.ACCEPTED,
@@ -2875,7 +2882,7 @@ async def _handle_task_response(
             if subtask_info is None:
                 return
             await self.task_manager.operations_runtime.run(
-                self.task_manager.try_transition_task_state,
+                self.task_manager.runtime_operations_coordinator.try_transition_task_state,
                 subtask_info.task.task_id,
                 allowed_from={ProgressState.PAUSED},
                 to_state=ProgressState.FAILED,

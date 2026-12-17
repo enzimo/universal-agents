@@ -35,7 +35,7 @@ from uuid import uuid4
 import pytest
 from nats.js.api import AckPolicy, ConsumerConfig, StreamConfig
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
@@ -60,14 +60,14 @@ from assistant_gateway.application.unsolicited_delivery import (
     GatewayUnsolicitedDeliverySettings,
 )
 from assistant_gateway.attachments import stage_verified_blob_attachment
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayTaskAnswerDispatch,
     GatewayTaskRequestDispatch,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     RUN_STATE_RUNNING,
 )
@@ -122,7 +122,7 @@ from custom_transport.protocol1.dead_letters import (
     dlq_stream_name,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, utc_now
@@ -133,7 +133,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -1794,7 +1794,7 @@ async def test_live_drain_legacy_work_stream_sets_aside_all_and_deletes_legacy_s
         restored_cfg.max_bytes = orig_max_bytes
         await js.update_stream(restored_cfg)
 
-        from access_control.people import PERSON_ROLE_ADMIN
+        from ua_kernel.person_roles import PERSON_ROLE_ADMIN
         from custom_messages.contracts.access_v2 import AccessNoticeKind
         from instance_upgrades.gateway_work import (
             CURRENT_UPGRADE_STAGE,

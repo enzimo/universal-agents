@@ -48,7 +48,7 @@ from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     is_shared_work_wait_blocker,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from id_generation import new_id
 from storage.coordination_repository import MAX_RESOURCES_PER_CALL

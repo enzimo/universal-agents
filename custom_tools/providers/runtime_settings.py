@@ -26,14 +26,14 @@ from custom_messages.enums import ControlType
 from custom_tools.agent_catalog_port import lookup_agent_type
 from custom_tools import file_access
 from custom_tools.path_policy import PathPolicyError
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_tools.agent_team_port import current_agent_type_map
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._configuration import (
     _resolve_notify_user_instance_config_path,
 )
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_tools.runtime_context import (
     get_agent_ref,
 )
@@ -491,7 +491,7 @@ def _runtime_settings_config(agent: Any):
         raise ValueError(
             "No instance_config.yaml path is available for runtime settings changes."
         )
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_for_process(config_path)
 

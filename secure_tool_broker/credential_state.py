@@ -10,9 +10,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, Mapping, MutableMapping
 
-from access_control import safe_open
-from secure_tool_broker.defaults import (
-    DEFAULT_CREDENTIALS_DIR_NAME,
+from ua_kernel import safe_open
+from ua_kernel.broker_defaults import (
     DEFAULT_CREDENTIAL_STATE_FALLBACK_TO_FILES,
     DEFAULT_CREDENTIAL_STATE_MODE,
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,
@@ -33,21 +32,6 @@ _ACTIVE_OWNER_ID: ContextVar[str | None] = ContextVar(
 _ACTIVE_OWNER_SCOPE_KIND: ContextVar[str] = ContextVar(
     "secure_tool_broker_owner_scope_kind", default="user"
 )
-
-
-def resolve_broker_credentials_dir(
-    raw_path: str | None, *, instance_root: str | Path | None = None
-) -> Path:
-    base = (
-        Path(instance_root).expanduser().resolve()
-        if instance_root
-        else Path.cwd().resolve()
-    )
-    raw = str(raw_path or DEFAULT_CREDENTIALS_DIR_NAME).strip()
-    target = Path(raw).expanduser()
-    if not target.is_absolute():
-        target = base / target
-    return target.resolve()
 
 
 def _ensure_private_dir(path: Path) -> Path:

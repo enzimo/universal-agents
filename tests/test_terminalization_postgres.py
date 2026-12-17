@@ -102,7 +102,7 @@ def test_postgres_a1_single_fault_archives_and_clears_memory(
 
     # Restart on PostgreSQL and finish pending terminalizations.
     mgr2 = _pg_manager(settings, owner_id=owner_id, team_id=team_id)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     results = mgr2.finish_pending_terminalizations(now_ts=_utc(10), spaced_pass=False)
     assert any(r.task_id == task_id and r.archived for r in results)
     assert mgr2.get_task_info(task_id) is None
@@ -140,7 +140,7 @@ def test_postgres_restart_after_archive_before_remove_skips_duplicate_insert(
         mgr1.fail_task(task_id, "pg boom", _utc(0))
 
     mgr2 = _pg_manager(settings, owner_id=owner_id, team_id=team_id)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     # Note: because completed_tasks already has the row, restore excludes it cleanly as ALREADY_FINISHED,
     # and get_archived_task_by_archive_id confirms the single persisted row on PostgreSQL.
     archive_id = f"{owner_id}::{task_id}"
@@ -177,7 +177,7 @@ def test_postgres_c07_c10_lineage_archive_id_write_order_and_two_agents_distinct
     mgr2 = _pg_manager(settings, owner_id=owner2, team_id=team_id)
     rows1 = mgr1.runtime_state_store.load_task_runtime_by_owner(owner1)
     assert len(rows1) == 1
-    assert mgr2.restore_runtime_snapshot_rows(rows1) is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_snapshot_rows(rows1) is not None
 
     class _CrashBeforeRemove(BaseException):
         pass

@@ -455,17 +455,21 @@ async def test_a_resumed_turn_carries_out_the_decision_made_after_reading_the_gu
     )
     carried_out = []
 
-    async def outbox(**kwargs):
+    async def outbox(_agent, **kwargs):
         carried_out.append(kwargs["decision"])
         return info.task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._execute_turn_decision_outbox = outbox
     runtime._apply_task_processing_result = AsyncMock()
     runtime._interrupted_turn_sessions = {TASK: session}
     answer = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=TASK)
     caplog.set_level(logging.INFO, logger=LOGGER.name)
-    with task_work(TASK):
+    from unittest.mock import patch
+
+    with task_work(TASK), patch(
+        "custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox",
+        new=outbox,
+    ):
         await _run_resumed_turn(
             runtime, session, answer, info, _answers(paused), ToolStop(agent_id="lead", task_id=TASK),
         )

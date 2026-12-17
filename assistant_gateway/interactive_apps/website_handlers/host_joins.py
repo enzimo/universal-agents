@@ -7,10 +7,10 @@ from typing import Any, Callable, Optional
 
 from aiohttp import web
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from assistant_gateway.host_joins_client import HostJoinsAuthorityClient
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import SignedInAccessHandlers
-from runtime_settings.protocol_features import REMOTE_HOSTS_INACTIVE_MESSAGE, remote_hosts_active
+from ua_kernel.protocol_features import REMOTE_HOSTS_INACTIVE_MESSAGE, remote_hosts_active
 
 LOGGER = logging.getLogger(__name__)
 ADMIN_ONLY_TEXT = "Only an administrator can review remote host joins, create invites, or retire hosts."

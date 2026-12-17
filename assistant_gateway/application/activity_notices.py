@@ -14,8 +14,8 @@ from assistant_gateway.application.ports import GatewayEventOutput
 from assistant_gateway.application.proactive_delivery import (
     GatewayProactiveSessionResolver,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 
 
 ResolveNoticeSession = Callable[[dict[str, Any]], SessionRecord]

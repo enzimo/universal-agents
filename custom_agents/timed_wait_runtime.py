@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Literal
 
-from access_control.identity import ISSUER_SCHEDULER
+from ua_kernel.identity_defaults import ISSUER_SCHEDULER
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.liveness_observation import MAX_SCHEDULER_SLEEP_SECONDS
 from custom_agents.task_terminalization_runtime import terminalized_despite_error

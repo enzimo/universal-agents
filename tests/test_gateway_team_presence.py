@@ -100,7 +100,7 @@ def test_one_member_that_does_not_fit_the_page_is_logged_and_left_out(caplog) ->
 
 
 def test_defined_classes_include_team_agent_definitions_without_exposing_prompts(tmp_path):
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path)
     layout.ensure_directories()

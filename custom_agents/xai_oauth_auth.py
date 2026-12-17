@@ -26,7 +26,7 @@ from urllib.parse import urlencode, urlparse
 
 from env_secrets import get_env_with_file_fallback
 from file_locking import FileLockUnavailable, exclusive_file_lock
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
 

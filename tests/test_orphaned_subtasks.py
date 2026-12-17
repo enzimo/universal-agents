@@ -10,13 +10,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents.control_runtime import request_subtask_stop
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.orphaned_subtasks import (
     PARENT_ENDED_REASON,
@@ -65,7 +63,6 @@ def lead(tmp_path):
         _pending_work_task=None,
         _pending_work_timers=set(),
     )
-    agent._request_subtask_stop = partial(request_subtask_stop, agent)
     # The child was published to the shared queue and taken by worker-3.
     record_publication(
         agent,

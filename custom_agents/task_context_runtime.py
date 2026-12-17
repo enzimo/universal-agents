@@ -159,7 +159,7 @@ def _refuse_escalation(reason: str, schedule_id: str | None, task_id: str) -> No
 def _system_schedule_owner(agent: Any, schedule_id: str | None, *, task_id: str) -> tuple[Any, str] | None:
     """The system-managed schedule the verified context names and its stored owner, or None (logged)."""
 
-    from custom_agents.schedule_management import is_system_managed_schedule
+    from storage.schedule_permits import is_system_managed_schedule
     from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
     store = getattr(agent, "_schedule_store", None)
@@ -353,7 +353,7 @@ def _conversation_review_schedule(agent: Any, person_id: str, *, review_job_id: 
 def _find_conversation_review(store: Any, person_id: str) -> Any | None:
     """The system-managed schedule named as a stale-conversation review whose stored owner is the person."""
 
-    from custom_agents.schedule_management import is_system_managed_schedule
+    from storage.schedule_permits import is_system_managed_schedule
     from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX
 
     for row in store.all_rows():

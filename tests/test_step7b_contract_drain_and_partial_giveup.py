@@ -40,7 +40,7 @@ from custom_transport.protocol1.joining import AUTHORITY_RUNTIME, HostProfile
 from custom_transport.protocol1.nats_jwt import NatsSigningKey
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.test_installation_authority_rules import authority_at, certificate
 
 TEAM = "team_a5"

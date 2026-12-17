@@ -22,7 +22,7 @@ from runtime_hosting.authorization import (
     ExecutionAuthorizationDenied,
     SSHCallerContext,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ExecutionActivationKind,
     InteractiveSessionStatus,
     InteractiveSessionV1,
@@ -1374,7 +1374,7 @@ async def test_c58_cancel_shutdown_crash_pid_sweep_and_enroll_cancel_cleanup(tmp
 async def test_c59_and_c60_static_target_policy_bypass_legacy_expiry_tilde_and_sid_icacls(
     tmp_path: Path,
 ) -> None:
-    from runtime_hosting.execution_contracts import SSHConnectionTargetV1
+    from custom_messages.contracts.execution_v1 import SSHConnectionTargetV1
     from runtime_hosting.ssh_operations import build_bundle_extract_command, build_key_install_command
     from tests.execution_access_support import host_key_fingerprint, write_ssh_material
 

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 
 from custom_transport.protocol1.host_keys import _KEY_FILE_VERSION, _read_private, _write_exclusively
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 DELIVERY_REF_PREFIX = "dr_"
 # Maximum delivery_refs carried by one team.delete_person_data request (matches schema maxItems).

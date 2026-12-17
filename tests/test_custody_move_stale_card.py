@@ -65,7 +65,7 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_STOPPED,
     FAILED,
@@ -3148,7 +3148,7 @@ async def test_c21_custody_confirm_on_unarchived_terminal_task_withdraws_as_task
         assert info_c is not None
         info_c.task.task_state.append((ProgressState.FAILED, NOW.isoformat()))
         info_c.state = ProgressState.FAILED
-        tm_c._persist_runtime_state()
+        tm_c.runtime_snapshot_coordinator._persist_runtime_state()
 
         applied_token = confirm_protocol1_custody_from_row(tm_c, task_id_2, stop_row)
         assert applied_token is not None

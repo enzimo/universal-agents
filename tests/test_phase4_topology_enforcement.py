@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.authority_verifier import use_process_verifier
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
     DEFAULT_THREAD_TOPOLOGY,
@@ -72,14 +72,14 @@ from custom_messages.wire.trust import sign_state
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import _agent_ctx, set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
 )
 from custom_transport.protocol1.live import build_frame, request_subject
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
@@ -291,6 +291,8 @@ def _fake_verified(
     authority: Any = None,
     message_id: str | None = None,
 ) -> Any:
+    from tests.team_services_support import make_test_verified_frame
+
     frame_kwargs: dict[str, Any] = {
         "kind": kind,
         "issuer": SimpleNamespace(kind="agent", id=sender, agent=sender, team=TEAM),
@@ -298,14 +300,16 @@ def _fake_verified(
     }
     if message_id is not None:
         frame_kwargs["message_id"] = message_id
-    ns_kwargs: dict[str, Any] = {
-        "frame": SimpleNamespace(**frame_kwargs),
-        "session": SimpleNamespace(agent=sender, agent_role=sender_role, agent_type=agent_type),
-        "raw": raw,
-    }
-    if authority is not None:
-        ns_kwargs["authority"] = authority
-    return SimpleNamespace(**ns_kwargs)
+    body_dict = raw.get("body") if isinstance(raw.get("body"), dict) else {}
+    return make_test_verified_frame(
+        kind,
+        body_dict,
+        frame=SimpleNamespace(**frame_kwargs),
+        session=SimpleNamespace(agent=sender, agent_role=sender_role, agent_type=agent_type),
+        authority=authority,
+        raw=raw,
+        strict=False,
+    )
 
 
 def _make_bridge(
@@ -1526,10 +1530,29 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     worker_thread_store = ThreadRecordStore(worker_store, team_id=TEAM, owner_agent_id="worker_1")
 
     worker_aud = _agent_aud("worker_1")
+    esc_body_result = {
+        "task_id": "esc_c28",
+        "sequence": 1,
+        "outcome": {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {"form": "text", "text": "Approved"},
+        },
+    }
     for kind, body in (
-        ("task.claimed", {"task_id": "esc_c28", "worker_agent_id": "lead_1"}),
-        ("task.result", {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}),
-        ("task.question", {"task_id": "esc_c28", "question_id": "q_esc_1", "text": "Which account?"}),
+        ("task.claimed", {"task_id": "esc_c28", "claim_id": "claim_c28", "recovered": False}),
+        ("task.result", esc_body_result),
+        (
+            "task.question",
+            {
+                "task_id": "esc_c28",
+                "question_id": "q_esc_1",
+                "sequence": 1,
+                "can_answer": "lead",
+                "purpose": {"type": "input", "allow_free_text": True},
+                "text": "Which account?",
+            },
+        ),
     ):
         decision = classify_outbound_publish(
             team_id=TEAM,
@@ -1606,14 +1629,7 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         message_id="msg_c28_topo",
         side_effects={},
     )
-    fake_tm = SimpleNamespace(
-        operations_runtime=_Ops(),
-        get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None,
-        block_turn_actions_after=lambda batch_id, idx, reason="": None,
-        mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)),
-        mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status)),
-        append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)),
-    )
+    fake_tm = SimpleNamespace(operations_runtime=_Ops(), append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)), runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None, block_turn_actions_after=lambda batch_id, idx, reason="": None, mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)), mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status))))
     fake_agent = SimpleNamespace(
         id="lead_1",
         name="TeamLead",
@@ -1929,9 +1945,11 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
             "recipient": {"type": "person", "delivery_ref": ALICE_REF},
             "text": "Bypass attempt omitting task_id",
             "urgency": "normal",
-            "reason": {"source": "model", "text": "status_update"},
+            "reason": {"source": "agent", "note": "status_update"},
         },
     }
+    from dataclasses import replace as dc_replace
+
     verified = _fake_verified(
         "person.notify",
         sender="worker_1",
@@ -1954,13 +1972,11 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
             )
         },
     )
-    cmd_token_verified = SimpleNamespace(
-        frame=verified.frame,
-        session=verified.session,
-        authority=SimpleNamespace(
+    cmd_token_verified = dc_replace(
+        verified,
+        authority=SimpleNamespace(  # type: ignore[arg-type]
             token=SimpleNamespace(schedule_id="sched_worker_f1", bound_to=SimpleNamespace(type="command", id="cmd_f1"))
         ),
-        raw=raw_frame,
     )
 
     for v, tid, tv, is_gw in (

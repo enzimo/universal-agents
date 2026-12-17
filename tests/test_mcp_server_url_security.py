@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.providers.mcp_connections import MCPConnectionAdministration
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
@@ -763,8 +763,8 @@ def test_team_transfer_import_refuses_legacy_mcp_records_with_bad_url_or_secret_
         _sha256,
         resolve_mcp_connection_paths,
     )
-    from team_transfer.container import TransferReader
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.container import TransferReader
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.integrations import McpSection
     from team_transfer.sections import RecordOutcome
     from team_transfer.service import export_source, export_team, import_team
@@ -878,8 +878,8 @@ def test_team_transfer_multibatch_skips_legacy_invalid_target_mcp_records(
     from storage.access_repository import AccessRepository
     from storage.gateway_state_repository import create_gateway_state_repository
     from team_transfer.access import AccessSection
-    from team_transfer.container import TransferReader
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.container import TransferReader
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.integrations import McpSection
     from team_transfer.people import PeopleSection
     from team_transfer.sections import RecordOutcome

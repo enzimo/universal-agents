@@ -28,7 +28,7 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 from default_values import AGENT_DEFAULTS
-from assistant_gateway.runtime_config import is_instance_config_document
+from runtime_settings.runtime_config import is_instance_config_document
 from strands_main import _load_yaml_mapping, build_parser, run_with_args
 
 
@@ -113,8 +113,8 @@ def _load_catalog_config_context(args: argparse.Namespace) -> None:
     config_path = Path(args.config).expanduser().resolve()
     raw_config = _load_yaml_mapping(config_path)
     if is_instance_config_document(raw_config):
-        from assistant_gateway.config import GatewayInstanceConfig
-        from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
+        from runtime_settings.instance_config import GatewayInstanceConfig
+        from runtime_settings.runtime_config import build_runtime_config_from_instance_config
 
         set_config(build_runtime_config_from_instance_config(GatewayInstanceConfig.load_for_process(config_path)))
         return

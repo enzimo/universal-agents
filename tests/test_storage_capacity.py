@@ -66,7 +66,7 @@ import nats
 import pytest
 from nats.js.errors import APIError, ServiceUnavailableError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.storage_capacity import (
     MESSAGE_ROOM_KEY,

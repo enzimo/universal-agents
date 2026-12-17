@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 
 logger = logging.getLogger(__name__)
 

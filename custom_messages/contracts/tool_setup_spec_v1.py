@@ -1,7 +1,7 @@
 """How a tool is set up beyond sign-ins and account links (owner's decision 2026-09-28).
 
 A catalog tool may carry optional ``setup`` data that ``set_up_tools``
-(``custom_agents.tool_setup_runs``) reads generically, so no tool needs its own
+(``custom_messages.records.tool_setup_runs``) reads generically, so no tool needs its own
 setup code:
 
 - ``external_steps``: plain steps the person (or an administrator) does

@@ -4,7 +4,7 @@ Earlier versions kept control files, the task database, runtime records, and
 every agent file in one ``<root>/workspace`` folder. The runtime does not move
 files itself (project rule: no automatic migration). Startup instead refuses to
 run while any old-layout file remains and prints the exact commands that move
-each one to its place in ``runtime_settings.instance_layout``.
+each one to its place in ``ua_kernel.instance_layout``.
 
 Content whose owner cannot be known (research files, uploads, anything else the
 agents wrote) moves to ``workspaces/team/``: everyone on the team could already
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     CONVERSATION_ARTIFACTS_DIRNAME,
     AGENT_BUNDLES_DIRNAME,
     AGENT_DEFINITIONS_DIRNAME,

@@ -50,13 +50,13 @@ from assistant_gateway.application.thread_guidance import (
     GatewayThreadGuidance,
     GatewayThreadGuidanceSettings,
 )
-from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
-from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
+from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ChangeRecordKind, TaskSteeringType
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import (
@@ -68,12 +68,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import resolve_storage_settings
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
@@ -1410,18 +1410,24 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
         clock=lambda: now + timedelta(seconds=30),
     )
 
+    from tests.team_services_support import make_test_verified_frame
+
     steer_idem = f"tasks.steer:{_uuid7_like()}"
-    steer_frame = SimpleNamespace(
+    steer_body = {"steer_id": "steer-r2-1", "task_id": "root-1", "text": "Use the revised Q4 numbers instead."}
+    steer_frame = make_test_verified_frame(
+        "tasks.steer",
+        steer_body,
         frame=SimpleNamespace(
             message_id=_uuid7_like(),
             kind="tasks.steer",
             idempotency_key=steer_idem,
+            body_digest="0" * 64,
             issuer=SimpleNamespace(installation=INSTALLATION, team=TEAM, runtime="edge_main"),
         ),
         raw={
             "idempotency_key": steer_idem,
             "body_digest": "0" * 64,
-            "body": {"task_id": "root-1", "text": "Use the revised Q4 numbers instead."},
+            "body": steer_body,
         },
         certificate=SimpleNamespace(installation=INSTALLATION, runtime="edge_main", roles=("gateway",)),
         authority=SimpleNamespace(
@@ -1536,12 +1542,12 @@ async def test_f4_change_review_view_renders_real_code_written_brief_fields(tmp_
         PlannedChange,
         RecordRef,
         check_change,
-        ensure_ledger_tables,
         open_request,
         record_change,
         save_review,
         work_writer,
     )
+    from storage.change_ledger_schema import ensure_ledger_tables
     from storage.sql_dialect import SQLITE
     from storage.sqlite_connection import connect_sqlite
 

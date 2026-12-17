@@ -308,7 +308,7 @@ def live_sealbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 async def _assert_unknown_form_result_after_broker_restart(tmp_path: Path, session_id: str) -> None:
     """A new broker loses the form session while its saved Sealbox credential remains."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
     from assistant_gateway.store import GatewayStateStore
@@ -1292,13 +1292,13 @@ async def test_live_sealbox_capture_file_account_link_expiry_and_janitor(
         ToolDefinitionV1,
         ToolKind,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker import janitor
     from secure_tool_broker.access_gate import BrokerAccessGate
     from secure_tool_broker.credential_capture import NOTICE_STATUS_SENT
     from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
     from secure_tool_broker.credential_expiry import format_utc_timestamp
-    from secure_tool_broker.defaults import ENV_NOTIFY_ON_AGENT_CAPTURE
+    from ua_kernel.broker_defaults import ENV_NOTIFY_ON_AGENT_CAPTURE
     from secure_tool_broker.sealbox_cli import first_json_value
     from storage.access_repository import AccessRepository
     from storage.config import resolve_storage_settings

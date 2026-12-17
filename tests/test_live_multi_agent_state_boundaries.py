@@ -29,7 +29,7 @@ try:
 except ImportError:  # pragma: no cover - fallback for minimal live-test envs.
     load_dotenv = None
 
-from assistant_gateway.runtime_config import load_runtime_config_file
+from runtime_settings.runtime_config import load_runtime_config_file
 from config_loader import load_config
 from runtime_settings.projection import _project_transport
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -70,6 +70,7 @@ from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id, new_id_suffix
 from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_scheduler_key
 from tests.test_live_team_services import broker  # noqa: F401 - isolated NATS fixture
+from custom_agents import delegation_runtime
 
 
 pytestmark = [
@@ -1048,7 +1049,7 @@ class LiveNatsChannel:
 
         if self._p1_enabled() and isinstance(content, Task) and content.task_type == MessageMetaType.RESPONSE:
             from custom_agents.protocol1_work import build_task_result_body
-            from custom_transport.protocol1.durable_outbox import sign_durable_frame
+            from protocol1_durable.durable_outbox import sign_durable_frame
             from custom_transport.protocol1.live import utc_now
             from tests.broker_access_support import TEST_INSTALLATION
             from tests.live_protocol1_work_support import (
@@ -1087,7 +1088,7 @@ class LiveNatsChannel:
 
         if self._p1_enabled() and isinstance(content, AfterActionReport):
             from custom_agents.protocol1_delegation import build_lessons_report_body
-            from custom_transport.protocol1.durable_outbox import sign_durable_frame
+            from protocol1_durable.durable_outbox import sign_durable_frame
             from custom_transport.protocol1.live import utc_now
             from tests.broker_access_support import TEST_INSTALLATION
             from tests.live_protocol1_work_support import (
@@ -1582,7 +1583,7 @@ def _register_manager_delegation(
     assert manager.task_manager.add_subtask(
         parent_task_id, subtask, subtask_header, subtask_meta
     )
-    action = manager.task_manager.record_plan_action(
+    action = manager.task_manager.plan_coordinator.record_plan_action(
         parent_task_id,
         PlanActionType.CHECKPOINT,
         f"Delegated {subtask_id} to {specialist_type}.",
@@ -1603,7 +1604,7 @@ def _register_manager_delegation(
         target_agent_name=None,
         publish_sequence=None,
     )
-    outbound_subtask = manager._task_request_transport_copy(subtask)
+    outbound_subtask = delegation_runtime._task_request_transport_copy(subtask)
     assert "plan_id" not in outbound_subtask.model_dump()
     assert outbound_subtask.execution_history == []
     return MessageEnvelope(
@@ -1755,7 +1756,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                         _archive_row(manager.task_manager, parent_task_id, manager_id)
                         is not None
                         and len(
-                            manager.task_manager.list_after_action_report_reviews(
+                            manager.task_manager.after_action_report_coordinator.list_after_action_report_reviews(
                                 person_id=LIVE_AAR_PERSON
                             )
                         )
@@ -1772,10 +1773,10 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                 assert manager_parent is not None
                 assert web_archive is not None
                 assert code_archive is not None
-                manager_plan_id = manager.task_manager.get_task_plan_id(parent_task_id)
+                manager_plan_id = manager.task_manager.plan_coordinator.get_task_plan_id(parent_task_id)
                 assert manager_plan_id
                 assert "plan_id" not in manager_parent["task"].model_dump()
-                manager_plan = manager.task_manager.get_plan(manager_plan_id)
+                manager_plan = manager.task_manager.plan_coordinator.get_plan(manager_plan_id)
                 assert manager_plan is not None
                 assert manager_plan.status == PlanStatus.COMPLETED
                 assert {parent_task_id, research_task_id, code_task_id}.issubset(
@@ -1788,10 +1789,10 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                 }.issuperset({research_task_id, code_task_id})
                 assert "plan_id" not in web_archive["task"].model_dump()
                 assert "plan_id" not in code_archive["task"].model_dump()
-                assert web.task_manager.get_task_plan_id(research_task_id) is None
-                assert code.task_manager.get_task_plan_id(code_task_id) is None
-                web_plan = web.task_manager.get_plan(manager_plan_id)
-                code_plan = code.task_manager.get_plan(manager_plan_id)
+                assert web.task_manager.plan_coordinator.get_task_plan_id(research_task_id) is None
+                assert code.task_manager.plan_coordinator.get_task_plan_id(code_task_id) is None
+                web_plan = web.task_manager.plan_coordinator.get_plan(manager_plan_id)
+                code_plan = code.task_manager.plan_coordinator.get_plan(manager_plan_id)
                 assert web_plan is None
                 assert code_plan is None
                 assert (
@@ -1813,7 +1814,7 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                     and (entry.details or {}).get("report_id") == aar.report_id
                 ]
                 pending_aar_reviews = (
-                    manager.task_manager.list_after_action_report_reviews(
+                    manager.task_manager.after_action_report_coordinator.list_after_action_report_reviews(
                         person_id=LIVE_AAR_PERSON
                     )
                 )

@@ -39,7 +39,7 @@ def _task_manager(tmp_path):
 
 @pytest.mark.asyncio
 async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durable_work(
-    tmp_path,
+    tmp_path, monkeypatch
 ):
     manager = _task_manager(tmp_path)
     started = asyncio.Event()
@@ -48,6 +48,8 @@ async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durab
         started.set()
         await asyncio.Event().wait()
 
+    cancel_spy = AsyncMock()
+    monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", cancel_spy)
     agent = SimpleNamespace(
         task_manager=manager,
         is_executing=False,
@@ -55,17 +57,15 @@ async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durab
         paused=False,
         _logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
-        _announce_execution_state=AsyncMock(),
         process_llm_interaction=invocation,
         _consume_stop_reason=lambda _: None,
-        _cancel_task_tree_locally=AsyncMock(),
     )
     task = asyncio.create_task(_check_and_process_next_task(agent))
     await asyncio.wait_for(started.wait(), 2)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    agent._cancel_task_tree_locally.assert_not_awaited()
+    cancel_spy.assert_not_awaited()
     assert not manager.is_execution_cancelled("task")
     assert manager.get_task_info("task") is not None
     assert not agent.is_executing

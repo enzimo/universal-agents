@@ -173,7 +173,7 @@ def test_audited_single_task_sites_use_save_task_runtime_task_without_writing_ot
             ),
         )
     )
-    manager._persist_runtime_state(
+    manager.runtime_snapshot_coordinator._persist_runtime_state(
         task_id="small",
         work_ledger_changes=ledger_changes,
         single_task=True,
@@ -264,7 +264,7 @@ def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         manager.task_state.task_queue.append("small")
-        manager._persist_runtime_state(task_id="small", single_task=True)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == 1 and single_calls == 0
     assert any(
         "event=single_task_save_fell_back" in rec.message and "section=header" in rec.message
@@ -275,7 +275,7 @@ def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         manager.task_state.runtime_resume_directives["small"] = "resume note"
-        manager._persist_runtime_state(task_id="small", single_task=True)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == 2 and single_calls == 0
     assert any(
         "event=single_task_save_fell_back" in rec.message
@@ -292,12 +292,12 @@ def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift
         replace(manager.runtime_snapshot_coordinator.operations, plans_enabled=lambda: True),
     )
     manager.plan_state.task_to_plan_id["small"] = "plan-1"
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert single_calls == 1  # inserting a link stays single-task!
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         manager.plan_state.task_to_plan_id.pop("small")
-        manager._persist_runtime_state(task_id="small", single_task=True)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == 3 and single_calls == 1
     assert any(
         "event=single_task_save_fell_back" in rec.message
@@ -314,12 +314,12 @@ def test_single_task_save_falls_back_to_full_save_with_warning_on_non_task_drift
         terminal_state=ProgressState.COMPLETED,
         timestamp="2026-12-15T00:05:00+00:00",
     )
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert single_calls == 2  # adding target task's terminalization record stays single-task!
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         manager.execution_state.terminalization_records.pop("small")
-        manager._persist_runtime_state(task_id="small", single_task=True)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == 4 and single_calls == 2
     assert any(
         "event=single_task_save_fell_back" in rec.message
@@ -344,7 +344,7 @@ def test_single_task_save_verification_mode_catches_unpersisted_other_task_mutat
     assert large_info is not None
     large_info.task.execution_history.append(TaskHistoryEntry(summary="unpersisted mutation"))
     with pytest.raises(AssertionError, match="Single-task save verification record mismatch"):
-        manager._persist_runtime_state(task_id="small", single_task=True)
+        manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     recorded = snap_mod.consume_single_task_verify_failures()
     assert len(recorded) == 1
     assert "('tasks', 'large')" in recorded[0]
@@ -373,7 +373,7 @@ def test_single_task_save_verification_records_failure_even_when_terminalization
         timestamp="2026-12-15T00:05:00+00:00",
     )
     manager.execution_state.terminalization_records["small"] = term_record
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
 
     # Unsaved mutation on another task followed by _persist_terminalization_record:
     # helper swallows AssertionError, but the module failure list captures it.
@@ -416,9 +416,9 @@ def test_failed_save_clears_digests_so_next_single_task_save_writes_other_tasks(
     assert large_info is not None and small_info is not None
     large_info.task.execution_history.append(TaskHistoryEntry(summary="survived failed full save"))
     with pytest.raises(RuntimeError, match="database is locked"):
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
     small_info.task.task_plan = "updated after failure"
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == 2
 
     stored = decode_runtime_snapshot(
@@ -442,7 +442,7 @@ def test_failed_save_clears_digests_so_next_single_task_save_writes_other_tasks(
     with pytest.raises(RuntimeError, match="transient history lock"):
         manager.runtime_snapshot_coordinator.persist_task_history("large")
     full_calls_before = full_calls
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == full_calls_before + 1
     stored_after_history = decode_runtime_snapshot(
         repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
@@ -473,10 +473,10 @@ def test_failed_save_clears_digests_so_next_single_task_save_writes_other_tasks(
         TaskHistoryEntry(summary="survived deferred custody refusal")
     )
     with pytest.raises(RuntimeCustodyLost) as exc_deferred:
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
     assert exc_deferred.value.store is CustodyStore.DEFERRED_MESSAGES
     full_calls_before_deferred = full_calls
-    manager._persist_runtime_state(task_id="small", single_task=True)
+    manager.runtime_snapshot_coordinator._persist_runtime_state(task_id="small", single_task=True)
     assert full_calls == full_calls_before_deferred + 1
     stored_after_deferred = decode_runtime_snapshot(
         repo.load_task_runtime_by_owner(manager.identity.owner_agent_id)[0].runtime_state_json
@@ -499,7 +499,7 @@ def test_datetime_in_blocker_serializes_for_digests_without_breaking_saves(tmp_p
         "kind": "wait",
         "created_at": dt,
     }
-    manager._persist_runtime_state()
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
     manager.set_task_plan("small", task_plan="after datetime blocker", log_history=False)
 
     repo = manager.runtime_state_store._repository
@@ -596,7 +596,6 @@ def test_single_task_save_call_sites_match_audited_allow_list():
         ),
     }
     expected_forwarding_sites = {
-        ("custom_agents/task_manager.py", "_persist_runtime_state"),
         ("custom_agents/task_manager_runtime_snapshots.py", "_persist_runtime_state"),
         ("custom_agents/task_manager_terminalization.py", "_persist_terminalization_record"),
     }
@@ -783,7 +782,7 @@ def test_single_task_save_partial_takeover_does_not_resurrect_adopted_link_rows(
     manager.objective_state.task_to_objective_id["large"] = "obj_b"
     manager.objective_state.plan_to_objective_id["plan_a"] = "obj_a"
     manager.objective_state.plan_to_objective_id["plan_b"] = "obj_b"
-    manager._persist_runtime_state()
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
 
     repo = manager.runtime_state_store._repository
     source_row = repo.load_task_runtime_by_owner(owner)[0]

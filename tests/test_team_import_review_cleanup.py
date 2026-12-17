@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_transfer.review_cleanup import (
     TEAM_IMPORT_REVIEW_RETENTION_DAYS,
     prune_finished_team_import_reviews,

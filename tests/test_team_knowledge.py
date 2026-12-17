@@ -40,7 +40,7 @@ from custom_messages.contracts.control_v1 import (
 )
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from knowledge_base.service import DraftInput, knowledge_service_for
-from knowledge_base.vocabulary import ContributionStatus
+from ua_kernel.knowledge.vocabulary import ContributionStatus
 from runtime_settings.knowledge import knowledge_settings
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import StorageSettings, resolve_storage_settings

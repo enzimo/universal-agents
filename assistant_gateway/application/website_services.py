@@ -55,7 +55,7 @@ from assistant_gateway.application.session_service import (
 )
 from assistant_gateway.application.transient_presentation import PendingCredentialAction
 from assistant_gateway.application.transcript_service import GatewayTranscriptService
-from assistant_gateway.domain.sessions import ParallelSettingOutcome, ThreadHiddenAs
+from ua_kernel.gateway_domain.sessions import ParallelSettingOutcome, ThreadHiddenAs
 from assistant_gateway.application.website_application import (
     WEB_CHAT_THREAD_LIST_LIMIT,
     WebChatParallelSettingResult,
@@ -126,15 +126,15 @@ from assistant_gateway.application.web_chat_threads import (
     thread_list_state,
     web_chat_thread,
 )
-from assistant_gateway.domain.sessions import SessionListRecord, SessionRecord, WebChatThreadRecord
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.sessions import SessionListRecord, SessionRecord, WebChatThreadRecord
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_ROLE_USER,
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     TRANSCRIPT_SOURCE_CLIENT_REQUEST,
     TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,
     GatewayTranscriptMessage,
 )
-from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from custom_messages.contracts.control_v1 import PINNED_MEMORY_SORT_NEWEST, PinnedMemoryCommandPayload, PinnedMemoryFactPayload

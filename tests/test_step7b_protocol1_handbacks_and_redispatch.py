@@ -67,7 +67,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 from instance_upgrades.gateway_work import _UpgradeContext, _convert_worker_task_handbacks
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayStatus
@@ -888,11 +888,14 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
         ) -> dict[str, Any]:
             assert kind == "run_context.sign"
             sign_calls.append(dict(body))
-            verified_req = SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            verified_req = make_test_verified_frame(
+                kind,
+                body,
                 frame=SimpleNamespace(kind=kind, issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                raw={"body": body},
             )
             return scheduler_ops.answer(verified_req)
 
@@ -1144,11 +1147,14 @@ def test_c21_lead_handback_redispatch_refusals_and_unsigned_fail_closed(
         )
 
         def _req(body: dict[str, Any], *, roles: frozenset[str] = frozenset({"lead_host"}), role: str = "lead") -> Any:
-            return SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            return make_test_verified_frame(
+                "run_context.sign",
+                body,
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=roles),
                 session=SimpleNamespace(agent_role=role),
-                raw={"body": body},
             )
 
         base_body = {
@@ -1506,12 +1512,15 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
         sign_calls: list[dict[str, Any]] = []
 
         async def _spy_ask_scheduler(_agent: Any, kind: str, body: dict[str, Any], *, timeout: float = 20.0) -> dict[str, Any]:
+            from tests.team_services_support import make_test_verified_frame
+
             sign_calls.append(dict(body))
-            verified_req = SimpleNamespace(
+            verified_req = make_test_verified_frame(
+                kind,
+                body,
                 frame=SimpleNamespace(kind=kind, issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                raw={"body": body},
             )
             return scheduler_ops.answer(verified_req)
 
@@ -1987,7 +1996,7 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
     import logging
     from custom_agents.protocol1_delegation import DecodedTaskHandback
     from custom_agents.worker_handback_runtime import _close_handback_custody, handle_protocol1_task_handback
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     clock = _FakeClock(NOW)
     env = _make_full_trust_env(tmp_path / "c27_misrouted", clock)

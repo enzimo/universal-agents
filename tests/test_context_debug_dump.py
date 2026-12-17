@@ -12,7 +12,7 @@ from custom_agents.context_engine import AssembledContext, ContextAssemblyReques
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _dump_dir(tmp_path: Path) -> Path:

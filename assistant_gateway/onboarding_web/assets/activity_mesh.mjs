@@ -9,9 +9,10 @@
  * Busy state comes from the team's live status (team_activity.mjs), which
  * the gateway adds to every live page (about every two seconds). Each agent's
  * record in the team's agent records changes when its work starts and ends
- * (UniversalAgent._announce_execution_state), and the gateway reads the
- * records (assistant_gateway.team_view). Settings → Team and the Tasks view
- * read the same copy, so the page asks the gateway once for all three.
+ * (via agent state refreshes and turn registration in custom_agents), and the
+ * gateway reads the records (assistant_gateway.team_view). Settings → Team
+ * and the Tasks view read the same copy, so the page asks the gateway once
+ * for all three.
  */
 
 const FADE_MS = 700;

@@ -70,12 +70,28 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
+    "activity_events_days": {
+      "minimum": 0,
+      "title": "Activity Events Days",
+      "type": "integer"
+    },
     "admin_token": {
       "$ref": "#/$defs/RuntimeSecretReferenceV1"
     },
     "admin_url_path": {
       "title": "Admin Url Path",
       "type": "string"
+    },
+    "agent_query_token": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RuntimeSecretReferenceV1"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "batch_max_events": {
       "maximum": 1000,
@@ -98,6 +114,18 @@
       "title": "Content Sha256",
       "type": "string"
     },
+    "debug_preview_enabled": {
+      "default": false,
+      "title": "Debug Preview Enabled",
+      "type": "boolean"
+    },
+    "debug_preview_max_chars": {
+      "default": 4096,
+      "maximum": 4096,
+      "minimum": 512,
+      "title": "Debug Preview Max Chars",
+      "type": "integer"
+    },
     "ingest_token": {
       "$ref": "#/$defs/RuntimeSecretReferenceV1"
     },
@@ -112,6 +140,42 @@
       ],
       "default": null,
       "title": "Otel Trace Base Url"
+    },
+    "otlp_ingest_enabled": {
+      "default": true,
+      "title": "Otlp Ingest Enabled",
+      "type": "boolean"
+    },
+    "preview_max_chars": {
+      "default": 512,
+      "maximum": 2048,
+      "minimum": 64,
+      "title": "Preview Max Chars",
+      "type": "integer"
+    },
+    "retention_grace_state_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retention Grace State Path"
+    },
+    "retention_record_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Retention Record Path"
     },
     "schema_version": {
       "const": 1,
@@ -134,6 +198,18 @@
       "pattern": "^[0-9a-f]{64}$",
       "title": "Source Config Sha256",
       "type": "string"
+    },
+    "state_dir": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "State Dir"
     },
     "storage": {
       "$ref": "#/$defs/RuntimeStorageManifestV1"
@@ -163,7 +239,8 @@
     "storage",
     "user_token",
     "admin_token",
-    "ingest_token"
+    "ingest_token",
+    "activity_events_days"
   ],
   "title": "ActivityCollectorRuntimeManifestV1",
   "type": "object"

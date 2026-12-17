@@ -26,7 +26,7 @@ For each request it:
    shares the service (``access_control.account_sharing``; a private
    service never uses the team's account). Links choose the credential; they
    never grant access. A tool a person signs in to that also takes the team's
-   account (X, ``secure_tools.auth_methods``) gets only the team's link here,
+   account (X, ``ua_kernel.auth_methods``) gets only the team's link here,
    and only while shared: the executor uses the person's own sign-in first.
 
 The person and their roles come only from the signed context, never from
@@ -91,7 +91,7 @@ from secure_tool_broker.account_links import ACCESS_STORE_MISSING_NEXT_STEP, ACC
 from secure_tool_broker.cli_passthrough import REASON_COMMAND_LINE_REJECTED
 from secure_tool_broker.credential_catalog import linked_credential_state
 from secure_tool_broker.tool_setup_tracking import note_gate_link_missing, note_link_missing
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings

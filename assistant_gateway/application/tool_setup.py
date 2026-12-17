@@ -96,7 +96,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from assistant_gateway.application.account_links import (
     ACCOUNT_LINK_NO_ACCESS_NOTE,
     ACCOUNT_LINK_PURPOSE_ACCOUNT,
@@ -137,18 +137,18 @@ from assistant_gateway.application.transient_presentation import (
     TOOL_SETUP_ACTION_KIND,
     GatewayTransientAction,
 )
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
     TOOL_SETUP_RESULT_MESSAGE_TYPE,
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     TOOL_SETUP_RESULT_SENT,
     TOOL_SETUP_RESULT_UNSENDABLE,
     TOOL_SETUP_STATUS_WAITING,
     ToolSetupRecord,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from access_control.tool_setup_states import (
     HOW_OWN_LINK,
     HOW_SIGNED_IN,
@@ -160,7 +160,7 @@ from access_control.tool_setup_states import (
     ToolSetupStates,
     safely,
 )
-from assistant_gateway.ports.repositories import SessionRepository, ToolSetupRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository, ToolSetupRepository
 from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_ACCOUNT_LINK,
     TOOL_SETUP_COMPLETED,
@@ -183,12 +183,7 @@ from secure_tools.broker_pages import (
     SIGN_IN_STATUS_DECLINED,
     SIGN_IN_STATUS_ERROR,
 )
-from secure_tools.auth_methods import (
-    TEAM_CLIENT_METHOD,
-    ToolSignIn,
-    team_client_command,
-    tool_sign_in,
-)
+from ua_kernel.auth_methods import TEAM_CLIENT_METHOD, ToolSignIn, team_client_command, tool_sign_in
 
 # A waiting setup record; finished records keep the result status.
 SETUP_STATUS_WAITING = TOOL_SETUP_STATUS_WAITING

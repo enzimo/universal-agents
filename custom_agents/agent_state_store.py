@@ -4,7 +4,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from default_values import STORAGE_DEFAULTS
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from custom_messages.contracts.control_v1 import AgentStatus
 from storage.agent_state_repository import create_agent_state_repository
 from storage.config import StorageSettings, resolve_storage_settings

@@ -32,8 +32,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from assistant_gateway.store import GatewayStateStore
-from assistant_gateway.domain.transcript import TranscriptAppendRequest
-from assistant_gateway.adapter_host.domain import (
+from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
+from ua_kernel.adapter_host.domain import (
     AdapterInboxRecord,
     AdapterRegistrationRecord,
 )
@@ -42,7 +42,7 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     SystemScheduleMutationDenied,
@@ -62,7 +62,7 @@ from custom_messages.solution_variation import (
     SolutionEvaluationOutcome,
     SolutionVariationRun,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     InteractiveSessionStatus,
     SSHDelegationBoundsV1,
     SSHSecretRecipe,
@@ -353,10 +353,10 @@ def exercise_task_manager_and_conversation_store(
         )
         is not None
     )
-    plan_id = task_manager.get_task_plan_id(task_id)
+    plan_id = task_manager.plan_coordinator.get_task_plan_id(task_id)
     assert plan_id
     assert "plan_id" not in task.model_dump()
-    plan_action = task_manager.record_plan_action(
+    plan_action = task_manager.plan_coordinator.record_plan_action(
         task_id,
         PlanActionType.CHECKPOINT,
         "Live Postgres validation checkpoint recorded.",
@@ -400,7 +400,7 @@ def exercise_task_manager_and_conversation_store(
         archived["main_task"].problem_statement == "Validate Postgres archive storage"
     )
     assert "plan_id" not in archived["main_task"].model_dump()
-    plan = task_manager.get_plan(plan_id)
+    plan = task_manager.plan_coordinator.get_plan(plan_id)
     assert plan is not None
     assert plan.status == PlanStatus.COMPLETED
     assert plan.root_task_id == task_id

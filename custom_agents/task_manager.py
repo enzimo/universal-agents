@@ -16,7 +16,6 @@ from custom_agents.task_state_transitions import (
 )
 from custom_agents.task_manager_ports import (
     AfterActionReportCoordinatorOperations,
-    ObjectiveChange,
     PlanCoordinatorOperations,
     RuntimeOperationsCoordinatorOperations,
     RuntimeSnapshotCoordinatorOperations,
@@ -38,7 +37,7 @@ from runtime_hosting.agent_execution import MAIN_LANE
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from storage.task_custody_repository import TaskCustodyFinished
 
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.conversation_attachments import sent_file_lines
 from custom_agents.prompt_context_sanitization import (
@@ -50,7 +49,7 @@ from custom_agents.verified_sender import (
     render_fenced_message_content,
     sanitize_single_line_metadata,
 )
-from custom_agents.runtime_state_store import RuntimeStateStore, TaskRuntimeSnapshotRow
+from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
 from custom_agents.task_manager_objectives import ObjectiveCoordinator
 from custom_agents.objective_work_config import load_objective_work_execution_config
@@ -62,20 +61,13 @@ from custom_agents.task_manager_runtime_control import TaskManagerRuntimeControl
 from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
 from custom_agents.task_manager_terminalization import TaskManagerTerminalizationMixin
 from custom_messages.contracts.runtime_snapshot_v3 import (
-    PlanStepTaskLink,
     RecoverablePauseRecord,
-    RecoveryTaskLink,
-    RuntimeMailboxEventRecord,
-    TaskRuntimeLeaseRecord,
-    TurnActionBatchRecord,
-    TurnActionOutboxRecord,
 )
-from custom_agents.task_records import AfterActionReportRecordResult, ReportedWorkIdentity, TaskInfo
+from custom_agents.task_records import TaskInfo
 from custom_agents.turn_work_notes import note_summary, render_earlier_turn_work, turn_work_notes
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import (
     BUBBLED_ENTRY_ID_KEY,
-    AfterActionReport,
     ExecutionDigest,
     ExecutionPlanItem,
     ExecutionUnknown,
@@ -84,20 +76,10 @@ from custom_messages.contracts.task_v1 import (
     TaskQuery,
 )
 from custom_messages.enums import (
-    AfterActionReportReviewStatus,
     ExecutionPlanItemStatus,
     ExecutionUnknownStatus,
     MessageMetaType,
-    ObjectiveCompletionPolicy,
-    ObjectiveCriterionStatus,
     ObjectiveEventType,
-    ObjectiveHorizon,
-    ObjectivePriority,
-    ObjectiveStatus,
-    PlanActionStatus,
-    PlanActionType,
-    PlanStatus,
-    PlanStepFailurePolicy,
     ProgressState,
     RecoverablePauseTrigger,
     TaskActivityStage,
@@ -107,15 +89,9 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from custom_messages.records.objectives import (
-    ObjectiveEventRecord,
     ObjectiveRecord,
-    ObjectiveSuccessCriterion,
 )
-from custom_messages.records.plans import PlanActionRecord, PlanRecord, PlanStepRecord
-from custom_messages.records.reviews import (
-    AfterActionReportReviewBatchRecord,
-    AfterActionReportReviewRecord,
-)
+from custom_messages.records.plans import PlanStepRecord
 from custom_messages.records.task_results import TaskResultUpdate
 from default_values import STORAGE_DEFAULTS
 from id_generation import new_id
@@ -125,7 +101,7 @@ from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from storage.durable_owner_scope_repository import (
     create_durable_owner_scope_repository,
 )
-from storage.objective_repository import ObjectiveView, create_objective_repository
+from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
 from storage.plan_repository import create_plan_repository
 from storage.solution_variation_repository import create_solution_variation_repository
@@ -168,6 +144,14 @@ class TaskManager(
     that slot (``custom_agents.execution_lanes``). The task manager also limits
     how many top-level tasks it tracks at once (``max_queued_top_level_tasks``).
     """
+
+    objective_work_coordinator: ObjectiveWorkSessionCoordinator
+    plan_coordinator: PlanCoordinator
+    objective_coordinator: ObjectiveCoordinator
+    solution_variation_coordinator: SolutionVariationCoordinator
+    after_action_report_coordinator: AfterActionReportCoordinator
+    runtime_operations_coordinator: RuntimeOperationsCoordinator
+    runtime_snapshot_coordinator: RuntimeSnapshotCoordinator
 
     def __init__(
         self,
@@ -261,16 +245,16 @@ class TaskManager(
         )
         self.objective_work_coordinator = ObjectiveWorkSessionCoordinator(
             operations=ObjectiveWorkSessionCoordinatorOperations(
-                append_objective_event=self._append_objective_event,
+                append_objective_event=lambda *args, **kwargs: self.objective_coordinator._append_objective_event(*args, **kwargs),
                 emit_activity=self._emit_activity,
-                enqueue_next_plan_step_task=self._enqueue_next_plan_step_task,
+                enqueue_next_plan_step_task=lambda *args, **kwargs: self.plan_coordinator._enqueue_next_plan_step_task(*args, **kwargs),
                 objectives_enabled=self._objectives_enabled,
-                persist_runtime_state=self._persist_runtime_state,
-                change_objective=self._change_objective,
-                save_plan=self._save_plan,
+                persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
+                change_objective=lambda *args, **kwargs: self.objective_coordinator.change_objective(*args, **kwargs),
+                save_plan=lambda *args, **kwargs: self.plan_coordinator._save_plan(*args, **kwargs),
                 durable_manager_scope_id=self.durable_manager_scope_id,
-                get_objective=self.get_objective,
-                get_plan=self.get_plan,
+                get_objective=lambda *args, **kwargs: self.objective_coordinator.get_objective(*args, **kwargs),
+                get_plan=lambda *args, **kwargs: self.plan_coordinator.get_plan(*args, **kwargs),
                 get_task_info=self.get_task_info,
             ),
             identity=self.identity,
@@ -284,18 +268,18 @@ class TaskManager(
         )
         self.plan_coordinator = PlanCoordinator(
             operations=PlanCoordinatorOperations(
-                append_objective_event=self._append_objective_event,
+                append_objective_event=lambda *args, **kwargs: self.objective_coordinator._append_objective_event(*args, **kwargs),
                 build_plan_step_problem_statement=self._build_plan_step_problem_statement,
                 compact_plan_step_text=self._compact_plan_step_text,
                 emit_activity=self._emit_activity,
                 ensure_execution_digest=self._ensure_execution_digest,
-                get_objective_for_plan_id=self._get_objective_for_plan_id,
-                get_task_objective_record=self._get_task_objective_record,
+                get_objective_for_plan_id=lambda *args, **kwargs: self.objective_coordinator._get_objective_for_plan_id(*args, **kwargs),
+                get_task_objective_record=lambda *args, **kwargs: self.objective_coordinator._get_task_objective_record(*args, **kwargs),
                 get_top_level_task_id=self._get_top_level_task_id,
                 new_plan_id=partial(new_id, "plan_id"),
-                persist_runtime_state=self._persist_runtime_state,
+                persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
                 plans_enabled=self._plans_enabled,
-                change_objective=self._change_objective,
+                change_objective=lambda *args, **kwargs: self.objective_coordinator.change_objective(*args, **kwargs),
                 add_task=self.add_task,
                 append_history_entry=self.append_history_entry,
                 append_history_entry_to_archived_task=self.append_history_entry_to_archived_task,
@@ -304,7 +288,7 @@ class TaskManager(
                 get_execution_digest=self.get_execution_digest,
                 get_task_from_db=self.get_task_from_db,
                 get_task_info=self.get_task_info,
-                get_task_objective_id=self.get_task_objective_id,
+                get_task_objective_id=lambda *args, **kwargs: self.objective_coordinator.get_task_objective_id(*args, **kwargs),
                 is_waiting_on_task_query=self.is_waiting_on_task_query,
                 update_main_task_state=self.update_main_task_state,
             ),
@@ -321,18 +305,18 @@ class TaskManager(
                 emit_activity=self._emit_activity,
                 new_objective_id=partial(new_id, "objective_id"),
                 objectives_enabled=self._objectives_enabled,
-                persist_runtime_state=self._persist_runtime_state,
-                save_plan=self._save_plan,
-                sync_plan_from_task=self._sync_plan_from_task,
+                persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
+                save_plan=lambda *args, **kwargs: self.plan_coordinator._save_plan(*args, **kwargs),
+                sync_plan_from_task=lambda *args, **kwargs: self.plan_coordinator._sync_plan_from_task(*args, **kwargs),
                 add_task=self.add_task,
                 append_history_entry=self.append_history_entry,
                 durable_manager_scope_id=self.durable_manager_scope_id,
                 fail_task=self.fail_task,
                 finish_task_terminalization=self.finish_task_terminalization,
-                get_plan=self.get_plan,
+                get_plan=lambda *args, **kwargs: self.plan_coordinator.get_plan(*args, **kwargs),
                 get_task_from_db=self.get_task_from_db,
                 get_task_info=self.get_task_info,
-                get_task_plan_id=self.get_task_plan_id,
+                get_task_plan_id=lambda *args, **kwargs: self.plan_coordinator.get_task_plan_id(*args, **kwargs),
                 is_terminal_state=self.is_terminal_state,
                 set_task_plan=self.set_task_plan,
             ),
@@ -353,10 +337,10 @@ class TaskManager(
                 append_history_entry=self.append_history_entry,
                 append_history_entry_to_archived_task=self.append_history_entry_to_archived_task,
                 durable_manager_scope_id=self.durable_manager_scope_id,
-                get_plan=self.get_plan,
+                get_plan=lambda *args, **kwargs: self.plan_coordinator.get_plan(*args, **kwargs),
                 get_task_info=self.get_task_info,
-                get_task_objective_id=self.get_task_objective_id,
-                get_task_plan_id=self.get_task_plan_id,
+                get_task_objective_id=lambda *args, **kwargs: self.objective_coordinator.get_task_objective_id(*args, **kwargs),
+                get_task_plan_id=lambda *args, **kwargs: self.plan_coordinator.get_task_plan_id(*args, **kwargs),
             ),
             identity=self.identity,
             plan_state=self.plan_state,
@@ -365,7 +349,7 @@ class TaskManager(
         )
         self.after_action_report_coordinator = AfterActionReportCoordinator(
             operations=AfterActionReportCoordinatorOperations(
-                persist_runtime_state=self._persist_runtime_state,
+                persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
                 append_history_entry=self.append_history_entry,
                 append_history_entry_to_archived_task=self.append_history_entry_to_archived_task,
                 get_task_from_db=self.get_task_from_db,
@@ -377,14 +361,14 @@ class TaskManager(
         )
         self.runtime_operations_coordinator = RuntimeOperationsCoordinator(
             operations=RuntimeOperationsCoordinatorOperations(
-                persist_runtime_state=self._persist_runtime_state,
+                persist_runtime_state=lambda *args, **kwargs: self.runtime_snapshot_coordinator._persist_runtime_state(*args, **kwargs),
                 append_history_entry=self.append_history_entry,
                 get_pending_recoverable_pause=self.get_pending_recoverable_pause,
                 get_task_info=self.get_task_info,
-                get_task_plan_id=self.get_task_plan_id,
+                get_task_plan_id=lambda *args, **kwargs: self.plan_coordinator.get_task_plan_id(*args, **kwargs),
                 has_pending_subtasks=self.has_pending_subtasks,
-                is_final_review_pending=self.is_final_review_pending,
-                is_plan_execution_root_active=self.is_plan_execution_root_active,
+                is_final_review_pending=lambda *args, **kwargs: self.plan_coordinator.is_final_review_pending(*args, **kwargs),
+                is_plan_execution_root_active=lambda *args, **kwargs: self.plan_coordinator.is_plan_execution_root_active(*args, **kwargs),
                 is_terminal_state=self.is_terminal_state,
                 is_waiting_on_task_query=self.is_waiting_on_task_query,
                 update_main_task_state=self.update_main_task_state,
@@ -397,12 +381,12 @@ class TaskManager(
         self.runtime_snapshot_coordinator = RuntimeSnapshotCoordinator(
             operations=RuntimeSnapshotCoordinatorOperations(
                 emit_activity=self._emit_activity,
-                ensure_task_plan_link=self._ensure_task_plan_link,
+                ensure_task_plan_link=lambda *args, **kwargs: self.plan_coordinator._ensure_task_plan_link(*args, **kwargs),
                 forget_task=self._forget_task,
                 notify_task_released=self._run_task_release_callbacks,
                 objectives_enabled=self._objectives_enabled,
                 plans_enabled=self._plans_enabled,
-                sync_plan_from_task=self._sync_plan_from_task,
+                sync_plan_from_task=lambda *args, **kwargs: self.plan_coordinator._sync_plan_from_task(*args, **kwargs),
                 is_execution_cancelled=self.is_execution_cancelled,
                 get_task_from_db=self.get_task_from_db,
                 clear_waiting_activity_state=self._clear_waiting_activity_state,
@@ -515,8 +499,8 @@ class TaskManager(
                     )
         if self._plans_enabled():
             for task_id in list(self.task_state.tasks.keys()):
-                self._get_task_objective_id_from_context(task_id)
-                self._sync_plan_from_task(task_id, create=False)
+                self.objective_coordinator._get_task_objective_id_from_context(task_id)
+                self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         if self._activity_emitter is not None:
             self.objective_work_coordinator.publish_inventory()
 
@@ -564,7 +548,7 @@ class TaskManager(
             effective_top_level_task_id = (
                 top_level_task_id or self._get_top_level_task_id(task_id)
             )
-            objective_context = self._objective_activity_context(
+            objective_context = self.objective_coordinator._objective_activity_context(
                 task_id or effective_top_level_task_id
             )
             emit_kwargs: Dict[str, Any] = {
@@ -631,437 +615,6 @@ class TaskManager(
     def _objectives_enabled(self) -> bool:
         return self._plans_enabled()
 
-    def _change_objective(
-        self, objective_id: str, change: ObjectiveChange, *, step: str
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.change_objective(objective_id, change, step=step)
-
-    def _append_objective_event(
-        self,
-        objective: ObjectiveRecord,
-        event_type: ObjectiveEventType,
-        summary: str,
-        *,
-        task_id: Optional[str] = None,
-        plan_id: Optional[str] = None,
-        schedule_id: Optional[str] = None,
-        heartbeat_item_id: Optional[str] = None,
-        user_visible: bool = False,
-        details: Optional[Dict[str, Any]] = None,
-        timestamp: Optional[str] = None,
-    ) -> ObjectiveEventRecord:
-        return self.objective_coordinator._append_objective_event(
-            objective,
-            event_type,
-            summary,
-            task_id=task_id,
-            plan_id=plan_id,
-            schedule_id=schedule_id,
-            heartbeat_item_id=heartbeat_item_id,
-            user_visible=user_visible,
-            details=details,
-            timestamp=timestamp,
-        )
-
-    def _get_objective_record(
-        self, objective_id: Optional[str]
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator._get_objective_record(objective_id)
-
-    def _get_objective_for_plan_id(
-        self, plan_id: Optional[str]
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator._get_objective_for_plan_id(plan_id)
-
-    def _get_task_objective_id_from_context(
-        self, task_id: Optional[str]
-    ) -> Optional[str]:
-        return self.objective_coordinator._get_task_objective_id_from_context(task_id)
-
-    def _get_task_objective_record(
-        self, task_id: Optional[str]
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator._get_task_objective_record(task_id)
-
-    def _objective_activity_context(
-        self, task_id: Optional[str], plan_id: Optional[str] = None
-    ) -> Dict[str, Optional[str]]:
-        return self.objective_coordinator._objective_activity_context(
-            task_id, plan_id=plan_id
-        )
-
-    def _ensure_task_plan_link(
-        self,
-        task_info: TaskInfo,
-        parent_task_info: Optional[TaskInfo] = None,
-        *,
-        create: bool = False,
-    ) -> Optional[str]:
-        return self.plan_coordinator._ensure_task_plan_link(
-            task_info,
-            parent_task_info,
-            create=create,
-        )
-
-    @staticmethod
-    def _plan_status_for_progress_state(
-        state: Optional[ProgressState],
-    ) -> Optional[PlanStatus]:
-        return PlanCoordinator._plan_status_for_progress_state(state)
-
-    def _related_task_ids_for_plan(
-        self, plan_id: str, existing: Optional[PlanRecord] = None
-    ) -> List[str]:
-        return self.plan_coordinator._related_task_ids_for_plan(plan_id, existing)
-
-    def _sync_plan_from_task(
-        self, task_id: str, *, create: bool = False
-    ) -> Optional[PlanRecord]:
-        return self.plan_coordinator._sync_plan_from_task(task_id, create=create)
-
-    def get_plan(self, plan_id: str) -> Optional[PlanRecord]:
-        return self.plan_coordinator.get_plan(plan_id)
-
-    def get_task_plan_id(self, task_id: str) -> Optional[str]:
-        return self.plan_coordinator.get_task_plan_id(task_id)
-
-    @staticmethod
-    def _coerce_objective_status(status: ObjectiveStatus | str) -> ObjectiveStatus:
-        return ObjectiveCoordinator._coerce_objective_status(status)
-
-    @staticmethod
-    def _coerce_objective_horizon(horizon: ObjectiveHorizon | str) -> ObjectiveHorizon:
-        return ObjectiveCoordinator._coerce_objective_horizon(horizon)
-
-    @staticmethod
-    def _coerce_objective_priority(
-        priority: ObjectivePriority | str,
-    ) -> ObjectivePriority:
-        return ObjectiveCoordinator._coerce_objective_priority(priority)
-
-    @staticmethod
-    def _coerce_objective_completion_policy(
-        completion_policy: ObjectiveCompletionPolicy | str,
-    ) -> ObjectiveCompletionPolicy:
-        return ObjectiveCoordinator._coerce_objective_completion_policy(
-            completion_policy
-        )
-
-    @staticmethod
-    def _coerce_objective_criterion_status(
-        status: ObjectiveCriterionStatus | str,
-    ) -> ObjectiveCriterionStatus:
-        return ObjectiveCoordinator._coerce_objective_criterion_status(status)
-
-    @staticmethod
-    def _build_objective_success_criteria(
-        success_criteria: Optional[List[Any]],
-    ) -> List[ObjectiveSuccessCriterion]:
-        return ObjectiveCoordinator._build_objective_success_criteria(success_criteria)
-
-    def get_objective(self, objective_id: str) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.get_objective(objective_id)
-
-    def get_user_owned_objective(
-        self,
-        objective_id: str,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        adopt_live_custody: bool = True,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.get_user_owned_objective(
-            objective_id,
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            adopt_live_custody=adopt_live_custody,
-        )
-
-    def list_user_owned_objectives(
-        self,
-        *,
-        owner_canonical_user_id: str,
-        team_id: str,
-        limit: int = 100,
-        include_closed: bool = False,
-    ) -> List[ObjectiveRecord]:
-        return self.objective_coordinator.list_user_owned_objectives(
-            owner_canonical_user_id=owner_canonical_user_id,
-            team_id=team_id,
-            limit=limit,
-            include_closed=include_closed,
-        )
-
-    def get_task_objective_id(self, task_id: str) -> Optional[str]:
-        return self.objective_coordinator.get_task_objective_id(task_id)
-
-    def get_plan_objective_id(self, plan_id: str) -> Optional[str]:
-        return self.objective_coordinator.get_plan_objective_id(plan_id)
-
-    def list_objectives(
-        self,
-        *,
-        view: ObjectiveView,
-        limit: int = 20,
-        statuses: Optional[List[str]] = None,
-        horizons: Optional[List[str]] = None,
-        include_closed: bool = False,
-    ):
-        return self.objective_coordinator.list_objectives(
-            view=view,
-            limit=limit,
-            statuses=statuses,
-            horizons=horizons,
-            include_closed=include_closed,
-        )
-
-    def link_schedule_to_objective(
-        self,
-        objective_id: str,
-        schedule_id: str,
-        *,
-        managed_by_objective: bool = True,
-        user_visible: bool = False,
-        reason: Optional[str] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.link_schedule_to_objective(
-            objective_id,
-            schedule_id,
-            managed_by_objective=managed_by_objective,
-            user_visible=user_visible,
-            reason=reason,
-        )
-
-    def link_heartbeat_to_objective(
-        self,
-        objective_id: str,
-        heartbeat_item_id: str,
-        *,
-        managed_by_objective: bool = True,
-        user_visible: bool = False,
-        reason: Optional[str] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.link_heartbeat_to_objective(
-            objective_id,
-            heartbeat_item_id,
-            managed_by_objective=managed_by_objective,
-            user_visible=user_visible,
-            reason=reason,
-        )
-
-    def create_objective(
-        self,
-        *,
-        title: str,
-        desired_outcome: str,
-        why: str,
-        task_id: Optional[str] = None,
-        creation_mode: str = "promote_task",
-        horizon: ObjectiveHorizon | str = ObjectiveHorizon.FINITE,
-        priority: ObjectivePriority | str = ObjectivePriority.NORMAL,
-        completion_policy: ObjectiveCompletionPolicy
-        | str = ObjectiveCompletionPolicy.MANAGER_DECIDES,
-        success_criteria: Optional[List[Any]] = None,
-        constraints: Optional[List[str]] = None,
-        non_goals: Optional[List[str]] = None,
-        requires_user_confirmation: bool = False,
-        current_focus: Optional[str] = None,
-        progress_summary: Optional[str] = None,
-        root_conversation_id: Optional[str] = None,
-        user_visible: bool = True,
-        writer: Optional[Any] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.create_objective(
-            title=title,
-            desired_outcome=desired_outcome,
-            why=why,
-            task_id=task_id,
-            creation_mode=creation_mode,
-            horizon=horizon,
-            priority=priority,
-            completion_policy=completion_policy,
-            success_criteria=success_criteria,
-            constraints=constraints,
-            non_goals=non_goals,
-            requires_user_confirmation=requires_user_confirmation,
-            current_focus=current_focus,
-            progress_summary=progress_summary,
-            root_conversation_id=root_conversation_id,
-            user_visible=user_visible,
-            writer=writer,
-        )
-
-    def update_objective_progress(
-        self,
-        objective_id: str,
-        *,
-        progress_summary: Optional[str] = None,
-        current_focus: Optional[str] = None,
-        criterion_updates: Optional[List[Dict[str, Any]]] = None,
-        task_id: Optional[str] = None,
-        plan_id: Optional[str] = None,
-        user_visible: bool = True,
-        expected_version: Optional[str] = None,
-        writer: Optional[Any] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.update_objective_progress(
-            objective_id,
-            progress_summary=progress_summary,
-            current_focus=current_focus,
-            criterion_updates=criterion_updates,
-            task_id=task_id,
-            plan_id=plan_id,
-            user_visible=user_visible,
-            expected_version=expected_version,
-            writer=writer,
-        )
-
-    def update_objective_status(
-        self,
-        objective_id: str,
-        status: ObjectiveStatus | str,
-        *,
-        summary: Optional[str] = None,
-        user_confirmation_summary: Optional[str] = None,
-        satisfied_by_task_id: Optional[str] = None,
-        task_id: Optional[str] = None,
-        plan_id: Optional[str] = None,
-        user_visible: bool = True,
-        deletion_operation_id: Optional[str] = None,
-        expected_version: Optional[str] = None,
-        writer: Optional[Any] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.update_objective_status(
-            objective_id,
-            status,
-            summary=summary,
-            user_confirmation_summary=user_confirmation_summary,
-            satisfied_by_task_id=satisfied_by_task_id,
-            task_id=task_id,
-            plan_id=plan_id,
-            user_visible=user_visible,
-            deletion_operation_id=deletion_operation_id,
-            expected_version=expected_version,
-            writer=writer,
-        )
-
-    def review_objective_after_task_terminal(
-        self,
-        task_id: str,
-        terminal_state: ProgressState | str,
-        *,
-        objective_id: Optional[str],
-        timestamp: Optional[str] = None,
-        summary: Optional[str] = None,
-    ) -> Optional[ObjectiveRecord]:
-        return self.objective_coordinator.review_objective_after_task_terminal(
-            task_id,
-            terminal_state,
-            objective_id=objective_id,
-            timestamp=timestamp,
-            summary=summary,
-        )
-
-    def objective_id_for_task_end(self, task_id: str) -> Optional[str]:
-        return self.objective_coordinator.objective_id_for_task_end(task_id)
-
-    def render_objective_markdown(
-        self, objective_id: str, *, max_events: int = 8
-    ) -> str:
-        return self.objective_coordinator.render_objective_markdown(
-            objective_id, max_events=max_events
-        )
-
-    @staticmethod
-    def _plan_action_importance(
-        action_type: PlanActionType, user_visible: bool
-    ) -> TaskHistoryImportance:
-        return PlanCoordinator._plan_action_importance(action_type, user_visible)
-
-    def get_plan_actions(
-        self, task_id: str, *, limit: int = 10
-    ) -> List[PlanActionRecord]:
-        return self.plan_coordinator.get_plan_actions(task_id, limit=limit)
-
-    def record_plan_action(
-        self,
-        task_id: str,
-        action_type: PlanActionType,
-        summary: str,
-        *,
-        status: PlanActionStatus = PlanActionStatus.RECORDED,
-        reason: Optional[str] = None,
-        related_task_id: Optional[str] = None,
-        recovery_task_id: Optional[str] = None,
-        plan_step_id: Optional[str] = None,
-        branch_id: Optional[str] = None,
-        user_visible: bool = False,
-        details: Optional[Dict[str, Any]] = None,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-        timestamp: Optional[str] = None,
-    ) -> Optional[PlanActionRecord]:
-        return self.plan_coordinator.record_plan_action(
-            task_id,
-            action_type,
-            summary,
-            status=status,
-            reason=reason,
-            related_task_id=related_task_id,
-            recovery_task_id=recovery_task_id,
-            plan_step_id=plan_step_id,
-            branch_id=branch_id,
-            user_visible=user_visible,
-            details=details,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            timestamp=timestamp,
-        )
-
-    def is_isolated_recovery_task(self, task_id: str) -> bool:
-        return self.plan_coordinator.is_isolated_recovery_task(task_id)
-
-    def get_recovery_link(self, recovery_task_id: str) -> Optional[RecoveryTaskLink]:
-        return self.plan_coordinator.get_recovery_link(recovery_task_id)
-
-    def is_plan_step_task(self, task_id: str) -> bool:
-        return self.plan_coordinator.is_plan_step_task(task_id)
-
-    def get_plan_step_task_link(self, step_task_id: str) -> Optional[PlanStepTaskLink]:
-        return self.plan_coordinator.get_plan_step_task_link(step_task_id)
-
-    def is_plan_execution_root_active(self, root_task_id: str) -> bool:
-        return self.plan_coordinator.is_plan_execution_root_active(root_task_id)
-
-    def is_final_review_pending(self, task_id: str) -> bool:
-        return self.plan_coordinator.is_final_review_pending(task_id)
-
-    def _collect_unresolved_final_review_items(self, task_id: str) -> Dict[str, Any]:
-        return self.plan_coordinator._collect_unresolved_final_review_items(task_id)
-
-    @staticmethod
-    def _has_unresolved_final_review_items(items: Dict[str, Any]) -> bool:
-        return PlanCoordinator._has_unresolved_final_review_items(items)
-
-    def begin_final_review_if_needed(
-        self,
-        task_id: str,
-        *,
-        attempted_answer: Any = None,
-        max_attempts: int = 1,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-        timestamp: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        return self.plan_coordinator.begin_final_review_if_needed(
-            task_id,
-            attempted_answer=attempted_answer,
-            max_attempts=max_attempts,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            timestamp=timestamp,
-        )
-
     @staticmethod
     def _compact_plan_step_text(value: Any, *, max_chars: int = 1200) -> str:
         text = " ".join(str(value or "").split())
@@ -1121,602 +674,6 @@ class TaskManager(
         )
         return "\n".join(lines)
 
-    def _save_plan(self, plan: PlanRecord) -> bool:
-        return self.plan_coordinator._save_plan(plan)
-
-    def _next_runnable_plan_step(self, plan: PlanRecord) -> Optional[PlanStepRecord]:
-        return self.plan_coordinator._next_runnable_plan_step(plan)
-
-    def _record_plan_progress_notice(
-        self,
-        root_task_id: str,
-        summary: str,
-        *,
-        reason: Optional[str] = None,
-        related_task_id: Optional[str] = None,
-        recovery_task_id: Optional[str] = None,
-        plan_step_id: Optional[str] = None,
-        branch_id: Optional[str] = None,
-        details: Optional[Dict[str, Any]] = None,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-        timestamp: Optional[str] = None,
-    ) -> Optional[PlanActionRecord]:
-        return self.plan_coordinator._record_plan_progress_notice(
-            root_task_id,
-            summary,
-            reason=reason,
-            related_task_id=related_task_id,
-            recovery_task_id=recovery_task_id,
-            plan_step_id=plan_step_id,
-            branch_id=branch_id,
-            details=details,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            timestamp=timestamp,
-        )
-
-    def _enqueue_plan_step_task(
-        self,
-        plan: PlanRecord,
-        next_step: PlanStepRecord,
-        *,
-        root_task_info: TaskInfo,
-        timestamp: Optional[str] = None,
-    ) -> Optional[TaskInfo]:
-        return self.plan_coordinator._enqueue_plan_step_task(
-            plan,
-            next_step,
-            root_task_info=root_task_info,
-            timestamp=timestamp,
-        )
-
-    def _enqueue_next_plan_step_task(
-        self,
-        plan: PlanRecord,
-        *,
-        root_task_info: TaskInfo,
-        timestamp: Optional[str] = None,
-    ) -> Optional[TaskInfo]:
-        return self.plan_coordinator._enqueue_next_plan_step_task(
-            plan,
-            root_task_info=root_task_info,
-            timestamp=timestamp,
-        )
-
-    def activate_plan_execution(
-        self,
-        root_task_id: str,
-        *,
-        steps: List[Dict[str, Any]],
-        final_review: bool = True,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[PlanRecord]:
-        return self.plan_coordinator.activate_plan_execution(
-            root_task_id,
-            steps=steps,
-            final_review=final_review,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-
-    def _build_plan_step_result_summary(
-        self, step_task: Task, terminal_state: ProgressState
-    ) -> str:
-        return self.plan_coordinator._build_plan_step_result_summary(
-            step_task, terminal_state
-        )
-
-    @staticmethod
-    def _classify_plan_step_failure(
-        step_task: Task, terminal_state: ProgressState, result_summary: str
-    ) -> str:
-        return PlanCoordinator._classify_plan_step_failure(
-            step_task,
-            terminal_state,
-            result_summary,
-        )
-
-    @staticmethod
-    def _resolve_plan_step_failure_policy(
-        *,
-        failure_type: str,
-        target_step: PlanStepRecord,
-    ) -> PlanStepFailurePolicy:
-        return PlanCoordinator._resolve_plan_step_failure_policy(
-            failure_type=failure_type, target_step=target_step
-        )
-
-    def _build_plan_step_failure_recovery_context(
-        self,
-        *,
-        root_info: TaskInfo,
-        step_info: TaskInfo,
-        plan: PlanRecord,
-        target_step: PlanStepRecord,
-        failure_type: str,
-        result_summary: str,
-    ) -> str:
-        return self.plan_coordinator._build_plan_step_failure_recovery_context(
-            root_info=root_info,
-            step_info=step_info,
-            plan=plan,
-            target_step=target_step,
-            failure_type=failure_type,
-            result_summary=result_summary,
-        )
-
-    def _start_isolated_recovery_for_plan_step_failure(
-        self,
-        *,
-        root_info: TaskInfo,
-        step_info: TaskInfo,
-        plan: PlanRecord,
-        target_step: PlanStepRecord,
-        failure_type: str,
-        result_summary: str,
-        timestamp: str,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[TaskInfo]:
-        return self.plan_coordinator._start_isolated_recovery_for_plan_step_failure(
-            root_info=root_info,
-            step_info=step_info,
-            plan=plan,
-            target_step=target_step,
-            failure_type=failure_type,
-            result_summary=result_summary,
-            timestamp=timestamp,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-
-    def merge_plan_step_result_and_continue(
-        self,
-        step_task_id: str,
-        terminal_state: ProgressState,
-        timestamp: str,
-        *,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        return self.plan_coordinator.merge_plan_step_result_and_continue(
-            step_task_id,
-            terminal_state,
-            timestamp,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-
-    def set_recovery_checkpoint_schedule_id(
-        self,
-        recovery_task_id: str,
-        checkpoint_schedule_id: str,
-    ) -> bool:
-        return self.plan_coordinator.set_recovery_checkpoint_schedule_id(
-            recovery_task_id, checkpoint_schedule_id
-        )
-
-    @staticmethod
-    def _compact_answer_text(answer: Any, *, max_chars: int = 1800) -> str:
-        return PlanCoordinator._compact_answer_text(answer, max_chars=max_chars)
-
-    def _build_recovery_result_summary(
-        self, recovery_task: Task, terminal_state: ProgressState
-    ) -> str:
-        return self.plan_coordinator._build_recovery_result_summary(
-            recovery_task, terminal_state
-        )
-
-    def _mark_recovery_start_action_terminal(
-        self,
-        link: RecoveryTaskLink,
-        status: PlanActionStatus,
-        timestamp: str,
-    ) -> None:
-        return self.plan_coordinator._mark_recovery_start_action_terminal(
-            link,
-            status,
-            timestamp,
-        )
-
-    def merge_recovery_result_and_resume_original(
-        self,
-        recovery_task_id: str,
-        terminal_state: ProgressState,
-        timestamp: str,
-        *,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        return self.plan_coordinator.merge_recovery_result_and_resume_original(
-            recovery_task_id,
-            terminal_state,
-            timestamp,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-
-    @staticmethod
-    def _build_isolated_recovery_problem_statement(
-        *,
-        original_task_id: str,
-        failure_type: str,
-        failure_summary: str,
-        recovery_brief: str,
-        initial_recovery_context: Optional[str] = None,
-        affected_step_id: Optional[str] = None,
-        affected_subtask_id: Optional[str] = None,
-        branch_id: Optional[str] = None,
-    ) -> str:
-        return PlanCoordinator._build_isolated_recovery_problem_statement(
-            original_task_id=original_task_id,
-            failure_type=failure_type,
-            failure_summary=failure_summary,
-            recovery_brief=recovery_brief,
-            initial_recovery_context=initial_recovery_context,
-            affected_step_id=affected_step_id,
-            affected_subtask_id=affected_subtask_id,
-            branch_id=branch_id,
-        )
-
-    def start_isolated_recovery_task(
-        self,
-        original_task_id: str,
-        *,
-        failure_type: str,
-        failure_summary: str,
-        recovery_brief: str,
-        initial_recovery_context: Optional[str] = None,
-        header: MessageHeader,
-        meta: MessageMeta,
-        affected_step_id: Optional[str] = None,
-        affected_subtask_id: Optional[str] = None,
-        recovery_task_id: Optional[str] = None,
-        branch_id: Optional[str] = None,
-        notify_user: bool = True,
-        details: Optional[Dict[str, Any]] = None,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[TaskInfo]:
-        return self.plan_coordinator.start_isolated_recovery_task(
-            original_task_id,
-            failure_type=failure_type,
-            failure_summary=failure_summary,
-            recovery_brief=recovery_brief,
-            initial_recovery_context=initial_recovery_context,
-            header=header,
-            meta=meta,
-            affected_step_id=affected_step_id,
-            affected_subtask_id=affected_subtask_id,
-            recovery_task_id=recovery_task_id,
-            branch_id=branch_id,
-            notify_user=notify_user,
-            details=details,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
-
-    def create_turn_action_batch(
-        self,
-        source_task_id: str,
-        actions: List[Dict[str, Any]],
-        *,
-        plan_id: Optional[str] = None,
-        plan_step_id: Optional[str] = None,
-        release_notes: Optional[TurnStartNotes] = None,
-    ) -> Optional[TurnActionBatchRecord]:
-        """Create durable outbox records for one ordered runtime-action batch.
-
-        ``release_notes`` (what the deciding turn read) are released in the same
-        snapshot save as the batch (``TurnStartNotes``).
-        """
-        return self.runtime_operations_coordinator.create_turn_action_batch(
-            source_task_id,
-            actions,
-            release_notes=release_notes,
-            plan_id=plan_id,
-            plan_step_id=plan_step_id,
-        )
-
-    def get_turn_action_batch(self, batch_id: str) -> Optional[TurnActionBatchRecord]:
-        return self.runtime_operations_coordinator.get_turn_action_batch(batch_id)
-
-    def get_turn_action_record(
-        self, action_id: str
-    ) -> Optional[TurnActionOutboxRecord]:
-        return self.runtime_operations_coordinator.get_turn_action_record(action_id)
-
-    def list_turn_action_records(self, batch_id: str) -> List[TurnActionOutboxRecord]:
-        return self.runtime_operations_coordinator.list_turn_action_records(batch_id)
-
-    def mark_turn_action_batch_status(
-        self,
-        batch_id: str,
-        status: str,
-        *,
-        current_action_index: Optional[int] = None,
-        increment_inline_recovery: bool = False,
-    ) -> None:
-        self.runtime_operations_coordinator.mark_turn_action_batch_status(
-            batch_id,
-            status,
-            current_action_index=current_action_index,
-            increment_inline_recovery=increment_inline_recovery,
-        )
-
-    def mark_turn_action_record(
-        self,
-        action_id: str,
-        *,
-        status: Optional[str] = None,
-        phase: Optional[str] = None,
-        recoverability: Optional[str] = None,
-        target_route: Optional[str] = None,
-        message_id: Optional[str] = None,
-        side_effects: Optional[Dict[str, Any]] = None,
-        next_retry_at: Optional[str] = None,
-        last_error: Optional[str] = None,
-        failure_report: Optional[Dict[str, Any]] = None,
-        increment_attempt: bool = False,
-    ) -> Optional[TurnActionOutboxRecord]:
-        return self.runtime_operations_coordinator.mark_turn_action_record(
-            action_id,
-            status=status,
-            phase=phase,
-            recoverability=recoverability,
-            target_route=target_route,
-            message_id=message_id,
-            side_effects=side_effects,
-            next_retry_at=next_retry_at,
-            last_error=last_error,
-            failure_report=failure_report,
-            increment_attempt=increment_attempt,
-        )
-
-    def block_turn_actions_after(
-        self, batch_id: str, failed_action_index: int, *, reason: str
-    ) -> None:
-        self.runtime_operations_coordinator.block_turn_actions_after(
-            batch_id,
-            failed_action_index,
-            reason=reason,
-        )
-
-    def resolve_root_task_id(self, task_id: Optional[str]) -> Optional[str]:
-        """Resolve the full local execution root for a task id."""
-        return self.runtime_operations_coordinator.resolve_root_task_id(task_id)
-
-    def get_active_runtime_lease(
-        self, root_task_id: Optional[str]
-    ) -> Optional[TaskRuntimeLeaseRecord]:
-        return self.runtime_operations_coordinator.get_active_runtime_lease(
-            root_task_id
-        )
-
-    def begin_runtime_batch_lease(
-        self,
-        *,
-        root_task_id: str,
-        source_task_id: str,
-        batch_id: Optional[str],
-        owner_agent_id: str,
-        current_action_index: int = 0,
-        ttl_seconds: Optional[float] = None,
-        timestamp: Optional[str] = None,
-    ) -> TaskRuntimeLeaseRecord:
-        return self.runtime_operations_coordinator.begin_runtime_batch_lease(
-            root_task_id=root_task_id,
-            source_task_id=source_task_id,
-            batch_id=batch_id,
-            owner_agent_id=owner_agent_id,
-            current_action_index=current_action_index,
-            ttl_seconds=ttl_seconds,
-            timestamp=timestamp,
-        )
-
-    def update_runtime_batch_lease(
-        self,
-        lease_id: str,
-        *,
-        current_action_index: Optional[int] = None,
-        status: Optional[str] = None,
-        timestamp: Optional[str] = None,
-    ) -> Optional[TaskRuntimeLeaseRecord]:
-        return self.runtime_operations_coordinator.update_runtime_batch_lease(
-            lease_id,
-            current_action_index=current_action_index,
-            status=status,
-            timestamp=timestamp,
-        )
-
-    def interrupt_runtime_batch_lease(
-        self,
-        *,
-        root_task_id: str,
-        event_id: Optional[str],
-        reason: str,
-        timestamp: Optional[str] = None,
-    ) -> Optional[TaskRuntimeLeaseRecord]:
-        return self.runtime_operations_coordinator.interrupt_runtime_batch_lease(
-            root_task_id=root_task_id,
-            event_id=event_id,
-            reason=reason,
-            timestamp=timestamp,
-        )
-
-    def complete_runtime_batch_lease(
-        self,
-        lease_id: str,
-        *,
-        status: str = "completed",
-        timestamp: Optional[str] = None,
-    ) -> Optional[TaskRuntimeLeaseRecord]:
-        return self.runtime_operations_coordinator.complete_runtime_batch_lease(
-            lease_id,
-            status=status,
-            timestamp=timestamp,
-        )
-
-    def mark_stale_runtime_leases(
-        self,
-        *,
-        stale_after_seconds: float,
-        reason: str = "Runtime lease became stale.",
-    ) -> List[TaskRuntimeLeaseRecord]:
-        return self.runtime_operations_coordinator.mark_stale_runtime_leases(
-            stale_after_seconds=stale_after_seconds,
-            reason=reason,
-        )
-
-    def record_runtime_mailbox_event(
-        self,
-        *,
-        root_task_id: str,
-        event_type: str,
-        event_class: str,
-        priority: int,
-        idempotency_key: str,
-        payload_json: Dict[str, Any],
-        header_json: Optional[Dict[str, Any]] = None,
-        meta_json: Optional[Dict[str, Any]] = None,
-        local_task_id: Optional[str] = None,
-        related_task_id: Optional[str] = None,
-        message_id: Optional[str] = None,
-        correlation_id: Optional[str] = None,
-        schedule_id: Optional[str] = None,
-        blocked_by_lease_id: Optional[str] = None,
-        status: str = "received",
-        timestamp: Optional[str] = None,
-    ) -> RuntimeMailboxEventRecord:
-        return self.runtime_operations_coordinator.record_runtime_mailbox_event(
-            root_task_id=root_task_id,
-            event_type=event_type,
-            event_class=event_class,
-            priority=priority,
-            idempotency_key=idempotency_key,
-            payload_json=payload_json,
-            header_json=header_json,
-            meta_json=meta_json,
-            local_task_id=local_task_id,
-            related_task_id=related_task_id,
-            message_id=message_id,
-            correlation_id=correlation_id,
-            schedule_id=schedule_id,
-            blocked_by_lease_id=blocked_by_lease_id,
-            status=status,
-            timestamp=timestamp,
-        )
-
-    def find_runtime_mailbox_event_by_idempotency(
-        self, idempotency_key: Optional[str]
-    ) -> Optional[RuntimeMailboxEventRecord]:
-        return self.runtime_operations_coordinator.find_runtime_mailbox_event_by_idempotency(
-            idempotency_key
-        )
-
-    def list_deferred_runtime_events(
-        self,
-        root_task_id: str,
-        *,
-        limit: Optional[int] = None,
-    ) -> List[RuntimeMailboxEventRecord]:
-        return self.runtime_operations_coordinator.list_deferred_runtime_events(
-            root_task_id, limit=limit
-        )
-
-    def list_deferred_runtime_event_root_ids(self) -> List[str]:
-        return (
-            self.runtime_operations_coordinator.list_deferred_runtime_event_root_ids()
-        )
-
-    def mark_runtime_event_status(
-        self,
-        event_id: str,
-        status: str,
-        *,
-        last_error: Optional[str] = None,
-        processed: bool = False,
-    ) -> Optional[RuntimeMailboxEventRecord]:
-        return self.runtime_operations_coordinator.mark_runtime_event_status(
-            event_id,
-            status,
-            last_error=last_error,
-            processed=processed,
-        )
-
-    def prune_runtime_mailbox_events(self, *, retention_seconds: float) -> int:
-        """Delete old mailbox ledger events that can no longer affect runtime ordering."""
-        return self.runtime_operations_coordinator.prune_runtime_mailbox_events(
-            retention_seconds=retention_seconds
-        )
-
-    def try_transition_task_state(
-        self,
-        task_id: str,
-        *,
-        allowed_from: set[ProgressState],
-        to_state: ProgressState,
-        timestamp: str,
-        reason: str,
-        event_id: Optional[str] = None,
-        batch_id: Optional[str] = None,
-        source: str = "coordinator",
-    ) -> bool:
-        return self.runtime_operations_coordinator.try_transition_task_state(
-            task_id,
-            allowed_from=allowed_from,
-            to_state=to_state,
-            timestamp=timestamp,
-            reason=reason,
-            event_id=event_id,
-            batch_id=batch_id,
-            source=source,
-        )
-
-    def project_task_state_after_batch(
-        self,
-        root_task_id: str,
-        *,
-        batch_id: Optional[str],
-        reason: str,
-        timestamp: Optional[str] = None,
-    ) -> Optional[ProgressState]:
-        return self.runtime_operations_coordinator.project_task_state_after_batch(
-            root_task_id,
-            batch_id=batch_id,
-            reason=reason,
-            timestamp=timestamp,
-        )
-
-    def due_turn_action_retry_records(
-        self, *, now: Optional[datetime] = None
-    ) -> List[TurnActionOutboxRecord]:
-        return self.runtime_operations_coordinator.due_turn_action_retry_records(
-            now=now
-        )
-
-    def mark_stale_dispatching_turn_actions(
-        self,
-        *,
-        stale_after_seconds: float,
-        now: Optional[datetime] = None,
-    ) -> List[TurnActionOutboxRecord]:
-        """Move live dispatching records that exceeded the stale window back to retry."""
-        return self.runtime_operations_coordinator.mark_stale_dispatching_turn_actions(
-            stale_after_seconds=stale_after_seconds,
-            now=now,
-        )
-
-    def build_turn_action_recovery_brief(self, batch_id: str) -> str:
-        return self.runtime_operations_coordinator.build_turn_action_recovery_brief(
-            batch_id
-        )
-
-    def _export_runtime_state(self) -> Dict[str, Any]:
-        return self.runtime_snapshot_coordinator._export_runtime_state()
-
     # Persist active runtime state through ``RuntimeSnapshotCoordinator``.
     # Callers may pass ``single_task=True`` (together with ``task_id``) ONLY when
     # every unsaved change since the previous save belongs to ``tasks[task_id]``,
@@ -1725,59 +682,6 @@ class TaskManager(
     # The coordinator's digest guard checks the storage header and all 18
     # ``MAP_SECTIONS``; mutations to other tasks also require a full save and
     # are checked in tests via ``UA_VERIFY_SINGLE_TASK_SAVES``.
-    def _persist_runtime_state(
-        self, *, schedule_admission: "ScheduleOccurrenceV1 | None" = None,
-        deferred_admission_task_id: Optional[str] = None,
-        replay_admission: Any = None,
-        task_id: Optional[str] = None,
-        thread_changes: Any = None,
-        work_ledger_changes: Any = None,
-        admission_intent_text: Optional[str] = None,
-        admission_deadline_at: Optional[str] = None,
-        admission_deadline_rule: Optional[str] = None,
-        single_task: bool = False,
-    ) -> Any:
-        return self.runtime_snapshot_coordinator._persist_runtime_state(
-            schedule_admission=schedule_admission,
-            deferred_admission_task_id=deferred_admission_task_id,
-            replay_admission=replay_admission,
-            task_id=task_id,
-            thread_changes=thread_changes,
-            work_ledger_changes=work_ledger_changes,
-            admission_intent_text=admission_intent_text,
-            admission_deadline_at=admission_deadline_at,
-            admission_deadline_rule=admission_deadline_rule,
-            single_task=single_task,
-        )
-
-    def set_custody_lost_listener(self, listener: Optional[Callable[[tuple[str, ...]], None]]) -> None:
-        """Hear about saved work another agent took over (``custom_agents.custody_loss``)."""
-        self.runtime_snapshot_coordinator.set_custody_lost_listener(listener)
-
-    def get_stored_runtime_team_id(self) -> Optional[str]:
-        return self.runtime_snapshot_coordinator.get_stored_runtime_team_id()
-
-    def restore_runtime_state(self) -> Optional[Dict[str, Any]]:
-        return self.runtime_snapshot_coordinator.restore_runtime_state()
-
-    def restore_runtime_snapshot_rows(
-        self, rows: List[TaskRuntimeSnapshotRow]
-    ) -> Optional[Dict[str, Any]]:
-        """Restore already-claimed runtime snapshot rows into in-memory task state."""
-        return self.runtime_snapshot_coordinator.restore_runtime_snapshot_rows(rows)
-
-    def restore_runtime_state_for_role_takeover(self) -> Optional[Dict[str, Any]]:
-        return (
-            self.runtime_snapshot_coordinator.restore_runtime_state_for_role_takeover()
-        )
-
-    def restore_runtime_state_for_owner_ids(
-        self, owner_agent_ids: List[str]
-    ) -> Optional[Dict[str, Any]]:
-        return self.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(
-            owner_agent_ids
-        )
-
     def _build_history_entry(
         self,
         summary: str,
@@ -1903,8 +807,8 @@ class TaskManager(
             tracks_to_plan=tracks_to_plan,
             details=details,
         )
-        entry.objective_id = self.get_task_objective_id(task_id)
-        entry.plan_id = self.get_task_plan_id(task_id)
+        entry.objective_id = self.objective_coordinator.get_task_objective_id(task_id)
+        entry.plan_id = self.plan_coordinator.get_task_plan_id(task_id)
         task.execution_history.append(entry)
         self.task_archive_repository.save_completed_task(
             archive_id=self._build_archive_id(task_id),
@@ -1918,178 +822,6 @@ class TaskManager(
         )
         self._logger.info("Appended history entry to archived task %s.", task_id)
         return entry
-
-    def record_after_action_report(
-        self,
-        report: AfterActionReport,
-        *,
-        identity: ReportedWorkIdentity,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-        timestamp: Optional[str] = None,
-    ) -> Optional[AfterActionReportRecordResult]:
-        """
-        Record an AfterActionReport for active or already archived manager-owned work.
-
-        ``identity`` says whom the reported work was for, from verified
-        identity only (``custom_agents.after_action_report_identity``).
-        """
-        return self.after_action_report_coordinator.record_after_action_report(
-            report,
-            identity=identity,
-            agent_name=agent_name,
-            agent_id=agent_id,
-            timestamp=timestamp,
-        )
-
-    def _build_after_action_report_review(
-        self,
-        report: AfterActionReport,
-        timestamp: str,
-        identity: ReportedWorkIdentity,
-    ) -> Optional[AfterActionReportReviewRecord]:
-        return self.after_action_report_coordinator._build_after_action_report_review(
-            report, timestamp, identity
-        )
-
-    def _parse_utc_timestamp(self, timestamp: Optional[str]) -> datetime:
-        return self.after_action_report_coordinator._parse_utc_timestamp(timestamp)
-
-    def _record_late_after_action_report_for_archived_task(
-        self,
-        *,
-        report: AfterActionReport,
-        review: AfterActionReportReviewRecord,
-        target_task_id: str,
-        now: str,
-        identity: ReportedWorkIdentity,
-    ) -> AfterActionReportRecordResult:
-        return self.after_action_report_coordinator._record_late_after_action_report_for_archived_task(
-            report=report,
-            review=review,
-            target_task_id=target_task_id,
-            now=now,
-            identity=identity,
-        )
-
-    def _get_or_create_after_action_report_batch_for_active_task(
-        self,
-        target_task_id: str,
-        *,
-        now: str,
-        identity: ReportedWorkIdentity,
-    ) -> AfterActionReportReviewBatchRecord:
-        return self.after_action_report_coordinator._get_or_create_after_action_report_batch_for_active_task(
-            target_task_id,
-            now=now,
-            identity=identity,
-        )
-
-    def begin_after_action_report_completion_window(
-        self,
-        task_id: str,
-        *,
-        timestamp: str,
-    ) -> List[AfterActionReportReviewBatchRecord]:
-        return self.after_action_report_coordinator.begin_after_action_report_completion_window(
-            task_id,
-            timestamp=timestamp,
-        )
-
-    def mark_after_action_report_batch_scheduled(
-        self,
-        batch_id: str,
-        *,
-        scheduled_message_id: str,
-        scheduled_review_task_id: str,
-        timestamp: Optional[str] = None,
-    ) -> Optional[AfterActionReportReviewBatchRecord]:
-        return self.after_action_report_coordinator.mark_after_action_report_batch_scheduled(
-            batch_id,
-            scheduled_message_id=scheduled_message_id,
-            scheduled_review_task_id=scheduled_review_task_id,
-            timestamp=timestamp,
-        )
-
-    def build_after_action_report_batch_review_task(
-        self,
-        batch_id: str,
-        *,
-        task_id: Optional[str] = None,
-    ) -> Optional[Task]:
-        return self.after_action_report_coordinator.build_after_action_report_batch_review_task(
-            batch_id,
-            task_id=task_id,
-        )
-
-    def count_pending_after_action_report_reviews_for_batch(self, batch_id: str) -> int:
-        return self.after_action_report_coordinator.count_pending_after_action_report_reviews_for_batch(
-            batch_id
-        )
-
-    def close_after_action_report_batch_collection_for_review(
-        self,
-        batch_id: str,
-        *,
-        scheduled_review_task_id: str,
-        timestamp: Optional[str] = None,
-    ) -> Optional[AfterActionReportReviewBatchRecord]:
-        return self.after_action_report_coordinator.close_after_action_report_batch_collection_for_review(
-            batch_id,
-            scheduled_review_task_id=scheduled_review_task_id,
-            timestamp=timestamp,
-        )
-
-    def list_after_action_report_reviews(
-        self,
-        *,
-        person_id: Optional[str],
-        status: Optional[
-            AfterActionReportReviewStatus
-        ] = AfterActionReportReviewStatus.PENDING_MANAGER_REVIEW,
-        limit: int = 20,
-    ) -> List[AfterActionReportReviewRecord]:
-        """Reviews of reports about ``person_id``'s work (None: work for nobody)."""
-        return self.after_action_report_coordinator.list_after_action_report_reviews(
-            person_id=person_id, status=status, limit=limit
-        )
-
-    def get_after_action_report_review(
-        self, review_id: str, *, person_id: Optional[str]
-    ) -> Optional[AfterActionReportReviewRecord]:
-        return self.after_action_report_coordinator.get_after_action_report_review(
-            review_id, person_id=person_id
-        )
-
-    def get_after_action_report_review_by_report_id(
-        self, report_id: str, *, person_id: Optional[str]
-    ) -> Optional[AfterActionReportReviewRecord]:
-        return self.after_action_report_coordinator.get_after_action_report_review_by_report_id(
-            report_id, person_id=person_id
-        )
-
-    def resolve_after_action_report_review(
-        self,
-        review_id: Optional[str],
-        *,
-        person_id: Optional[str],
-        report_id: Optional[str] = None,
-        status: AfterActionReportReviewStatus,
-        decision_summary: str,
-        review_rationale: Optional[str] = None,
-        agent_name: Optional[str] = None,
-        agent_id: Optional[str] = None,
-    ) -> Optional[AfterActionReportReviewRecord]:
-        return self.after_action_report_coordinator.resolve_after_action_report_review(
-            review_id,
-            person_id=person_id,
-            report_id=report_id,
-            status=status,
-            decision_summary=decision_summary,
-            review_rationale=review_rationale,
-            agent_name=agent_name,
-            agent_id=agent_id,
-        )
 
     def record_turn_work(
         self,
@@ -2207,11 +939,11 @@ class TaskManager(
             changed = True
 
         if not changed:
-            self._sync_plan_from_task(task_id, create=True)
+            self.plan_coordinator._sync_plan_from_task(task_id, create=True)
             return digest
 
         now_ts = datetime.now(timezone.utc).isoformat()
-        self._ensure_task_plan_link(task_info, create=True)
+        self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
         self._touch_execution_digest(task, now_ts)
         if log_history:
             self.append_history_entry(
@@ -2236,8 +968,8 @@ class TaskManager(
                 },
             )
         else:
-            self._persist_runtime_state(task_id=task_id, single_task=True)
-        self._sync_plan_from_task(task_id, create=True)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
+        self.plan_coordinator._sync_plan_from_task(task_id, create=True)
         self._emit_activity(
             activity_type=TaskActivityType.PLAN_UPDATED,
             stage=TaskActivityStage.PLANNING,
@@ -2288,7 +1020,7 @@ class TaskManager(
                 break
 
         now_ts = datetime.now(timezone.utc).isoformat()
-        self._ensure_task_plan_link(task_info, create=True)
+        self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
         if item is None:
             item = ExecutionPlanItem(
                 step_id=step_id
@@ -2333,7 +1065,7 @@ class TaskManager(
                 "previous": previous,
             },
         )
-        self._sync_plan_from_task(task_id, create=True)
+        self.plan_coordinator._sync_plan_from_task(task_id, create=True)
         return item
 
     def upsert_execution_unknown(
@@ -2368,7 +1100,7 @@ class TaskManager(
                 break
 
         now_ts = datetime.now(timezone.utc).isoformat()
-        self._ensure_task_plan_link(task_info, create=True)
+        self.plan_coordinator._ensure_task_plan_link(task_info, create=True)
         if item is None:
             item = ExecutionUnknown(
                 unknown_id=unknown_id
@@ -2412,14 +1144,14 @@ class TaskManager(
                 "previous": previous,
             },
         )
-        self._sync_plan_from_task(task_id, create=True)
+        self.plan_coordinator._sync_plan_from_task(task_id, create=True)
         return item
 
     def get_execution_digest(self, task_id: str) -> Optional[ExecutionDigest]:
         task_info = self.get_task_info(task_id)
         if task_info is not None:
             digest = self._ensure_execution_digest(task_info.task)
-            self._sync_plan_from_task(task_id, create=False)
+            self.plan_coordinator._sync_plan_from_task(task_id, create=False)
             return digest
 
         archived = self.get_task_from_db(task_id)
@@ -2474,7 +1206,7 @@ class TaskManager(
             return "## Execution Digest\n- No execution digest recorded."
 
         lines = ["## Execution Digest"]
-        objective = self._get_task_objective_record(task_id)
+        objective = self.objective_coordinator._get_task_objective_record(task_id)
         if objective is not None:
             lines.append(
                 f"- **Objective:** {objective.title} ({objective.status.value}, {objective.horizon.value})"
@@ -2500,8 +1232,8 @@ class TaskManager(
         else:
             lines.append("- None recorded.")
 
-        plan_id = self.get_task_plan_id(task_id)
-        plan = self.get_plan(plan_id) if plan_id else None
+        plan_id = self.plan_coordinator.get_task_plan_id(task_id)
+        plan = self.plan_coordinator.get_plan(plan_id) if plan_id else None
         lines.append("\n### Runtime Plan Steps")
         if plan and plan.plan_steps:
             for index, step in enumerate(
@@ -2531,7 +1263,7 @@ class TaskManager(
         else:
             lines.append("- None recorded.")
 
-        plan_actions = self.get_plan_actions(task_id, limit=max_plan_events)
+        plan_actions = self.plan_coordinator.get_plan_actions(task_id, limit=max_plan_events)
         lines.append("\n### Recent Plan Actions")
         if plan_actions:
             for action in plan_actions:
@@ -2752,7 +1484,7 @@ class TaskManager(
             filtered.appendleft(task_id)
             self.task_state.task_queue = filtered
             try:
-                self._persist_runtime_state(task_id=task_id)
+                self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
             except Exception:
                 self.task_state.task_queue = previous
                 raise
@@ -2763,7 +1495,7 @@ class TaskManager(
         else:
             self.task_state.task_queue.append(task_id)
         try:
-            self._persist_runtime_state(task_id=task_id)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
         except Exception:
             self.task_state.task_queue = previous
             raise
@@ -2838,7 +1570,7 @@ class TaskManager(
                 "pause_count_for_task": record.pause_count_for_task,
             },
         )
-        self._persist_runtime_state(task_id=task_id)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
         return record
 
     def get_pending_recoverable_pause(
@@ -2898,7 +1630,7 @@ class TaskManager(
                 "decision": decision,
             },
         )
-        self._persist_runtime_state(task_id=task_id)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
         return record
 
     def record_partial_tool_call_limit(
@@ -2908,7 +1640,7 @@ class TaskManager(
             self.task_state.partial_tool_call_limit_overrides.pop(task_id, None)
         else:
             self.task_state.partial_tool_call_limit_overrides[task_id] = int(limit)
-        self._persist_runtime_state(task_id=task_id)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
 
     def read_partial_tool_call_limit(self, task_id: Optional[str]) -> Optional[int]:
         """The limit the task's next turn uses; released with the turn's note (``TurnStartNotes``)."""
@@ -2929,7 +1661,7 @@ class TaskManager(
         """
         if not add_runtime_resume_directive(self.task_state, task_id, directive):
             return
-        self._persist_runtime_state(task_id=task_id)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
 
     def read_runtime_resume_directive(self, task_id: Optional[str]) -> Optional[str]:
         """The note for the task's next turn; released once the turn's decision is recorded.
@@ -2944,7 +1676,7 @@ class TaskManager(
     def release_turn_start_notes(self, notes: TurnStartNotes) -> None:
         """Remove what a turn read once its result is saved (``TurnStartNotes``)."""
         if release_turn_start_notes(self.task_state, notes, self._logger):
-            self._persist_runtime_state()
+            self.runtime_snapshot_coordinator._persist_runtime_state()
 
     def get_latest_pending_task_query(self, parent_task_id: str) -> Optional[TaskQuery]:
         """Return the latest unanswered TaskQuery request for the task, if any."""
@@ -3055,7 +1787,7 @@ class TaskManager(
                 "Rejected cancelled task admission. event=cancelled_task_admission_rejected "
                 "task_id=%s root_task_id=%s team_id=%s",
                 task.task_id,
-                self.resolve_root_task_id(task.task_id),
+                self.runtime_operations_coordinator.resolve_root_task_id(task.task_id),
                 self.identity.team_id,
             )
             return False
@@ -3102,7 +1834,7 @@ class TaskManager(
                 if thread_record is not None
                 else None
             )
-            replay_status = self._persist_runtime_state(
+            replay_status = self.runtime_snapshot_coordinator._persist_runtime_state(
                 schedule_admission=schedule_admission,
                 deferred_admission_task_id=task.task_id,
                 replay_admission=replay_admission,
@@ -3220,8 +1952,8 @@ class TaskManager(
             f"Task {task.task_id} added and queued. Current queue size: {len(self.task_state.task_queue)}"
         )
         self._check_queue_backlog_warning()
-        self._sync_plan_from_task(task.task_id, create=False)
-        self._persist_runtime_state(task_id=task.task_id)
+        self.plan_coordinator._sync_plan_from_task(task.task_id, create=False)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task.task_id)
         return True
 
     @staticmethod
@@ -3344,7 +2076,7 @@ class TaskManager(
         try:
             # C18: Persist query + thread question delta atomically before history/activity;
             # roll back in-memory list on save failure so snapshot and thread rows never drift.
-            self._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=parent_task_id, thread_changes=query_thread_changes)
         except Exception as error:
             if _task_row_taken_over(error):
                 raise
@@ -3392,7 +2124,7 @@ class TaskManager(
                 detail=task_query.message,
                 details={"task_query_id": task_query.task_query_id},
             )
-        self._persist_runtime_state(task_id=parent_task_id, single_task=True)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=parent_task_id, single_task=True)
 
     def get_task_queries(self, parent_task_id: str) -> list:
         """Returns the list of TaskQuery objects for a given parent task."""
@@ -3503,7 +2235,7 @@ class TaskManager(
                 header=header,
                 meta=meta,
             )
-            self._persist_runtime_state(task_id=parent_task_id, thread_changes=subtask_thread_changes)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=parent_task_id, thread_changes=subtask_thread_changes)
         except Exception as error:
             if _task_row_taken_over(error):
                 # The snapshot coordinator already dropped every task, the parent too.
@@ -3514,10 +2246,10 @@ class TaskManager(
             if not siblings:
                 self.task_state.task_to_subtask_list.pop(parent_task_id)
             raise
-        self._ensure_task_plan_link(
+        self.plan_coordinator._ensure_task_plan_link(
             task_info, parent_task_info=parent_task_info, create=False
         )
-        parent_objective_id = self._get_task_objective_id_from_context(parent_task_id)
+        parent_objective_id = self.objective_coordinator._get_task_objective_id_from_context(parent_task_id)
         incoming_objective_id = getattr(meta, "objective_id", None)
         objective_id = incoming_objective_id or parent_objective_id
         if objective_id and self._objectives_enabled():
@@ -3527,7 +2259,7 @@ class TaskManager(
                 if subtask.task_id in objective.related_task_ids:
                     return False
                 objective.related_task_ids.append(subtask.task_id)
-                self._append_objective_event(
+                self.objective_coordinator._append_objective_event(
                     objective,
                     ObjectiveEventType.TASK_LINKED,
                     f"Linked subtask {subtask.task_id} to objective.",
@@ -3537,7 +2269,7 @@ class TaskManager(
                 )
                 return True
 
-            self._change_objective(objective_id, link_subtask, step="subtask_linked")
+            self.objective_coordinator.change_objective(objective_id, link_subtask, step="subtask_linked")
         self._logger.info(
             f"Subtask {subtask.task_id} added for parent {parent_task_id}."
         )
@@ -3575,9 +2307,9 @@ class TaskManager(
                 "to_named_agent_type": getattr(meta, "to_named_agent_type", None),
             },
         )
-        self._sync_plan_from_task(parent_task_id, create=False)
-        self._sync_plan_from_task(subtask.task_id, create=False)
-        self._persist_runtime_state(task_id=parent_task_id)
+        self.plan_coordinator._sync_plan_from_task(parent_task_id, create=False)
+        self.plan_coordinator._sync_plan_from_task(subtask.task_id, create=False)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=parent_task_id)
         return task_info
 
     def _bubble_subtask_entries(self, parent_task_id: str, subtask_task: Task) -> None:
@@ -3704,7 +2436,7 @@ class TaskManager(
                         details={"errors": cancellation_errors},
                     )
                 self._bubble_subtask_entries(parent_task_id, updated_subtask_info.task)
-            self._persist_runtime_state(task_id=parent_task_id)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=parent_task_id)
             break
 
     def get_subtasks(self, parent_task_id: str) -> List[TaskInfo]:
@@ -3850,8 +2582,8 @@ class TaskManager(
 
         apply_task_state_tracking(self, task_info, new_state, timestamp)
 
-        self._sync_plan_from_task(task_id, create=False)
-        self._persist_runtime_state(task_id=task_id)
+        self.plan_coordinator._sync_plan_from_task(task_id, create=False)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
         # Saving may release just this task while successfully saving the rest.
         # Its old holder must then skip terminal effects and report no transition.
         if self.get_task_info(task_id) is not task_info:
@@ -4088,7 +2820,7 @@ class TaskManager(
         """
         if not self._forget_task(task_id):
             return False
-        self._persist_runtime_state(task_id=task_id)
+        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
         return True
 
     def _clear_waiting_activity_state(self, task_ids: Optional[Any] = None) -> None:
@@ -4410,7 +3142,7 @@ def confirm_protocol1_custody(
             task_id=task_id,
             task_context=task_context,
         )
-        task_manager._persist_runtime_state(
+        task_manager.runtime_snapshot_coordinator._persist_runtime_state(
             task_id=task_id,
             thread_changes=authority_thread_changes,
             single_task=True,
@@ -4500,7 +3232,7 @@ def advance_protocol1_custody_sequence(
         return False
     info.custody_sequence = seq
     try:
-        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
+        task_manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         info.custody_sequence = prev_seq
         raise
@@ -4640,7 +3372,7 @@ def mark_protocol1_awaiting_custody(
         record.awaiting_custody_attempts = 0
         record.last_awaiting_custody_attempt_at = None
     try:
-        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
+        task_manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         (
             info.protocol1_custody,
@@ -4671,7 +3403,7 @@ def mark_protocol1_stale_on_confirm(
     prev = info.fail_stale_on_custody_confirmed
     info.fail_stale_on_custody_confirmed = bool(enabled)
     try:
-        task_manager._persist_runtime_state(task_id=task_id, single_task=True)
+        task_manager.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
     except Exception:
         info.fail_stale_on_custody_confirmed = prev
         raise

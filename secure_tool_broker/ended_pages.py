@@ -31,7 +31,7 @@ from secure_tool_broker.auth_pages import (
     render_close_page_button,
 )
 from secure_tool_broker.page_decline import declined_page
-from secure_tools.auth_methods import GOOGLE_TEAM_CLIENT_METHOD, page_command, sign_in_command
+from ua_kernel.auth_methods import GOOGLE_TEAM_CLIENT_METHOD, page_command, sign_in_command
 from secure_tools.broker_pages import SIGN_IN_MAY_REMAIN_FIELD, SIGN_IN_STATUS_DECLINED, SIGN_IN_STATUS_SUCCESS
 
 # What a Bitwarden "Save for Restart Unlock" submission (result action

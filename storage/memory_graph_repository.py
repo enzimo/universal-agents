@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Protocol, Sequence
 
 from id_generation import new_id
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 try:  # macOS Python builds often omit loadable SQLite extension support.
     import pysqlite3 as sqlite3

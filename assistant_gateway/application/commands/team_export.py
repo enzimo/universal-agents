@@ -40,7 +40,7 @@ from assistant_gateway.application.team_exports import (
 )
 from assistant_gateway.application.transient_presentation import GatewayTransientAction
 from secure_tools.chat_commands import UPGRADE_COMMAND
-from team_transfer.export_requests import (
+from ua_kernel.transfer.export_requests import (
     TEAM_EXPORT_PAGE_METHOD,
     TEAM_EXPORT_PAGE_PROVIDER,
     supervisor_runs_exports,

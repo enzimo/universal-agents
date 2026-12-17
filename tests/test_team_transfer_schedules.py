@@ -16,7 +16,7 @@ import pytest
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.local_schedule_policy import local_schedule_service_id
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     build_schedule_mutation_permit,
     schedule_control_state_digest,
@@ -33,8 +33,8 @@ from custom_messages.contracts.schedule_worker_v1 import ScheduleWorkerBindingV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
-from runtime_hosting.execution_contracts import (
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
+from custom_messages.contracts.execution_v1 import (
     AutomationJobV2,
     AutomationScheduleKind,
     AutomationScheduleV1,
@@ -44,8 +44,8 @@ from runtime_hosting.execution_contracts import (
 from storage.execution_control_repository import create_execution_control_repository
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.worker_pool_repository import WorkerPoolRepository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.sections import RecordOutcome
@@ -202,7 +202,7 @@ def _old_instance(tmp_path: Path) -> tuple[Path, ScheduleStore]:
 
 
 def _transfer(tmp_path: Path, config_path: Path) -> tuple[Any, Any]:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     out = tmp_path / "team.uatransfer"
     export_team(
@@ -337,7 +337,7 @@ def test_c50_v6_schedule_archive_without_scheduled_target_preserves_chat_route_a
     populating both gateway_scheduled_targets and ScheduleStore.delivery_ref_of()."""
 
     import yaml
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -416,7 +416,7 @@ def test_f20_v7_schedule_archive_with_local_attachment_imports_cleanly_to_v8(
 
     import hashlib
     import yaml
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -491,7 +491,7 @@ def test_schedules_v9_export_upgrades_and_imports_to_current_v10(tmp_path: Path)
 
     import yaml
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_markdown import _BLOCK
     from team_transfer.schedules import SchedulesSection
 
@@ -564,7 +564,7 @@ def test_schedules_v10_export_upgrades_and_imports_to_current_v11(tmp_path: Path
     """A schedules v10 export (before schedule kind defaults existed) imports with no kind defaults."""
     from dataclasses import replace as _replace_export
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from team_transfer.schedule_records import ScheduleRecordKind
     from team_transfer.schedules import SchedulesSection
 

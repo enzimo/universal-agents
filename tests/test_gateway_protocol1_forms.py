@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayToolSetupResultDispatch,
 )
@@ -36,10 +36,10 @@ from custom_messages.contracts.credentials_v1 import (
 from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_template_variant_blob
-import custom_transport.protocol1.durable_outbox as durable_outbox_mod
+import protocol1_durable.durable_outbox as durable_outbox_mod
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeliveryRefused
 from tests.gateway_test_support import (
     InMemoryBlobStore as _InMemoryBlobStore,
     deliver_edge_frame,
@@ -694,7 +694,7 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     #     a later setup page after the clarification wait closes reuses corr_root_1 so one
     #     task's setup pages never split across two correlations (and ToolSetupHandoffs
     #     rejects the late page under root_record's lineage instead of opening a new wait).
-    from assistant_gateway.domain.request_state import ToolSetupRecord
+    from ua_kernel.gateway_domain.request_state import ToolSetupRecord
 
     stack["state_repo"].record_tool_setup(
         ToolSetupRecord(
@@ -835,7 +835,7 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
     # Also verify direct bridge handler raises DeliveryRefused("not_holder") for worker_host (defense in depth).
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     worker_frame = sign_edge_frame(

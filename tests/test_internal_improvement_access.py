@@ -63,7 +63,7 @@ from custom_tools.providers.schedules import (
 )
 from tests.task_work_support import acting_as, set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import (
@@ -219,6 +219,9 @@ def test_a_maintenance_run_may_do_its_duties_with_no_person(world) -> None:
         ("maintain_memory_review_jobs", {"operation": "archive"}),
         ("maintain_memory_review_jobs", {"operation": "purge"}),
         ("lookup_model_capability_candidates", {}),
+        ("get_telemetry_summary", {}),
+        ("get_telemetry_usage", {}),
+        ("get_telemetry_observations", {}),
         ("get_runtime_configuration_context", {}),
         ("record_scheduled_run", {}),
         ("request_access", {}),

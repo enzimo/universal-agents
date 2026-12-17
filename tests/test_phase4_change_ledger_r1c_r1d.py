@@ -17,16 +17,12 @@ from typing import Any
 import pytest
 
 from custom_messages.enums import ChangeRecordKind, ChangeRefusal
-from knowledge_base.records import KnowledgeError
+from custom_messages.records.knowledge import KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.change_cases import ChangeCaseStore
 from storage.change_ledger import (
     BRIEF_VALUE_LIMIT,
-    CHANGE_CASES_TABLE,
-    CHANGE_LEDGER_TABLE,
-    CHANGE_REQUESTS_TABLE,
-    CHANGE_REVIEWS_TABLE,
     ESCALATION_WINDOW,
     LEDGER_RETENTION,
     CaseState,
@@ -37,7 +33,6 @@ from storage.change_ledger import (
     ChangeWriterKind,
     PlannedChange,
     RecordRef,
-    RequestState,
     advance_noticed_positions,
     check_change,
     open_request,
@@ -46,6 +41,13 @@ from storage.change_ledger import (
     record_change,
     save_review,
     unnoticed_changes,
+)
+from storage.change_ledger_schema import (
+    CHANGE_CASES_TABLE,
+    CHANGE_LEDGER_TABLE,
+    CHANGE_REQUESTS_TABLE,
+    CHANGE_REVIEWS_TABLE,
+    RequestState,
 )
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.knowledge_repository import create_knowledge_repository
@@ -160,7 +162,7 @@ def _make_file_agent_env(
     explicit_ids: bool = False,
 ) -> tuple[Any, StorageSettings, ChangeRequestStore, ChangeCaseStore, Any]:
     from types import SimpleNamespace
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from tests.broker_access_support import (
         forget_task_context_keys,
         signed_task_token,
@@ -960,7 +962,7 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
     _open_review(cases, case_2_id, "cr_c11_2", question="Use Friday?", now=NOW + timedelta(seconds=5))
     _record_decision(cases, "cr_c11_2", now=NOW + timedelta(seconds=6))
     # An unchecked/system write mutating the approved field ('body') invalidates use_change -> fails closed (C16).
-    from knowledge_base.records import ActorKind, KnowledgeActor
+    from custom_messages.records.knowledge import ActorKind, KnowledgeActor
     sys_actor = KnowledgeActor(kind=ActorKind.SYSTEM, actor_id="sys", team_id=TEAM, work_person_id=ALICE)
     svc.write(sys_actor, PAGE, DraftInput(body="System Body"), base_revision=5)
     with pytest.raises(KnowledgeError) as refused:
@@ -972,7 +974,8 @@ def test_c11_own_disjoint_save_allows_use_change_while_system_drift_refuses(tmp_
 def test_c12_postgres_dialect_drops_only_exact_legacy_unique_and_uses_single_query_unnoticed() -> None:
     """C12 & C14: PG migration scopes constraint drop to to_regclass('change_cases') + exact 5 columns; unnoticed_changes runs 1 query."""
 
-    from storage.change_ledger import _drop_legacy_cases_position_unique, unnoticed_changes
+    from storage.change_ledger import unnoticed_changes
+    from storage.change_ledger_schema import _drop_legacy_cases_position_unique
     from storage.sql_dialect import POSTGRES
 
     executed: list[tuple[str, tuple[object, ...]]] = []
@@ -1030,7 +1033,7 @@ def test_c12_postgres_dialect_drops_only_exact_legacy_unique_and_uses_single_que
 def test_c14_unnoticed_changes_single_query_returns_multiple_touched_records_in_order(tmp_path: Path) -> None:
     """C14: single-query unnoticed_changes handles multiple touched records and advances independently."""
 
-    from storage.change_ledger import ALL_FIELDS, ensure_ledger_tables
+    from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
 
     settings = _sqlite_settings(tmp_path, "c14_multi.db")
     with connect_sqlite(str(settings.sqlite_path)) as conn:
@@ -1370,10 +1373,10 @@ def test_r1c_schedule_conflict_disjoint_disable_and_person_edits(tmp_path: Path)
 def test_r1c_covered_file_tools_c05_atomicity_move_and_python_env(tmp_path: Path, monkeypatch: Any) -> None:
     """R1c + C05: file_write, file_move (existing dest & source), python_env write/delete, and swap rollback."""
 
-    from access_control import safe_open
     from custom_tools import file_change_ledger, python_env_tool
     from custom_tools.non_interactive_file_tools import file_move, file_write
     from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
     layout, settings, reqs, cases, _file_agent = _make_file_agent_env(tmp_path, "r1c_files.db")
@@ -1517,7 +1520,7 @@ def test_r1d_turn_start_changed_records_context_shown_once_and_cached_on_retry(t
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from storage.change_ledger import ALL_FIELDS, ensure_ledger_tables
+    from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
 
     settings = _sqlite_settings(tmp_path, "r1d_ctx.db")
     with connect_sqlite(str(settings.sqlite_path)) as conn:
@@ -1812,9 +1815,9 @@ def test_c17_file_write_does_not_hold_sqlite_write_lock_during_disk_copy(
     """C17: an unrelated SQLite writer commits immediately while a file_write is mid-disk-copy."""
 
     from contextlib import contextmanager
-    from access_control import safe_open
     from custom_tools import file_change_ledger
     from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
     layout, settings, reqs, _cases, _build_agent = _make_file_agent_env(tmp_path, "c17_lock.db")
@@ -1866,7 +1869,8 @@ def test_c12_postgres_live_upgrade_single_use_and_single_winner() -> None:
     """C12: Real PostgreSQL in-place R1b->R2 upgrade, FOR UPDATE consumption, ON CONFLICT, and single-winner race."""
 
     import os
-    from storage.change_ledger import ensure_ledger_tables, unnoticed_changes
+    from storage.change_ledger_schema import ensure_ledger_tables
+    from storage.change_ledger import unnoticed_changes
     from storage.postgres_connection import connect_postgres
     from storage.sql_dialect import POSTGRES
 
@@ -2149,8 +2153,8 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
     import errno
     import logging
     import os
-    from access_control import safe_open
-    from access_control.safe_open import UnsafePath
+    from ua_kernel import safe_open
+    from ua_kernel.safe_open import UnsafePath
 
     root = tmp_path / "mount"
     root.mkdir()
@@ -2165,7 +2169,7 @@ def test_c23_safe_open_exclusive_link_fallback_when_hard_links_unsupported(
         lock_ran.append(True)
         finalize()
 
-    with caplog.at_level(logging.WARNING, logger="access_control.safe_open"):
+    with caplog.at_level(logging.WARNING, logger="ua_kernel.safe_open"):
         with safe_open.writable_file(root, ("dest.txt",), exclusive=True, around_rename=_around) as writer:
             writer.write(b"payload-from-fallback")
 
@@ -2255,10 +2259,10 @@ def test_f7_checked_write_bytes_rejects_concurrent_replacement_before_check_chan
     """F7: If another writer commits between pre-lock snapshot and ledger lock, checked_write_bytes aborts without corrupting brief/review."""
 
     from contextlib import contextmanager
-    from access_control import safe_open
     from custom_tools import file_change_ledger
     from custom_tools.path_rules import PathPolicyError
     from tests.broker_access_support import forget_task_context_keys
+    from ua_kernel import safe_open
     from tests.task_work_support import set_agent_ref
 
     layout, settings, reqs, _cases, _build_agent = _make_file_agent_env(

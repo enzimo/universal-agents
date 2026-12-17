@@ -14,7 +14,7 @@ from assistant_gateway.application.gateway_application import (
 from assistant_gateway.application.website_application import WebsiteGatewayApplication
 from assistant_gateway.attachments import gateway_staged_attachment_reader
 from assistant_gateway.channel_bridge import ChannelBridge
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.interactive_apps import INTERACTIVE_APP_EXECUTION_ADAPTER_HOST
 from assistant_gateway.interactive_apps.base import ActivityContext, BaseInteractiveApp
 from assistant_gateway.interactive_apps.builtin_registry import (
@@ -38,7 +38,7 @@ from assistant_gateway.interactive_apps.host_ports import (
 )
 from assistant_gateway.inbound_attachments import gateway_inbound_attachment_policy
 from assistant_gateway.voice import build_voice_client
-from assistant_gateway.config import resolve_activity_collector_runtime_base_url
+from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 
 logger = logging.getLogger(__name__)
 

@@ -18,7 +18,7 @@ from runtime_hosting.execution_adapters import (
     BatchExecutionAdapter,
     BatchExecutionResult,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ExecutionBackendKind,
     RunAttemptStatus,
     RunAttemptV1,

@@ -77,7 +77,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.runtime_state_repository import create_runtime_state_repository
 from tests.message_contract_support import NOW as FIXTURE_NOW

@@ -3,7 +3,7 @@
 
 import pytest
 
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     InstanceLayout,
     person_folder_name,
     workspace_scope,

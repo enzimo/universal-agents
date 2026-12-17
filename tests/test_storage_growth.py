@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.storage_capacity import (
     SpaceUse,
@@ -46,13 +46,13 @@ from assistant_gateway.storage_growth import (
 from assistant_gateway.storage_usage import GIGABYTE
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
-from knowledge_base.records import HighRevisionPage, KnowledgeActor, KnowledgeBaseStats
+from custom_messages.records.knowledge import HighRevisionPage, KnowledgeActor, KnowledgeBaseStats
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.knowledge.vocabulary import ActorKind, KnowledgeSpace, PageStatus
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.postgres_connection import DatabaseRow, UNREADABLE_POSTGRES_DSN

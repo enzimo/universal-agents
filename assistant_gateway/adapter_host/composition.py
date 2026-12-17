@@ -28,7 +28,7 @@ from assistant_gateway.attachments import gateway_staged_attachment_reader
 from assistant_gateway.inbound_attachments import gateway_inbound_attachment_policy
 from assistant_gateway.interactive_apps.host_ports import LocalInteractiveAppAttachmentStore
 from runtime_settings.interactive_apps import INTERACTIVE_APP_EXECUTION_ADAPTER_HOST
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.contracts.adapter_host_v1 import (
     AdapterAttachmentV1,
     AdapterCapabilityV1,

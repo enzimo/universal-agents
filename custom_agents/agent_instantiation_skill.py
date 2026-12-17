@@ -17,7 +17,7 @@ from custom_agents.default_tools import (
     default_tool_labels,
 )
 from custom_agents.team_templates import summarize_team_templates
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _TEMPLATE_PATH = (

@@ -43,7 +43,7 @@ from custom_tools.call_arg_rules import (
     strip_redirection_prefix,
 )
 from custom_tools.runtime_context import get_agent_ref
-from runtime_settings.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
+from ua_kernel.instance_layout import USERS_DIRNAME, InstanceLayout, WorkspaceScope
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 

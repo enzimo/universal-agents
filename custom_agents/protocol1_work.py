@@ -87,15 +87,26 @@ from custom_messages.enums import (
     TaskQueryDecision,
     TaskQueryReason,
 )
+from pydantic import MISSING
+
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key
+from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, idempotency_key, wire_dump, wire_optional
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.models import (
+    AccessDecisionBody,
+    AnswerFile,
     CredentialFieldKind,
     CredentialFormRequestBodyAdapter,
+    CredentialFormResultBody,
     CredentialVisibleKind,
+    DeliveryRefusedBody,
     PersonNotifyBodyReasonCode,
+    TaskAnswerBody,
+    TaskQuestionBody,
+    TaskRequestBody,
+    TaskResultBody,
+    ToolSetupResultBody,
 )
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.queues import QueueConsumer, agent_consumers, pool_consumer
@@ -170,7 +181,7 @@ from custom_transport.protocol1.blobs import (
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     ExpiredCallback,
     IdempotentOutboxEntry,
     OUTBOX_BACKOFF_SECONDS,
@@ -180,7 +191,7 @@ from custom_transport.protocol1.durable_outbox import (
     jetstream_for_host,
 )
 from custom_transport.nats_pull import delivery_count
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableConsumerSpec,
@@ -508,19 +519,17 @@ def decode_task_request_envelope(
     surfaced strictly as read-only fenced context (``root_request_context_text``).
     """
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.request frame body must be a mapping")
-    work = body.get("work")
-    if not isinstance(work, Mapping):
-        raise ValueError("task.request body must include work context")
+    if not isinstance(verified.body, TaskRequestBody):
+        raise ValueError("task.request frame body must be a TaskRequestBody")
+    body = verified.body
+    work = body.work
 
-    task_id = str(body["task_id"])
-    origin = str(work.get("origin") or "person_request")
+    task_id = body.task_id
+    origin = str(work.origin or "person_request")
     if origin == "person_request" and instructions_override is not None:
         instructions = instructions_override
     else:
-        instructions = str(body["instructions"])
+        instructions = body.instructions
     effective_root_context = (
         root_request_context_text
         if origin != "person_request"
@@ -530,21 +539,27 @@ def decode_task_request_envelope(
         # Defensive CG-4 guard: if a caller passed decoded root_request text via instructions_override
         # on a non-person_request frame, keep it as read-only context rather than overwriting instructions.
         effective_root_context = instructions_override
-    raw_work_root_blob = work.get("root_request")
+    raw_work_root_blob = wire_optional(work.root_request)
     effective_root_blob_ref = (
         dict(root_request_blob_ref)
         if isinstance(root_request_blob_ref, Mapping)
-        else (dict(raw_work_root_blob) if isinstance(raw_work_root_blob, Mapping) else None)
+        else (wire_dump(raw_work_root_blob) if raw_work_root_blob is not None else None)
     )
-    root_task_id = str(work.get("root_task_id") or task_id)
-    parent_task_id = _optional_str(work, "parent_task_id")
+    root_task_id = str(work.root_task_id or task_id)
+    raw_parent = wire_optional(work.parent_task_id)
+    parent_task_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent else None
     if parent_task_id is None and task_id != root_task_id:
         raise TaskRequestBindingError(
             f"Top-level task.request task_id {task_id!r} must match work.root_task_id {root_task_id!r}"
         )
-    objective_id = _optional_str(work, "objective_id")
-    reply_target, reply_id = _parse_work_reply_to(work)
-    delivery_ref = _optional_str(work, "delivery_ref")
+    raw_obj = wire_optional(work.objective_id)
+    objective_id = str(raw_obj) if isinstance(raw_obj, str) and raw_obj else None
+    reply_target = str(work.reply_to.target or "")
+    reply_id = str(work.reply_to.id or "")
+    if not reply_target or not reply_id:
+        raise ValueError("task.request work.reply_to requires target and id")
+    raw_dref = wire_optional(work.delivery_ref)
+    delivery_ref = str(raw_dref) if isinstance(raw_dref, str) and raw_dref else None
     if origin == "person_request":
         sender_roles = (
             frozenset(verified.certificate.roles) if verified.certificate is not None else frozenset()
@@ -568,45 +583,55 @@ def decode_task_request_envelope(
                     "person_request task.request requires a gateway-signed root_task authority token"
                 )
 
-    delivery_mode = str(work.get("delivery_mode") or DELIVERY_MODE_INTERACTIVE)
-    conversation_id = _optional_str(work, "conversation_id")
-    follows_task_id = _optional_str(work, "follows_task_id")
-    time_zone = _optional_str(work, "time_zone")
-    parallel_thread = bool(work.get("parallel_thread", False))
+    delivery_mode = str(wire_optional(work.delivery_mode) or DELIVERY_MODE_INTERACTIVE)
+    raw_conv = wire_optional(work.conversation_id)
+    conversation_id = str(raw_conv) if isinstance(raw_conv, str) and raw_conv else None
+    raw_follows = wire_optional(work.follows_task_id)
+    follows_task_id = str(raw_follows) if isinstance(raw_follows, str) and raw_follows else None
+    raw_tz = wire_optional(work.time_zone)
+    time_zone = str(raw_tz) if isinstance(raw_tz, str) and raw_tz else None
+    parallel_thread = bool(wire_optional(work.parallel_thread, False))
     task_context, person_ref, canonical_user_id = _resolve_task_authority(
         verified,
         task_id=task_id,
         person_resolver=person_resolver,
     )
-    decoded_attachments = decode_protocol1_attachments(body.get("attachments"))
-    raw_replied = replied_message_override if replied_message_override is not None else body.get("replied_message")
-    raw_reassignment = body.get("reassignment")
+    raw_atts = wire_optional(body.attachments)
+    decoded_attachments = decode_protocol1_attachments([wire_dump(item) for item in raw_atts] if raw_atts is not None else None)
+    raw_replied_model = wire_optional(body.replied_message)
+    raw_replied = (
+        replied_message_override
+        if replied_message_override is not None
+        else (wire_dump(raw_replied_model) if raw_replied_model is not None else None)
+    )
+    raw_reassignment = wire_optional(body.reassignment)
     reassignment_notice = (
-        decode_reassignment_notice(raw_reassignment)
-        if isinstance(raw_reassignment, Mapping)
+        decode_reassignment_notice(wire_dump(raw_reassignment))
+        if raw_reassignment is not None
         else None
     )
-    raw_intent = work.get("intent")
+    raw_intent = wire_optional(work.intent)
     decoded_intent_version: Optional[int] = None
     decoded_intent_text: Optional[str] = None
-    if isinstance(raw_intent, Mapping):
-        raw_i_text = str(raw_intent.get("text") or "").strip()
+    if raw_intent is not None:
+        raw_i_text = str(raw_intent.text or "").strip()
         if raw_i_text:
             decoded_intent_text = normalize_intent_text(raw_i_text, max_chars=_NOTE_TEXT_MAX)
-            raw_i_ver = raw_intent.get("version")
+            raw_i_ver = raw_intent.version
             decoded_intent_version = (
                 max(0, int(raw_i_ver))
                 if isinstance(raw_i_ver, int) and not isinstance(raw_i_ver, bool)
                 else 0
             )
 
-    raw_deadline = work.get("deadline")
+    raw_deadline = wire_optional(work.deadline)
     decoded_deadline_at: Optional[str] = None
     decoded_deadline_rule: Optional[str] = None
-    if isinstance(raw_deadline, Mapping):
-        decoded_deadline_at = _optional_str(raw_deadline, "at")
-        decoded_deadline_rule = _optional_str(raw_deadline, "rule")
-    decoded_expected_offline_until = _optional_str(work, "expected_offline_until")
+    if raw_deadline is not None:
+        decoded_deadline_at = str(raw_deadline.at) if raw_deadline.at else None
+        decoded_deadline_rule = str(raw_deadline.rule) if raw_deadline.rule else None
+    raw_offline = wire_optional(work.expected_offline_until)
+    decoded_expected_offline_until = str(raw_offline) if isinstance(raw_offline, str) and raw_offline else None
 
     task = Task(
         task_id=task_id,
@@ -1102,34 +1127,38 @@ def decode_task_answer_envelope(
     from the verified ``authority`` token via ``person_resolver``.
     """
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("task.answer frame body must be a mapping")
-    question_id = str(body["question_id"])
-    task_id = str(body["task_id"])
+    if not isinstance(verified.body, TaskAnswerBody):
+        raise ValueError("task.answer frame body must be a TaskAnswerBody")
+    body = verified.body
+    question_id = body.question_id
+    task_id = body.task_id
     task_context, person_ref, canonical_user_id = _resolve_task_authority(
         verified,
         task_id=task_id,
         person_resolver=person_resolver,
     )
-    selected_choices = tuple(
-        str(item) for item in (body.get("selected_choice_ids") or ()) if isinstance(item, str) and item
-    )
-    decision = _optional_str(body, "decision")
-    raw_text_file = body.get("text_file")
-    text_file = dict(raw_text_file) if isinstance(raw_text_file, Mapping) else None
-    attachments = _extract_answer_attachments(body.get("attachments"))
-    decoded_attachments = decode_protocol1_attachments(body.get("attachments"))
+    raw_choices = wire_optional(body.selected_choice_ids)
+    selected_choices = tuple(str(item) for item in (raw_choices or ()) if isinstance(item, str) and item)
+    raw_decision = wire_optional(body.decision)
+    decision = str(raw_decision) if isinstance(raw_decision, str) and raw_decision else None
+    raw_text_file = wire_optional(body.text_file)
+    text_file = wire_dump(raw_text_file) if raw_text_file is not None else None
+    raw_atts = wire_optional(body.attachments)
+    att_dicts = [wire_dump(item) for item in raw_atts] if raw_atts is not None else None
+    attachments = _extract_answer_attachments(att_dicts)
+    decoded_attachments = decode_protocol1_attachments(att_dicts)
+    raw_text = wire_optional(body.text)
     answer_text = (
         answer_text_override
         if answer_text_override is not None
-        else str(body.get("text") or decision or "")
+        else str(raw_text or decision or "")
     )
+    raw_replied = wire_optional(body.replied_message)
     query = TaskQuery(
         task_query_id=question_id,
         query_type=MessageMetaType.RESPONSE,
         message=answer_text,
-        replied_message=decode_replied_message(body.get("replied_message")),
+        replied_message=decode_replied_message(wire_dump(raw_replied) if raw_replied is not None else None),
         attachments=decoded_attachments,
         parent_task_id=task_id,
         selected_choice_ids=list(selected_choices),
@@ -1596,13 +1625,13 @@ def decode_credential_form_result_envelope(
 ) -> DecodedProtocol1CredentialFormResult:
     """Translate a verified protocol 1 ``credential.form.result`` into an agent-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("credential.form.result frame body must be a mapping")
-    form_id = str(body["form_id"])
-    task_id = str(body["task_id"])
-    status = str(body["status"])
-    wire_flow = str(body["flow"])
+    if not isinstance(verified.body, CredentialFormResultBody):
+        raise ValueError("credential.form.result frame body must be a CredentialFormResultBody")
+    body = verified.body
+    form_id = body.form_id
+    task_id = body.task_id
+    status = body.status
+    wire_flow = body.flow
     internal_flow = {
         "collect": "credential_collection",
         "manual_signup": "manual_signup",
@@ -1613,50 +1642,53 @@ def decode_credential_form_result_envelope(
 
     metadata: dict[str, Any] = {"flow": internal_flow}
     expires_at: Optional[datetime] = None
-    credential = body.get("credential")
-    if isinstance(credential, Mapping):
-        raw_fields = credential.get("fields")
-        if isinstance(raw_fields, Sequence) and not isinstance(raw_fields, (str, bytes)):
+    credential = wire_optional(body.credential)
+    if credential is not None:
+        raw_fields = wire_optional(credential.fields)
+        if raw_fields is not None:
             fields_map: dict[str, dict[str, Any]] = {}
             for item in raw_fields:
-                if not isinstance(item, Mapping):
-                    continue
-                name = str(item.get("name") or "").strip()
+                name = str(item.name or "").strip()
                 if not name:
                     continue
-                visibility = str(item.get("visibility") or "secret")
+                visibility = str(item.visibility or "secret")
                 is_secret = visibility == "secret"
                 field_meta: dict[str, Any] = {
-                    "kind": str(item.get("kind") or "custom"),
+                    "kind": str(item.kind or "custom"),
                     "visibility": visibility,
-                    "value_source": str(item.get("value_source") or "user_input"),
+                    "value_source": str(item.value_source or "user_input"),
                     "secret": is_secret,
                 }
-                if not is_secret and isinstance(item.get("value"), str) and item["value"]:
-                    field_meta["value"] = item["value"]
+                raw_val = wire_optional(getattr(item, "value", MISSING))
+                if not is_secret and isinstance(raw_val, str) and raw_val:
+                    field_meta["value"] = raw_val
                 fields_map[name] = field_meta
             metadata["fields"] = fields_map
-        purpose = _optional_str(credential, "purpose")
-        if purpose is not None:
-            metadata["purpose"] = purpose
-        raw_expires = _optional_str(credential, "expires_at")
-        if raw_expires is not None:
+        raw_purpose = wire_optional(credential.purpose)
+        if isinstance(raw_purpose, str) and raw_purpose:
+            metadata["purpose"] = raw_purpose
+        raw_expires = wire_optional(credential.expires_at)
+        if isinstance(raw_expires, str) and raw_expires:
             expires_at = parse_timestamp(raw_expires)
             metadata["expires_at"] = raw_expires
 
+    raw_display = wire_optional(body.display_name)
+    raw_broker_sid = wire_optional(body.broker_session_id)
+    raw_msg = wire_optional(body.message)
+    raw_err = wire_optional(body.error)
     result_content = SecureCredentialCollectionResult(
         credential_request_id=form_id,
         parent_task_id=task_id,
         status=status,
-        continue_task=bool(body["continue_task"]),
-        credential_key=str(body["credential_key"]),
-        service_name=str(body["service_name"]),
-        display_name=_optional_str(body, "display_name"),
-        broker_session_id=_optional_str(body, "broker_session_id"),
+        continue_task=bool(body.continue_task),
+        credential_key=body.credential_key,
+        service_name=body.service_name,
+        display_name=str(raw_display) if isinstance(raw_display, str) and raw_display else None,
+        broker_session_id=str(raw_broker_sid) if isinstance(raw_broker_sid, str) and raw_broker_sid else None,
         metadata=metadata,
         expires_at=expires_at,
-        message=str(body.get("message") or ""),
-        error=_optional_str(body, "error"),
+        message=str(raw_msg or ""),
+        error=str(raw_err) if isinstance(raw_err, str) and raw_err else None,
     )
     sender_is_gateway, issuer_agent = _verified_sender_gateway_info(verified)
     sender_id = issuer_agent if issuer_agent is not None else verified.frame.issuer.runtime
@@ -1701,22 +1733,25 @@ def decode_tool_setup_result_envelope(
 ) -> DecodedProtocol1ToolSetupResult:
     """Translate a verified protocol 1 ``tool.setup.result`` into an agent-internal ``MessageEnvelope``."""
 
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
-        raise ValueError("tool.setup.result frame body must be a mapping")
-    setup = body.get("setup")
-    if not isinstance(setup, Mapping):
-        raise ValueError("tool.setup.result body must include setup")
-    setup_request_id = str(body["setup_request_id"])
-    task_id = str(body["task_id"])
-    tool_id = str(body["tool_id"])
-    status = str(body["status"])
-    kind = str(setup["type"])
-    owner = str(setup["owner"])
-    step_id = _optional_str(setup, "step_id")
+    if not isinstance(verified.body, ToolSetupResultBody):
+        raise ValueError("tool.setup.result frame body must be a ToolSetupResultBody")
+    body = verified.body
+    setup = body.setup
+    setup_request_id = body.setup_request_id
+    task_id = body.task_id
+    tool_id = body.tool_id
+    status = body.status
+    kind = str(setup.type)
+    owner = str(setup.owner)
+    raw_step = wire_optional(getattr(setup, "step_id", MISSING))
+    step_id = str(raw_step) if isinstance(raw_step, str) and raw_step else None
     if kind == TOOL_SETUP_EXTERNAL_STEP and not step_id:
         raise ValueError("tool.setup.result external_step requires setup.step_id")
 
+    raw_label = wire_optional(body.account_label)
+    raw_reason = wire_optional(body.reason_code)
+    raw_msg = wire_optional(body.message)
+    raw_link = wire_optional(body.link_id)
     result_content = ToolSetupResultV1(
         setup_request_id=setup_request_id,
         parent_task_id=task_id,
@@ -1724,13 +1759,13 @@ def decode_tool_setup_result_envelope(
         tool_id=tool_id,
         kind=kind,
         owner=owner,
-        source=str(body["source"]),
-        attempt=int(body["attempt"]),
-        account_label=_optional_str(body, "account_label"),
-        needs_administrator=bool(body["needs_administrator"]),
-        reason_code=_optional_str(body, "reason_code"),
-        message=str(body.get("message") or ""),
-        link_id=_optional_str(body, "link_id"),
+        source=body.source,
+        attempt=int(body.attempt),
+        account_label=str(raw_label) if isinstance(raw_label, str) and raw_label else None,
+        needs_administrator=bool(body.needs_administrator),
+        reason_code=str(raw_reason) if isinstance(raw_reason, str) and raw_reason else None,
+        message=str(raw_msg or ""),
+        link_id=str(raw_link) if isinstance(raw_link, str) and raw_link else None,
         broker_session_id=None,
         step_id=step_id,
     )
@@ -2735,9 +2770,12 @@ class AgentProtocol1WorkBridge:
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         if kind == "access.decision":
             decoded_decision = decode_access_decision(delivery.verified)
-            raw_body = delivery.verified.raw.get("body")
-            raw_status = raw_body.get("status") if isinstance(raw_body, Mapping) else None
-            status_payload = dict(raw_status) if isinstance(raw_status, Mapping) else {"state": decoded_decision.state}
+            typed_dec = delivery.verified.body
+            status_payload = (
+                wire_dump(typed_dec.status)
+                if isinstance(typed_dec, AccessDecisionBody)
+                else {"state": decoded_decision.state}
+            )
             # C29 / F5: If request_access is actively awaiting the initial verdict for this request_id,
             # verify sender/audience, atomically pop & wake the waiter once, record replay, and skip
             # the paused-turn resume handler. Because _notify_pending_access_request pops the waiter
@@ -2819,13 +2857,17 @@ class AgentProtocol1WorkBridge:
         *,
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
-        body = delivery.verified.raw.get("body")
-        refused_message_id = (
-            str(body.get("refused_message_id") or "") if isinstance(body, Mapping) else ""
-        )
-        refused_kind = str(body.get("refused_kind") or "") if isinstance(body, Mapping) else ""
-        refused_reason = str(body.get("reason") or "") if isinstance(body, Mapping) else ""
-        refused_task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_refused = delivery.verified.body
+        if isinstance(typed_refused, DeliveryRefusedBody):
+            refused_message_id = typed_refused.refused_message_id
+            refused_kind = typed_refused.refused_kind
+            refused_reason = typed_refused.reason
+            refused_task_id = str(wire_optional(typed_refused.task_id, "") or "")
+        else:
+            refused_message_id = ""
+            refused_kind = ""
+            refused_reason = ""
+            refused_task_id = ""
         self._logger.warning(
             "Agent received delivery.refused on control queue. "
             "event=agent_delivery_refused_received agent_id=%s taken_over_from=%s "
@@ -2874,16 +2916,16 @@ class AgentProtocol1WorkBridge:
                 expected_kind=expected_kind,
                 expected_id=expected_id,
             )
-        body = delivery.verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_req = delivery.verified.body
+        task_id = typed_req.task_id if isinstance(typed_req, TaskRequestBody) else ""
         instructions_override: Optional[str] = None
         replied_override: Optional[Mapping[str, Any]] = None
         root_request_context_text: Optional[str] = None
         root_request_blob_ref: Optional[dict[str, Any]] = None
-        work = body.get("work") if isinstance(body, Mapping) else None
-        origin = str(work.get("origin") or "person_request") if isinstance(work, Mapping) else "person_request"
-        raw_root_blob = work.get("root_request") if isinstance(work, Mapping) else None
-        if isinstance(raw_root_blob, Mapping):
+        origin = str(typed_req.work.origin or "person_request") if isinstance(typed_req, TaskRequestBody) else "person_request"
+        raw_root_blob_model = wire_optional(typed_req.work.root_request) if isinstance(typed_req, TaskRequestBody) else None
+        raw_root_blob = wire_dump(raw_root_blob_model) if raw_root_blob_model is not None else None
+        if raw_root_blob is not None:
             if self._blob_store is None:
                 self._logger.warning(
                     "Agent refused protocol 1 task.request with work.root_request because UA1_BLOBS is unavailable. "
@@ -3062,8 +3104,8 @@ class AgentProtocol1WorkBridge:
         work_ledger = self._work_ledger()
         if work_ledger is None:
             return
-        raw_body = verified.raw.get("body")
-        body_map = raw_body if isinstance(raw_body, Mapping) else {}
+        typed_body = verified.body
+        body_task_id = str(wire_optional(getattr(typed_body, "task_id", MISSING), "") or "").strip() if typed_body is not None else ""
         resolved_tid = await asyncio.to_thread(
             self._resolve_ledger_owner_task_id,
             work_ledger,
@@ -3079,7 +3121,7 @@ class AgentProtocol1WorkBridge:
         if kind == "task.question":
             # C48: Capture the asking worker run's custody_token at question receipt so
             # handback+re-claim before lead relay/link/answer is still detected accurately.
-            child_tid = str(body_map.get("task_id") or task_id or "").strip()
+            child_tid = body_task_id or str(task_id or "").strip()
             if child_tid:
                 custody_repo = getattr(self, "team_custody_repo", None)
                 if custody_repo is not None:
@@ -3124,7 +3166,7 @@ class AgentProtocol1WorkBridge:
             root_tid_for_intent = (
                 (owner_row.root_task_id if owner_row is not None else None)
                 or resolved_tid
-                or str(body_map.get("task_id") or "").strip()
+                or body_task_id
             )
             custody_repo = getattr(self, "team_custody_repo", None)
             if custody_repo is not None and root_tid_for_intent and hasattr(custody_repo, "get_request_intent"):
@@ -3147,7 +3189,7 @@ class AgentProtocol1WorkBridge:
                     current_request_intent_version = ledger_iv
         changes = build_ledger_effect_changes(
             kind,
-            body_map,
+            wire_dump(typed_body) if typed_body is not None else {},
             event_id=event_id,
             task_id=resolved_tid,
             direction="inbound",
@@ -3223,19 +3265,14 @@ class AgentProtocol1WorkBridge:
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         _ = taken_over_from_agent_id
-        body = delivery.verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_res = delivery.verified.body
+        task_id = typed_res.task_id if isinstance(typed_res, TaskResultBody) else ""
         if self._on_task_result is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
         answer_text_override: Optional[str] = None
-        outcome = body.get("outcome") if isinstance(body, Mapping) else None
-        raw_answer = outcome.get("answer") if isinstance(outcome, Mapping) else None
-        raw_text_file = (
-            raw_answer.get("text_file")
-            if isinstance(raw_answer, Mapping) and raw_answer.get("form") == "file"
-            else None
-        )
-        if isinstance(raw_text_file, Mapping):
+        raw_answer = wire_optional(getattr(typed_res.outcome, "answer", MISSING)) if isinstance(typed_res, TaskResultBody) else None
+        raw_text_file = wire_dump(raw_answer.text_file) if isinstance(raw_answer, AnswerFile) else None
+        if raw_text_file is not None:
             if self._blob_store is None:
                 self._logger.warning(
                     "Agent refused delegated task.result with file answer because UA1_BLOBS is unavailable. "
@@ -3282,8 +3319,8 @@ class AgentProtocol1WorkBridge:
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         _ = taken_over_from_agent_id
-        body = delivery.verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_q = delivery.verified.body
+        task_id = typed_q.task_id if isinstance(typed_q, TaskQuestionBody) else ""
         if self._on_task_question is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
         decoded = decode_agent_task_question(
@@ -3309,8 +3346,8 @@ class AgentProtocol1WorkBridge:
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_ans = verified.body
+        task_id = typed_ans.task_id if isinstance(typed_ans, TaskAnswerBody) else ""
         if self._on_task_answer is None:
             raise DeliveryRefused("task_unknown", task_id=task_id or None)
         sender_is_gateway, _issuer_agent = _verified_sender_gateway_info(verified)
@@ -3355,8 +3392,9 @@ class AgentProtocol1WorkBridge:
         ):
             return await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
         answer_text_override: Optional[str] = None
-        raw_text_file = body.get("text_file") if isinstance(body, Mapping) else None
-        if isinstance(raw_text_file, Mapping):
+        raw_text_file_model = wire_optional(typed_ans.text_file) if isinstance(typed_ans, TaskAnswerBody) else None
+        raw_text_file = wire_dump(raw_text_file_model) if raw_text_file_model is not None else None
+        if raw_text_file is not None:
             if self._blob_store is None:
                 self._logger.warning(
                     "Agent refused protocol 1 task.answer with text_file because UA1_BLOBS is unavailable. "
@@ -3559,8 +3597,8 @@ class AgentProtocol1WorkBridge:
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_cfr = verified.body
+        task_id = typed_cfr.task_id if isinstance(typed_cfr, CredentialFormResultBody) else ""
         sender_is_gateway, _ = _verified_sender_gateway_info(verified)
         if not sender_is_gateway:
             self._logger.warning(
@@ -3630,8 +3668,8 @@ class AgentProtocol1WorkBridge:
         taken_over_from_agent_id: Optional[str] = None,
     ) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        task_id = str(body.get("task_id") or "") if isinstance(body, Mapping) else ""
+        typed_tsr = verified.body
+        task_id = typed_tsr.task_id if isinstance(typed_tsr, ToolSetupResultBody) else ""
         sender_is_gateway, _ = _verified_sender_gateway_info(verified)
         if not sender_is_gateway:
             self._logger.warning(
@@ -7808,7 +7846,7 @@ def _configured_gateway_response_route(agent: Any) -> Optional[str]:
         cached_route = cache[1]
         return cached_route if isinstance(cached_route, str) else None
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         cfg = GatewayInstanceConfig.load_for_process(config_path)
         route = str(cfg.manager.response_queue_name or "").strip() or None
@@ -8360,7 +8398,7 @@ async def _resolve_delegated_task_authority(
         )
         task_manager = getattr(agent, "task_manager", None)
         candidate_root = (
-            task_manager.resolve_root_task_id(task.parent_task_id)
+            task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
             if task_manager is not None and task.parent_task_id
             else task.task_id
         ) or task.task_id
@@ -8392,7 +8430,7 @@ async def _resolve_delegated_task_authority(
     if not root_task_id:
         task_manager = getattr(agent, "task_manager", None)
         if task_manager is not None and task.parent_task_id:
-            root_task_id = task_manager.resolve_root_task_id(task.parent_task_id)
+            root_task_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task.parent_task_id)
         root_task_id = root_task_id or task.task_id
 
     if authority is None:
@@ -9244,7 +9282,7 @@ def build_agent_protocol1_work_bridge(
     except Exception:  # noqa: BLE001
         pass
     from assistant_gateway.attachments import read_outgoing_attachment_bytes
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.agent_requests import agent_blob_store, blob_store_for_host, host_loop_runner
     from custom_agents.contract_drain_state import is_contract_draining
     from custom_agents.protocol1_custody_runtime import (

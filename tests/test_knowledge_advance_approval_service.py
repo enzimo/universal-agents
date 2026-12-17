@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import pytest
 
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import PUBLISHED_WITH_ADVANCE_APPROVAL, DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ChangeKind, ContributionKind, PageStatus
+from ua_kernel.knowledge.vocabulary import ChangeKind, ContributionKind, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from tests.knowledge_support import agent, knowledge_storage, person

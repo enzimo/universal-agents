@@ -14,7 +14,7 @@ from mcp_control.registry import (
     _new_record,
     descriptor_from_server_config,
 )
-from runtime_hosting.execution_contracts import ManagedServiceV1, ServiceKind
+from custom_messages.contracts.execution_v1 import ManagedServiceV1, ServiceKind
 
 
 EndpointResolver = Callable[[ManagedServiceV1], str]

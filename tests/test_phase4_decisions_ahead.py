@@ -49,8 +49,8 @@ from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -1039,7 +1039,11 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
                 "produced_message_id": _uuid7_like(),
             },
         }
-        verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        verified = make_test_verified_frame(
+            "ledger.fact",
+            body,
             frame=SimpleNamespace(
                 message_id=msg_id,
                 kind="ledger.fact",
@@ -1377,10 +1381,10 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
         ],
         "deliver_to": {"delivery_ref": "dr_Wm9vbVJvb21XZWJDaGF0"},
     }
-    body_model("schedules.install")[0].validate_python(install_body)
+    install_model = body_model("schedules.install")[0].validate_python(install_body)
 
     # 1. Team lead installs schedule with decisions_ahead -> validated and persisted.
-    sched, _ = ops._build_schedule_from_install(lead_actor, install_body, resolved_instruction="Check status.")
+    sched, _ = ops._build_schedule_from_install(lead_actor, install_model, resolved_instruction="Check status.")
     assert sched.payload_meta is not None
     assert sched.payload_meta.decisions_ahead == [
         {"decision_id": "da_sched_res", "kind": DECISION_FORWARD_RESULT},
@@ -1401,7 +1405,7 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
     # 2. Worker and gateway actors are refused from setting decisions_ahead on schedules.install.
     for unauthorized in (worker_actor, gw_actor):
         with pytest.raises(ScheduleInstallRefused) as ref_exc:
-            ops._build_schedule_from_install(unauthorized, install_body, resolved_instruction="Check status.")
+            ops._build_schedule_from_install(unauthorized, install_model, resolved_instruction="Check status.")
         assert ref_exc.value.outcome == "not_allowed"
 
     # 3. Duplicate kind from lead is refused as invalid_request.
@@ -1410,8 +1414,9 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
         {"decision_id": "da_1", "kind": DECISION_FORWARD_RESULT},
         {"decision_id": "da_2", "kind": DECISION_FORWARD_RESULT},
     ]
+    bad_model = body_model("schedules.install")[0].validate_python(bad_body)
     with pytest.raises(ScheduleInstallRefused) as dup_exc:
-        ops._build_schedule_from_install(lead_actor, bad_body, resolved_instruction="Check status.")
+        ops._build_schedule_from_install(lead_actor, bad_model, resolved_instruction="Check status.")
     assert dup_exc.value.outcome == "invalid_request"
 
     # 4. Disabling the schedule atomically clears decisions_ahead; removing drops the schedule.
@@ -1545,12 +1550,12 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
             "task.result",
             {
                 "task_id": edge_run_id,
+                "sequence": 2,
+                "summary": "Direct edge result",
                 "outcome": {
                     "state": "completed",
-                    "summary": "Direct edge result",
                     "answer": {"form": "text", "text": "Direct edge result"},
                     "custody_token": 1,
-                    "sequence": 2,
                 },
             },
             issuer_agent="worker_sched_edge",
@@ -1620,12 +1625,12 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
             "task.result",
             {
                 "task_id": lead_run_id,
+                "sequence": 2,
+                "summary": "Nightly metrics ready: 99.98% uptime.",
                 "outcome": {
                     "state": "completed",
-                    "summary": "Nightly metrics ready: 99.98% uptime.",
                     "answer": {"form": "text", "text": "Nightly metrics ready: 99.98% uptime."},
                     "custody_token": 1,
-                    "sequence": 2,
                 },
             },
             issuer_agent="worker_sched_1",

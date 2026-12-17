@@ -26,13 +26,14 @@ from custom_messages.contracts.access_v2 import (
     TeamPersonV1,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_transport.protocol1.durable_receiver import DurableDelivery
-from storage.backends import STORAGE_BACKEND_SQLITE
+from protocol1_durable.durable_receiver import DurableDelivery
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
 from storage.team_custody_repository import NewTaskCustodyRequest
 from tests.access_decision_support import build_grant
 from tests.protocol1_custody_support import make_new_custody_request, seed_custody_task
+from tests.team_services_support import make_test_verified_frame
 
 
 def sqlite_settings(tmp_path: Path, name: str = "state.db") -> StorageSettings:
@@ -268,17 +269,21 @@ def make_durable_delivery(
     raw: dict[str, Any] = {"kind": kind, "message_id": msg_id, "body": body}
     if raw_authority is not None:
         raw["authority"] = raw_authority
-    verified = SimpleNamespace(
+    verified = make_test_verified_frame(
+        kind,
+        body,
         frame=frame,
-        body=body,
         raw=raw,
         certificate=SimpleNamespace(
+            installation=installation,
+            runtime=issuer_runtime,
             roles=cert_roles,
             agent_types=agent_types,
             connection_class=connection_class,
         ),
         session=session,
         authority=authority,
+        strict=False,
     )
     admission = ReplayAdmission(
         receiver_scope=receiver_scope,

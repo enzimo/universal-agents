@@ -9,7 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_transport.nats_adapter import (
     JetStreamAccountUsage,
     JetStreamStreamList,
@@ -241,7 +241,7 @@ class NatsGatewayManagerRuntime:
                     load_nats_account_signing_keys,
                     sign_cli_inspector_jwt,
                 )
-                from runtime_settings.instance_layout import InstanceLayout
+                from ua_kernel.instance_layout import InstanceLayout
 
                 layout = InstanceLayout.at(self.settings.layout_root)
                 if account_signing_keys_path(layout).exists():

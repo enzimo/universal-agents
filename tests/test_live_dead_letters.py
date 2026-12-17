@@ -38,7 +38,7 @@ import nats.js.errors
 import pytest
 from nats.js.api import AckPolicy, ConsumerConfig
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
 from custom_messages.wire.encoding import b64url
@@ -62,7 +62,7 @@ from custom_transport.protocol1.live import LiveHost
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from team_services.dead_letters import (

@@ -19,7 +19,7 @@ from custom_tools.openshell_sandboxes import (
     instance_sandboxes,
     sandbox_name,
 )
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name, workspace_scope
 
 FAKE_OPENSHELL = """#!/bin/sh
 # Records each call; "sandbox list --names" prints the created names.

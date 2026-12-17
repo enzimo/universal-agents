@@ -125,7 +125,7 @@ def _make_manager(db_path: Path, *, task_id: str = TASK_ID, meta: MessageMeta | 
 def _reload_manager(db_path: Path) -> TaskManager:
     mgr = TaskManager(db_path=str(db_path))
     mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    mgr.restore_runtime_state()
+    mgr.runtime_snapshot_coordinator.restore_runtime_state()
     return mgr
 
 

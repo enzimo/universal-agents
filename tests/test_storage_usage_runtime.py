@@ -28,7 +28,7 @@ from custom_agents.storage_usage_runtime import (
     record_manager_usage,
 )
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.conversation_repository import create_conversation_repository

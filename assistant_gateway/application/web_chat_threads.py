@@ -22,7 +22,7 @@ snooze); a dismissed thread comes back as soon as anything new is posted.
 Open pages read the list every two seconds (``web_chat_thread_states``), so a
 wake shows within seconds without a background job.
 
-Each row also carries its agent trail (``assistant_gateway.domain.agent_trail``):
+Each row also carries its agent trail (``ua_kernel.gateway_domain.agent_trail``):
 the last turns, the person's and each agent type's, and who works on the
 thread's running request now (``request_agents_service.working``), both with
 the names the page shows. A change to the trail changes the list's revision;
@@ -49,10 +49,10 @@ from typing import Mapping, Protocol
 
 from assistant_gateway.application.person_maintenance import is_person_maintenance_session_key
 from assistant_gateway.application.request_agents_service import WorkingAgent, agent_name
-from assistant_gateway.domain.agent_trail import EMPTY_TRAIL, AgentTrailUnreadable, ThreadTrail, decode_thread_trail
+from ua_kernel.gateway_domain.agent_trail import EMPTY_TRAIL, AgentTrailUnreadable, ThreadTrail, decode_thread_trail
 from assistant_gateway.application.proactive_delivery import is_proactive_session_key
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import ThreadHiddenAs, WebChatThreadRecord
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import ThreadHiddenAs, WebChatThreadRecord
 
 LOGGER = logging.getLogger(__name__)
 

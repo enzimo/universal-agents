@@ -6,7 +6,7 @@
     {
       "filename": "TransferManifestV1.schema.json",
       "model": "TransferManifestV1",
-      "sha256": "352861276fb73bc205e6d9a0f5bad0267fc9b3c5567b0df79d7572ad3b9a85f9"
+      "sha256": "c7750eb5a09f4d89259c01cbb28f58bf0b76919cd295e99f4ea98b84afcfc8de"
     },
     {
       "filename": "SectionDocumentV1.schema.json",
@@ -91,7 +91,7 @@
     {
       "filename": "GatewayInstanceConfig.schema.json",
       "model": "GatewayInstanceConfig",
-      "sha256": "bcc778cfe498a4f127862281c3c5cbd60bc688039d2286f6f02e7744e64cf926"
+      "sha256": "9fee97349670c3e87067c46554af118051dfd1f5b3a8e44b3af9d7d5744013d9"
     },
     {
       "filename": "AgentCatalogDocument.schema.json",
@@ -216,7 +216,7 @@
         "GatewayInstanceConfig"
       ],
       "record_model": "SettingV1",
-      "schema_version": 31
+      "schema_version": 32
     },
     {
       "name": "operator_secrets",

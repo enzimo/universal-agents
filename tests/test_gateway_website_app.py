@@ -16,7 +16,7 @@ import pytest
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )
@@ -893,7 +893,7 @@ async def test_workspace_browser_shows_members_their_own_folder_and_renders_safe
     """Every signed-in team member may browse: members see only their own folder,
     administrators also the shared area. Roles come from the team, not the browser."""
 
-    from runtime_settings.instance_layout import person_folder_name
+    from ua_kernel.instance_layout import person_folder_name
 
     config = _config(tmp_path)
     config.interactive_apps.internal_website.web_chat_enabled = True

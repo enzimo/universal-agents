@@ -19,7 +19,7 @@ from assistant_gateway.application.operational_control import (
     GatewayContextDebugControlRequest,
 )
 from assistant_gateway.bootstrap import bootstrap_instance
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     DeliverySettings,
     GatewayInstanceConfig,
 )

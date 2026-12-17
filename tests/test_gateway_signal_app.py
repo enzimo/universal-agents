@@ -13,7 +13,7 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 import assistant_gateway.interactive_apps.signal as signal_module
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests.application_test_doubles import (
     application_from as GatewayApplicationFacade,
     interactive_app_runtime_from,

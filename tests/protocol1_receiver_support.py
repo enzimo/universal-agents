@@ -19,7 +19,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import sign_authority_token
 from custom_messages.wire.trust import TrustStore
 from custom_transport.protocol1.dead_letters import dlq_stream_name
-from custom_transport.protocol1.durable_outbox import JS_ERR_STREAM_FULL
+from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost

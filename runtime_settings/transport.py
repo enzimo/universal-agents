@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 import os
 from typing import Any, Final, Mapping, Optional
-from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator, model_validator
 from custom_messages.contracts.runtime_v1 import TRANSPORT_NATS
 from default_values import (
@@ -18,6 +17,12 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.values import MAX_INT64, whole_number
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.nats_endpoints import (
+    is_local_nats_endpoint,
+    nats_endpoint_host,
+    validate_nats_endpoints_tls_policy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,14 +69,7 @@ def refuse_retired_presence_setting(config: Any) -> None:
         )
 
 
-# Shared NATS user/password login and static .creds files were deleted in 0.10 (owner
-# decisions 88 and 89): every installation runs in NATS operator mode with one short-lived
-# user JWT per process.
-REMOVED_NATS_AUTH_ENV_VARS: Final[tuple[str, ...]] = (
-    "NATS_USER",
-    "NATS_PASSWORD",
-    "NATS_CREDENTIALS_FILE",
-)
+# Retired 0.9 transport config fields corresponding to REMOVED_NATS_AUTH_ENV_VARS.
 RETIRED_NATS_AUTH_SETTINGS: Final[tuple[tuple[str, str], ...]] = (
     ("transport", "nats_user"),
     ("transport", "nats_password"),
@@ -88,7 +86,6 @@ _REMOVED_NATS_AUTH_GUIDANCE: Final = (
 )
 
 
-_LOOPBACK_NATS_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
 NATS_TLS_CA_CERT_ENV: Final = "NATS_TLS_CA_CERT"
 NATS_TLS_CLIENT_CERT_ENV: Final = "NATS_TLS_CLIENT_CERT"
 NATS_TLS_CLIENT_KEY_ENV: Final = "NATS_TLS_CLIENT_KEY"
@@ -105,99 +102,6 @@ def split_nats_servers(raw: object) -> list[str]:
     """Split a comma-separated NATS_SERVERS / NATS_URL value into stripped non-empty endpoints."""
 
     return [item.strip() for item in str(raw or "").split(",") if item.strip()]
-
-
-def nats_endpoint_host(endpoint: str) -> str:
-    """Return the hostname of a NATS endpoint without credentials, or ``<invalid>`` when unparseable."""
-
-    candidate = str(endpoint or "").strip()
-    if not candidate:
-        return "<empty>"
-    try:
-        parsed = urlsplit(candidate if "://" in candidate else f"nats://{candidate}")
-    except ValueError:
-        return "<invalid>"
-    return (parsed.hostname or "").strip() or "<invalid>"
-
-
-def is_local_nats_endpoint(endpoint: str) -> bool:
-    """Whether ``endpoint`` targets the loopback NATS host (127.0.0.1, localhost, or ::1)."""
-
-    host = nats_endpoint_host(endpoint).lower()
-    return host in _LOOPBACK_NATS_HOSTS
-
-
-def validate_nats_endpoints_tls_policy(
-    endpoints: Any,
-    *,
-    allow_loopback_plaintext: bool = True,
-    setting_name: str | None = None,
-) -> tuple[str, ...]:
-    """Validate that every non-loopback NATS endpoint uses ``tls://`` and no list mixes plaintext with TLS.
-
-    Returns a normalized tuple of endpoints. Never includes raw endpoint strings in error
-    messages so embedded URL credentials (``user:password@``) can never leak into logs or
-    refusal text. Loopback endpoints (``127.0.0.1``, ``localhost``, ``::1``) may use plaintext
-    ``nats://`` when ``allow_loopback_plaintext`` is True, unless mixed in the same server list
-    with ``tls://`` endpoints (``nats-py`` enforces TLS uniformly across every server in a
-    client's pool).
-    """
-
-    normalized: list[str] = []
-    has_tls = False
-    has_plaintext = False
-    where = f" in {setting_name}" if setting_name else ""
-    for raw in endpoints:
-        endpoint = str(raw or "").strip()
-        if not endpoint:
-            continue
-        try:
-            parsed = urlsplit(endpoint if "://" in endpoint else f"nats://{endpoint}")
-        except ValueError:
-            raise ValueError(
-                f"Unreadable NATS address{where}: cannot parse URL. "
-                "Provide a valid tls:// address for external NATS servers or a loopback nats:// address."
-            ) from None
-        scheme = (parsed.scheme or "nats").lower()
-        host = nats_endpoint_host(endpoint)
-        if host in {"<empty>", "<invalid>"}:
-            raise ValueError(
-                f"Unreadable NATS address{where}: missing or invalid hostname. "
-                "Provide a valid tls:// address for external NATS servers or a loopback nats:// address."
-            )
-        local = host.lower() in _LOOPBACK_NATS_HOSTS
-        if scheme == "tls":
-            has_tls = True
-            normalized.append(endpoint)
-            continue
-        if scheme == "nats" and local and allow_loopback_plaintext:
-            has_plaintext = True
-            normalized.append(endpoint)
-            continue
-        if scheme == "nats+tls":
-            raise ValueError(
-                f"Unsupported NATS scheme {scheme}://{host}{where}: "
-                "nats-py does not accept nats+tls://; switch to tls:// "
-                "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA)."
-            )
-        if scheme == "nats":
-            raise ValueError(
-                f"Plaintext NATS endpoint ({scheme}:// host {host!r}){where} is refused for non-loopback connections: "
-                "switch external NATS URLs to tls:// before starting "
-                "(and set transport.tls.ca_cert_path or NATS_TLS_CA_CERT if using a private CA). "
-                "Loopback endpoints (127.0.0.1, localhost, ::1) remain allowed on nats://."
-            )
-        raise ValueError(
-            f"Unsupported NATS endpoint scheme ({scheme}:// host {host!r}){where}: "
-            "use tls:// for external NATS servers (or nats:// for loopback 127.0.0.1, localhost, ::1)."
-        )
-    if has_tls and has_plaintext:
-        raise ValueError(
-            f"Mixed plaintext nats:// and tls:// NATS endpoints{where} are refused: "
-            "nats-py applies TLS to every server in a connection pool. "
-            "Use tls:// for every server in the list, or loopback nats:// only."
-        )
-    return tuple(normalized)
 
 
 def reject_plaintext_remote_nats_env_vars(env: Mapping[str, str] | None = None) -> None:

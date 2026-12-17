@@ -57,7 +57,10 @@ from custom_tools.code_sandbox import (
 from custom_tools.openshell_sandboxes import OpenShellSandboxError, ensure_sandbox, workspace_mount
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from runtime_hosting.process_run import PROCESS_RUN_ENV_PREFIX
-from runtime_settings.security import SECURITY_LAYER_MODE_BROKER, SECURITY_LAYER_MODE_OPENSHELL
+from runtime_settings.security import (
+    SECURITY_LAYER_MODE_OPENSHELL,
+    security_layer_mode as _security_layer_mode,
+)
 from custom_tools.shell_execution import (
     AnyCancel,
     CancelSignal,
@@ -181,10 +184,6 @@ def _plan_command_with_rtk(
             plan.diagnostic,
         )
     return plan
-
-
-def _security_layer_mode() -> str:
-    return os.getenv("SECURITY_LAYER_MODE", SECURITY_LAYER_MODE_BROKER).strip().lower()
 
 
 def _openshell_workdir(host_work_dir: str) -> str:

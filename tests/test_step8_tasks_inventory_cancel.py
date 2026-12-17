@@ -35,8 +35,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from runtime_settings.instance_config import GatewayInstanceConfig
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
@@ -60,7 +60,7 @@ from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.authority_tokens import command_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity, HostKeys
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore

@@ -7,8 +7,8 @@ from typing import Any
 
 import pytest
 
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import TransferError, export_source, export_team, import_team
@@ -84,7 +84,7 @@ def _transfer(tmp_path: Path, config_path: Path, *, dry_run: bool = False):
 
 
 def test_people_arrive_with_their_roles_accounts_and_sign_ins(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     plan, target = _transfer(tmp_path, _old_instance(tmp_path))
 

@@ -317,7 +317,7 @@ async def test_gateway_stored_data_wires_attachment_copies_dir_into_upload_reten
 ) -> None:
     from types import SimpleNamespace
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import _stored_data
 
     config = GatewayInstanceConfig.create(

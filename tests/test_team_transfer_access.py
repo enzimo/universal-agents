@@ -23,11 +23,11 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
-from runtime_settings.instance_layout import person_folder_name
+from ua_kernel.instance_layout import person_folder_name
 from storage.access_repository import AccessRepository
 from team_transfer.access import AccessSection
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
@@ -105,10 +105,10 @@ def _old_instance(tmp_path: Path) -> tuple[Path, Path]:
 def test_export_waits_for_unconfirmed_external_effects_to_be_reconciled(tmp_path: Path) -> None:
     from datetime import timedelta
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessRequestV1
     from storage.access_repository import DecisionClaim, DecisionRecovery
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
 
     config_path, _datasets = _old_instance(tmp_path)
     store = AccessRepository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
@@ -133,7 +133,7 @@ def test_export_waits_for_unconfirmed_external_effects_to_be_reconciled(tmp_path
 
 
 def test_lasting_access_arrives_and_what_would_dangle_is_refused(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config_path, datasets = _old_instance(tmp_path)
     out = tmp_path / "team.uatransfer"
@@ -179,7 +179,7 @@ def test_imported_agent_access_and_blocks_still_control_real_decisions(tmp_path:
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
     from access_control.entities import AgentPrincipal, PersonPrincipal, agent_role_resolver
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config_path, _datasets = _old_instance(tmp_path)
     store = AccessRepository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
@@ -249,7 +249,7 @@ def _export_and_import(tmp_path: Path, config_path: Path):
 
 
 def _target_store(target: Path) -> AccessRepository:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return AccessRepository(GatewayInstanceConfig.load(target / "instance_config.yaml").manager_storage_settings)
 

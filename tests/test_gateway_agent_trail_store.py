@@ -18,9 +18,9 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.agent_trail import TrailAgent, decode_thread_trail
-from assistant_gateway.domain.history import GatewayHistoryScope
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.agent_trail import TrailAgent, decode_thread_trail
+from ua_kernel.gateway_domain.history import GatewayHistoryScope
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_KIND_INTERACTIVE,
     REQUEST_KIND_TASK_STEERING,
     RUN_STATE_RUNNING,

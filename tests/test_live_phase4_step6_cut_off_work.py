@@ -64,7 +64,7 @@ from custom_messages.wire.trust import sign_state
 from team_services.sessions import SESSION_LIFETIME, session_key
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     STATUS_PENDING_SIGN,
     Protocol1DurableOutbox,
 )

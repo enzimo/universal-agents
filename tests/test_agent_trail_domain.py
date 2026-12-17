@@ -1,10 +1,10 @@
-"""Web Chat's agent trail rules (assistant_gateway.domain.agent_trail): pure, so every count is checked here."""
+"""Web Chat's agent trail rules (ua_kernel.gateway_domain.agent_trail): pure, so every count is checked here."""
 
 from __future__ import annotations
 
 import pytest
 
-from assistant_gateway.domain.agent_trail import (
+from ua_kernel.gateway_domain.agent_trail import (
     EMPTY_TRAIL,
     PERSON,
     TRAIL_LIMIT,

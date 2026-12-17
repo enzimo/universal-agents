@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Protocol
 
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     SYSTEM_NOTIFICATION_MESSAGE_TYPE,
     TOOL_SETUP_MESSAGE_TYPE,
 )
@@ -113,7 +113,7 @@ class GatewayDeliveryAttachmentResolver(Protocol):
         """Return the attachments that may cross a channel boundary.
 
         Files must sit in ``person_id``'s folder or the shared team/ and
-        agents/ folders (runtime_settings.instance_layout).
+        agents/ folders (ua_kernel.instance_layout).
         """
 
 

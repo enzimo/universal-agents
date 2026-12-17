@@ -14,7 +14,7 @@ import tempfile
 from typing import Protocol
 
 from runtime_hosting.artifacts import ArtifactStore
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     BuildAttestationV1,
     CodeArtifactV1,

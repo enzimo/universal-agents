@@ -51,14 +51,14 @@ from assistant_gateway.application.website_application import (
     WebChatThreadAction,
     web_chat_threads_revision,
 )
-from assistant_gateway.domain.agent_trail import (
+from ua_kernel.gateway_domain.agent_trail import (
     TRAIL_REQUESTS_READ,
     TrailAgent,
     encode_thread_trail,
     thread_trail,
 )
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import ThreadHiddenAs, WebChatThreadRecord
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import ThreadHiddenAs, WebChatThreadRecord
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from runtime_settings.appearance import (
     DarkMetalAppearanceSettings,

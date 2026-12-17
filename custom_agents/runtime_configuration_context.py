@@ -244,8 +244,8 @@ def _load_instance_config_snapshot(
     if not path.exists():
         return None, f"instance_config_path does not exist: {path}", None
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
-        from assistant_gateway.runtime_config import (
+        from runtime_settings.instance_config import GatewayInstanceConfig
+        from runtime_settings.runtime_config import (
             build_runtime_config_from_instance_config,
         )
 
@@ -282,7 +282,7 @@ def _schedule_workers_in_effect(agent: Any) -> dict[str, Any]:
         limits = current_worker_limits(agent)
         configured = _string_or_none(_safe_agent_attr(agent, "instance_config_path"))
         if configured:
-            from assistant_gateway.config import GatewayInstanceConfig
+            from runtime_settings.instance_config import GatewayInstanceConfig
 
             source = str(GatewayInstanceConfig.load_saved(configured).config_path)
         else:

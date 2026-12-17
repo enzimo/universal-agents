@@ -34,11 +34,11 @@ from assistant_gateway.application.broker_session_watch import (
     BrokerSessionOutcome,
 )
 from assistant_gateway.application.interactive_commands import GatewayCommandRequest
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     TOOL_SETUP_MESSAGE_TYPE,
     TOOL_SETUP_UNAVAILABLE_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.request_state import ToolSetupRecord
+from ua_kernel.gateway_domain.request_state import ToolSetupRecord
 from assistant_gateway.gateway import UserGateway
 from custom_messages.contracts.credentials_v1 import ToolSetupRequestV1, ToolSetupResultV1
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -473,7 +473,7 @@ async def chat_setup_gateway(tmp_path, fake_broker):  # noqa: F811 - the importe
 
 
 def _closings(events: list) -> list:
-    from assistant_gateway.domain.message_types import TOOL_SETUP_RESULT_MESSAGE_TYPE
+    from ua_kernel.gateway_domain.message_types import TOOL_SETUP_RESULT_MESSAGE_TYPE
 
     return [event for event in events if event.message_type == TOOL_SETUP_RESULT_MESSAGE_TYPE]
 
@@ -911,7 +911,7 @@ async def test_f8_fifth_and_sixth_external_step_refusal_counts_attempt_per_step_
     """F8 / DI-2: refusing the 5th and 6th external_step on a tool counts attempt per step_id (<= 3) and publishes."""
 
     from assistant_gateway.application.tool_setup import REASON_ADMIN_REQUIRED, SetupRefused
-    from assistant_gateway.domain.request_state import TOOL_SETUP_STATUS_WAITING, ToolSetupRecord
+    from ua_kernel.gateway_domain.request_state import TOOL_SETUP_STATUS_WAITING, ToolSetupRecord
 
     gateway, _broker, transport, _events = chat_setup_gateway
     setups = gateway._credential_workflow.tool_setups

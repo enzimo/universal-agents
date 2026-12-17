@@ -35,13 +35,13 @@ try:
 except ImportError:
     load_dotenv = None
 
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.runtime_config import (
+from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_settings.runtime_config import (
     build_runtime_config_from_instance_config as _build_runtime_config_from_instance_config,
     is_instance_config_document,
     non_empty_env as _non_empty_env,
 )
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )
@@ -56,7 +56,7 @@ from config_loader import (
     resolve_agent_type_settings,
     set_config,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from custom_agents.agent_host import process_host_for
 from custom_transport.unexpected_close import (
     DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS,
@@ -352,7 +352,7 @@ def _operator_authority_verifier(context: OperatorContext) -> Any:
         return existing
     if context.instance_root is None:
         return AuthorityTokenVerifier(None, people=AccessRepository(context.storage_settings))
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(context.instance_root)
     if not layout.trust_bootstrap_path.exists():
@@ -702,7 +702,7 @@ def _fail_persisted_runtime_task(
         row_team_id,
         row_owner_named_agent_type,
     )
-    restored = task_manager.restore_runtime_snapshot_rows(rows)
+    restored = task_manager.runtime_snapshot_coordinator.restore_runtime_snapshot_rows(rows)
     if not restored:
         raise RuntimeError(
             f"Failed to restore persisted runtime snapshot for owner_agent_id={owner_agent_id} before operator failure."

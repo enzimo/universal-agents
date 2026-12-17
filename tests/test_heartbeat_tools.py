@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_tools.providers.heartbeat import (

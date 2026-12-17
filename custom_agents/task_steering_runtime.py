@@ -117,7 +117,10 @@ from custom_agents.shared_work_text import (
 )
 from custom_agents.timed_waits import TIMED_WAIT_KIND, TIMED_WAIT_RESPONSE_KIND
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_messages.records.tool_setup_runs import (
+    TOOL_SETUP_RUN_KIND,
+    TOOL_SETUP_RUN_RESPONSE_KIND,
+)
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
     CHANGE_REVIEW_BLOCKER,
@@ -949,8 +952,10 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         session.start_notes = TurnStartNotes.append_trailing_directive(
             getattr(session, "start_notes", None), task_id, pending_recovery_directive
         )
+    from custom_agents.turn_registry import end_turn, start_turn
+
     # A resumed turn is a new turn: it gets its own stop for its commands.
-    tool_stop = agent._set_active_execution_context(task_id)
+    tool_stop = start_turn(agent, task_id)
     shutdown_cancelled = False
     try:
         try:
@@ -983,7 +988,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         await stop_tool_calls(tool_stop, agent._logger, reason=TURN_CANCELLED_REASON)
         raise
     finally:
-        agent._clear_active_execution_context()
+        end_turn(agent)
         await agent._refresh_self_agent_state()
         if not shutdown_cancelled:
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
@@ -1118,7 +1123,10 @@ async def _run_resumed_turn(
     )
 
     try:
-        content = await agent._execute_turn_decision_outbox(
+        from custom_agents import turn_action_outbox_runtime
+
+        content = await turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=outcome.decision,
             incoming_content=session.msg_content,
             incoming_header=session.msg_header,
@@ -1486,7 +1494,7 @@ def _pending_guidance_state(manager: Any, task_id: str) -> tuple[dict[str, TaskS
     info = manager.get_task_info(task_id)
     pending, _seen = _saved_proactive_guidance(
         info,
-        lambda batch_id: manager.get_turn_action_batch(batch_id) is not None,
+        lambda batch_id: manager.runtime_operations_coordinator.get_turn_action_batch(batch_id) is not None,
     )
     openable = frozenset(attachment.attachment_id for attachment in TaskAttachments.load(info, None).own)
     return pending, openable
@@ -1729,7 +1737,7 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         task_info: Any = None,
         kept_now: Sequence[UserTaskAttachment] = (),
     ) -> None:
-        from custom_transport.protocol1.durable_receiver import DeliveryRefused
+        from protocol1_durable.durable_receiver import DeliveryRefused
 
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
         agent._logger.warning(
@@ -1768,7 +1776,7 @@ async def apply_person_task_steer(
 
     # Imported here: the gateway's command-line runs import this module and must not load
     # the protocol 1 wire models (tests/test_gateway_message_host.py).
-    from custom_transport.protocol1.durable_receiver import DeliveryRefused
+    from protocol1_durable.durable_receiver import DeliveryRefused
 
     task_id = task_info.task.task_id
     text = (decoded.guidance_text or "").strip()

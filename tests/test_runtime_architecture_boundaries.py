@@ -345,9 +345,9 @@ def test_resolved_runtime_import_cycles_cannot_return(
 
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
-MAX_ALL_IMPORT_MODULE_SCCS = 3
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 112
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 108
+MAX_ALL_IMPORT_MODULE_SCCS = 1
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 85
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 85
 
 
 def _assert_shrink_only_counts(
@@ -451,21 +451,12 @@ def test_old_permission_system_paths_stay_deleted() -> None:
     assert [path for path in OLD_PERMISSION_SYSTEM_PATHS if (REPO_ROOT / path).exists()] == []
 
 
-# PR #305 (5a8b8dec) merged release/0.10 into main, restoring team_transfer modules
-# that secure_tool_broker imports directly. Keep assistant_gateway/custom_agents/
-# custom_tools/strands strictly forbidden and freeze loaded team_transfer modules shrink-only.
+# Remaining team_transfer modules still loaded via secure_tool_broker.credential_transfer_api
+# (SECTION_UPGRADES mutable registry). Pure transfer codecs live in ua_kernel.transfer.
 _FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
     {
         "team_transfer",
-        "team_transfer.container",
-        "team_transfer.crypto",
-        "team_transfer.errors",
-        "team_transfer.export_requests",
-        "team_transfer.format",
-        "team_transfer.private_files",
         "team_transfer.sections",
-        "team_transfer.team_ids",
-        "team_transfer.titles",
     }
 )
 
@@ -581,32 +572,15 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
     assert violations == []
 
 
-# PR #305 (5a8b8dec) merged release/0.10 into main without transfer_codec, so
-# broker and gateway import these exact team_transfer helper modules. Frozen shrink-only
-# until Phase 2 extracts the leaf codec package.
+# Remaining broker imports of team_transfer (mutable SECTION_UPGRADES and section registry).
+# Pure transfer codecs and export request models live in ua_kernel.transfer.
 _FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
     {
-        ("secure_tool_broker/credential_transfer.py", "team_transfer.crypto"),
-        ("secure_tool_broker/credential_transfer.py", "team_transfer.team_ids"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.container"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.crypto"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.format"),
         ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.team_ids"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.crypto"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.export_requests"),
         ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.titles"),
     }
 )
-_FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS = frozenset(
-    {
-        ("assistant_gateway/application/broker_sign_in.py", "team_transfer.export_requests"),
-        ("assistant_gateway/application/commands/team_export.py", "team_transfer.export_requests"),
-        ("assistant_gateway/application/team_exports.py", "team_transfer.export_requests"),
-        ("assistant_gateway/config.py", "team_transfer.runtime_guard"),
-    }
-)
+_FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 
 def test_broker_does_not_import_agent_gateway_or_strands_runtimes() -> None:
@@ -843,7 +817,7 @@ def test_website_capabilities_cannot_flatten_into_the_core_application() -> None
 
 def test_gateway_application_layer_is_runtime_neutral() -> None:
     forbidden_prefixes = (
-        "assistant_gateway.config",
+        "runtime_settings.instance_config",
         "assistant_gateway.gateway",
         "assistant_gateway.store",
         "custom_agents",
@@ -872,8 +846,7 @@ def test_public_application_contracts_remain_typed_and_persistence_neutral() -> 
         REPO_ROOT / "custom_messages/contracts/installed_permissions_v1.py",
     )
     forbidden_import_prefixes = (
-        "assistant_gateway.domain",
-        "assistant_gateway.ports.repositories",
+        "ua_kernel.gateway_domain",
         "assistant_gateway.store",
         "storage",
     )
@@ -1039,10 +1012,9 @@ def test_capability_attachments_and_tool_groups_are_gone() -> None:
             7,
             25,
         ),
-        ("custom_agents/strands_agent.py", "UniversalAgent", 230, 1_815),
-        # Statement budget recalibrated from 1355 to 1379 after Phase 4 steering,
-        # cutoff/stand-in, and Web Chat windowing updates (#292, #294, #296, #304, #319).
-        ("custom_agents/task_manager.py", "TaskManager", 207, 1_379),
+        # Recalibrated from (134, 1_615) after PR #344 added 5 telemetry methods on UniversalAgent.
+        ("custom_agents/strands_agent.py", "UniversalAgent", 139, 1_640),
+        ("custom_agents/task_manager.py", "TaskManager", 96, 1_156),
         (
             "secure_tool_broker/service.py",
             "SecureToolBrokerService",
@@ -1097,8 +1069,6 @@ NATS_CLIENT_MODULES = frozenset(
         "custom_transport/protocol1/blobs.py",
         "custom_transport/protocol1/bucket_reads.py",
         "custom_transport/protocol1/dead_letters.py",
-        "custom_transport/protocol1/durable_outbox.py",
-        "custom_transport/protocol1/durable_receiver.py",
         "custom_transport/protocol1/joining.py",
         "custom_transport/protocol1/live.py",
         "custom_transport/protocol1/mapping_check.py",
@@ -1107,6 +1077,8 @@ NATS_CLIENT_MODULES = frozenset(
         "installation_authority/revocation.py",
         "installation_authority/service.py",
         "instance_upgrades/gateway_work.py",
+        "protocol1_durable/durable_outbox.py",
+        "protocol1_durable/durable_receiver.py",
         "team_services/lock.py",
     }
 )
@@ -1363,10 +1335,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 27
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 28
-MAX_ALL_IMPORT_PKG_SCC = 29
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 37
+MAX_TOP_LEVEL_PKG_SCC = 17
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 12
+MAX_ALL_IMPORT_PKG_SCC = 20
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -1634,19 +1606,19 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.change_review_runtime": 3,
     "custom_agents.contract_drain": 8,
     "custom_agents.contract_drain_state": 1,
-    "custom_agents.control_runtime": 18,
+    "custom_agents.control_runtime": 17,
     "custom_agents.conversation_attachments": 1,
     "custom_agents.custody_loss": 6,
-    "custom_agents.delegated_work_runtime": 16,
+    "custom_agents.delegated_work_runtime": 15,
     "custom_agents.delegation_wake": 3,
     "custom_agents.endpoint_refresh": 1,
     "custom_agents.execution_lanes_runtime": 39,
     "custom_agents.history_cleanup": 3,
-    "custom_agents.internal_improvement_runtime": 41,
+    "custom_agents.internal_improvement_runtime": 40,
     "custom_agents.knowledge_curation_runtime": 1,
     "custom_agents.label_intent": 1,
     "custom_agents.lead_steering_runtime": 3,
-    "custom_agents.lease_loss_wind_down": 35,
+    "custom_agents.lease_loss_wind_down": 34,
     "custom_agents.live_controls": 6,
     "custom_agents.liveness_observation": 4,
     "custom_agents.local_schedule_policy": 3,
@@ -1658,7 +1630,6 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.model_failover_runtime": 7,
     "custom_agents.model_tool_limit": 2,
     "custom_agents.objective_work_completion": 2,
-    "custom_agents.orphaned_subtasks": 2,
     "custom_agents.orphaned_work_takeover": 14,
     "custom_agents.paused_wait_resume": 12,
     "custom_agents.pending_report_runtime": 2,
@@ -1683,7 +1654,7 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.schedule_worker_settings": 1,
     "custom_agents.scheduled_run_contexts": 1,
     "custom_agents.scheduled_run_failures": 4,
-    "custom_agents.scheduled_runtime": 99,
+    "custom_agents.scheduled_runtime": 94,
     "custom_agents.sent_files_runtime": 9,
     "custom_agents.shared_work_runtime": 4,
     "custom_agents.skill_catalog_runtime": 13,
@@ -1695,26 +1666,26 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.status_findings": 2,
     "custom_agents.storage_usage_runtime": 4,
     "custom_agents.strands_agent": 6,
-    "custom_agents.strands_agent_builder": 13,
+    "custom_agents.strands_agent_builder": 12,
     "custom_agents.strands_parts": 2,
     "custom_agents.strands_team": 4,
     "custom_agents.stuck_schedules": 4,
     "custom_agents.stuck_tasks": 3,
     "custom_agents.stuck_work": 5,
-    "custom_agents.subtask_watchdog_runtime": 20,
+    "custom_agents.subtask_watchdog_runtime": 19,
     "custom_agents.system_schedule_changes": 1,
     "custom_agents.task_admission_runtime": 4,
     "custom_agents.task_context_runtime": 2,
     "custom_agents.task_custody": 2,
     "custom_agents.task_manager_ports": 6,
     "custom_agents.task_manager_terminalization": 1,
-    "custom_agents.task_message_runtime": 2,
+    "custom_agents.task_message_runtime": 1,
     "custom_agents.task_queue_notifications": 3,
-    "custom_agents.task_queue_safety": 7,
-    "custom_agents.task_state_transitions": 10,
-    "custom_agents.task_steering_runtime": 61,
+    "custom_agents.task_queue_safety": 4,
+    "custom_agents.task_state_transitions": 4,
+    "custom_agents.task_steering_runtime": 58,
     "custom_agents.task_terminalization_runtime": 7,
-    "custom_agents.team_directory": 25,
+    "custom_agents.team_directory": 24,
     "custom_agents.timed_wait_runtime": 8,
     "custom_agents.tool_loading": 1,
     "custom_agents.tool_setup_runtime": 1,
@@ -1724,7 +1695,7 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.verified_sender": 2,
     "custom_agents.work_ledger": 1,
     "custom_agents.worker_handback_runtime": 39,
-    "custom_agents.worker_interruption_escalation": 11,
+    "custom_agents.worker_interruption_escalation": 10,
     "custom_agents.worker_pool_controller": 19,
     "custom_agents.worker_pool_reviews": 1,
     "custom_agents.worker_result_reports": 1,
@@ -1745,8 +1716,8 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
     "custom_tools.providers.worker_pools": 3,
     "custom_tools.task_uploads": 1,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 128
-MAX_R1_PRIVATE_FIELD_SITES = 1028
+MAX_R1_PRIVATE_FIELD_CHANNELS = 126
+MAX_R1_PRIVATE_FIELD_SITES = 1000
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -1839,14 +1810,12 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
 
 
-# Ratchet 8: instance_upgrades import boundary (permanent modules frozen shrink-only until 0.11).
+# Ratchet 8: instance_upgrades import boundary (permanent modules have zero imports).
 ALLOWED_INSTANCE_UPGRADES_IMPORTERS = frozenset(
     {
         "assistant_cli",
         "docker.launch_headless",
         "docker.run_bundle",
-        "team_transfer.control",
-        "team_transfer.protocol1_ids",
     }
 )
 
@@ -1905,9 +1874,9 @@ FROZEN_SILENT_BROAD_EXCEPTS_BY_FILE: dict[str, int] = {
     "custom_transport/nats_pull.py": 3,
     "custom_transport/protocol1/bucket_reads.py": 1,
     "custom_transport/protocol1/dead_letters.py": 1,
-    "custom_transport/protocol1/durable_receiver.py": 1,
     "custom_transport/protocol1/host_runtime.py": 1,
     "custom_transport/protocol1/trust_reader.py": 1,
+    "protocol1_durable/durable_receiver.py": 1,
     "runtime_hosting/ssh.py": 4,
     "secure_tool_broker/credential_catalog_store.py": 1,
     "secure_tool_broker/janitor.py": 1,
@@ -2043,6 +2012,500 @@ def test_os_process_execution_module_ratchet() -> None:
     _assert_shrink_only_set(exec_mods, FROZEN_OS_PROCESS_EXEC_MODULES, label="OS process execution module")
 
 
+def _find_package_edge_violations(
+    graph: dict[str, set[str]],
+    src_prefix: str,
+    *,
+    forbidden_prefix: str | None = None,
+    allowed_prefix: str | None = None,
+) -> list[tuple[str, str]]:
+    """Find edges out of ``src_prefix`` matching ``forbidden_prefix`` or outside ``allowed_prefix``.
+
+    Fails closed (raises AssertionError) if ``src_prefix`` or ``forbidden_prefix`` matches zero
+    modules in ``graph``, preventing silent green tests after a rename.
+    """
+    src_mods = [
+        mod
+        for mod in sorted(graph)
+        if mod == src_prefix or mod.startswith(src_prefix + ".")
+    ]
+    assert src_mods, f"No modules in graph match src_prefix={src_prefix!r}"
+    if forbidden_prefix is not None:
+        all_mods = set(graph) | {dst for targets in graph.values() for dst in targets}
+        assert any(
+            mod == forbidden_prefix or mod.startswith(forbidden_prefix + ".")
+            for mod in all_mods
+        ), f"No modules in graph match forbidden_prefix={forbidden_prefix!r}"
+    violations: list[tuple[str, str]] = []
+    for mod in src_mods:
+        for dst in sorted(graph[mod]):
+            if forbidden_prefix is not None and (
+                dst == forbidden_prefix or dst.startswith(forbidden_prefix + ".")
+            ):
+                violations.append((mod, dst))
+            elif allowed_prefix is not None and (
+                dst != allowed_prefix and not dst.startswith(allowed_prefix + ".")
+            ):
+                violations.append((mod, dst))
+    return violations
+
+
+def _find_non_root_importers(
+    graph: dict[str, set[str]],
+    target_module: str,
+    allowed_roots: frozenset[str],
+) -> list[str]:
+    """Find non-root production modules importing ``target_module`` (fails closed if missing)."""
+    all_mods = set(graph) | {dst for targets in graph.values() for dst in targets}
+    assert target_module in all_mods, f"Target module {target_module!r} not found in graph"
+    return sorted(
+        mod
+        for mod, targets in graph.items()
+        if mod != target_module and mod not in allowed_roots and target_module in targets
+    )
+
+
+# Canonical owner for every symbol extracted out of a higher layer into a lower-layer
+# module. No other project module may be used as a re-export shim for these symbols.
+_CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
+    "ACCOUNTS_COMMAND": "ua_kernel.chat_commands",
+    "ACCOUNTS_MODEL_SUBJECT": "ua_kernel.chat_commands",
+    "ACCOUNTS_PRIVATE": "ua_kernel.chat_commands",
+    "ACCOUNTS_SHARE": "ua_kernel.chat_commands",
+    "accounts_command": "ua_kernel.chat_commands",
+    "atomic_write_bytes": "ua_kernel.atomic_io",
+    "sha256_bytes": "ua_kernel.atomic_io",
+    "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
+    "REMOVED_SIGNING_KEY_ENV_VARS": "ua_kernel.removed_env_vars",
+    "REMOVED_NATS_AUTH_ENV_VARS": "ua_kernel.removed_env_vars",
+    "SECRETS_SOURCE_ENV_FILE": "ua_kernel.secrets_source",
+    "FACT_SUMMARY_MIN_CHARS_KEY": "ua_kernel.memory_defaults",
+    "FACT_SUMMARY_MAX_CHARS_KEY": "ua_kernel.memory_defaults",
+    "DEFAULT_FACT_SUMMARY_MIN_CHARS": "ua_kernel.memory_defaults",
+    "DEFAULT_FACT_SUMMARY_MAX_CHARS": "ua_kernel.memory_defaults",
+    "nats_endpoint_host": "ua_kernel.nats_endpoints",
+    "is_local_nats_endpoint": "ua_kernel.nats_endpoints",
+    "validate_nats_endpoints_tls_policy": "ua_kernel.nats_endpoints",
+    "argv_from_params": "ua_kernel.cli_argv",
+    "KnowledgeWriteLimits": "ua_kernel.knowledge.limits",
+    "ARTIFACT_SWEEP_LOCK_FILENAME": "ua_kernel.artifact_locks",
+    "ArtifactIntegrityError": "ua_kernel.artifact_locks",
+    "artifact_store_lock": "ua_kernel.artifact_locks",
+    "PERSON_ROLE_OWNER": "ua_kernel.person_roles",
+    "PERSON_ROLE_ADMIN": "ua_kernel.person_roles",
+    "PERSON_ROLE_MEMBER": "ua_kernel.person_roles",
+    "PERSON_ROLES": "ua_kernel.person_roles",
+    "ADMINISTRATOR_ROLES": "ua_kernel.person_roles",
+    "ROLES_THAT_KEEP_A_HOLDER": "ua_kernel.person_roles",
+    "normalized_roles": "ua_kernel.person_roles",
+    "effective_roles": "ua_kernel.person_roles",
+    "is_owner": "ua_kernel.person_roles",
+    "is_administrator": "ua_kernel.person_roles",
+    "parse_person_role": "ua_kernel.person_roles",
+    "DEFAULT_CONTEXT_LIFETIME": "ua_kernel.identity_defaults",
+    "ISSUER_GATEWAY": "ua_kernel.identity_defaults",
+    "ISSUER_SCHEDULER": "ua_kernel.identity_defaults",
+    "ScheduleMutationOperation": "storage.schedule_permits",
+    "ScheduleMutationAuthorityMode": "storage.schedule_permits",
+    "authority_mode_for_approval": "storage.schedule_permits",
+    "SystemScheduleMutationDenied": "storage.schedule_permits",
+    "is_system_managed_schedule": "storage.schedule_permits",
+    "effective_system_schedule_kind": "storage.schedule_permits",
+    "schedule_control_state_payload": "storage.schedule_permits",
+    "schedule_control_state_digest": "storage.schedule_permits",
+    "schedule_reviewed_state_digest": "storage.schedule_permits",
+    "schedule_reviewed_change_digest": "storage.schedule_permits",
+    "schedule_mutation_digest": "storage.schedule_permits",
+    "ScheduleMutationPermit": "storage.schedule_permits",
+    "build_schedule_mutation_permit": "storage.schedule_permits",
+    "require_schedule_mutation_permit": "storage.schedule_permits",
+    "encrypted_member": "ua_kernel.transfer.format",
+    "default_adapter_registry": "external_adapters",
+    "CHANGE_LEDGER_TABLE": "storage.change_ledger_schema",
+    "CHANGE_REQUESTS_TABLE": "storage.change_ledger_schema",
+    "CHANGE_REVIEWS_TABLE": "storage.change_ledger_schema",
+    "CHANGE_CASES_TABLE": "storage.change_ledger_schema",
+    "CHANGE_PERSON_COLUMN": "storage.change_ledger_schema",
+    "ALL_FIELDS": "storage.change_ledger_schema",
+    "CHANGED_FIELDS_COLUMN": "storage.change_ledger_schema",
+    "OLDER_ENTRY_FIELDS": "storage.change_ledger_schema",
+    "RECORD_LABEL_COLUMN": "storage.change_ledger_schema",
+    "TOKEN_DIGEST_COLUMN": "storage.change_ledger_schema",
+    "ROOT_TASK_ID_COLUMN": "storage.change_ledger_schema",
+    "NOTICED_POSITION_COLUMN": "storage.change_ledger_schema",
+    "RequestState": "storage.change_ledger_schema",
+    "ledger_table_statements": "storage.change_ledger_schema",
+    "ensure_ledger_tables": "storage.change_ledger_schema",
+    "is_result_folder_name": "custom_tools.research_names",
+    "result_folder_name": "custom_tools.research_names",
+    "task_folder_name": "custom_tools.research_names",
+    "safe_slug": "custom_tools.research_names",
+    "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
+    "security_layer_mode": "runtime_settings.security",
+    "website_base_url": "runtime_settings.network",
+}
+
+
+def _find_moved_symbol_reimport_violations(
+    trees_by_rel: dict[str, ast.AST],
+    canonical_owners: dict[str, str],
+) -> list[str]:
+    """Fail if any file imports a moved symbol from a non-owner project module (no shims)."""
+    offenders: list[str] = []
+    for relative, tree in sorted(trees_by_rel.items()):
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom) or not node.module or node.level:
+                continue
+            for alias in node.names:
+                owner = canonical_owners.get(alias.name)
+                if owner is not None and node.module != owner:
+                    offenders.append(
+                        f"{relative}:{node.lineno} imports {alias.name} from {node.module} (owner: {owner})"
+                    )
+    return offenders
+
+
+def test_moved_symbols_are_imported_only_from_canonical_owners() -> None:
+    trees = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in _security_scoped_python_files()
+    }
+    offenders = _find_moved_symbol_reimport_violations(trees, _CANONICAL_MOVED_SYMBOL_OWNERS)
+    assert offenders == [], f"Moved symbol(s) imported via non-owner shim: {offenders}"
+
+
+def test_custom_transport_does_not_import_runtime_settings() -> None:
+    """DT < DP9c invariant: custom_transport/ must have zero runtime imports from runtime_settings."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "custom_transport", forbidden_prefix="runtime_settings"
+    )
+    assert violations == [], f"custom_transport imports runtime_settings: {violations}"
+
+
+def test_ua_kernel_has_zero_upward_project_imports() -> None:
+    """DK invariant: ua_kernel/ may import only stdlib, third-party packages, and ua_kernel.*."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "ua_kernel", allowed_prefix="ua_kernel"
+    )
+    assert violations == [], f"ua_kernel has upward project import(s): {violations}"
+
+
+def test_storage_does_not_import_assistant_gateway() -> None:
+    """DS < DP1 invariant: storage/ must have zero imports from assistant_gateway."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="assistant_gateway"
+    )
+    assert violations == [], f"storage imports assistant_gateway: {violations}"
+
+
+def test_storage_does_not_import_custom_agents() -> None:
+    """Storage repositories must not import agent runtime modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="custom_agents"
+    )
+    assert violations == [], f"storage imports custom_agents: {violations}"
+
+
+def test_storage_does_not_import_knowledge_base() -> None:
+    """Storage repositories must not import knowledge_base service modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="knowledge_base"
+    )
+    assert violations == [], f"storage imports knowledge_base: {violations}"
+
+
+def test_storage_does_not_import_runtime_hosting() -> None:
+    """Storage repositories must not import runtime_hosting orchestration modules."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "storage", forbidden_prefix="runtime_hosting"
+    )
+    assert violations == [], f"storage imports runtime_hosting: {violations}"
+
+
+# Remaining storage imports into access_control, runtime_settings, and custom_transport
+# (frozen shrink-only). storage.change_ledger -> access_control.authority_verifier uses the
+# process-wide verifier and stays pinned until Phase 3 injects a verifier port.
+_FROZEN_STORAGE_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("storage.agent_launch_repository", "runtime_settings.schedule_workers"),
+        ("storage.agent_launch_repository", "runtime_settings.worker_pools"),
+        ("storage.change_ledger", "access_control.authority_verifier"),
+        ("storage.protocol1_replay_ledger", "custom_transport.protocol1.replay"),
+    }
+)
+_STORAGE_PINNED_UPWARD_PREFIXES: tuple[str, ...] = (
+    "access_control",
+    "runtime_settings",
+    "custom_transport",
+)
+
+
+def _find_storage_pinned_upward_edges(
+    graph: dict[str, set[str]],
+) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for prefix in _STORAGE_PINNED_UPWARD_PREFIXES:
+        found.update(_find_package_edge_violations(graph, "storage", forbidden_prefix=prefix))
+    return found
+
+
+def test_storage_remaining_upward_imports_are_pinned_shrink_only() -> None:
+    """Pin storage's remaining imports from access_control, runtime_settings, and custom_transport."""
+    seen = _find_storage_pinned_upward_edges(_runtime_module_graph())
+    unexpected = sorted(seen - _FROZEN_STORAGE_UPWARD_IMPORTS)
+    assert unexpected == [], f"New storage upward import(s) outside frozen pin: {unexpected}"
+    stale = sorted(_FROZEN_STORAGE_UPWARD_IMPORTS - seen)
+    assert stale == [], f"Stale _FROZEN_STORAGE_UPWARD_IMPORTS entries — remove: {stale}"
+
+
+_FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("runtime_settings.agents", "access_catalog.catalog"),
+        ("runtime_settings.approval_cutover", "mcp_control.registry"),
+        ("runtime_settings.approval_cutover", "storage.config"),
+        ("runtime_settings.approval_cutover", "storage.schedule_worker_repository"),
+        ("runtime_settings.configuration", "runtime_hosting.manifest_rendering"),
+        ("runtime_settings.configuration", "runtime_hosting.manifests"),
+        ("runtime_settings.execution", "runtime_hosting.ssh_network"),
+        ("runtime_settings.instance_config", "custom_agents.team_composition"),
+        ("runtime_settings.instance_config", "storage.config"),
+        ("runtime_settings.instance_config", "storage.postgres_connection"),
+        ("runtime_settings.instance_config", "team_transfer.runtime_guard"),
+        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.builtin_registry"),
+        ("runtime_settings.instance_secrets", "assistant_gateway.interactive_apps.catalog"),
+        ("runtime_settings.mcp", "mcp_control.registry"),
+        ("runtime_settings.projection", "storage.config"),
+        ("runtime_settings.runtime_config", "custom_agents.memory_plugins.config"),
+        ("runtime_settings.workspace", "custom_agents.external_skills"),
+    }
+)
+# Packages and root modules runtime_settings may import freely; every other
+# project target is treated as upward and must remain in the shrink-only pin above.
+_RUNTIME_SETTINGS_ALLOWED_IMPORT_PREFIXES: frozenset[str] = frozenset(
+    {
+        "runtime_settings",
+        "ua_kernel",
+        "custom_messages",
+        "config_backup_retention",
+        "config_file_updates",
+        "config_loader",
+        "default_values",
+        "env_secrets",
+        "id_generation",
+        "internal_credentials",
+    }
+)
+
+
+def _find_runtime_settings_upward_edges(
+    graph: dict[str, set[str]],
+) -> set[tuple[str, str]]:
+    found: set[tuple[str, str]] = set()
+    for module_name, targets in graph.items():
+        if module_name != "runtime_settings" and not module_name.startswith("runtime_settings."):
+            continue
+        for target in targets:
+            top = target.split(".", 1)[0]
+            if top not in _RUNTIME_SETTINGS_ALLOWED_IMPORT_PREFIXES:
+                found.add((module_name, target))
+    return found
+
+
+def test_runtime_settings_upward_imports_are_pinned_shrink_only() -> None:
+    """Pin runtime_settings' remaining upward imports into higher packages shrink-only."""
+    seen = _find_runtime_settings_upward_edges(_runtime_module_graph())
+    unexpected = sorted(seen - _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS)
+    assert unexpected == [], f"New runtime_settings upward import(s) outside frozen pin: {unexpected}"
+    stale = sorted(_FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS - seen)
+    assert stale == [], f"Stale _FROZEN_RUNTIME_SETTINGS_UPWARD_IMPORTS entries — remove: {stale}"
+
+
+def test_custom_transport_does_not_import_storage() -> None:
+    """DT < DS invariant: custom_transport/ must have zero imports from storage."""
+    violations = _find_package_edge_violations(
+        _runtime_module_graph(), "custom_transport", forbidden_prefix="storage"
+    )
+    assert violations == [], f"custom_transport imports storage: {violations}"
+
+
+_ALLOWED_TEAM_SERVICES_PROCESS_ROOTS = frozenset({"assistant_cli"})
+
+
+def test_team_services_process_has_zero_non_root_importers() -> None:
+    """E1 invariant: team_services.process is a process entry point with zero non-root importers."""
+    offenders = _find_non_root_importers(
+        _runtime_module_graph(),
+        "team_services.process",
+        _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS,
+    )
+    assert offenders == [], f"Non-root module(s) import team_services.process: {offenders}"
+
+
+# Typed VerifiedFrame.body invariants: production protocol 1 handlers read typed WireModel
+# attributes directly instead of verified.raw["body"] / verified.raw.get("body") or
+# dumping a whole typed body back into a dict for field re-parsing.
+_ALLOWED_RAW_FRAME_BODY_MODULES = frozenset(
+    {
+        "custom_messages/wire/frame.py",
+        "installation_authority/service.py",
+        "team_services/relays.py",
+    }
+)
+
+
+def _is_raw_body_access(node: ast.AST) -> bool:
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and node.value.attr == "raw"
+        and isinstance(node.slice, ast.Constant)
+        and node.slice.value == "body"
+    ):
+        return True
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get"
+        and isinstance(node.func.value, ast.Attribute)
+        and node.func.value.attr == "raw"
+        and node.args
+        and isinstance(node.args[0], ast.Constant)
+        and node.args[0].value == "body"
+    ):
+        return True
+    return False
+
+
+def _find_raw_frame_body_violations(tree: ast.AST, relative: str) -> list[str]:
+    if relative in _ALLOWED_RAW_FRAME_BODY_MODULES:
+        return []
+    offenders: list[str] = []
+    for node in ast.walk(tree):
+        if _is_raw_body_access(node):
+            offenders.append(f"{relative}:{getattr(node, 'lineno', 0)} {ast.unparse(node)}")
+    return offenders
+
+
+def _is_whole_body_wire_dump_call(node: ast.AST, body_vars: set[str]) -> bool:
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "wire_dump"
+        and node.args
+    ):
+        return False
+    arg = node.args[0]
+    if isinstance(arg, ast.Attribute) and arg.attr == "body":
+        return True
+    if (
+        isinstance(arg, ast.Call)
+        and isinstance(arg.func, ast.Attribute)
+        and arg.func.attr == "require_body"
+    ):
+        return True
+    return isinstance(arg, ast.Name) and arg.id in body_vars
+
+
+def _find_whole_body_wire_dump_reparsing_violations(tree: ast.AST, relative: str) -> list[str]:
+    offenders: list[str] = []
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body_vars: set[str] = set()
+        whole_dumped_vars: dict[str, int] = {}
+        for node in ast.walk(fn):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                val = node.value
+                if val is None:
+                    continue
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                names = [t.id for t in targets if isinstance(t, ast.Name)]
+                if (
+                    (isinstance(val, ast.Attribute) and val.attr == "body")
+                    or (
+                        isinstance(val, ast.Call)
+                        and isinstance(val.func, ast.Attribute)
+                        and val.func.attr == "require_body"
+                    )
+                ):
+                    body_vars.update(names)
+                elif _is_whole_body_wire_dump_call(val, body_vars):
+                    for name in names:
+                        whole_dumped_vars[name] = node.lineno
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Subscript):
+                if isinstance(node.value, ast.Name) and node.value.id in whole_dumped_vars:
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) subscripts whole-body wire_dump "
+                        f"variable {node.value.id!r} (assigned at line {whole_dumped_vars[node.value.id]})"
+                    )
+                elif _is_whole_body_wire_dump_call(node.value, body_vars):
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) subscripts inline whole-body wire_dump"
+                    )
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get"
+            ):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id in whole_dumped_vars:
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) calls .get() on whole-body wire_dump "
+                        f"variable {node.func.value.id!r} (assigned at line {whole_dumped_vars[node.func.value.id]})"
+                    )
+                elif _is_whole_body_wire_dump_call(node.func.value, body_vars):
+                    offenders.append(
+                        f"{relative}:{node.lineno} ({fn.name}) calls .get() on inline whole-body wire_dump"
+                    )
+    return offenders
+
+
+def test_protocol1_handlers_read_typed_verified_frame_bodies() -> None:
+    """Enforce typed VerifiedFrame.body reads and forbid whole-body wire_dump dict re-parsing."""
+    frame_path = REPO_ROOT / "custom_messages/wire/frame.py"
+    frame_tree = _parsed_ast(frame_path)
+    verified_cls = next(
+        (
+            node
+            for node in frame_tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "VerifiedFrame"
+        ),
+        None,
+    )
+    assert verified_cls is not None, "VerifiedFrame class missing from custom_messages/wire/frame.py"
+    member_names = {
+        node.name
+        for node in verified_cls.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    } | {
+        node.target.id
+        for node in verified_cls.body
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
+    }
+    assert {"body", "require_body"} <= member_names
+
+    raw_offenders: list[str] = []
+    reparsing_offenders: list[str] = []
+    active_raw_modules: set[str] = set()
+    for path in _production_python_files():
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        tree = _parsed_ast(path)
+        raw_offenders.extend(_find_raw_frame_body_violations(tree, relative))
+        if _find_raw_frame_body_violations(tree, "__probe__"):
+            active_raw_modules.add(relative)
+        reparsing_offenders.extend(_find_whole_body_wire_dump_reparsing_violations(tree, relative))
+
+    assert raw_offenders == [], f"Raw VerifiedFrame.raw['body'] read(s) outside allowlist: {raw_offenders}"
+    assert reparsing_offenders == [], (
+        f"Whole-body wire_dump dict re-parsing detected: {reparsing_offenders}"
+    )
+    _assert_shrink_only_set(
+        active_raw_modules,
+        _ALLOWED_RAW_FRAME_BODY_MODULES,
+        label="_ALLOWED_RAW_FRAME_BODY_MODULES",
+    )
+
+
 # Ratchet 11: Planted-violation self-tests proving every new ratchet actually catches regressions.
 def test_new_architecture_ratchets_catch_planted_violations() -> None:
     # 1. Raw NATS handle outside NATS_CLIENT_MODULES + deliver_group push consumer
@@ -2122,3 +2585,727 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     }
     assert _strongly_connected_components(strict_lazy_graph) == []
     assert len(_strongly_connected_components(all_lazy_graph)) == 1
+
+    # 10. Layer-boundary helpers catch planted upward and non-root entry-point imports
+    planted_layers = {
+        "ua_kernel.x": {"storage.y", "ua_kernel.ok"},
+        "storage.z": {"assistant_gateway.w", "custom_agents.c", "knowledge_base.k", "runtime_hosting.h"},
+        "custom_transport.a": {"storage.b"},
+        "docker.launch_headless": {"team_services.process"},
+        "assistant_cli": {"team_services.process"},
+    }
+    assert _find_package_edge_violations(planted_layers, "ua_kernel", allowed_prefix="ua_kernel") == [
+        ("ua_kernel.x", "storage.y")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="assistant_gateway") == [
+        ("storage.z", "assistant_gateway.w")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="custom_agents") == [
+        ("storage.z", "custom_agents.c")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="knowledge_base") == [
+        ("storage.z", "knowledge_base.k")
+    ]
+    assert _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="runtime_hosting") == [
+        ("storage.z", "runtime_hosting.h")
+    ]
+    assert _find_package_edge_violations(planted_layers, "custom_transport", forbidden_prefix="storage") == [
+        ("custom_transport.a", "storage.b")
+    ]
+    assert _find_non_root_importers(
+        planted_layers, "team_services.process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS
+    ) == ["docker.launch_headless"]
+
+    # 11. Layer-boundary helpers fail closed on missing src_prefix, forbidden_prefix, or target_module
+    with pytest.raises(AssertionError, match="src_prefix"):
+        _find_package_edge_violations(planted_layers, "renamed_pkg", forbidden_prefix="storage")
+    with pytest.raises(AssertionError, match="forbidden_prefix"):
+        _find_package_edge_violations(planted_layers, "storage", forbidden_prefix="renamed_dst")
+    with pytest.raises(AssertionError, match="not found in graph"):
+        _find_non_root_importers(planted_layers, "team_services.renamed_process", _ALLOWED_TEAM_SERVICES_PROCESS_ROOTS)
+
+    # 12. Moved-symbol canonical-owner guard catches non-owner shim imports
+    shim_trees = {
+        "custom_agents/sneaky.py": ast.parse("from secure_tools.chat_commands import ACCOUNTS_SHARE\n"),
+    }
+    assert _find_moved_symbol_reimport_violations(shim_trees, _CANONICAL_MOVED_SYMBOL_OWNERS) == [
+        "custom_agents/sneaky.py:1 imports ACCOUNTS_SHARE from secure_tools.chat_commands (owner: ua_kernel.chat_commands)"
+    ]
+
+    # 13. Storage pinned upward-import guard catches new access_control/runtime_settings/custom_transport edges
+    planted_storage_upward = {
+        "storage.sneaky": {
+            "access_control.people",
+            "runtime_settings.knowledge",
+            "custom_transport.nats_adapter",
+        },
+        "access_control.people": set(),
+        "runtime_settings.knowledge": set(),
+        "custom_transport.nats_adapter": set(),
+    }
+    assert _find_storage_pinned_upward_edges(planted_storage_upward) == {
+        ("storage.sneaky", "access_control.people"),
+        ("storage.sneaky", "runtime_settings.knowledge"),
+        ("storage.sneaky", "custom_transport.nats_adapter"),
+    }
+
+    # 14. Typed VerifiedFrame.body guard catches raw body reads and whole-body wire_dump re-parsing
+    planted_raw_body = ast.parse(
+        "def h(verified):\n"
+        "    a = verified.raw['body']\n"
+        "    b = verified.raw.get('body')\n"
+        "    return a, b\n"
+    )
+    assert len(_find_raw_frame_body_violations(planted_raw_body, "team_services/sneaky.py")) == 2
+
+    planted_whole_dump = ast.parse(
+        "def h1(verified):\n"
+        "    typed = verified.require_body(SomeBody)\n"
+        "    body = wire_dump(typed)\n"
+        "    return body.get('field')\n"
+        "def h2(verified):\n"
+        "    d = wire_dump(verified.body)\n"
+        "    return d['field']\n"
+        "def h3(verified):\n"
+        "    return wire_dump(verified.body).get('field')\n"
+        "def h_ok(verified):\n"
+        "    typed = verified.require_body(SomeBody)\n"
+        "    sub = wire_dump(typed.software)\n"
+        "    return sub.get('version')\n"
+    )
+    reparsing = _find_whole_body_wire_dump_reparsing_violations(planted_whole_dump, "team_services/sneaky.py")
+    assert len(reparsing) == 3
+    assert any("h1" in item for item in reparsing)
+    assert any("h2" in item for item in reparsing)
+    assert any("h3" in item for item in reparsing)
+    assert not any("h_ok" in item for item in reparsing)
+
+    # 15. Removed TaskManager forwarder guard catches attribute reads (including .task_manager),
+    #     getattr/hasattr lookups on matching receivers (without flagging unrelated repos),
+    #     test plain assignments, raising=False/create=True patches, and dead fake-class stub methods.
+    planted_tm_prod = ast.parse(
+        "def f(agent, task_manager, other_repo, box):\n"
+        "    a = agent.task_manager.get_plan('p1')\n"
+        "    b = getattr(task_manager, 'resolve_root_task_id', None)\n"
+        "    c = hasattr(box.task_manager, 'get_after_action_report_review')\n"
+        "    d = box.task_manager.restore_runtime_state()\n"
+        "    ok1 = agent.task_manager.plan_coordinator.get_plan('p1')\n"
+        "    ok2 = getattr(other_repo, 'get_plan', None)\n"
+        "    return a, b, c, d, ok1, ok2\n"
+    )
+    tm_prod_hits = _find_removed_forwarder_prod_violations(
+        planted_tm_prod, "custom_agents/sneaky.py", _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+    )
+    assert len(tm_prod_hits) == 4
+
+    planted_tm_test = ast.parse(
+        "class _FakeMiniTaskManager:\n"
+        "    def _persist_runtime_state(self):\n"
+        "        return None\n"
+        "def test_sneaky(manager, monkeypatch):\n"
+        "    manager.resolve_root_task_id = lambda tid: tid\n"
+        "    monkeypatch.setattr(manager, 'get_plan', lambda pid: None, raising=False)\n"
+        "    patch.object(manager, 'restore_runtime_state', create=True)\n"
+        "    manager.runtime_operations_coordinator.resolve_root_task_id = lambda tid: tid\n"
+    )
+    tm_test_hits = _find_removed_forwarder_test_plain_assignments(
+        planted_tm_test,
+        "tests/test_sneaky.py",
+        _REMOVED_TASK_MANAGER_FORWARDERS,
+        _TASK_MANAGER_RECEIVER_NAMES,
+        fake_class_tokens=("TaskManager",),
+    )
+    assert len(tm_test_hits) == 4
+
+    # 16. Removed UniversalAgent forwarder guard catches attribute reads, getattr/hasattr lookups,
+    #     test plain assignments, object.__setattr__, raising=False/create=True patches,
+    #     fake-constructor kwargs, and dead fake-class stub methods.
+    planted_ua_prod = ast.parse(
+        "def f(agent, lead, delegation_runtime, other_obj):\n"
+        "    a = agent._cancel_task_tree_locally()\n"
+        "    b = getattr(lead, '_verify_delegation_target', None)\n"
+        "    c = hasattr(agent, '_probe_live_named_agent_type')\n"
+        "    ok1 = delegation_runtime._verify_delegation_target(lead, 'Worker')\n"
+        "    ok2 = getattr(other_obj, '_verify_delegation_target', None)\n"
+        "    return a, b, c, ok1, ok2\n"
+    )
+    ua_prod_hits = _find_removed_forwarder_prod_violations(
+        planted_ua_prod,
+        "custom_agents/sneaky.py",
+        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+        _UNIVERSAL_AGENT_RECEIVER_NAMES,
+    )
+    assert len(ua_prod_hits) == 3
+
+    planted_ua_test = ast.parse(
+        "class _FakeAgent:\n"
+        "    async def _probe_live_named_agent_type(self, t):\n"
+        "        return None\n"
+        "def test_sneaky(agent, lead, monkeypatch, delegation_runtime):\n"
+        "    agent._cancel_task_tree_locally = lambda **kw: None\n"
+        "    object.__setattr__(lead, '_probe_subtask_task_status', lambda **kw: None)\n"
+        "    fake = SimpleNamespace(_create_subtask_request=lambda **kw: None)\n"
+        "    stand_in_agent(_resolve_control_target_task_info=lambda **kw: None)\n"
+        "    monkeypatch.setattr(agent, '_verify_delegation_target', lambda *a: True, raising=False)\n"
+        "    patch.object(lead, '_recover_stalled_subtasks', create=True)\n"
+        "    monkeypatch.setattr(delegation_runtime, '_verify_delegation_target', lambda *a: True)\n"
+    )
+    ua_test_hits = _find_removed_forwarder_test_plain_assignments(
+        planted_ua_test,
+        "tests/test_sneaky.py",
+        _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+        _UNIVERSAL_AGENT_RECEIVER_NAMES,
+        check_fake_kwargs=True,
+        fake_class_tokens=("Agent", "Lead", "Worker"),
+    )
+    assert len(ua_test_hits) == 7
+
+    # 17. runtime_settings pinned upward-import guard catches any target outside its allowlist
+    planted_rs_upward = {
+        "runtime_settings.sneaky": {
+            "ua_kernel.instance_layout",
+            "default_values",
+            "assistant_gateway.server",
+            "custom_agents.strands_agent",
+            "storage.access_repository",
+            "access_control.decisions",
+        },
+        "ua_kernel.instance_layout": set(),
+        "default_values": set(),
+        "assistant_gateway.server": set(),
+        "custom_agents.strands_agent": set(),
+        "storage.access_repository": set(),
+        "access_control.decisions": set(),
+    }
+    assert _find_runtime_settings_upward_edges(planted_rs_upward) == {
+        ("runtime_settings.sneaky", "assistant_gateway.server"),
+        ("runtime_settings.sneaky", "custom_agents.strands_agent"),
+        ("runtime_settings.sneaky", "storage.access_repository"),
+        ("runtime_settings.sneaky", "access_control.decisions"),
+    }
+
+
+_REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
+    {
+        "_append_objective_event",
+        "_build_after_action_report_review",
+        "_build_isolated_recovery_problem_statement",
+        "_build_objective_success_criteria",
+        "_build_plan_step_failure_recovery_context",
+        "_build_plan_step_result_summary",
+        "_build_recovery_result_summary",
+        "_change_objective",
+        "_classify_plan_step_failure",
+        "_coerce_objective_completion_policy",
+        "_coerce_objective_criterion_status",
+        "_coerce_objective_horizon",
+        "_coerce_objective_priority",
+        "_coerce_objective_status",
+        "_collect_unresolved_final_review_items",
+        "_compact_answer_text",
+        "_enqueue_next_plan_step_task",
+        "_enqueue_plan_step_task",
+        "_ensure_task_plan_link",
+        "_export_runtime_state",
+        "_get_objective_for_plan_id",
+        "_get_objective_record",
+        "_get_or_create_after_action_report_batch_for_active_task",
+        "_get_task_objective_id_from_context",
+        "_get_task_objective_record",
+        "_has_unresolved_final_review_items",
+        "_mark_recovery_start_action_terminal",
+        "_next_runnable_plan_step",
+        "_objective_activity_context",
+        "_parse_utc_timestamp",
+        "_persist_runtime_state",
+        "_plan_action_importance",
+        "_plan_status_for_progress_state",
+        "_record_late_after_action_report_for_archived_task",
+        "_record_plan_progress_notice",
+        "_related_task_ids_for_plan",
+        "_resolve_plan_step_failure_policy",
+        "_save_plan",
+        "_start_isolated_recovery_for_plan_step_failure",
+        "_sync_plan_from_task",
+        "activate_plan_execution",
+        "begin_after_action_report_completion_window",
+        "begin_final_review_if_needed",
+        "begin_runtime_batch_lease",
+        "block_turn_actions_after",
+        "build_after_action_report_batch_review_task",
+        "build_turn_action_recovery_brief",
+        "close_after_action_report_batch_collection_for_review",
+        "complete_runtime_batch_lease",
+        "count_pending_after_action_report_reviews_for_batch",
+        "create_objective",
+        "create_turn_action_batch",
+        "due_turn_action_retry_records",
+        "find_runtime_mailbox_event_by_idempotency",
+        "get_active_runtime_lease",
+        "get_after_action_report_review",
+        "get_after_action_report_review_by_report_id",
+        "get_objective",
+        "get_plan",
+        "get_plan_actions",
+        "get_plan_objective_id",
+        "get_plan_step_task_link",
+        "get_recovery_link",
+        "get_stored_runtime_team_id",
+        "get_task_objective_id",
+        "get_task_plan_id",
+        "get_turn_action_batch",
+        "get_turn_action_record",
+        "get_user_owned_objective",
+        "interrupt_runtime_batch_lease",
+        "is_final_review_pending",
+        "is_isolated_recovery_task",
+        "is_plan_execution_root_active",
+        "is_plan_step_task",
+        "link_heartbeat_to_objective",
+        "link_schedule_to_objective",
+        "list_after_action_report_reviews",
+        "list_deferred_runtime_event_root_ids",
+        "list_deferred_runtime_events",
+        "list_objectives",
+        "list_turn_action_records",
+        "list_user_owned_objectives",
+        "mark_after_action_report_batch_scheduled",
+        "mark_runtime_event_status",
+        "mark_stale_dispatching_turn_actions",
+        "mark_stale_runtime_leases",
+        "mark_turn_action_batch_status",
+        "mark_turn_action_record",
+        "merge_plan_step_result_and_continue",
+        "merge_recovery_result_and_resume_original",
+        "objective_id_for_task_end",
+        "project_task_state_after_batch",
+        "prune_runtime_mailbox_events",
+        "record_after_action_report",
+        "record_plan_action",
+        "record_runtime_mailbox_event",
+        "render_objective_markdown",
+        "resolve_after_action_report_review",
+        "resolve_root_task_id",
+        "restore_runtime_snapshot_rows",
+        "restore_runtime_state",
+        "restore_runtime_state_for_owner_ids",
+        "restore_runtime_state_for_role_takeover",
+        "review_objective_after_task_terminal",
+        "set_custody_lost_listener",
+        "set_recovery_checkpoint_schedule_id",
+        "start_isolated_recovery_task",
+        "try_transition_task_state",
+        "update_objective_progress",
+        "update_objective_status",
+        "update_runtime_batch_lease",
+    }
+)
+
+_TASK_MANAGER_RECEIVER_NAMES: frozenset[str] = frozenset(
+    {
+        "self",
+        "TaskManager",
+        "task_manager",
+        "manager",
+        "mgr",
+        "tm",
+        "tasks",
+        "host",
+        "self.task_manager",
+        "agent.task_manager",
+        "self._task_manager",
+        "self.manager",
+        "worker.task_manager",
+        "lead.task_manager",
+        "owner.task_manager",
+        "fake_tm",
+    }
+)
+
+_TASK_MANAGER_COORDINATOR_SUFFIXES: tuple[str, ...] = (
+    "plan_coordinator",
+    "runtime_operations_coordinator",
+    "objective_coordinator",
+    "after_action_report_coordinator",
+    "runtime_snapshot_coordinator",
+)
+
+
+def _matches_forwarder_receiver(recv: str, receiver_names: frozenset[str]) -> bool:
+    return recv in receiver_names or (
+        "task_manager" in receiver_names and recv.endswith(".task_manager")
+    )
+
+
+def _find_removed_forwarder_prod_violations(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    receiver_names: frozenset[str],
+) -> list[str]:
+    """Flag removed forwarder attribute reads or getattr/hasattr/setattr lookups in production code."""
+    own_class_methods: dict[int, set[str]] = {}
+    for cls_node in ast.walk(tree):
+        if isinstance(cls_node, ast.ClassDef) and cls_node.name not in {"UniversalAgent", "TaskManager"}:
+            defined = {
+                item.name
+                for item in cls_node.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if defined & removed_names:
+                for child in ast.walk(cls_node):
+                    own_class_methods[id(child)] = defined
+
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in removed_names:
+            recv = ast.unparse(node.value)
+            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                continue
+            if recv == "self" and node.attr in own_class_methods.get(id(node), ()):
+                continue
+            if _matches_forwarder_receiver(recv, receiver_names):
+                violations.append(f"{rel_path}:{node.lineno} accesses removed forwarder {recv}.{node.attr}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in {"getattr", "hasattr", "setattr"}
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                continue
+            if recv == "self" and node.args[1].value in own_class_methods.get(id(node), ()):
+                continue
+            if _matches_forwarder_receiver(recv, receiver_names):
+                violations.append(
+                    f"{rel_path}:{node.lineno} {node.func.id}({recv}, {node.args[1].value!r}) references removed forwarder"
+                )
+    return violations
+
+
+_TEST_FAKE_CONSTRUCTOR_NAMES: frozenset[str] = frozenset(
+    {
+        "SimpleNamespace",
+        "Mock",
+        "MagicMock",
+        "AsyncMock",
+    }
+)
+
+
+def _is_test_fake_constructor_call(node: ast.Call) -> str | None:
+    if isinstance(node.func, ast.Name):
+        name = node.func.id
+    elif isinstance(node.func, ast.Attribute):
+        name = node.func.attr
+    else:
+        return None
+    if name in _TEST_FAKE_CONSTRUCTOR_NAMES or name.startswith("stand_in"):
+        return name
+    return None
+
+
+def _compile_forwarder_prefilter(removed_names: frozenset[str]) -> re.Pattern[str]:
+    return re.compile(r"\b(?:" + "|".join(re.escape(name) for name in sorted(removed_names)) + r")\b")
+
+
+def _kw_bool_literal(call: ast.Call, kw_name: str) -> bool | None:
+    for kw in call.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+            return kw.value.value
+    return None
+
+
+def _find_removed_forwarder_test_plain_assignments(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    receiver_names: frozenset[str],
+    *,
+    check_fake_kwargs: bool = False,
+    fake_class_tokens: tuple[str, ...] = (),
+) -> list[str]:
+    """Flag plain assignments, object.__setattr__, raising=False/create=True patches, fake kwargs, and fake stub methods."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and fake_class_tokens:
+            if any(token in node.name for token in fake_class_tokens):
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in removed_names:
+                        violations.append(
+                            f"{rel_path}:{item.lineno} class {node.name} defines dead stub method {item.name}"
+                        )
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Attribute) and target.attr in removed_names:
+                    recv = ast.unparse(target.value)
+                    if recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES):
+                        continue
+                    if _matches_forwarder_receiver(recv, receiver_names):
+                        violations.append(f"{rel_path}:{node.lineno} assigns removed forwarder {recv}.{target.attr}")
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "__setattr__"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if _matches_forwarder_receiver(recv, receiver_names):
+                violations.append(
+                    f"{rel_path}:{node.lineno} object.__setattr__({recv}, {node.args[1].value!r}, ...) patches removed forwarder"
+                )
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "setattr"
+            and _kw_bool_literal(node, "raising") is False
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
+                recv, receiver_names
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno} monkeypatch.setattr({recv}, {node.args[1].value!r}, ..., raising=False) patches removed forwarder"
+                )
+        elif (
+            isinstance(node, ast.Call)
+            and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "object")
+                or (isinstance(node.func, ast.Name) and node.func.id == "patch")
+            )
+            and _kw_bool_literal(node, "create") is True
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and node.args[1].value in removed_names
+        ):
+            recv = ast.unparse(node.args[0])
+            if not recv.endswith(_TASK_MANAGER_COORDINATOR_SUFFIXES) and _matches_forwarder_receiver(
+                recv, receiver_names
+            ):
+                violations.append(
+                    f"{rel_path}:{node.lineno} patch.object({recv}, {node.args[1].value!r}, create=True) patches removed forwarder"
+                )
+        elif check_fake_kwargs and isinstance(node, ast.Call):
+            ctor = _is_test_fake_constructor_call(node)
+            if ctor is not None:
+                for kw in node.keywords:
+                    if kw.arg and kw.arg in removed_names:
+                        violations.append(
+                            f"{rel_path}:{node.lineno} {ctor}({kw.arg}=...) stubs removed forwarder"
+                        )
+    return violations
+
+
+def test_removed_task_manager_forwarders_are_not_referenced() -> None:
+    """Removed TaskManager collaborator forwarders stay deleted and unreferenced across prod and test assignments."""
+    assert _REMOVED_TASK_MANAGER_FORWARDERS, "removed forwarder list must not be empty"
+    tm_path = REPO_ROOT / "custom_agents/task_manager.py"
+    tm_tree = _parsed_ast(tm_path)
+    tm_cls = next(
+        (n for n in tm_tree.body if isinstance(n, ast.ClassDef) and n.name == "TaskManager"),
+        None,
+    )
+    assert tm_cls is not None, "TaskManager class not found"
+    current_methods = {
+        n.name for n in tm_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    reintroduced = sorted(current_methods & _REMOVED_TASK_MANAGER_FORWARDERS)
+    assert not reintroduced, f"Removed TaskManager forwarders reintroduced: {reintroduced}"
+
+    # Host mixins and Protocols must not keep stale declarations for removed TaskManager forwarders.
+    stale_host_decls: list[str] = []
+    for rel_host, host_cls_name in (
+        ("custom_agents/task_manager_terminalization.py", "TaskManagerTerminalizationMixin"),
+        ("custom_agents/task_manager_runtime_control.py", "TaskManagerRuntimeControlMixin"),
+        ("custom_agents/task_human_interaction_blockers.py", "TaskHumanInteractionBlockerHost"),
+    ):
+        host_tree = _parsed_ast(REPO_ROOT / rel_host)
+        host_cls = next(
+            (n for n in host_tree.body if isinstance(n, ast.ClassDef) and n.name == host_cls_name),
+            None,
+        )
+        assert host_cls is not None, f"{host_cls_name} not found in {rel_host}"
+        for stmt in host_cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name in _REMOVED_TASK_MANAGER_FORWARDERS:
+                stale_host_decls.append(f"{rel_host}:{stmt.lineno} declares removed method {stmt.name}")
+            elif (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id in _REMOVED_TASK_MANAGER_FORWARDERS
+            ):
+                stale_host_decls.append(f"{rel_host}:{stmt.lineno} annotates removed attribute {stmt.target.id}")
+    assert not stale_host_decls, "Stale TaskManager forwarder declarations on host types:\n" + "\n".join(
+        stale_host_decls
+    )
+
+    tm_prefilter = _compile_forwarder_prefilter(_REMOVED_TASK_MANAGER_FORWARDERS)
+    prod_violations: list[str] = []
+    for path in sorted(_production_module_map().values()):
+        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        prod_violations.extend(
+            _find_removed_forwarder_prod_violations(
+                _parsed_ast(path), rel, _REMOVED_TASK_MANAGER_FORWARDERS, _TASK_MANAGER_RECEIVER_NAMES
+            )
+        )
+    assert not prod_violations, "Removed TaskManager forwarders referenced in production:\n" + "\n".join(prod_violations)
+
+    test_violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        if not tm_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        test_violations.extend(
+            _find_removed_forwarder_test_plain_assignments(
+                _parsed_ast(path),
+                rel,
+                _REMOVED_TASK_MANAGER_FORWARDERS,
+                _TASK_MANAGER_RECEIVER_NAMES,
+                fake_class_tokens=("TaskManager",),
+            )
+        )
+    assert not test_violations, "Removed TaskManager forwarders assigned on TaskManager handles in tests:\n" + "\n".join(
+        test_violations
+    )
+
+
+_REMOVED_UNIVERSAL_AGENT_FORWARDERS: frozenset[str] = frozenset(
+    {
+        "_announce_execution_state",
+        "_attempted_subtask_timeout_thresholds",
+        "_build_shared_work_context",
+        "_build_turn_summary",
+        "_cancel_task_tree_locally",
+        "_clear_active_execution_context",
+        "_comms_message_from_turn_action",
+        "_complete_local_task_finalization_after_dispatch",
+        "_create_subtask_request",
+        "_discard_runtime_state_for_team_change",
+        "_enqueue_fired_scheduled_task",
+        "_enqueue_heartbeat_items",
+        "_execute_turn_action_record",
+        "_execute_turn_action_with_recovery",
+        "_execute_turn_decision_outbox",
+        "_fail_recovered_executing_task",
+        "_fail_subtask_and_reconcile_parent",
+        "_format_subtask_timeout_threshold",
+        "_format_tool_count_summary",
+        "_handle_task_query_message",
+        "_handle_task_response",
+        "_handle_tool_setup_result",
+        "_is_heartbeat_launcher",
+        "_model_failover_retry_strategy_config",
+        "_next_due_subtask_timeout_threshold",
+        "_notify_user_delegated_work_started",
+        "_parse_runtime_pause_decision",
+        "_parsed_comms_routing_snapshot",
+        "_prepare_local_task_finalization_before_dispatch",
+        "_probe_live_named_agent_type",
+        "_probe_subtask_task_status",
+        "_provider_overload_error_summary",
+        "_record_delegation_subtask_abort",
+        "_record_model_invocation_success",
+        "_record_subtask_timeout_probe",
+        "_recover_stalled_subtasks",
+        "_refresh_shared_work_count",
+        "_request_subtask_stop",
+        "_resolve_control_target_task_info",
+        "_resolve_manager_identity",
+        "_schedule_turn_action_recovery",
+        "_scheduler_loop",
+        "_send_control_status_response",
+        "_send_task_cancel_response",
+        "_set_active_execution_context",
+        "_should_fail_stale_executing_recovery",
+        "_stop_task_execution",
+        "_subtask_timeout_probe_summary",
+        "_task_request_transport_copy",
+        "_task_response_history_transport_copy",
+        "_task_status_extends_subtask_wait",
+        "_turn_action_retry_delay_seconds",
+        "_turn_decision_from_comms_message",
+        "_turn_decision_from_structured_output",
+        "_verify_delegation_target",
+        "refresh_runtime_llm_selection",
+    }
+)
+
+_UNIVERSAL_AGENT_RECEIVER_NAMES: frozenset[str] = frozenset(
+    {
+        "self",
+        "agent",
+        "lead",
+        "worker",
+        "owner",
+        "requester",
+        "runtime",
+        "host",
+        "subject",
+        "replacement",
+        "UniversalAgent",
+    }
+)
+
+
+def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
+    """Removed UniversalAgent runtime forwarders stay deleted and unreferenced across prod and test assignments."""
+    assert _REMOVED_UNIVERSAL_AGENT_FORWARDERS, "removed UniversalAgent forwarder list must not be empty"
+    ua_path = REPO_ROOT / "custom_agents/strands_agent.py"
+    ua_tree = _parsed_ast(ua_path)
+    ua_cls = next(
+        (n for n in ua_tree.body if isinstance(n, ast.ClassDef) and n.name == "UniversalAgent"),
+        None,
+    )
+    assert ua_cls is not None, "UniversalAgent class not found"
+    current_methods = {
+        n.name for n in ua_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    reintroduced = sorted(current_methods & _REMOVED_UNIVERSAL_AGENT_FORWARDERS)
+    assert not reintroduced, f"Removed UniversalAgent forwarders reintroduced: {reintroduced}"
+
+    ua_prefilter = _compile_forwarder_prefilter(_REMOVED_UNIVERSAL_AGENT_FORWARDERS)
+    prod_violations: list[str] = []
+    for path in sorted(_production_module_map().values()):
+        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        prod_violations.extend(
+            _find_removed_forwarder_prod_violations(
+                _parsed_ast(path), rel, _REMOVED_UNIVERSAL_AGENT_FORWARDERS, _UNIVERSAL_AGENT_RECEIVER_NAMES
+            )
+        )
+    assert not prod_violations, "Removed UniversalAgent forwarders referenced in production:\n" + "\n".join(
+        prod_violations
+    )
+
+    test_violations: list[str] = []
+    for path in sorted((REPO_ROOT / "tests").rglob("*.py")):
+        if not ua_prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        test_violations.extend(
+            _find_removed_forwarder_test_plain_assignments(
+                _parsed_ast(path),
+                rel,
+                _REMOVED_UNIVERSAL_AGENT_FORWARDERS,
+                _UNIVERSAL_AGENT_RECEIVER_NAMES,
+                check_fake_kwargs=True,
+                fake_class_tokens=("Agent", "Lead", "Worker"),
+            )
+        )
+    assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(
+        test_violations
+    )

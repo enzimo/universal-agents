@@ -16,8 +16,10 @@ from assistant_gateway.team_services_client import MessageHostTeamServices
 from custom_agents.conversation_store import ConversationStore
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from ua_kernel.instance_layout import InstanceLayout
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.topics import TopicOperations
 from tests.people_directory_support import access_store_at
 from tests.test_live_team_services import (  # noqa: F401 - shared fixture

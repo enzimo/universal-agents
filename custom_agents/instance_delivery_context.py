@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from assistant_gateway.config import DeliverySettings, GatewayInstanceConfig
+from runtime_settings.instance_config import DeliverySettings, GatewayInstanceConfig
 from custom_messages.contracts.routing_v1 import GatewayContext
 
 

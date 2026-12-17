@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
 )
@@ -286,7 +286,7 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     ValueError inside build_person_notify_body, so the incident is still marked notified
     and closed cleanly on recovery.
     """
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.instance_delivery_context import owner_route_from_config
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_agents.stuck_schedules import StuckSchedules

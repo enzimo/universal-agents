@@ -41,8 +41,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from runtime_settings.instance_config import GatewayInstanceConfig
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
 from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_steering_runtime import (
@@ -58,7 +58,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.blobs import BlobOwner
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from storage.access_repository import AccessRepository
@@ -479,8 +479,10 @@ def test_tasks_steer_refusals_retries_and_feature_off(backend: str, tmp_path: Pa
                 not_stored={},
                 logger=ops._logger,
             )
+            from custom_messages.wire.models import TasksSteerBody
+
             with pytest.raises(PersonSteerRefused) as refused:
-                steer["steering"].accept_guidance(row=stale, body=_steer_body("s_race", "root_files"),
+                steer["steering"].accept_guidance(row=stale, body=TasksSteerBody.model_validate(_steer_body("s_race", "root_files")),
                                                   command_outcome=once.outcome)
             assert refused.value.code == "not_started"
             assert len(_outbox_entries(env["outbox_repo"], "task.steer")) == 2
@@ -515,21 +517,26 @@ def test_holder_refusal_of_accepted_guidance_tells_the_person_once(backend: str,
             accepted = await ops.handle(_verify(env, "tasks.steer", body, person_ref=env["alice_ref"], command_id="steer_late"))
             assert accepted["outcome"] == "ok"
             message_id = _outbox_entries(env["outbox_repo"], "task.steer")[0]["message_id"]
+            from tests.team_services_support import make_test_verified_frame
+
+            refusal_body = {
+                "refused_message_id": message_id, "refused_kind": "task.steer",
+                "reason": "task_closed", "task_id": "root_r",
+            }
             refusal = SimpleNamespace(
-                verified=SimpleNamespace(
-                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="lead_1")),
-                    raw={"body": {
-                        "refused_message_id": message_id, "refused_kind": "task.steer",
-                        "reason": "task_closed", "task_id": "root_r",
-                    }},
+                verified=make_test_verified_frame(
+                    "delivery.refused",
+                    refusal_body,
+                    frame=SimpleNamespace(kind="delivery.refused", issuer=SimpleNamespace(agent="lead_1")),
                 ),
                 admission="admission_1",
             )
             # SEC-4: forged refusal from a non-holder agent must be ignored and leave the record unclaimed!
             forged_refusal = SimpleNamespace(
-                verified=SimpleNamespace(
-                    frame=SimpleNamespace(issuer=SimpleNamespace(agent="rogue_worker")),
-                    raw=refusal.verified.raw,
+                verified=make_test_verified_frame(
+                    "delivery.refused",
+                    refusal_body,
+                    frame=SimpleNamespace(kind="delivery.refused", issuer=SimpleNamespace(agent="rogue_worker")),
                 ),
                 admission="admission_forged",
             )
@@ -1140,10 +1147,12 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
             not_stored={},
             logger=ops._logger,
         )
+        from custom_messages.wire.models import TasksSteerBody
+
         with pytest.raises(PersonSteerRefused) as refused:
             steer["steering"].accept_guidance(
                 row=stopping_row,
-                body=_steer_body("steer_stopping", "root_f14"),
+                body=TasksSteerBody.model_validate(_steer_body("steer_stopping", "root_f14")),
                 command_outcome=once.outcome,
             )
         assert refused.value.code == "request_finished"
@@ -1333,7 +1342,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         # Simulate crash before _resume_interrupted_task_turn runs: fresh TaskManager + recover_task_states.
         manager_restarted = TaskManager(db_path=str(tmp_path / "f6_b.db"))
         manager_restarted.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
-        manager_restarted.restore_runtime_state()
+        manager_restarted.runtime_snapshot_coordinator.restore_runtime_state()
         restarted_agent = SimpleNamespace(
             id="lead_1",
             name="TeamArchitect",
@@ -1413,7 +1422,7 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
 
     from custom_agents.protocol1_control_work import DecodedTaskSteer, Protocol1ControlCoordinator
     from custom_agents.task_manager import TaskManager
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
 
     manager = TaskManager(db_path=str(tmp_path / "f15.db"))
     manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
@@ -1474,7 +1483,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from tests.test_turn_action_outbox import _make_agent as _make_outbox_agent
 

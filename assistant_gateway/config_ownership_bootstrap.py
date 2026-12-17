@@ -7,9 +7,9 @@ import logging
 from assistant_gateway.access_setup import MembershipRoles, apply_configured_starter_profile
 from assistant_gateway.application.ports import GatewayClock
 from assistant_gateway.bootstrap import seed_default_gateway_user
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.people_directory_sync import build_people_directory_sync
-from assistant_gateway.ports.repositories import IdentityRepository
+from ua_kernel.gateway_domain.repositories import IdentityRepository
 from assistant_gateway.store import GatewayStateStore
 from storage.config import StorageSettings
 from storage.multi_user_owner_migration import (

@@ -48,7 +48,7 @@ from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_IDS_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from storage.access_workflow_repository import WorkflowConflict
@@ -79,7 +79,7 @@ def _service(agent: Any) -> AccessWorkflowService:
 
     service = workflow_service_for(agent)
     if not getattr(agent, "_access_workflow_limits_loaded", False):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         settings = GatewayInstanceConfig.load_for_process(str(agent.instance_config_path)).access_workflows
         service.max_steps = settings.max_steps

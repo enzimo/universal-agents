@@ -1,4 +1,4 @@
-"""The gateway store's part of Web Chat's agent trail (``assistant_gateway.domain.agent_trail``).
+"""The gateway store's part of Web Chat's agent trail (``ua_kernel.gateway_domain.agent_trail``).
 
 Two writes, both inside the caller's write transaction, and one plain read:
 
@@ -45,7 +45,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from assistant_gateway.domain.agent_trail import (
+from ua_kernel.gateway_domain.agent_trail import (
     TRAIL_REQUESTS_READ,
     AgentTrailUnreadable,
     TrailAgent,

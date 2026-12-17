@@ -14,7 +14,7 @@ from access_control.decisions import HandDownRefused
 from access_control.entities import AgentPrincipal
 from access_control.folders import FolderIdError, covers, folder_chain, grantable_folder_id, normalize_folder_id
 from custom_messages.contracts.access_v2 import AccessLevel, GrantKind, TargetKind, TargetRefV1
-from runtime_settings.instance_layout import person_folder_name
+from ua_kernel.instance_layout import person_folder_name
 from tests.test_access_service import ALICE, BINARY, BOA, BOA_TYPE, BOB, LEAD, LEAD_TYPE, TEAM, spec
 from tests.test_access_service import world as _service_world
 

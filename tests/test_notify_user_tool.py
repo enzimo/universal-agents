@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import get_config, set_config
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
@@ -128,7 +128,7 @@ def _fake_agent(
         authorization_config={"enabled": False},
         memory_config=memory_config if memory_config is not None else {},
         instance_config_path=str(config_path),
-        # Agents work in their instance's workspaces/ (runtime_settings.instance_layout).
+        # Agents work in their instance's workspaces/ (ua_kernel.instance_layout).
         instance_root=str(config_path.parent),
         workspace_dir=str(config_path.parent / "workspaces"),
         task_manager=task_manager,

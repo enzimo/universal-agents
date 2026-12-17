@@ -34,8 +34,8 @@ from typing import Any, Callable
 from access_control.entities import agent_type_id
 from assistant_gateway.application.web_chat_threads import WebChatThreadKind, thread_kind
 from assistant_gateway.application.website_application import WEB_CHAT_CHAT_ID
-from assistant_gateway.domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryDeleted, GatewayHistoryScope
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,

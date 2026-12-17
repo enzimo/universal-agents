@@ -19,13 +19,13 @@ from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_READ,
     RESOURCE_GATEWAY_SESSION,
 )
-from assistant_gateway.domain.sessions import (
+from ua_kernel.gateway_domain.sessions import (
     SessionConversationListRecord,
     SessionListRecord,
     SessionRecord,
     SessionSearchRecord,
 )
-from assistant_gateway.ports.repositories import RequestRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import RequestRepository, SessionRepository
 from time_presentation import format_user_timestamp
 
 

@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AutomationJobV2,
     AutomationScheduleKind,
     AutomationScheduleV1,

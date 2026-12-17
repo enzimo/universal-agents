@@ -28,7 +28,7 @@ the saved configuration as it is then, so a raised limit takes effect, and the r
 authority and team services read the saved settings again.
 
 Keys are files only their owner can read; each process is given only its own folder
-(``runtime_settings.instance_layout``). A process the launcher stops listing loses
+(``ua_kernel.instance_layout``). A process the launcher stops listing loses
 automatic approval at its next join or renewal. The trust folder and the NATS data are
 backed up together (user docs, "Message host trust").
 """
@@ -71,7 +71,7 @@ from default_values import TRANSPORT_DEFAULTS
 from docker.python_entrypoints import resolve_python_entrypoint
 from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts, write_expected_hosts
 from installation_authority.service import AUTHORITY_RUNTIME
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import TransportSettings
 from team_services.lock import LEASE
 from team_services.serving import forget_serving, serving_process

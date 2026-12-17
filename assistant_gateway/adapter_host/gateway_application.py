@@ -13,7 +13,7 @@ from assistant_gateway.adapter_host.channels import (
     has_reserved_channel_prefix,
     validate_hosted_adapter_channel_name,
 )
-from assistant_gateway.adapter_host.domain import AdapterUploadRecord
+from ua_kernel.adapter_host.domain import AdapterUploadRecord
 from assistant_gateway.adapter_host.replied_messages import replied_message_from_wire
 from assistant_gateway.adapter_host.service import (
     AdapterHostApplicationService,

@@ -13,7 +13,7 @@ from typing import Any, Optional, Protocol
 
 from id_generation import new_id
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     MEMORY_REVIEW_WRITE_LOCK_KEY,

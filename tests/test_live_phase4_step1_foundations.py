@@ -78,7 +78,7 @@ from assistant_gateway.application.task_progress import (
 )
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.delivery_receipts import build_protocol1_delivery_receipt_dispatch
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_services_client import MessageHostTeamServices
@@ -117,7 +117,7 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
@@ -131,7 +131,7 @@ from custom_transport.protocol1.nats_operator import (
 from docker import message_hosts
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -146,7 +146,9 @@ from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 from custom_agents.runtime_state_store import RuntimeStateStore
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.custody import TeamCustodyService
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.team_view import TeamViewWriter
 from tests.test_nats_operator_auth_and_rotation import (
     _start_operator_nats,

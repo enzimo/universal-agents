@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 
 
 _SECRET_ENV_NAME_PARTS = ("API_KEY", "PASSWORD", "SECRET", "TOKEN", "SESSION")

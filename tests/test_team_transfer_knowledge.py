@@ -9,8 +9,8 @@ from typing import Any
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.sections import RecordOutcome
@@ -69,7 +69,7 @@ def _transfer(tmp_path: Path, config_path: Path) -> tuple[Any, Path]:
 
 
 def test_knowledge_arrives_with_ids_and_people_kept(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     plan, target = _transfer(tmp_path, _old_instance(tmp_path))
     records = [r for r in plan.records if r.section == "knowledge"]
@@ -118,7 +118,7 @@ def _reviewed_import(tmp_path: Path, *, keep_knowledge: bool) -> tuple[Any, Path
 
 
 def _team_pages(target: Path) -> list[str]:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load(target / "instance_config.yaml")
     copied = KnowledgeService(create_knowledge_repository(config.manager_storage_settings), settings=KnowledgeSettings())
@@ -126,7 +126,7 @@ def _team_pages(target: Path) -> list[str]:
 
 
 def _knowledge_service(config_path: Path) -> KnowledgeService:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load(config_path)
     return KnowledgeService(create_knowledge_repository(config.manager_storage_settings), settings=KnowledgeSettings())
@@ -167,9 +167,9 @@ def test_knowledge_longer_than_inline_limit_travels_whole(tmp_path: Path) -> Non
 
     import json
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
-    from runtime_settings.knowledge import KnowledgeWriteLimits
+    from ua_kernel.knowledge.limits import KnowledgeWriteLimits
     from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES
 
     def repository(config: Path):

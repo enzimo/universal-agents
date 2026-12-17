@@ -85,15 +85,15 @@ from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.message_types import TASK_STEERING_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.message_types import TASK_STEERING_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayProtocol1WorkPort
+from ua_kernel.gateway_domain.request_state import (
     GUIDANCE_STATUS_REQUEST_FINISHED,
     RUN_STATE_RUNNING,
     HeldGuidanceRecord,
     RequestRecord,
 )
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.replied_message_v1 import (

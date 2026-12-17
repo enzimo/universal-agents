@@ -43,7 +43,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_tools import agent_team_port
 from custom_tools.runtime_context import set_agent_ref
 from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     EnrolledSSHTargetV1,
     ExecutionActivationKind,

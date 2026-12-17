@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.task_work_support import bind_task, set_agent_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 class _FakeTaskManager:
@@ -53,7 +53,7 @@ def _task_research_dir(layout: InstanceLayout) -> Path:
     Work for no person keeps them in ``workspaces/agents/research``.
     """
 
-    from custom_tools.research_identity import task_folder_name
+    from custom_tools.research_names import task_folder_name
 
     return layout.person_research_dir(None) / task_folder_name("task_web_test")
 
@@ -165,7 +165,7 @@ def _brave_answers(monkeypatch, tools, *titles: str) -> None:
 
 def test_task_id_matching_another_tasks_folder_keeps_research_separate(layout, monkeypatch):
     from custom_tools import web_research_artifact_tools as tools
-    from custom_tools.research_identity import task_folder_name
+    from custom_tools.research_names import task_folder_name
 
     agent = _FakeAgent(layout)
     agent.task_manager = _FakeTaskManager()

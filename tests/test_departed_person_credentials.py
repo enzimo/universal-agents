@@ -49,7 +49,7 @@ from secure_tool_broker.x_sign_in import store_person_sign_in
 from secure_tool_broker.credential_sources import sealbox as sealbox_source
 from secure_tool_broker.credential_catalog import load_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-from secure_tool_broker.defaults import PERSON_CREDENTIAL_DELETION_ROUTE
+from ua_kernel.broker_defaults import PERSON_CREDENTIAL_DELETION_ROUTE
 from secure_tool_broker.service import SecureToolBrokerService
 from tests.broker_access_support import TEST_TEAM, caller_headers, gateway_headers
 from tests.test_account_links import (  # noqa: F401 - pytest fixtures
