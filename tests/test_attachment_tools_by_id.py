@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -168,11 +169,11 @@ async def earlier(tmp_path: Path, layout: InstanceLayout) -> dict[str, Any]:
         "pdf": _stored(layout, "Care Guide.pdf", PDF_BYTES, "application/pdf", blobs=blobs),
     }
     first_lead = _lead(tmp_path, layout)
-    first_lead.protocol1.blob_store = blobs
+    first_lead.protocol1.work_bridge = SimpleNamespace(_blob_store=blobs)
     await _admit(first_lead, task_id=FIRST, text="Here are my plant files.", attachments=list(files.values()))
     await _answer(first_lead, FIRST, "Thanks, I have them.")
     lead = _lead(tmp_path, layout)
-    lead.protocol1.blob_store = blobs
+    lead.protocol1.work_bridge = SimpleNamespace(_blob_store=blobs)
     await _admit(lead, task_id=FOLLOW_UP, text="How often should I water it?", attachments=[])
     use_agent(lead, FOLLOW_UP)
     return {"lead": lead, "layout": layout, "blobs": blobs, **files}
@@ -389,7 +390,7 @@ async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversatio
 
     blobs = _MemoryBlobStore()
     lead = _lead(tmp_path, layout)
-    lead.protocol1.blob_store = blobs
+    lead.protocol1.work_bridge = SimpleNamespace(_blob_store=blobs)
     await _admit(lead, task_id=TASK, text="Which pan should I use?", attachments=[])
     lead.stores.conversation_store = None  # the task's history is the only record of the answer's files
     _mark_waiting_for_requester(lead)
@@ -397,7 +398,7 @@ async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversatio
     await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [pan], "answer_pan", "This pan."))
 
     restarted = _lead(tmp_path, layout)
-    restarted.protocol1.blob_store = blobs
+    restarted.protocol1.work_bridge = SimpleNamespace(_blob_store=blobs)
     restarted.stores.conversation_store = None
     assert restarted.task_manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     use_agent(restarted, TASK)

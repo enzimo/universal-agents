@@ -295,7 +295,7 @@ def _sync_check_reply(
         return None
     if token is None:
         return None
-    from custom_tools.providers._runtime import _run_agent_coroutine
+    from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 
     overall_deadline = time.monotonic() + 8.0
 
@@ -310,7 +310,7 @@ def _sync_check_reply(
             )
             return None
         try:
-            res = _run_agent_coroutine(
+            res = run_agent_coroutine(
                 agent,
                 ask_team(agent, "shared_work.check", {"task_id": active_tid, "resources": keys_to_check}, authority=token),
                 timeout=min(5.0, remaining),

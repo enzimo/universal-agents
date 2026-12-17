@@ -145,10 +145,16 @@ class _Files:
 
 
 @pytest_asyncio.fixture
-async def lead(tmp_path: Path, layout: InstanceLayout) -> tuple[Any, _Files]:
+async def lead(
+    tmp_path: Path, layout: InstanceLayout, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Any, _Files]:
     """Ann's lead: turn 1 sent a photo; the request (TASK) has a page, and a guidance brought page two."""
+    from custom_agents import agent_requests
+    from tests.conversation_attachment_support import _TestUploadDirBlobStore
 
-    agent = _lead(tmp_path, layout)
+    upload_blobs = _TestUploadDirBlobStore(layout.uploads_dir)
+    monkeypatch.setattr(agent_requests, "agent_blob_store", lambda _agent, **_kw: upload_blobs)
+    agent = _lead(tmp_path, layout, attach_blob_bridge=False)
     photo = _upload(layout, "garden plant.png")
     await _admit(agent, task_id=FIRST, text="What plant is this?", attachments=[photo])
     await _answer(agent, FIRST, "A young fig tree.")
@@ -163,7 +169,7 @@ async def lead(tmp_path: Path, layout: InstanceLayout) -> tuple[Any, _Files]:
         idempotency_key="key_page_two",
         attachments=[page_two],
     )
-    assert await _send(agent, guidance) == "guidance_applied"
+    assert await _send(agent, guidance, blob_store=upload_blobs) == "guidance_applied"
     from custom_agents.conversation_attachments import TaskAttachments
 
     kept_page_two = next(

@@ -25,9 +25,9 @@ if TYPE_CHECKING:
     from custom_agents.strands_agent import UniversalAgent
 
 
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers._runtime import (
     CONTROL_WAIT_MARGIN_SECONDS,
-    _run_agent_coroutine,
     _send_control_instruction_payload,
     control_reply_seconds,
 )
@@ -303,7 +303,7 @@ def query_agent_state(
                 name_map = agent.runtime_housekeeping.agent_id_by_name
                 targets = {raw: name_map.get(raw, raw) for raw in live_targets}
                 # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
-                live_answers = _run_agent_coroutine(
+                live_answers = run_agent_coroutine(
                     agent,
                     _live_statuses(agent, targets, level),
                     timeout=LIVE_STATUS_SECONDS + CONTROL_WAIT_MARGIN_SECONDS,
@@ -604,7 +604,7 @@ def send_control_instruction(target_agent: str, instruction: str) -> str:
     normalized_instruction = instruction.lower()
     try:
         # Waits longer than the request may take, so the request's own deadline answers first.
-        return _run_agent_coroutine(
+        return run_agent_coroutine(
             agent,
             _send_control_instruction_payload(
                 agent, target_agent, normalized_instruction

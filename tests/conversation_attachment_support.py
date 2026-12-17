@@ -35,6 +35,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -124,7 +125,16 @@ class _TestUploadDirBlobStore:
         raise BlobNotFound(f"blob not found: {wanted}")
 
 
-def _lead(tmp_path: Path, layout: InstanceLayout):
+def set_test_blob_store(agent: Any, blob_store: Any) -> None:
+    """Attach a test blob store onto ``agent.protocol1.work_bridge`` where production reads it."""
+    bridge = agent.protocol1.work_bridge
+    if bridge is None:
+        agent.protocol1.work_bridge = SimpleNamespace(_blob_store=blob_store)
+    else:
+        bridge._blob_store = blob_store
+
+
+def _lead(tmp_path: Path, layout: InstanceLayout, *, attach_blob_bridge: bool = True):
     """The team lead as the admission path sees it, with its stores in the instance's task database."""
 
     from tests.test_turn_action_outbox import _make_agent
@@ -134,7 +144,8 @@ def _lead(tmp_path: Path, layout: InstanceLayout):
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks, instance_root=str(layout.root))
     agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
-    agent.protocol1.blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
+    if attach_blob_bridge:
+        set_test_blob_store(agent, _TestUploadDirBlobStore(layout.uploads_dir))
     agent.supports_image_input = True
     # The engine reads the conversation store it was built with.
     agent._create_context_engine()
@@ -220,7 +231,7 @@ async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowU
             del max_bytes
             return blob_payloads[str(ref["sha256"])]
 
-    lead.protocol1.blob_store = _BlobStore()
+    set_test_blob_store(lead, _BlobStore())
     await _admit(lead, task_id=FOLLOW_UP, text="How often should I water the plant in that photo?", attachments=[])
     use_agent(lead, FOLLOW_UP)
     return _FollowUp(lead=lead, layout=layout, photo=stored.attachment, upload=stored.local_path)

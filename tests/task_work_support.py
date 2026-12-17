@@ -153,7 +153,7 @@ _FAKE_AGENT_LOOP_LOCK: Any = None
 
 
 def _ensure_fake_agent_loop() -> Any:
-    """Return a shared running background event loop for sync unit tests calling ``_run_agent_coroutine`` (C36)."""
+    """Return a shared running background event loop for sync unit tests calling ``run_agent_coroutine`` (C36)."""
     import asyncio
     import threading
 

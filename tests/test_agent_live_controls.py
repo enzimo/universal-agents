@@ -356,7 +356,7 @@ def test_the_control_tool_waits_longer_than_the_request_may_take(monkeypatch) ->
             raise TimeoutError(f"the send did not finish within {timeout:g} s and was cancelled")
         return "Researcher-1: paused."
 
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine", run)
+    monkeypatch.setattr(agent_management, "run_agent_coroutine", run)
     set_agent_ref(SimpleNamespace(
         id="lead_1",
         name="TeamLead",

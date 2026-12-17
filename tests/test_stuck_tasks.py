@@ -761,7 +761,7 @@ async def test_the_check_reads_no_upload_so_a_fault_reading_one_is_not_logged_on
             calls.append(True)
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
-    lead.protocol1.blob_store = _ExplodingBlobStore()
+    lead.protocol1.work_bridge = SimpleNamespace(_blob_store=_ExplodingBlobStore())
     save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING, files=[kept])])
     caplog.set_level(logging.INFO)
     now = datetime.now(timezone.utc)

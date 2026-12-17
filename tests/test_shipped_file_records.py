@@ -37,11 +37,11 @@ from uuid import uuid4
 
 import pytest
 
+from custom_agents.answer_files_helpers import answer_files
 from custom_agents.conversation_attachments import (
     REQUEST_FILES_NOT_KEPT_NOTE,
     UNRECORDED_TURNS_NOTE,
     TaskAttachments,
-    answer_files,
     inventory_text,
 )
 from custom_agents.conversation_store import ConversationStore

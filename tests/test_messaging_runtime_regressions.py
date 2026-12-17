@@ -48,7 +48,7 @@ def test_live_refresh_without_target_asks_each_matching_agent(monkeypatch):
         import asyncio
         return asyncio.run(coroutine)
 
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine", run)
+    monkeypatch.setattr(agent_management, "run_agent_coroutine", run)
     result = json.loads(agent_management.query_agent_state(live="true", info_level="full"))
     # The matching agent is asked itself (agent.status), and its answer is returned.
     assert asked == [("lead", "agent.status", {"level": "full"}, "worker")]
@@ -86,7 +86,7 @@ def test_live_status_asks_every_agent_at_once_and_keeps_each_answer_apart(monkey
     monkeypatch.setattr(agent_requests, "ask_agent", ask_agent)
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", SimpleNamespace(cannot_ask=lambda agent_id: None))
     monkeypatch.setattr(agent_management, "get_agent_ref", lambda: agent)
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine", run)
+    monkeypatch.setattr(agent_management, "run_agent_coroutine", run)
     monkeypatch.setattr(agent_management, "LIVE_STATUS_SECONDS", 0.5)
 
     started = time.monotonic()
@@ -112,7 +112,7 @@ def test_live_status_says_why_when_this_process_cannot_ask(monkeypatch):
                         )
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", None)
     monkeypatch.setattr(agent_management, "get_agent_ref", lambda: agent)
-    monkeypatch.setattr(agent_management, "_run_agent_coroutine",
+    monkeypatch.setattr(agent_management, "run_agent_coroutine",
                         lambda _agent, coroutine, *, timeout=15.0: __import__("asyncio").run(coroutine))
 
     result = json.loads(agent_management.query_agent_state(live="true"))

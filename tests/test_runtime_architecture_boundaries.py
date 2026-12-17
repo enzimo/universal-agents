@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 85
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 85
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 83
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 83
 
 
 def _assert_shrink_only_counts(
@@ -1335,7 +1335,7 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
 MAX_TOP_LEVEL_PKG_SCC = 17
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 12
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 11
 MAX_ALL_IMPORT_PKG_SCC = 20
 MAX_ALL_IMPORT_PKG_TWO_CYCLES = 22
 
@@ -1598,34 +1598,47 @@ FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {}
 MAX_R1_PRIVATE_FIELD_CHANNELS = 0
 MAX_R1_PRIVATE_FIELD_SITES = 0
 
-# Sibling shrink-only ratchet (C20): undeclared private attributes dynamically attached to or
-# read from R1 owner receivers (UniversalAgent, TaskManager, AgentProcessHost) outside their
-# owner module. Tracked as a counted, strictly shrink-only follow-up; includes 14 read-only
-# (never-written in prod) names, two of which (_remote_access_decider, _custody_window_guard
-# in custom_agents.access_runtime) are inactive Protocol 1.1/1.2 enforcers left untouched.
+# Sibling shrink-only ratchet (C20, C22): measures undeclared private attributes on R1 owner
+# receivers (UniversalAgent, TaskManager, AgentProcessHost) outside their owner module across:
+# (a) direct private attribute access (`owner._x`),
+# (b) `getattr`/`setattr`/`hasattr`/`delattr`/`object.__setattr__`/`object.__getattribute__`
+#     with a private string literal or module-level string constant,
+# (c) any unresolved dynamic attribute name on an owner receiver (counted as `<dynamic-name>`
+#     so helpers like `_observer_memory` or attribute-name loops cannot grow unseen), and
+# (d) private identifier string literals passed alongside an owner receiver.
+# Tracked as a counted, strictly shrink-only follow-up; includes 14 read-only (never-written
+# in prod) literal names, two of which (`_remote_access_decider`, `_custody_window_guard` in
+# custom_agents.access_runtime) are inactive Protocol 1.1/1.2 enforcers left untouched.
 FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.access_request_runtime": 4,
     "custom_agents.access_runtime": 14,
     "custom_agents.access_workflows": 2,
     "custom_agents.agent_host": 16,
     "custom_agents.agent_instantiation_service": 1,
+    "custom_agents.agent_liveness": 2,
     "custom_agents.change_review_runtime": 5,
     "custom_agents.change_writers": 2,
     "custom_agents.context_debug_dump": 2,
     "custom_agents.contract_drain": 3,
     "custom_agents.contract_drain_state": 1,
     "custom_agents.delegated_work_runtime": 4,
-    "custom_agents.internal_improvement_runtime": 14,
+    "custom_agents.internal_improvement_runtime": 16,
     "custom_agents.lease_loss_wind_down": 2,
+    "custom_agents.model_runtime_profile": 1,
     "custom_agents.orphaned_subtasks": 4,
     "custom_agents.orphaned_work_takeover": 2,
     "custom_agents.pending_report_runtime": 6,
+    "custom_agents.person_model_runtime": 1,
     "custom_agents.protocol1_control_work": 2,
     "custom_agents.protocol1_reconnect_barrier": 2,
     "custom_agents.protocol1_work": 10,
     "custom_agents.record_busy_enrichment": 1,
     "custom_agents.relayed_task_controls": 2,
+    "custom_agents.runtime_configuration_context": 1,
     "custom_agents.runtime_recovery": 11,
+    "custom_agents.runtime_restart_service": 1,
+    "custom_agents.runtime_settings_service": 1,
+    "custom_agents.schedule_worker_controller": 6,
     "custom_agents.shared_work_context": 3,
     "custom_agents.shared_work_runtime": 12,
     "custom_agents.stable_agent_identity": 3,
@@ -1635,21 +1648,24 @@ FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
     "custom_agents.task_steering_runtime": 2,
     "custom_agents.task_terminalization_runtime": 4,
     "custom_agents.timed_wait_runtime": 5,
+    "custom_agents.tool_loading": 2,
     "custom_agents.tool_setup_run_runtime": 6,
+    "custom_agents.tool_sync": 1,
     "custom_agents.verified_sender": 4,
     "custom_agents.work_ledger": 1,
     "custom_agents.worker_handback_runtime": 4,
     "custom_agents.worker_pool_controller": 1,
     "custom_agents.worker_pool_limits": 2,
-    "custom_agents.worker_steering_hold": 4,
+    "custom_agents.worker_steering_hold": 5,
+    "custom_tools.local_media_context_tool": 1,
     "custom_tools.providers.access_workflows": 2,
     "custom_tools.providers.change_review": 2,
     "custom_tools.providers.runtime_control": 2,
-    "custom_tools.providers.telemetry": 1,
+    "custom_tools.providers.telemetry": 2,
     "storage.tool_setup_run_repository": 2,
 }
-MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 71
-MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 176
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 76
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 197
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -1742,24 +1758,45 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
 
 
+def _module_string_constants(tree: ast.AST) -> dict[str, str]:
+    """Collect top-level ``NAME = '...'`` string constant assignments in one module."""
+    constants: dict[str, str] = {}
+    for node in getattr(tree, "body", ()):
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            constants[node.target.id] = node.value.value
+    return constants
+
+
+def _is_private_attr_name(name: str) -> bool:
+    return name.startswith("_") and not name.startswith("__")
+
+
 def _count_dynamic_owner_private_attr_accesses(
     trees_by_module: dict[str, ast.AST],
 ) -> tuple[int, int, dict[str, int]]:
-    """Count undeclared private attributes dynamically attached to or read from R1 owner receivers (C20)."""
+    """Count undeclared and dynamic-name private attributes on R1 owner receivers (C20, C22)."""
     owner_fields = _collect_owner_private_fields(trees_by_module)
     distinct_names: set[str] = set()
     site_count = 0
     by_module: dict[str, int] = {}
     for mod, tree in trees_by_module.items():
+        consts = _module_string_constants(tree)
         hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
         for node in ast.walk(tree):
-            recv: str | None = None
-            attr: str | None = None
-            if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
-                recv, attr = ast.unparse(node.value), node.attr
-            elif (
-                isinstance(node, ast.Call)
-                and (
+            pairs: list[tuple[str, str]] = []
+            if isinstance(node, ast.Attribute) and _is_private_attr_name(node.attr):
+                pairs.append((ast.unparse(node.value), node.attr))
+            elif isinstance(node, ast.Call):
+                is_attr_builtin = (
                     (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
                     or (
                         isinstance(node.func, ast.Attribute)
@@ -1768,21 +1805,35 @@ def _count_dynamic_owner_private_attr_accesses(
                         and node.func.attr in {"__setattr__", "__getattribute__"}
                     )
                 )
-                and len(node.args) > 1
-                and isinstance(node.args[1], ast.Constant)
-                and isinstance(node.args[1].value, str)
-                and node.args[1].value.startswith("_")
-                and not node.args[1].value.startswith("__")
-            ):
-                recv, attr = ast.unparse(node.args[0]), node.args[1].value
-            if recv is None or attr is None:
-                continue
-            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
-                if mod == owner_mod:
-                    continue
-                if recv in receivers and attr not in owner_fields[cls]:
-                    hits[cls].add((attr, node.lineno))
-                    distinct_names.add(attr)
+                if is_attr_builtin and len(node.args) > 1:
+                    recv = ast.unparse(node.args[0])
+                    arg1 = node.args[1]
+                    if isinstance(arg1, ast.Constant) and isinstance(arg1.value, str):
+                        if _is_private_attr_name(arg1.value):
+                            pairs.append((recv, arg1.value))
+                    elif isinstance(arg1, ast.Name) and arg1.id in consts:
+                        resolved = consts[arg1.id]
+                        if _is_private_attr_name(resolved):
+                            pairs.append((recv, resolved))
+                    else:
+                        pairs.append((recv, "<dynamic-name>"))
+                elif len(node.args) >= 2:
+                    recv = ast.unparse(node.args[0])
+                    for extra in node.args[1:]:
+                        if (
+                            isinstance(extra, ast.Constant)
+                            and isinstance(extra.value, str)
+                            and _is_private_attr_name(extra.value)
+                            and extra.value.isidentifier()
+                        ):
+                            pairs.append((recv, extra.value))
+            for recv, attr in pairs:
+                for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                    if mod == owner_mod:
+                        continue
+                    if recv in receivers and attr not in owner_fields[cls]:
+                        hits[cls].add((attr, node.lineno))
+                        distinct_names.add(attr)
         if hits:
             mod_sites = sum(len(sites) for sites in hits.values())
             site_count += mod_sites
@@ -1791,7 +1842,7 @@ def _count_dynamic_owner_private_attr_accesses(
 
 
 def test_dynamic_owner_private_attr_ratchet() -> None:
-    """Ensure undeclared dynamic private attributes on R1 owner receivers never grow (C20)."""
+    """Ensure undeclared and dynamic-name private attributes on R1 owner receivers never grow (C20, C22)."""
     trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
     names, sites, by_module = _count_dynamic_owner_private_attr_accesses(trees)
     _assert_shrink_only_counts(
@@ -2142,6 +2193,11 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ACCESS_TOOL_NAMES": "ua_kernel.access_tool_names",
     "security_layer_mode": "runtime_settings.security",
     "website_base_url": "runtime_settings.network",
+    "coerce_attachment_items": "custom_messages.contracts.attachment_paths",
+    "extract_attachment_paths": "custom_messages.contracts.attachment_paths",
+    "run_agent_coroutine": "custom_agents.agent_coroutine_runtime",
+    "answer_files": "custom_agents.answer_files_helpers",
+    "result_with_answer_files": "custom_agents.answer_files_helpers",
 }
 
 

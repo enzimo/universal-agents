@@ -1178,11 +1178,11 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
         )
         monkeypatch.setattr(agent_management, "get_agent_ref", lambda: caller)
 
-        # Bridge _run_agent_coroutine synchronously from a worker thread back to the running loop.
+        # Bridge run_agent_coroutine synchronously from a worker thread back to the running loop.
         def _run_on_loop(_agent: Any, coro: Any, *, timeout: float = 15.0) -> Any:
             return asyncio.run_coroutine_threadsafe(coro, loop).result(timeout=timeout)
 
-        monkeypatch.setattr(agent_management, "_run_agent_coroutine", _run_on_loop)
+        monkeypatch.setattr(agent_management, "run_agent_coroutine", _run_on_loop)
 
         # 1. query_agent_state(live="true") WITHOUT target_agent asks all matching live agents (store + roster).
         raw_all = await asyncio.to_thread(agent_management.query_agent_state, live="true")

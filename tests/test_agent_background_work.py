@@ -26,7 +26,7 @@ from custom_agents.pending_work_runtime import (
     close_pending_work,
 )
 from custom_agents.strands_agent import UniversalAgent
-from custom_tools.providers._runtime import _run_agent_coroutine
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from tests.broker_access_support import forget_task_context_keys
 
 
@@ -110,7 +110,7 @@ def _tool_agent(loop):
 
 async def _send_from_tool_thread(agent, coroutine, **kwargs):
     """Call the send helper from a worker thread, as Strands runs a sync tool."""
-    return await asyncio.to_thread(_run_agent_coroutine, agent, coroutine, **kwargs)
+    return await asyncio.to_thread(run_agent_coroutine, agent, coroutine, **kwargs)
 
 
 @pytest.mark.asyncio
@@ -128,7 +128,7 @@ async def test_shutdown_cancels_and_joins_a_tool_send_in_progress():
 
     def tool() -> Exception | None:
         try:
-            _run_agent_coroutine(agent, slow_send())
+            run_agent_coroutine(agent, slow_send())
         except Exception as exc:  # what the tool's own error handling receives
             return exc
         return None

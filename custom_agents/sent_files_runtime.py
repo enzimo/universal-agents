@@ -88,7 +88,6 @@ from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
     RequestLink,
     UploadFolder,
-    answer_files,
     keep_upload_files,
     linked_request,
     log_refused_files,
@@ -98,7 +97,7 @@ from custom_agents.conversation_attachments import (
 from custom_agents.conversation_runtime import record_turn_attachments
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import TaskHistoryImportance, TaskHistoryType
 
 
 # Why a delegated task's result brings no files to its waiting task
@@ -267,39 +266,6 @@ def _is_team_lead(agent: Any) -> bool:
     return bool(getattr(agent, "is_team_lead", False))
 
 
-async def result_with_answer_files(agent: Any, content: Any, incoming: Any) -> Any:
-    """``content`` with the files people's answers brought to the delegated task it is the result of.
-
-    Only for a ``Task`` response to a delegated task (``incoming`` has a
-    parent): the team lead's result for a worker's escalation carries the
-    files of the person's answers to its questions (``answer_files``), read
-    from the task's history when the result is sent, never chosen by the
-    model, and nothing else. Any other content is returned unchanged; a
-    request's own result goes to the gateway without files.
-    """
-
-    if not (
-        isinstance(content, Task)
-        and content.task_type == MessageMetaType.RESPONSE
-        and isinstance(incoming, Task)
-        and incoming.parent_task_id is not None
-    ):
-        return content
-    task_manager = agent.task_manager
-    task_info = await task_manager.operations_runtime.run(task_manager.get_task_info, incoming.task_id)
-    files = list(answer_files(task_info.task)) if task_info is not None else []
-    if not files:
-        return content
-    agent.logger.info(
-        "A delegated task's result carries the files a person sent with answers to its questions. "
-        "event=delegated_result_answer_files task_id=%s parent_task_id=%s attachment_ids=%s",
-        incoming.task_id,
-        incoming.parent_task_id,
-        _ids(files),
-    )
-    return content.model_copy(update={"attachments": files})
-
-
 async def keep_escalation_result_files(agent: Any, subtask_info: Any, result: Task) -> None:
     """Keep the files the result of this agent's escalation brought as the escalating task's own.
 
@@ -393,4 +359,4 @@ def _ids(attachments: Sequence[UserTaskAttachment]) -> str:
     return ",".join(attachment.attachment_id for attachment in attachments)
 
 
-__all__ = ["keep_escalation_result_files", "keep_sent_files", "result_with_answer_files"]
+__all__ = ["keep_escalation_result_files", "keep_sent_files"]

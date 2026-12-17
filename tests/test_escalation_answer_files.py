@@ -66,9 +66,9 @@ from custom_agents.conversation_attachments import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import handle_delegated_task_claimed
+from custom_agents.answer_files_helpers import result_with_answer_files
 from custom_agents.sent_files_runtime import (
     keep_escalation_result_files,
-    result_with_answer_files,
 )
 from custom_agents.structured_llm_messages import (
     DelegateTaskAction,
@@ -146,10 +146,15 @@ def _keys(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_background_work(monkeypatch: pytest.MonkeyPatch):
-    # Each test plays the model turns itself.
+def _no_background_work(monkeypatch: pytest.MonkeyPatch, layout: InstanceLayout):
+    from custom_agents import agent_requests
+    from tests.conversation_attachment_support import _TestUploadDirBlobStore
+
+    # Each test plays the model turns itself and exercises team_comms without a live work bridge.
     monkeypatch.setattr(task_message_runtime, "schedule_pending_work", lambda _agent: None)
     monkeypatch.setattr(task_steering_runtime, "schedule_pending_work", lambda _agent: None)
+    upload_blobs = _TestUploadDirBlobStore(layout.uploads_dir)
+    monkeypatch.setattr(agent_requests, "agent_blob_store", lambda _agent, **_kw: upload_blobs)
 
 
 @pytest.fixture
@@ -184,9 +189,6 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
     agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
-    from tests.conversation_attachment_support import _TestUploadDirBlobStore
-
-    agent.protocol1.blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
     return agent
 
@@ -588,7 +590,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     covers the gateway's side.
     """
 
-    lead, worker = _lead(tmp_path, layout), _worker(tmp_path, layout)
+    lead, worker = _lead(tmp_path, layout, attach_blob_bridge=False), _worker(tmp_path, layout)
     lead_turns, worker_turns = _LeadTurns(lead, worker), _WorkerTurns(worker)
     object.__setattr__(lead, "process_llm_interaction", lead_turns)
     object.__setattr__(worker, "process_llm_interaction", worker_turns)
@@ -664,7 +666,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
 async def test_an_escalation_under_a_run_escalation_that_cannot_take_them_keeps_no_files_from_the_answer(
     case: str, reason: str, tmp_path: Path, layout: InstanceLayout, caplog: pytest.LogCaptureFixture
 ) -> None:
-    lead = _lead(tmp_path, layout)
+    lead = _lead(tmp_path, layout, attach_blob_bridge=False)
     manager = lead.task_manager
     if case == "not_the_team_lead":
         lead.is_team_lead = False
@@ -737,7 +739,7 @@ def _escalation_held_by_under(agent: Any, work_id: str, *, escalation_id: str = 
 async def test_only_a_delegated_tasks_result_carries_the_files_of_its_answers(
     tmp_path: Path, layout: InstanceLayout
 ) -> None:
-    lead = _lead(tmp_path, layout)
+    lead = _lead(tmp_path, layout, attach_blob_bridge=False)
     await _admit(lead, task_id="task_recipe", text="Find a recipe.", attachments=[])
     escalation = _escalation_held_by(lead)
     manager = lead.task_manager

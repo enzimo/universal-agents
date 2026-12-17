@@ -265,7 +265,9 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
     )
     keep_files = functools.partial(
         verify_and_keep_protocol1_steer_attachments,
-        blob_store=blob_store if blob_store is not None else (agent.protocol1.blob_store or _TEST_BLOBS),
+        blob_store=blob_store
+        if blob_store is not None
+        else (getattr(agent.protocol1.work_bridge, "_blob_store", None) or _TEST_BLOBS),
     )
     return await apply_person_task_steer(agent, task_info=task_info, decoded=decoded, keep_files=keep_files)
 
@@ -424,7 +426,10 @@ def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: s
         sent_steers.append(dict(kwargs))
         return SimpleNamespace(published=True, entry_id=f"steer_{len(sent_steers)}")
 
-    lead.protocol1.work_bridge = SimpleNamespace(send_task_steer=_send_task_steer)
+    lead.protocol1.work_bridge = SimpleNamespace(
+        send_task_steer=_send_task_steer,
+        _blob_store=getattr(lead.protocol1.work_bridge, "_blob_store", None),
+    )
     return sent_steers
 
 

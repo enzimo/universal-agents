@@ -31,7 +31,7 @@ from custom_messages.contracts.task_v1 import (
     CHANGE_REVIEW_REQUEST_ID_KEY,
 )
 from ua_kernel.provider_contract import ToolProvider
-from custom_tools.providers._runtime import _run_agent_coroutine
+from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 from custom_tools.providers.access import _extract_wire_authority
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from id_generation import new_id
@@ -245,7 +245,7 @@ def ask_about_change(case_id: str, question: str, tool_context: ToolContext) -> 
     review_request_id = _wire_change_review_request_id(task_id, clean_case_id, tool_use_id)
     authority = _extract_wire_authority(meta)
     try:
-        wire_status = _run_agent_coroutine(
+        wire_status = run_agent_coroutine(
             agent,
             wire_sender(
                 request_id=review_request_id,

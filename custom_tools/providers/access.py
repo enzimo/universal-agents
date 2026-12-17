@@ -94,9 +94,9 @@ def _extract_wire_authority(meta: Any) -> dict[str, Any] | None:
 def _run_bridge_coro(agent: Any, coro: Any, *, timeout: float) -> Any:
     """Execute a protocol 1 bridge coroutine strictly on the agent's running ``turn_execution.runtime_loop`` (C36)."""
 
-    from custom_tools.providers._runtime import _run_agent_coroutine
+    from custom_agents.agent_coroutine_runtime import run_agent_coroutine
 
-    return _run_agent_coroutine(agent, coro, timeout=timeout)
+    return run_agent_coroutine(agent, coro, timeout=timeout)
 
 
 def _format_wire_access_status(
