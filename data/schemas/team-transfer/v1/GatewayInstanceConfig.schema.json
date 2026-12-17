@@ -2956,22 +2956,6 @@
       "title": "MCPHostingSettings",
       "type": "object"
     },
-    "MCPLegacySSESettings": {
-      "properties": {
-        "enabled": {
-          "default": true,
-          "title": "Enabled",
-          "type": "boolean"
-        },
-        "removal_target_date": {
-          "default": "2026-11-12",
-          "title": "Removal Target Date",
-          "type": "string"
-        }
-      },
-      "title": "MCPLegacySSESettings",
-      "type": "object"
-    },
     "MCPNetworkPolicySettings": {
       "properties": {
         "allow_loopback": {
@@ -3006,9 +2990,6 @@
         },
         "hosting": {
           "$ref": "#/$defs/MCPHostingSettings"
-        },
-        "legacy_sse": {
-          "$ref": "#/$defs/MCPLegacySSESettings"
         },
         "load_retry_window_minutes": {
           "default": 60,
@@ -5000,7 +4981,7 @@
       "$ref": "#/$defs/RowRetentionSettings"
     },
     "schema_version": {
-      "default": 17,
+      "default": 18,
       "title": "Schema Version",
       "type": "integer"
     },

@@ -1,9 +1,43 @@
 """Mcp configuration and contracts."""
 
 from __future__ import annotations
-from typing import Any
+
+import logging
+from typing import Any, Final
 from pydantic import BaseModel, Field, field_validator, model_validator
 from mcp_control.registry import normalize_mcp_private_hosts
+
+RETIRED_LEGACY_SSE_SETTING: Final = ("mcp", "legacy_sse")
+RETIRED_LEGACY_SSE_SETTINGS: Final = (
+    ("mcp", "legacy_sse"),
+    ("mcp", "legacy_sse", "enabled"),
+    ("mcp", "legacy_sse", "removal_target_date"),
+)
+_LOGGER = logging.getLogger(__name__)
+
+
+def drop_retired_legacy_sse_setting(config: dict[str, Any]) -> bool:
+    section, key = RETIRED_LEGACY_SSE_SETTING
+    mcp = config.get(section)
+    if not isinstance(mcp, dict) or key not in mcp:
+        return False
+    config[section] = {name: value for name, value in mcp.items() if name != key}
+    _LOGGER.info(
+        "Removed retired legacy MCP SSE setting. event=config_retired_setting_removed setting=%s",
+        ".".join(RETIRED_LEGACY_SSE_SETTING),
+    )
+    return True
+
+
+def refuse_retired_legacy_sse_setting(config: Any) -> None:
+    section, key = RETIRED_LEGACY_SSE_SETTING
+    mcp = config.get(section) if isinstance(config, dict) else None
+    if isinstance(mcp, dict) and key in mcp:
+        raise ValueError(
+            f"{'.'.join(RETIRED_LEGACY_SSE_SETTING)} has been removed because the legacy MCP SSE "
+            "transport was retired. Remove it from the file and switch any SSE MCP servers to "
+            "'streamable_http', 'websocket', or 'stdio'."
+        )
 
 
 class MCPStaticReconciliationSettings(BaseModel):
@@ -32,11 +66,6 @@ class MCPNetworkPolicySettings(BaseModel):
     @classmethod
     def _normalize_allowed_private_hosts(cls, value: Any) -> tuple[str, ...]:
         return normalize_mcp_private_hosts(value or ())
-
-
-class MCPLegacySSESettings(BaseModel):
-    enabled: bool = True
-    removal_target_date: str = "2026-11-12"
 
 
 class MCPHostingSettings(BaseModel):
@@ -71,7 +100,6 @@ class MCPSettings(BaseModel):
     network_policy: MCPNetworkPolicySettings = Field(
         default_factory=MCPNetworkPolicySettings
     )
-    legacy_sse: MCPLegacySSESettings = Field(default_factory=MCPLegacySSESettings)
     hosting: MCPHostingSettings = Field(default_factory=MCPHostingSettings)
 
     @field_validator("protocol_adapter", mode="before")

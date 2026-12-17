@@ -96,6 +96,10 @@ from runtime_settings.storage import (
     StateStorageSettings,
 )
 from runtime_settings.telemetry import ActivityCollectorSettings, OTelSettings
+from runtime_settings.mcp import (
+    drop_retired_legacy_sse_setting,
+    refuse_retired_legacy_sse_setting,
+)
 from runtime_settings.retired_concurrency import (
     drop_retired_concurrency_setting, refuse_retired_concurrency_setting,
 )
@@ -122,7 +126,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_INSTANCE_ROOT = Path.home() / GATEWAY_DEFAULTS.instance_root_name.value
 
 
-INSTANCE_CONFIG_SCHEMA_VERSION = 17
+INSTANCE_CONFIG_SCHEMA_VERSION = 18
 
 
 DIRECTLY_COMPATIBLE_INSTANCE_CONFIG_VERSIONS = {INSTANCE_CONFIG_SCHEMA_VERSION}
@@ -416,8 +420,6 @@ _INSTANCE_CONFIG_COMMENTS: Dict[str, str] = {
     "mcp.network_policy.allow_loopback": "Permit approved MCP endpoints that resolve to loopback addresses.",
     "mcp.network_policy.allow_private_networks": "Permit approved MCP endpoints on private or link-local networks.",
     "mcp.network_policy.allowed_private_hosts": "Exact hostnames allowed to resolve to private addresses while other private targets remain denied.",
-    "mcp.legacy_sse.enabled": "Rare compatibility transport; Streamable HTTP is the default.",
-    "mcp.legacy_sse.removal_target_date": "Operator reminder for removing legacy SSE support.",
     "mcp.hosting.enabled": "Enable reviewed declarative MCP hosting; arbitrary agent-authored code remains forbidden.",
     "gateway": "Gateway routing, Web Chat, request waiting, and gateway-local state settings.",
     "gateway.team_id": "Team id used for routing and subject-prefix defaults.",
@@ -1648,6 +1650,15 @@ def _migrate_instance_config_dict(
         )
         version = 17
 
+    if version == 17:
+        removed = drop_retired_legacy_sse_setting(migrated)
+        migrated["schema_version"] = 18
+        applied_steps.append(
+            "17 -> 18: remove retired mcp.legacy_sse settings (legacy MCP SSE transport removed)"
+            + ("; mcp.legacy_sse removed" if removed else "")
+        )
+        version = 18
+
     return migrated, tuple(applied_steps)
 
 
@@ -2238,6 +2249,7 @@ class GatewayInstanceConfig(BaseModel):
         refuse_retired_presence_setting(value)
         refuse_retired_concurrency_setting(value)
         refuse_retired_nats_auth_settings(value)
+        refuse_retired_legacy_sse_setting(value)
         return value
 
     @model_validator(mode="before")

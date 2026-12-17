@@ -386,7 +386,6 @@ class WebMCPConnectionV1(WebsiteContractV1):
     operation_count: int = Field(ge=0)
     operations: tuple[str, ...] = ()
     credential_mode: Literal["none", "operator_configured", "linked_account"]
-    legacy_sse: bool
     # Listed in the operator's configuration when the MCP registry was created.
     from_operator_configuration: bool
     approval: ChangeApprovalRecordV1 | None = None  # how an active connection was approved

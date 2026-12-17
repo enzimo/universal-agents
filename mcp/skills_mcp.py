@@ -66,5 +66,5 @@ async def load_skill(params: LoadSkillInput) -> str:
 
 
 if __name__ == "__main__":
-    # When run directly, use HTTP (sse) transport
-    run_tool_server(mcp, "sse", host=BIND_HOST, port=BIND_PORT)
+    # When run directly, use Streamable HTTP transport
+    run_tool_server(mcp, "streamable-http", host=BIND_HOST, port=BIND_PORT)

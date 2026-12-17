@@ -51,7 +51,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # The schedule section changed three times while retaining the frozen
         # source fixture; versions 4 and 5 were exported by stable releases
         # (v0.9.6, and v0.9.7 to v0.9.8).
-        allowed = {fixtures[name]["schema_version"]}
+        allowed = {fixtures[name]["schema_version"]} if name in fixtures else set()
+        # MCP v1 exports have a real upgrade/refusal test in test_team_transfer_integrations.
+        if name == "mcp":
+            allowed.add(1)
         # Schedules versions 4..10 have real export/import cases (v4/v5 from stable
         # releases v0.9.6-v0.9.8, v6/v7/v9/v10 in test_team_transfer_schedules, and
         # v3-v6 legacy context upgrades below).
@@ -79,9 +82,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # for 28 taking the new default 20 for agent.knowledge.limits.new_pages_per_work,
         # for 29 taking defaults (10/600) for worker_pools start-failure backoff settings,
         # for 30 importing cleanly without transport.tls while keeping the destination's TLS values,
-        # and for 31 taking defaults (512/False/4096/True) for activity_collector telemetry settings.
+        # for 31 taking defaults (512/False/4096/True) for activity_collector telemetry settings,
+        # and for 32 dropping retired mcp.legacy_sse settings.
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32))
         # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
             allowed.update({4, 5})
@@ -196,7 +200,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 and 32.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 and 33.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),

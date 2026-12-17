@@ -458,8 +458,8 @@ async def test_declarative_host_sidecar_requires_broker_token_and_serves_tools(
         tools = await provider.list_tools()
         assert [tool.name for tool in tools] == ["echo"]
         call_result = await provider.call_tool("echo", {"hello": "world"})
-        assert call_result.isError is False
-        assert call_result.structuredContent == {"arguments": {"hello": "world"}}
+        assert call_result.is_error is False
+        assert call_result.structured_content == {"arguments": {"hello": "world"}}
     finally:
         if provider is not None:
             await provider.close()
