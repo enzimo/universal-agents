@@ -2341,8 +2341,16 @@ a {
   color: var(--kb-accent);
 }
 
-.kb-shell[data-ask-docked="true"] .kb-rail {
+.kb-shell[data-ask-docked="true"] .kb-toc-rail {
   display: none;
+}
+
+.kb-shell[data-ask-docked="true"] {
+  grid-template-columns: 280px minmax(0, 1fr);
+}
+
+:root[data-sidebar="off"] .kb-shell[data-ask-docked="true"] {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .kb-shell[data-ask-docked="true"] .kb-canvas {

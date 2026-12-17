@@ -50,7 +50,7 @@ function resolvePythonBin() {
   return fs.existsSync(venvPy) ? venvPy : "python3";
 }
 
-function inspectZipBytes(zipBuffer) {
+function inspectZipBytes(zipBuffer, readEntries = []) {
   const py = resolvePythonBin();
   const tmpFile = path.join(os.tmpdir(), `ua-kb-export-check-${process.pid}-${Date.now()}.zip`);
   fs.writeFileSync(tmpFile, zipBuffer);
@@ -61,11 +61,15 @@ function inspectZipBytes(zipBuffer) {
         "-c",
         [
           "import json, sys, zipfile",
+          "wanted = json.loads(sys.argv[2])",
           "with zipfile.ZipFile(sys.argv[1], 'r') as zf:",
           "    bad = zf.testzip()",
-          "    print(json.dumps({'bad': bad, 'names': zf.namelist()}))",
+          "    names = zf.namelist()",
+          "    entries = {n: zf.read(n).decode('utf-8', 'replace') for n in wanted if n in names}",
+          "    print(json.dumps({'bad': bad, 'names': names, 'entries': entries}))",
         ].join("\n"),
         tmpFile,
+        JSON.stringify(readEntries),
       ],
       { encoding: "utf8" },
     );
@@ -73,6 +77,35 @@ function inspectZipBytes(zipBuffer) {
   } finally {
     fs.rmSync(tmpFile, { force: true });
   }
+}
+
+async function selectSubstringInArticle(page, needle, subNeedle = null) {
+  const selected = await page.evaluate(
+    ({ target, sub }) => {
+      const root = document.querySelector('[data-testid="article-body"]');
+      if (!root) return false;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const idx = node.nodeValue.indexOf(target);
+        if (idx !== -1) {
+          const start = sub ? idx + target.indexOf(sub) : idx;
+          const len = sub ? sub.length : target.length;
+          const range = document.createRange();
+          range.setStart(node, start);
+          range.setEnd(node, start + len);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          root.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+          return true;
+        }
+      }
+      return false;
+    },
+    { target: needle, sub: subNeedle },
+  );
+  assert.equal(selected, true, `Could not select "${subNeedle || needle}" in article body`);
 }
 
 async function placeCaretInText(page, needle, offsetFromStart) {
@@ -161,6 +194,20 @@ async function main() {
   if (!baseUrl) {
     throw new Error("Usage: node tests/knowledge_workspace_browser_probe.mjs <base-url> [<screenshots-dir>]");
   }
+  const shotsDir = process.argv[3] ? path.resolve(process.argv[3]) : "";
+  if (shotsDir) {
+    fs.mkdirSync(shotsDir, { recursive: true });
+  }
+  const savedScreenshots = [];
+  async function saveShot(page, filename) {
+    if (!shotsDir) return;
+    const outPath = path.join(shotsDir, filename);
+    await page.screenshot({ path: outPath });
+    const stat = fs.statSync(outPath);
+    assert.ok(stat.size > 0, `Saved screenshot ${filename} was empty`);
+    savedScreenshots.push(filename);
+  }
+
   const preview = { baseUrl: baseUrl.replace(/\/+$/, "") };
   const browser = await chromium.launch({ headless: true });
 
@@ -276,8 +323,7 @@ async function main() {
 
     await tocLinks.filter({ hasText: "Shipping software" }).first().click();
     await page.waitForFunction(() => {
-      const headings = Array.from(document.querySelectorAll('[data-testid="article-body"] h2'));
-      const target = headings.find(h => h.textContent.trim() === "Shipping software");
+      const target = document.querySelector('[data-testid="article-body"] h2[data-heading-slug="shipping-software"]');
       if (!target) return false;
       const top = target.getBoundingClientRect().top;
       return top >= -20 && top <= 160;
@@ -670,42 +716,242 @@ async function main() {
 
     checks.push("A4.5/F2/F4/F5/F6: Ctrl+K switcher, visual revision diff, clean Edit->Create reset, Edit/save/archive race guards, and archived historical Restore guard");
 
-    // --- 6. Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid, Font, Width) (C99.5) ---
+    // --- 6. Phase 2 Reading preferences, shortcuts, Page designs (Light & Dark), and reader overrides (A1, A2, A6) ---
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Home" }).first().click();
     await page.locator('[data-testid="article-title"]', { hasText: "Home" }).waitFor();
-    assert.equal(
-      await page.evaluate(() => getComputedStyle(document.body).backgroundColor),
-      "rgb(248, 247, 243)",
-      "Expected Paper theme background color",
-    );
-    await page.selectOption('[data-testid="theme-select"]', "ink");
+
+    // Default reading preferences: Wide width, Light mode, Sidebar open.
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+    await saveShot(page, "01-wide-default.png");
+
+    // Keyboard shortcuts: W cycles Wide -> Full, [ hides sidebar, and typing in an input does NOT trigger shortcuts.
+    await page.keyboard.press("w");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "full");
+    await page.keyboard.press("[");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "off");
+    await saveShot(page, "02-full-width-no-sidebar.png");
+    await page.keyboard.press("[");
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+
+    const searchInput = page.locator('.kb-sidebar input[type="search"], .kb-sidebar input[placeholder*="Filter"]').first();
+    if ((await searchInput.count()) > 0) {
+      await searchInput.focus();
+      await page.keyboard.type("w[");
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "full");
+      assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+      await searchInput.fill("");
+      await searchInput.blur();
+    }
+
+    // Reading preferences popover: width back to Wide, Dark mode (re-renders Mermaid), High contrast, back to Light.
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-width-wide"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
+    await page.click('[data-testid="pref-mode-dark"]');
     await page.waitForFunction(() => {
       const pathEl = document.querySelector(
         '[data-testid="article-body"] svg path.flowchart-link, [data-testid="article-body"] svg .edgePath path',
       );
       return (
-        document.documentElement.getAttribute("data-theme") === "ink" &&
-        getComputedStyle(document.body).backgroundColor === "rgb(20, 21, 24)" &&
+        document.documentElement.getAttribute("data-color-mode") === "dark" &&
         Boolean(pathEl && getComputedStyle(pathEl).stroke && getComputedStyle(pathEl).stroke !== "rgb(0, 0, 0)")
       );
     });
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(20, 21, 24)");
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vl-contrast")), "high");
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-vl-contrast")), "normal");
+    await page.click('[data-testid="pref-mode-light"]');
+    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
 
-    await page.selectOption('[data-testid="theme-select"]', "sepia");
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "sepia");
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(243, 237, 224)");
+    // Design panel: switch styles in Light and Dark, inspect YAML preview, save design as ordinary revision, verify reader override.
+    await page.click('[data-testid="design-panel-btn"]');
+    await page.waitForSelector('[data-testid="design-panel"]');
+    await page.click('[data-testid="design-style-editorial"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "editorial");
+    assert.ok(
+      (await page.locator('[data-testid="design-yaml-preview"]').innerText()).includes("style: editorial"),
+      "Expected Design panel YAML preview to reflect Editorial style",
+    );
 
-    await page.selectOption('[data-testid="theme-select"]', "contrast");
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), "contrast");
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(0, 0, 0)");
+    await page.click('[data-testid="design-style-blueprint"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    await page.waitForSelector('[data-testid="article-cover"] svg');
+    const lightBlueprintBg = await page.evaluate(() =>
+      getComputedStyle(document.querySelector('[data-testid="article-canvas"]')).backgroundColor,
+    );
+    await saveShot(page, "03-design-panel-light.png");
 
-    await page.selectOption('[data-testid="font-select"]', "serif");
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-font")), "serif");
-    await page.selectOption('[data-testid="width-select"]', "wide");
-    assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
-    await page.selectOption('[data-testid="theme-select"]', "paper");
-    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(248, 247, 243)");
-    checks.push("A4.6: Theme switching (Paper/Ink/Sepia/Contrast computed colors + dark Mermaid), font, and width toggles");
+    await page.click('[data-testid="design-mode-dark"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    const darkBlueprintBg = await page.evaluate(() =>
+      getComputedStyle(document.querySelector('[data-testid="article-canvas"]')).backgroundColor,
+    );
+    assert.notEqual(
+      darkBlueprintBg,
+      lightBlueprintBg,
+      `Expected Blueprint dark navy background to differ from light whiteprint (${lightBlueprintBg})`,
+    );
+    await saveShot(page, "04-design-panel-dark.png");
+
+    await page.click('[data-testid="design-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await page.click('[data-testid="design-save-btn"]');
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="design-save-btn"]');
+      return btn && btn.disabled === true && btn.textContent.trim() === "Save design";
+    });
+    await page.click('[data-testid="design-panel-close"]');
+    await page.waitForSelector('[data-testid="design-panel"]', { state: "detached" });
+
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    const bodyAfterDesignSave = await page.locator('[data-testid="article-body"]').innerText();
+    assert.ok(
+      !bodyAfterDesignSave.includes("style: blueprint") && !bodyAfterDesignSave.includes("design:"),
+      `Front-matter design block leaked into rendered article body: ${bodyAfterDesignSave}`,
+    );
+
+    // Turning Page designs off in Reading preferences overrides the saved Blueprint design.
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-toggle-designs"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), null);
+    assert.equal(await page.locator('[data-testid="article-cover"]').count(), 0);
+    await page.click('[data-testid="pref-toggle-designs"]');
+    assert.equal(await page.locator('[data-testid="article-canvas"]').getAttribute("data-vl-style"), "blueprint");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+    checks.push("A6.1: Reading preferences (Wide default, Full + hidden sidebar shortcuts, Dark Mermaid, High contrast) and Design panel (Light/Dark Blueprint save + designs-off override)");
+
+    // --- 6b. Phase 2 Ask window: selection chip, What's sent preview, drag/dock/minimize, sent knowledge_view, SSE reply + citation chip + proposal card + page divider (A6) ---
+    await page.locator('[data-testid="article-body"] section[data-kb-section="reliability-targets"]').scrollIntoViewIfNeeded();
+    await selectSubstringInArticle(page, "API latency stays within");
+    await page.waitForSelector('[data-testid="selection-ask-bar"]');
+    await page.click('[data-testid="selection-ask-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+
+    assert.ok((await page.locator('[data-testid="ask-chip-page"]').innerText()).includes("Home"));
+    assert.ok((await page.locator('[data-testid="ask-chip-section"]').innerText()).includes("Reliability targets"));
+    assert.ok(
+      (await page.locator('[data-testid="ask-chip-selection"]').innerText()).includes("API latency stays within"),
+      "Expected selection chip in Ask window",
+    );
+    assert.equal(
+      await page.locator('[data-testid="article-body"] section[data-kb-section="reliability-targets"]').getAttribute("data-kb-in-context"),
+      "true",
+      "Expected Reliability targets section marked in context",
+    );
+
+    // Open 'What's sent' preview and verify exact JSON knowledge_view contents.
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.waitForSelector('[data-testid="ask-whats-sent-preview"]');
+    const previewJson = JSON.parse(await page.locator('[data-testid="ask-whats-sent-preview"]').innerText());
+    assert.equal(previewJson.page, "team/home");
+    assert.ok(Number.isInteger(previewJson.revision) && previewJson.revision >= 1);
+    assert.equal(previewJson.section_slug, "reliability-targets");
+    assert.equal(previewJson.section_heading, "Reliability targets");
+    assert.ok(Array.isArray(previewJson.blocks_in_view) && previewJson.blocks_in_view.length > 0);
+    assert.equal(previewJson.selection?.text, "API latency stays within");
+    await saveShot(page, "05-ask-window-selection-preview.png");
+    await page.click('[data-testid="ask-whats-sent-btn"]');
+    await page.waitForSelector('[data-testid="ask-whats-sent-preview"]', { state: "detached" });
+
+    // Drag the Ask window by its header and confirm its floating coordinates move.
+    const askWinBeforeDrag = await page.locator('[data-testid="ask-window"]').boundingBox();
+    const askHeaderBox = await page.locator('[data-testid="ask-drag-header"]').boundingBox();
+    assert.ok(askWinBeforeDrag && askHeaderBox, "Expected Ask window and header bounding boxes");
+    await page.mouse.move(askHeaderBox.x + 60, askHeaderBox.y + askHeaderBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(askHeaderBox.x - 80, askHeaderBox.y - 40, { steps: 6 });
+    await page.mouse.up();
+    const askWinAfterDrag = await page.locator('[data-testid="ask-window"]').boundingBox();
+    assert.ok(
+      Math.abs(askWinAfterDrag.x - askWinBeforeDrag.x) > 40 ||
+        Math.abs(askWinAfterDrag.y - askWinBeforeDrag.y) > 20,
+      `Expected Ask window drag to move window: before=${JSON.stringify(askWinBeforeDrag)}, after=${JSON.stringify(askWinAfterDrag)}`,
+    );
+
+    // Dock to the side, capture screenshot, then float again.
+    await page.click('[data-testid="ask-dock-btn"]');
+    assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "true");
+    assert.equal(await page.locator('[data-testid="knowledge-workspace"]').getAttribute("data-ask-docked"), "true");
+    await saveShot(page, "06-ask-window-docked.png");
+    await page.click('[data-testid="ask-dock-btn"]');
+    assert.equal(await page.locator('[data-testid="ask-window"]').getAttribute("data-ask-docked"), "false");
+
+    // Minimize via Escape -> pill shows current section -> click pill to reopen.
+    await page.locator('[data-testid="ask-drag-header"]').click();
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[data-testid="ask-pill"]');
+    assert.ok(
+      (await page.locator('[data-testid="ask-pill"]').innerText()).includes("Reliability targets"),
+      "Expected minimized Ask pill to display active section",
+    );
+    await page.click('[data-testid="ask-pill"]');
+    await page.waitForSelector('[data-testid="ask-window"]');
+
+    // Send a question and verify POST /api/web-chat/chat carries dedicated Ask thread + knowledge_view.
+    const sentAskBodies = [];
+    const onAskChatReq = req => {
+      if (req.method() === "POST" && req.url().includes("/api/web-chat/chat")) {
+        try {
+          sentAskBodies.push(JSON.parse(req.postData() || "{}"));
+        } catch {
+          // Ignore non-JSON bodies.
+        }
+      }
+    };
+    page.on("request", onAskChatReq);
+    await page.fill('[data-testid="ask-input"]', "Explain this latency target");
+    await page.click('[data-testid="ask-send-btn"]');
+    await page.waitForSelector('[data-testid="ask-sent-stamp"]');
+    await page.waitForSelector('[data-testid="ask-msg-assistant"]');
+    assert.equal(sentAskBodies.length, 1, "Expected exactly one POST /api/web-chat/chat for Ask send");
+    assert.notEqual(
+      sentAskBodies[0].session_key,
+      "website:web-chat:dev",
+      "Ask must use its own dedicated Web Chat thread, never the first general thread",
+    );
+    assert.equal(sentAskBodies[0].knowledge_view?.page, "team/home");
+    assert.equal(sentAskBodies[0].knowledge_view?.section_slug, "reliability-targets");
+    assert.equal(sentAskBodies[0].knowledge_view?.selection?.text, "API latency stays within");
+
+    // Click citation chip in reply -> scrolls to cited passage and flashes it.
+    const citationChip = page.locator('[data-testid="ask-citation-chip"]').first();
+    await citationChip.waitFor();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await citationChip.click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('[data-testid="article-body"] .kb-citation-flash');
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom > 0 && r.top < window.innerHeight;
+    });
+
+    // Quick action 'Suggest an edit' triggers a pending proposal card in the Ask timeline.
+    await page.click('[data-testid="ask-quick-edit"]');
+    await page.waitForSelector('[data-testid="ask-proposal-card"]');
+    const propCardText = await page.locator('[data-testid="ask-proposal-card"]').innerText();
+    assert.ok(propCardText.includes("Proposed edit: Home"), `Unexpected proposal card text: ${propCardText}`);
+    await saveShot(page, "07-ask-window-reply-citation-proposal.png");
+    page.off("request", onAskChatReq);
+
+    // Navigating to another page while Ask is open adds a 'Now looking at <Page>' divider.
+    await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Release process" }).first().click();
+    await page.locator('[data-testid="article-title"]', { hasText: "Release process" }).waitFor();
+    await page.waitForSelector('[data-testid="ask-page-divider"]');
+    assert.ok(
+      (await page.locator('[data-testid="ask-page-divider"]').innerText()).includes("Now looking at Release process"),
+      "Expected 'Now looking at Release process' divider in Ask timeline",
+    );
+    await page.click('[data-testid="ask-close-btn"]');
+    await page.waitForSelector('[data-testid="ask-window"]', { state: "detached" });
+    checks.push("A6.2: Ask window selection chip, What's sent JSON, drag/dock/minimize, dedicated thread + knowledge_view POST, SSE reply + citation scroll/flash, proposal card, and page divider");
 
     // --- 7. Wiki Health view after creating rollback-plan (C99.3) ---
     await page.click('[data-testid="nav-health"]');
@@ -800,11 +1046,20 @@ async function main() {
       '  properties A: {"icon": "/knowledge-assets/probe-mermaid-img-6.png"}',
       "  A->>A: ping",
       "```",
+      "",
+      "```ua-infobox",
+      "title: Release summary",
+      "rows:",
+      "  - label: Channel",
+      "    value: Stable",
+      "  - label: Checks",
+      "    value: Chromium + unit tests",
+      "```",
     ].join("\n");
     await page.fill('[data-testid="raw-markdown-textarea"]', releaseNotesMd);
-    await page.click('[data-testid="save-page-btn"]');
     // Preview's simple "@" heuristic flags `A@{` as a review_required email check; confirm once.
     const errorsBeforeReviewConfirm = consoleErrors.length;
+    await page.click('[data-testid="save-page-btn"]');
     await page.waitForSelector('[data-testid="save-anyway-btn"]');
     await page.click('[data-testid="save-anyway-btn"]');
     await page.waitForSelector('[data-testid="article-reader"]');
@@ -879,7 +1134,20 @@ async function main() {
       [],
       `C114 regression: Mermaid initiated blocked image request(s): ${mermaidImageRequests.join(", ")}`,
     );
-    checks.push("C109/C112/C114/F7: Real Chromium Mermaid renders safe @{...} (including 'Resize img tool') cleanly and blocks all image-node and directive bypasses with zero image requests");
+    const infoboxCheck = await page.evaluate(() => {
+      const box = document.querySelector('[data-testid="article-body"] [data-vl-component="infobox"]');
+      if (!box) return null;
+      return {
+        text: box.textContent || "",
+        hasForbiddenAttrs: Boolean(box.getAttribute("style") || box.getAttribute("class") || box.getAttribute("id")),
+      };
+    });
+    assert.ok(
+      infoboxCheck && infoboxCheck.text.includes("Release summary") && infoboxCheck.text.includes("Stable"),
+      `Expected ua-infobox component rendered on Release Notes, got ${JSON.stringify(infoboxCheck)}`,
+    );
+    assert.equal(infoboxCheck.hasForbiddenAttrs, false, "ua-infobox emitted forbidden style/class/id attributes");
+    checks.push("C109/C112/C114/F7/A3: Real Chromium Mermaid safe/blocked checks and trusted ua-infobox component rendering");
 
     // --- 8. Export ZIP browser downloads (Markdown vault + offline HTML) (C99.2, C101) ---
     await page.click('[data-testid="export-menu-btn"]');
@@ -895,13 +1163,23 @@ async function main() {
     assert.ok(mdFilePath, "Expected Playwright to save Markdown export download");
     const mdZip = fs.readFileSync(mdFilePath);
     assert.equal(mdZip.subarray(0, 4).toString("hex"), "504b0304", "Markdown export is not a valid ZIP header");
-    const mdCheck = inspectZipBytes(mdZip);
+    const mdCheck = inspectZipBytes(mdZip, ["team/home.md"]);
     assert.equal(mdCheck.bad, null, `Corrupt Markdown export ZIP entry: ${mdCheck.bad}`);
     assert.ok(
       mdCheck.names.includes("README.md") &&
         mdCheck.names.includes("team/home.md") &&
         mdCheck.names.includes("team/release-notes.md"),
       `Unexpected Markdown ZIP entries: ${mdCheck.names.join(", ")}`,
+    );
+    const exportedHomeMd = mdCheck.entries["team/home.md"] || "";
+    assert.ok(
+      exportedHomeMd.startsWith("---\n") && exportedHomeMd.includes("style: blueprint"),
+      "Expected exported team/home.md to preserve saved design front matter",
+    );
+    assert.equal(
+      exportedHomeMd.split("\n---\n").length,
+      2,
+      "Expected exported team/home.md to have exactly one merged YAML front-matter block",
     );
 
     await page.click('[data-testid="export-menu-btn"]');
@@ -915,7 +1193,7 @@ async function main() {
     const htmlFilePath = await htmlDownload.path();
     assert.ok(htmlFilePath, "Expected Playwright to save HTML export download");
     const htmlZip = fs.readFileSync(htmlFilePath);
-    const htmlCheck = inspectZipBytes(htmlZip);
+    const htmlCheck = inspectZipBytes(htmlZip, ["pages/team/home.html"]);
     assert.equal(htmlCheck.bad, null, `Corrupt HTML export ZIP entry: ${htmlCheck.bad}`);
     assert.ok(
       htmlCheck.names.includes("index.html") &&
@@ -924,9 +1202,14 @@ async function main() {
         htmlCheck.names.includes("pages/team/release-notes.html"),
       `Unexpected HTML ZIP entries: ${htmlCheck.names.join(", ")}`,
     );
-    checks.push("A4.8: Real browser download events and valid Markdown + HTML export ZIP files verified (including slugified Release Notes)");
+    const exportedHomeHtml = htmlCheck.entries["pages/team/home.html"] || "";
+    assert.ok(
+      !exportedHomeHtml.includes("style: blueprint"),
+      "Offline HTML export must never display design front matter as text",
+    );
+    checks.push("A4.8/A9: Real browser download events and valid Markdown (single merged front matter) + HTML (stripped front matter) export ZIP files verified");
 
-    // --- 9. Classic /webchat?view=knowledge renders pages cleanly and links to /knowledge (C99.4) ---
+    // --- 9. Classic /webchat?view=knowledge renders pages cleanly without front matter and links to /knowledge (C99.4, A9) ---
     await page.goto(`${preview.baseUrl}/webchat?view=knowledge`, { waitUntil: "load" });
     await page.waitForSelector('a[href="/knowledge"]');
     await page.waitForFunction(() => {
@@ -934,7 +1217,8 @@ async function main() {
       const viewer = document.querySelector("#knowledge-viewer");
       return (
         Boolean(title && title.textContent.trim() === "Home") &&
-        Boolean(viewer && viewer.textContent.includes("Shipping software"))
+        Boolean(viewer && viewer.textContent.includes("Shipping software")) &&
+        Boolean(viewer && !viewer.textContent.includes("style: blueprint"))
       );
     });
     await page.click("#knowledge-browse");
@@ -942,7 +1226,7 @@ async function main() {
       const list = document.querySelector("#knowledge-list");
       return Boolean(list && list.textContent.includes("Release process"));
     });
-    checks.push("A4.9: Classic /webchat?view=knowledge renders Home and lists Release process alongside /knowledge link");
+    checks.push("A4.9/A9: Classic /webchat?view=knowledge renders Home without design front matter and lists Release process alongside /knowledge link");
 
     const pageCsp = await page.evaluate(() => window.__cspViolations || []);
     cspViolations.push(...pageCsp);
@@ -953,7 +1237,7 @@ async function main() {
     assert.deepEqual(cspViolations, [], `CSP violations: ${cspViolations.join("; ")}`);
 
     // One compact line: tests/browser_probe.py reads the last stdout line as JSON.
-    console.log(JSON.stringify({ ok: true, checks }));
+    console.log(JSON.stringify({ ok: true, checks, screenshots: savedScreenshots }));
   } finally {
     await browser.close();
   }

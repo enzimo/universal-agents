@@ -996,6 +996,35 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     }
   }, []);
 
+  const activeArticleRead = view === "article" && subMode === "read" && Boolean(page);
+  const designPanelOpen = activeArticleRead && designOpen;
+  const askIsOpen = askMode === "open";
+  const askIsDocked = askIsOpen && askDocked;
+  const knowledgeView = useMemo(() => {
+    if (!activeArticleRead || !page) return null;
+    return buildKnowledgeViewPayload({
+      space: page.space,
+      pageSlug: page.page,
+      revision: page.shown_revision || page.revision,
+      title: page.title || "",
+      shareView: askShareView,
+      activeSectionSlug: askActiveSection,
+      sectionTitles: renderedMeta.sectionTitles,
+      sectionPinned: Boolean(askPinnedSection && askPinnedSection === askActiveSection),
+      blocksInView: askBlocksInView,
+      selection: askSelection,
+    });
+  }, [
+    activeArticleRead,
+    page,
+    askShareView,
+    askActiveSection,
+    renderedMeta.sectionTitles,
+    askPinnedSection,
+    askBlocksInView,
+    askSelection,
+  ]);
+
   if (bootState.status !== "ready") {
     const messages = {
       loading: "Loading Knowledge Workspace…",
@@ -1037,34 +1066,6 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     );
   }
 
-  const activeArticleRead = view === "article" && subMode === "read" && Boolean(page);
-  const designPanelOpen = activeArticleRead && designOpen;
-  const askIsOpen = askMode === "open";
-  const askIsDocked = askIsOpen && askDocked;
-  const knowledgeView = useMemo(() => {
-    if (!activeArticleRead || !page) return null;
-    return buildKnowledgeViewPayload({
-      space: page.space,
-      pageSlug: page.page,
-      revision: page.shown_revision || page.revision,
-      title: page.title || "",
-      shareView: askShareView,
-      activeSectionSlug: askActiveSection,
-      sectionTitles: renderedMeta.sectionTitles,
-      sectionPinned: Boolean(askPinnedSection && askPinnedSection === askActiveSection),
-      blocksInView: askBlocksInView,
-      selection: askSelection,
-    });
-  }, [
-    activeArticleRead,
-    page,
-    askShareView,
-    askActiveSection,
-    renderedMeta.sectionTitles,
-    askPinnedSection,
-    askBlocksInView,
-    askSelection,
-  ]);
   const pageIsReadOnly =
     Boolean(page) &&
     (page.status === "archived" ||

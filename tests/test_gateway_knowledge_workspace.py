@@ -1855,7 +1855,10 @@ async def test_committed_knowledge_bundle_served_by_gateway_and_licenses_complet
                 font_refs = sorted(
                     set(re.findall(r"/knowledge-assets/[^\"')]+\.woff2", css_text))
                 )
-                assert len(font_refs) == 20, f"Expected 20 KaTeX woff2 fonts, found {len(font_refs)}"
+                katex_fonts = [u for u in font_refs if "/KaTeX_" in u]
+                vl_fonts = [u for u in font_refs if "/KaTeX_" not in u]
+                assert len(katex_fonts) == 20, f"Expected 20 KaTeX woff2 fonts, found {len(katex_fonts)}"
+                assert len(vl_fonts) == 10, f"Expected 10 visual-language woff2 fonts, found {len(vl_fonts)}"
                 for font_url in font_refs:
                     font_resp = await client.get(font_url)
                     assert font_resp.status == 200, font_url
@@ -1893,6 +1896,9 @@ async def test_committed_knowledge_bundle_served_by_gateway_and_licenses_complet
         assert single_line_entries == [], (
             f"Bundled packages missing license text in THIRD_PARTY_LICENSES.txt: {single_line_entries}"
         )
+        assert "SIL OPEN FONT LICENSE" in licenses_text.upper()
+        for font_family in ("Inter", "Fraunces", "Newsreader", "JetBrains Mono", "Instrument Serif", "Space Grotesk"):
+            assert font_family in licenses_text, f"Missing {font_family} license notice in THIRD_PARTY_LICENSES.txt"
 
 
 def test_knowledge_browser_fixture_enforces_slugify_session_csrf_and_export_errors(
@@ -1989,7 +1995,49 @@ def test_knowledge_browser_fixture_enforces_slugify_session_csrf_and_export_erro
         with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
             assert "team/release-notes.md" in zf.namelist()
 
-        # 4. Exporter KnowledgeExportError returns structured 422 refusal instead of dropping connection (C101.2).
+        # 4. Ask thread and knowledge_view validation routes enforce CSRF and bounds.
+        status_ask_get, body_ask_get = _req("/api/web-chat/knowledge/ask-thread")
+        assert status_ask_get == 200
+        assert json.loads(body_ask_get.decode("utf-8"))["session"] is None
+
+        status_ask_no_csrf, _ = _req("/api/web-chat/knowledge/ask-thread", method="POST", payload={})
+        assert status_ask_no_csrf == 403
+
+        status_ask_post, body_ask_post = _req(
+            "/api/web-chat/knowledge/ask-thread",
+            method="POST",
+            payload={},
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_ask_post == 201
+        ask_session_key = json.loads(body_ask_post.decode("utf-8"))["session"]["session_key"]
+        assert ask_session_key and ask_session_key != sk
+
+        status_bad_view, _ = _req(
+            "/api/web-chat/chat",
+            method="POST",
+            payload={
+                "session_key": ask_session_key,
+                "message": "Explain",
+                "knowledge_view": {"page": "team/does-not-exist", "revision": 1},
+            },
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_bad_view == 404
+
+        status_bad_design, _ = _req(
+            "/api/web-chat/knowledge/pages/team/release-notes/save",
+            method="POST",
+            payload={
+                "session_key": sk,
+                "title": "Release Notes",
+                "body": "---\ndesign:\n  style: nonexistent\n---\nBody.\n",
+            },
+            headers={"X-UA-Permission-CSRF": csrf},
+        )
+        assert status_bad_design == 400
+
+        # 5. Exporter KnowledgeExportError returns structured 422 refusal instead of dropping connection (C101.2).
         def _boom(*_args: object, **_kwargs: object) -> tuple[bytes, dict[str, str]]:
             raise KnowledgeExportError("Simulated export failure.")
 
@@ -2022,13 +2070,28 @@ def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_sh
         check_knowledge_bundle.main(["--write"])
     assert exc_info.value.code == 2
 
-    # 2. The committed manifest lists all four shared classic-view modules compiled by Vite.
-    expected_external = [
-        "assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs",
-        "assistant_gateway/onboarding_web/assets/knowledge_page.mjs",
-        "assistant_gateway/onboarding_web/assets/knowledge_render.mjs",
-        "assistant_gateway/onboarding_web/assets/settings_support.mjs",
-    ]
+    # 2. The committed manifest lists all shared classic-view modules and visual_language assets compiled by Vite.
+    expected_external = sorted(
+        [
+            "assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs",
+            "assistant_gateway/onboarding_web/assets/knowledge_page.mjs",
+            "assistant_gateway/onboarding_web/assets/knowledge_render.mjs",
+            "assistant_gateway/onboarding_web/assets/settings_support.mjs",
+            "visual_language/fonts/LICENSES.txt",
+            "visual_language/fonts/fraunces-latin-full-italic.woff2",
+            "visual_language/fonts/fraunces-latin-full-normal.woff2",
+            "visual_language/fonts/instrument-serif-latin-400-italic.woff2",
+            "visual_language/fonts/instrument-serif-latin-400-normal.woff2",
+            "visual_language/fonts/inter-latin-wght-italic.woff2",
+            "visual_language/fonts/inter-latin-wght-normal.woff2",
+            "visual_language/fonts/jetbrains-mono-latin-wght-normal.woff2",
+            "visual_language/fonts/newsreader-latin-wght-italic.woff2",
+            "visual_language/fonts/newsreader-latin-wght-normal.woff2",
+            "visual_language/fonts/space-grotesk-latin-wght-normal.woff2",
+            "visual_language/registry.json",
+            "visual_language/visual_language.css",
+        ]
+    )
     manifest = json.loads(
         (check_knowledge_bundle.REPO_ROOT / "knowledge_ui" / "bundle-manifest.json").read_text(
             encoding="utf-8"
