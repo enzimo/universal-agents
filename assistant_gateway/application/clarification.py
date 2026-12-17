@@ -54,6 +54,7 @@ from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesUnavailable,
 )
+from assistant_gateway.application.website_application import WEB_CHAT_CHAT_ID
 from ua_kernel.gateway_domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
@@ -288,7 +289,7 @@ class GatewayClarificationCore:
         effective_view = knowledge_view
         if effective_view is not None and not (
             session.channel_name == DELIVERY_CHANNEL_WEBSITE
-            and session.chat_id == "web-chat"
+            and session.chat_id == WEB_CHAT_CHAT_ID
             and bool(str(session.owner_canonical_user_id or "").strip())
         ):
             self._logger.warning(
@@ -360,6 +361,8 @@ class GatewayClarificationCore:
                 source_attachments=source_attachments,
                 selected_choice_ids=tuple(answer.selected_choice_ids or ()),
                 replied_message=replied_message,
+                # The view travels with the person's own answer to whichever agent asked
+                # (lead or worker) and is never copied into work the lead creates.
                 knowledge_view=effective_view,
             ),
             current_lead_id=manager_id,

@@ -285,3 +285,38 @@ async def test_bundled_skill_docs_keep_workspace_override_and_explicit_source(tm
             "/docs/skills/runtime-operations-workflows?source=managed"
         )
         assert absent.status == 404
+
+
+@pytest.mark.asyncio
+async def test_user_docs_service_serves_visual_language_stylesheet_and_local_fonts() -> None:
+    """A3 & A7: UserDocsService serves ua-visual-language.css and every bundled .woff2 font locally."""
+
+    import re
+
+    service = UserDocsService()
+    async with TestClient(TestServer(service.build_app())) as client:
+        css_resp = await client.get("/docs/assets/ua-visual-language.css")
+        css_text = await css_resp.text()
+        assert css_resp.status == 200
+        assert css_resp.content_type == "text/css"
+        assert '[data-vl-style="blueprint"]' in css_text
+        assert '[data-vl-component="callout"]' in css_text
+
+        font_urls = re.findall(r'url\("\./fonts/([^"]+)"\)', css_text)
+        assert len(font_urls) >= 10
+        for font_name in sorted(set(font_urls)):
+            font_resp = await client.get(f"/docs/assets/fonts/{font_name}")
+            font_bytes = await font_resp.read()
+            assert font_resp.status == 200, font_name
+            assert font_resp.content_type == "font/woff2", font_name
+            assert font_bytes[:4] == b"wOF2", font_name
+
+        # Non-woff2 files and path traversal are refused with 404.
+        for bad_path in (
+            "/docs/assets/fonts/LICENSES.txt",
+            "/docs/assets/fonts/does-not-exist.woff2",
+            "/docs/assets/fonts/..%2Fdesign.py",
+        ):
+            bad_resp = await client.get(bad_path)
+            assert bad_resp.status == 404, bad_path
+

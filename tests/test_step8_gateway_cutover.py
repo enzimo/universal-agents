@@ -1444,6 +1444,7 @@ def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_code
     """Feature 3 / C05 / F4: pin literal wire output and refusal rules for gateway tasks.steer validation."""
 
     from assistant_gateway.application.thread_guidance import _validate_steer_payload
+    from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
     from custom_messages.contracts.replied_message_v1 import RepliedMessage
     from custom_messages.contracts.task_v1 import TaskSteering
     from custom_messages.enums import TaskSteeringType
@@ -1461,7 +1462,7 @@ def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_code
         guidance_text="Check this",
         replied_message=replied,
     )
-    refusal, encoded = _validate_steer_payload(steering)
+    refusal, encoded, encoded_view = _validate_steer_payload(steering)
     assert refusal is None
     assert encoded == {
         "author": "other",
@@ -1471,6 +1472,7 @@ def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_code
         "sent_at": "2026-10-12T13:03:00.456Z",
         "shortened": False,
     }
+    assert encoded_view is None
 
     # Whitespace-only text and naive/date-only timestamps are accepted and normalized to literal wire values.
     for edge_replied, expected_wire in (
@@ -1487,21 +1489,43 @@ def test_thread_guidance_validate_steer_payload_uses_shared_replied_message_code
             {"author": "assistant", "text": "t", "sent_at": "2026-10-12T00:00:00.000Z", "shortened": False},
         ),
     ):
-        err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": edge_replied}))
+        err, out, out_view = _validate_steer_payload(steering.model_copy(update={"replied_message": edge_replied}))
         assert err is None
         assert out == expected_wire
+        assert out_view is None
 
     # Unparseable, whitespace-only, or pre-1970 sent_at (outside protocol 1 common.schema.json#/$defs/timestamp
     # 1970-9999 UTC range) refuses locally instead of silently dropping sent_at or failing wire validation.
     for bad_ts in ("not-a-timestamp", "   ", "1960-01-01T00:00:00Z"):
         bad_replied = replied.model_copy(update={"sent_at": bad_ts})
         bad_steering = steering.model_copy(update={"replied_message": bad_replied})
-        err, out = _validate_steer_payload(bad_steering)
+        err, out, out_view = _validate_steer_payload(bad_steering)
         assert err == "The replied message timestamp could not be read, so this guidance was not sent."
         assert out is None
+        assert out_view is None
 
     # Unsupported author still refuses locally.
     bad_author = RepliedMessage.model_construct(author="invalid", text="hi")
-    err, out = _validate_steer_payload(steering.model_copy(update={"replied_message": bad_author}))
+    err, out, out_view = _validate_steer_payload(steering.model_copy(update={"replied_message": bad_author}))
     assert err == "The replied message author is not supported, so this guidance was not sent."
     assert out is None
+    assert out_view is None
+
+    # Valid knowledge_view is encoded alongside replied_message; invalid knowledge_view refuses locally.
+    valid_view = KnowledgeView(page="team/runbook", revision=4, section_heading="Overview", section_slug="overview")
+    err, out, out_view = _validate_steer_payload(steering.model_copy(update={"knowledge_view": valid_view}))
+    assert err is None
+    assert out == encoded
+    assert out_view == {
+        "page": "team/runbook",
+        "revision": 4,
+        "section_heading": "Overview",
+        "section_slug": "overview",
+    }
+
+    bad_view = KnowledgeView.model_construct(page="invalid/page", revision=0)
+    err, out, out_view = _validate_steer_payload(steering.model_copy(update={"knowledge_view": bad_view}))
+    assert err is not None
+    assert "not sent" in err
+    assert out is None
+    assert out_view is None

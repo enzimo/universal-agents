@@ -11,8 +11,11 @@ checks that the signed-in person is allowed to read that exact page and
 revision through ``KnowledgeService``, replaces the page title with the title
 returned by ``KnowledgeService``, and forwards the canonical view beside the
 person's words on ``task.request``, ``task.answer``, ``tasks.steer``, and
-``task.steer``. Agents render it as labelled, fenced background context (never
-as instructions) and use ``knowledge_read(page, revision)`` as the source of
+``task.steer``. The view travels only with the person's own words (their
+request, their answer to whoever asked, and their steering guidance, including
+guidance relayed to held workers) and is never copied into work the lead
+creates. Agents render it as labelled, fenced background context (never as
+instructions) and use ``knowledge_read(page, revision)`` as the source of
 truth.
 """
 

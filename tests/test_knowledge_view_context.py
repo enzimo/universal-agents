@@ -2056,3 +2056,31 @@ async def test_gateway_interactive_submission_clarification_and_guidance_carry_k
     )
     assert sent_answers[0].request_id == answer_context_id(expected_answer)
 
+    # 5. Clarification answer to a worker's own question also carries knowledge_view (C42).
+    store.request_repository.add_pending_query(
+        session_key=web_session.session_key,
+        correlation_id="corr-q-2",
+        task_query_id="q-ask-worker",
+        parent_task_id=sent_requests[0].task_id,
+        conversation_id=web_session.conversation_id,
+        query_text="Which metric row should I check?",
+        owner_canonical_user_id="person_alice",
+        asking_agent_id="worker_1",
+        asking_agent_role="worker",
+    )
+    stored_worker_q = questions.get("q-ask-worker")
+    assert stored_worker_q is not None
+    questions.mark_shown(stored_worker_q)
+    res_worker_ans = await clar_app.reply(
+        session_key=web_session.session_key,
+        task_query_id="q-ask-worker",
+        response_text="The second row in this section",
+        knowledge_view=view,
+    )
+    assert res_worker_ans.knowledge_view_sent is True
+    assert len(sent_answers) == 2
+    assert sent_answers[1].asking_agent_id == "worker_1"
+    assert sent_answers[1].asking_agent_role == "worker"
+    assert sent_answers[1].knowledge_view == view
+
+

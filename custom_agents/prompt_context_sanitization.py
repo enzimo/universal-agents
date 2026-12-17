@@ -145,7 +145,12 @@ def _replied_message_block(replied: Optional[RepliedMessage]) -> list[str]:
 
 
 def _knowledge_view_block(task: Task) -> list[str]:
-    """The request's knowledge-view lines after a blank line, only on top-level person requests (C02, C03)."""
+    """Render a request's knowledge view only on top-level person requests (never lead-created subtasks).
+
+    The view travels only with the person's own words (their request, their answer
+    to whoever asked, and their steering guidance, including guidance relayed to
+    held workers) and is never copied into work the lead creates (C02, C03, C42).
+    """
 
     if getattr(task, "parent_task_id", None):
         return []

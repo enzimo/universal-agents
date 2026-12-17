@@ -2233,7 +2233,10 @@ active section heading/slug/pin state, up to 20 visible block labels (`<= 80` ch
 each), and any highlighted text selection (`<= 4,000` characters, with `char_count >=
 len(text)`).
 
-Four rules govern `knowledge_view`:
+Five rules govern `knowledge_view`:
+- **Who receives it.** The view travels only with the person's own words (their request,
+  their answer to whoever asked, and their steering guidance, including guidance relayed to
+  held workers) and is never copied into work the lead creates.
 - **Who may send it.** Wire verification refuses `knowledge_view` (`invalid_body`) unless
   the frame meets the kind's sender rule:
   - on `task.request`, only when `work.origin` is `person_request` and the issuer's

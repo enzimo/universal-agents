@@ -43,6 +43,7 @@ from assistant_gateway.application.gateway_application import (
 from assistant_gateway.application.transcript_service import TranscriptCursorError
 from assistant_gateway.application.web_chat_threads import InvalidThreadPlacement, thread_list_payload
 from assistant_gateway.application.website_application import (
+    WEB_CHAT_CHAT_ID,
     WEB_CHAT_THREAD_ACTION_REFUSAL,
     WEB_CHAT_THREAD_LIST_LIMIT,
     GatewaySessionAliasConflict,
@@ -226,7 +227,7 @@ class WebsiteConversationHandlers:
         session = self.application.start_new_session(
             channel_name=self.channel_name,
             user_id=owner,
-            chat_id="web-chat",
+            chat_id=WEB_CHAT_CHAT_ID,
             thread_id=None,
             canonical_user_id=owner,
         )
@@ -789,7 +790,7 @@ class WebsiteConversationHandlers:
             session_key=session_key,
             channel_name=self.channel_name,
             user_id=owner,
-            chat_id="web-chat",
+            chat_id=WEB_CHAT_CHAT_ID,
             canonical_user_id=owner,
         )
         read_payload = KnowledgeCommandPayload(
@@ -907,7 +908,7 @@ class WebsiteConversationHandlers:
                 "conversation_id": conversation_id,
                 "channel_name": self.channel_name,
                 "user_id": owner,
-                "chat_id": "web-chat",
+                "chat_id": WEB_CHAT_CHAT_ID,
                 "thread_id": None,
                 "original_message_id": client_request_id,
                 "canonical_user_id": owner,
@@ -1077,7 +1078,7 @@ class WebsiteConversationHandlers:
                 current_session_key=session_key,
                 channel_name=self.channel_name,
                 user_id=owner,
-                chat_id="web-chat",
+                chat_id=WEB_CHAT_CHAT_ID,
                 thread_id=None,
                 canonical_user_id=owner,
                 help_text=self._web_chat_help(),

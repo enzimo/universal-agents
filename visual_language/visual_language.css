@@ -684,10 +684,25 @@ html[data-vl-style] h3 {
   font-variation-settings: var(--vl-display-fvs);
 }
 html[data-vl-style] header,
+html[data-vl-style] main {
+  max-width: var(--vl-layout-max, 1440px);
+}
+html[data-vl-style] header,
 html[data-vl-style] .panel,
 html[data-vl-style] .chat {
   border-radius: var(--vl-radius);
   border-color: var(--vl-rule);
+}
+html[data-vl-style] textarea,
+html[data-vl-style] .progress-controls input,
+html[data-vl-style] .message.assistant {
+  background: var(--panel-soft);
+  border-color: var(--vl-rule);
+  color: var(--vl-ink);
+}
+html[data-vl-style] button {
+  background: var(--vl-acc);
+  color: var(--vl-on-acc);
 }
 html[data-vl-style] .ua-vl-site-cover {
   position: relative;
@@ -695,6 +710,20 @@ html[data-vl-style] .ua-vl-site-cover {
   height: 220px;
   overflow: hidden;
   border-bottom: 1px solid var(--vl-rule);
+}
+html[data-vl-style] .ua-vl-site-cover-light,
+html[data-vl-style] .ua-vl-site-cover-dark {
+  width: 100%;
+  height: 100%;
+}
+html[data-vl-style] .ua-vl-site-cover-dark {
+  display: none;
+}
+html[data-color-mode="dark"][data-vl-style] .ua-vl-site-cover-light {
+  display: none;
+}
+html[data-color-mode="dark"][data-vl-style] .ua-vl-site-cover-dark {
+  display: block;
 }
 html[data-vl-style] .ua-vl-site-cover svg {
   width: 100%;

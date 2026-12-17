@@ -8722,9 +8722,10 @@ async def dispatch_agent_protocol1_outbound(
                         fallback_agent_id=owner_agent_id or None,
                     )
                     try:
-                        # Lead-made delegation context blobs omit knowledge_view: workers never read
-                        # the person's page view (C03/C38), so personal page metadata/selections must
-                        # not be copied into a delegation-readable blob.
+                        # Lead-made delegation context blobs omit knowledge_view: the view travels
+                        # only with the person's own words (their request, their answer to whoever
+                        # asked, and their steering guidance, including guidance relayed to held
+                        # workers) and is never copied into work the lead creates (C03, C38, C42).
                         stored_ref = await store_root_request_blob(
                             bridge._blob_store,
                             owner=root_owner,
