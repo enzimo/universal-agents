@@ -69,6 +69,10 @@ from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.person_schedule_controls import schedule_owned_by
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessRequestStatus
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeViewValidationError,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model, wire_dump, wire_optional
@@ -1545,6 +1549,19 @@ class TaskOperations:
 
         if not str(body.text or "").strip():
             return _message_reply("not_allowed", STEER_EMPTY)
+        raw_knowledge_view = wire_optional(body.knowledge_view)
+        if raw_knowledge_view is not None:
+            try:
+                encode_knowledge_view(raw_knowledge_view)
+            except KnowledgeViewValidationError as exc:
+                self._logger.warning(
+                    "Refusing tasks.steer with invalid knowledge_view. "
+                    "event=tasks_steer_knowledge_view_invalid team=%s task_id=%s steer_id=%s",
+                    self._team_id,
+                    body.task_id,
+                    body.steer_id,
+                )
+                return _message_reply("not_allowed", str(exc))
         task_id = str(body.task_id)
         row = self._custody_repository.get(self._team_id, task_id)
         if row is None:
@@ -1599,6 +1616,8 @@ class TaskOperations:
         )
 
     def _steer_refusal(self, error: Exception, body: TasksSteerBody) -> dict[str, Any]:
+        if isinstance(error, KnowledgeViewValidationError):
+            return _message_reply("not_allowed", str(error))
         if isinstance(error, PersonSteerRefused):
             if error.code == "request_finished":
                 if error.row is not None and error.row.stop_requested:

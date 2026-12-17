@@ -42,7 +42,7 @@ from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_agents.conversation_attachments import sent_file_lines
 from custom_agents.prompt_context_sanitization import (
     extract_display_request_text,
-    render_replied_message_lines,
+    render_message_background_lines,
     sanitize_history_summary_for_prompt,
 )
 from custom_agents.verified_sender import (
@@ -2153,9 +2153,13 @@ class TaskManager(
             q_msg = getattr(query, "message", query)
             lines.append(f"- `{q_type}`:")
             lines.append(render_fenced_message_content(str(q_msg or ""), label="CLARIFICATION CONTENT"))
-            replied = getattr(query, "replied_message", None)
-            if replied is not None:
-                lines.extend(render_replied_message_lines(replied, subject="clarification answer"))
+            lines.extend(
+                render_message_background_lines(
+                    replied_message=getattr(query, "replied_message", None),
+                    knowledge_view=getattr(query, "knowledge_view", None),
+                    subject="clarification answer",
+                )
+            )
             lines.extend(f"  {line}" for line in sent_file_lines(getattr(query, "attachments", None) or [], subject="answer"))
         return "\n".join(lines) + "\n"
 

@@ -81,6 +81,7 @@ from custom_agents.task_human_interaction_blockers import clear_stale_access_blo
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.knowledge_view_v1 import (
     KnowledgeView,
+    KnowledgeViewValidationError,
     decode_knowledge_view,
     encode_knowledge_view,
 )
@@ -478,7 +479,14 @@ def decode_task_steer(verified: VerifiedFrame) -> DecodedTaskSteer:
         raw_view = wire_optional(getattr(action, "knowledge_view", MISSING))
         if raw_view is not None:
             if is_ts and guidance_source in SESSION_GUIDANCE_SOURCES:
-                knowledge_view = decode_knowledge_view(wire_dump(raw_view))
+                try:
+                    knowledge_view = decode_knowledge_view(wire_dump(raw_view))
+                except KnowledgeViewValidationError as exc:
+                    raise FrameRefused(
+                        "invalid_body",
+                        str(exc),
+                        at="/body/action/knowledge_view",
+                    ) from exc
             else:
                 _LOGGER.warning(
                     "Ignoring unauthorized knowledge_view on task.steer. "

@@ -81,7 +81,11 @@ from custom_agents.conversation_attachments import (
     sent_file_lines,
 )
 from custom_agents.pending_work_runtime import schedule_pending_work
-from custom_agents.prompt_context_sanitization import render_replied_message_lines
+from custom_agents.prompt_context_sanitization import (
+    render_knowledge_view_lines,
+    render_message_background_lines,
+    render_replied_message_lines,
+)
 from custom_agents.verified_sender import render_fenced_message_content
 from custom_agents.requester_waits import (
     ANSWER_TAKEN_EVENTS,
@@ -789,6 +793,8 @@ def _interrupt_reply_text(text: str, steering: TaskSteering) -> str:
         parts.append("\n".join(files))
     if steering.replied_message is not None:
         parts.append("\n".join(render_replied_message_lines(steering.replied_message, subject="answer")))
+    if steering.knowledge_view is not None:
+        parts.append("\n".join(render_knowledge_view_lines(steering.knowledge_view, subject="answer")))
     return "\n\n".join(parts)
 
 
@@ -1658,13 +1664,14 @@ async def _guidance_block(
             )
         )
         lines.extend(f"  {line}" for line in _guidance_file_lines(item, openable))
-        if item.replied_message is not None:
-            lines.extend(
-                f"  {line}"
-                for line in render_replied_message_lines(
-                    item.replied_message, subject="guidance"
-                )
+        lines.extend(
+            f"  {line}"
+            for line in render_message_background_lines(
+                replied_message=item.replied_message,
+                knowledge_view=item.knowledge_view,
+                subject="guidance",
             )
+        )
     return "\n".join(lines)
 
 

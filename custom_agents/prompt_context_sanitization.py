@@ -74,6 +74,7 @@ def render_current_request_context(
         ]
     )
     lines.extend(_replied_message_block(getattr(task, "replied_message", None)))
+    lines.extend(_knowledge_view_block(task))
     root_req_context = getattr(meta, "root_request_context_text", None) if meta is not None else None
     if isinstance(root_req_context, str) and root_req_context.strip():
         lines.extend(
@@ -143,6 +144,17 @@ def _replied_message_block(replied: Optional[RepliedMessage]) -> list[str]:
     return ["", *render_replied_message_lines(replied, subject="request")]
 
 
+def _knowledge_view_block(task: Task) -> list[str]:
+    """The request's knowledge-view lines after a blank line, only on top-level person requests (C02, C03)."""
+
+    if getattr(task, "parent_task_id", None):
+        return []
+    view = getattr(task, "knowledge_view", None)
+    if view is None:
+        return []
+    return ["", *render_knowledge_view_lines(view, subject="request")]
+
+
 def render_knowledge_view_lines(view: KnowledgeView, *, subject: str) -> list[str]:
     """Show the knowledge page view a person sent, with all browser-reported text strictly fenced (C02)."""
 
@@ -190,6 +202,22 @@ def render_knowledge_view_lines(view: KnowledgeView, *, subject: str) -> list[st
         )
         if view.selection.shortened:
             lines.append("(The selected passage was shortened.)")
+    return lines
+
+
+def render_message_background_lines(
+    *,
+    replied_message: Optional[RepliedMessage] = None,
+    knowledge_view: Optional[KnowledgeView] = None,
+    subject: str,
+) -> list[str]:
+    """Render optional ``replied_message`` and ``knowledge_view`` background blocks in canonical order."""
+
+    lines: list[str] = []
+    if replied_message is not None:
+        lines.extend(render_replied_message_lines(replied_message, subject=subject))
+    if knowledge_view is not None:
+        lines.extend(render_knowledge_view_lines(knowledge_view, subject=subject))
     return lines
 
 

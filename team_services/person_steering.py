@@ -36,6 +36,10 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeViewValidationError,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.routing_v1 import (
     PERSON_GUIDANCE_SOURCE,
     TIMEOUT_GUIDANCE_SOURCE,
@@ -492,7 +496,20 @@ class PersonSteeringService:
         raw_replied = wire_optional(body.replied_message)
         replied_message = wire_dump(raw_replied) if raw_replied is not None else None
         raw_knowledge_view = wire_optional(body.knowledge_view)
-        knowledge_view = wire_dump(raw_knowledge_view) if raw_knowledge_view is not None else None
+        if raw_knowledge_view is not None:
+            try:
+                knowledge_view = encode_knowledge_view(raw_knowledge_view)
+            except KnowledgeViewValidationError:
+                self._logger.warning(
+                    "Refusing tasks.steer with invalid knowledge_view. "
+                    "event=tasks_steer_knowledge_view_invalid team=%s task_id=%s steer_id=%s",
+                    self._team_id,
+                    row.task_id,
+                    steer_id,
+                )
+                raise
+        else:
+            knowledge_view = None
         assert row.holder_agent_id is not None  # tasks.steer checked the task is claimed
         now = self._clock()
 
