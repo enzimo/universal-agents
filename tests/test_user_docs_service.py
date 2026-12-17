@@ -309,6 +309,9 @@ async def test_user_docs_service_serves_visual_language_stylesheet_and_local_fon
             font_bytes = await font_resp.read()
             assert font_resp.status == 200, font_name
             assert font_resp.content_type == "font/woff2", font_name
+            assert font_resp.headers.get("Cache-Control") == "public, max-age=86400", font_name
+            assert "immutable" not in (font_resp.headers.get("Cache-Control") or ""), font_name
+            assert "ETag" in font_resp.headers or "Last-Modified" in font_resp.headers, font_name
             assert font_bytes[:4] == b"wOF2", font_name
 
         # Non-woff2 files and path traversal are refused with 404.

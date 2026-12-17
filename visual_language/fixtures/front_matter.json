@@ -496,6 +496,52 @@
         "# --- x",
         "# b: 2"
       ]
+    },
+    {
+      "id": "syntax-unindented-double-quoted-continuation-is-body",
+      "source": "---\ntitle: \"hello\nworld\"\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\ntitle: \"hello\nworld\"\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-unindented-single-quoted-continuation-is-body",
+      "source": "---\ntitle: 'hello\nworld'\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\ntitle: 'hello\nworld'\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-unindented-flow-seq-continuation-is-body",
+      "source": "---\ntags: [a,\nb]\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\ntags: [a,\nb]\n---\n\nBody.\n"
+    },
+    {
+      "id": "valid-indented-multiline-quoted-and-flow-seq",
+      "source": "---\ntitle: \"hello\n  world\"\ntags: [\n  a,\n  b\n]\n---\n\nBody.\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "title": "hello world",
+        "tags": ["a", "b"]
+      },
+      "expected_design": null,
+      "expected_stripped_body": "Body.\n"
+    },
+    {
+      "id": "valid-root-multiline-flow-mapping",
+      "source": "---\n{a: 1,\nb: 2}\n---\n\nBody.\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "a": "1",
+        "b": "2"
+      },
+      "expected_design": null,
+      "expected_stripped_body": "Body.\n"
     }
   ],
   "rewrite_cases": [

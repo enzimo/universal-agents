@@ -750,6 +750,9 @@ def rewrite_design_front_matter(
 
     raw = _split_leading_front_matter_raw(source) if parsed.has_front_matter else None
     if raw is None:
+        raw_unparsed = _split_leading_front_matter_raw(source)
+        if raw_unparsed is not None and _raw_block_mentions_design_key(raw_unparsed.raw_block):
+            raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
         if normalized_design is None:
             return source
         candidate, expected_body = _prepend_design_block(source, normalized_design)

@@ -82,10 +82,12 @@ class _SubsetEventParser:
         self,
         events: Iterator[yaml.Event],
         *,
+        source_lines: list[str],
         max_depth: int,
         max_nodes: int,
     ) -> None:
         self._events = events
+        self._source_lines = source_lines
         self._max_depth = max_depth
         self._max_nodes = max_nodes
         self._nodes = 0
@@ -97,31 +99,113 @@ class _SubsetEventParser:
                 f"YAML block exceeds the limit of {self._max_nodes} items."
             )
 
-    def parse_value(self, first_event: yaml.Event, depth: int) -> Any:
+    def _check_flow_continuation_indent(
+        self,
+        start_event: yaml.Event,
+        end_event: yaml.Event,
+        *,
+        parent_block_indent: int | None,
+        allow_closing_delim_at_parent: bool,
+    ) -> None:
+        """Enforce YAML 1.2 flow continuation indentation inside block collections."""
+        if parent_block_indent is None:
+            return
+        start_mark = start_event.start_mark
+        end_mark = end_event.end_mark
+        if start_mark is None or end_mark is None or end_mark.line <= start_mark.line:
+            return
+        end_line = end_mark.line
+        for line_idx in range(start_mark.line + 1, min(end_line + 1, len(self._source_lines))):
+            raw = self._source_lines[line_idx]
+            stripped = raw.lstrip(" ")
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw) - len(stripped)
+            if (
+                allow_closing_delim_at_parent
+                and line_idx == end_line
+                and stripped[0] in ("]", "}")
+                and indent >= parent_block_indent
+            ):
+                continue
+            if indent <= parent_block_indent:
+                problem_mark = end_mark if isinstance(end_mark, yaml.Mark) else None
+                raise yaml.parser.ParserError(
+                    problem="flow continuation line must be indented past enclosing block collection",
+                    problem_mark=problem_mark,
+                )
+
+    def _child_block_indent(
+        self,
+        event: yaml.MappingStartEvent | yaml.SequenceStartEvent,
+        parent_block_indent: int | None,
+    ) -> int | None:
+        if event.flow_style:
+            return parent_block_indent
+        return event.start_mark.column if event.start_mark is not None else parent_block_indent
+
+    def _parse_collection(
+        self,
+        first_event: yaml.MappingStartEvent | yaml.SequenceStartEvent,
+        depth: int,
+        *,
+        parent_block_indent: int | None,
+    ) -> Any:
+        if depth >= self._max_depth:
+            raise YamlSubsetError(
+                f"YAML nesting exceeds the limit of {self._max_depth} levels."
+            )
+        child_indent = self._child_block_indent(first_event, parent_block_indent)
+        result: Any
+        if isinstance(first_event, yaml.MappingStartEvent):
+            result, end_event = self._parse_mapping(depth + 1, child_indent)
+        else:
+            result, end_event = self._parse_sequence(depth + 1, child_indent)
+        if first_event.flow_style:
+            self._check_flow_continuation_indent(
+                first_event,
+                end_event,
+                parent_block_indent=parent_block_indent,
+                allow_closing_delim_at_parent=True,
+            )
+        return result
+
+    def parse_value(
+        self,
+        first_event: yaml.Event,
+        depth: int,
+        *,
+        parent_block_indent: int | None = None,
+    ) -> Any:
         _check_event_forbidden(first_event)
         self._bump_node()
         if isinstance(first_event, yaml.ScalarEvent):
+            if first_event.style in ('"', "'"):
+                self._check_flow_continuation_indent(
+                    first_event,
+                    first_event,
+                    parent_block_indent=parent_block_indent,
+                    allow_closing_delim_at_parent=False,
+                )
             return str(first_event.value)
-        if isinstance(first_event, yaml.MappingStartEvent):
-            if depth >= self._max_depth:
-                raise YamlSubsetError(
-                    f"YAML nesting exceeds the limit of {self._max_depth} levels."
-                )
-            return self._parse_mapping(depth + 1)
-        if isinstance(first_event, yaml.SequenceStartEvent):
-            if depth >= self._max_depth:
-                raise YamlSubsetError(
-                    f"YAML nesting exceeds the limit of {self._max_depth} levels."
-                )
-            return self._parse_sequence(depth + 1)
+        if isinstance(first_event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+            return self._parse_collection(
+                first_event,
+                depth,
+                parent_block_indent=parent_block_indent,
+            )
         raise YamlSubsetError("Unsupported YAML structure.")
 
-    def _parse_mapping(self, depth: int) -> dict[str, Any]:
+    def _parse_mapping(
+        self,
+        depth: int,
+        block_indent: int | None,
+    ) -> tuple[dict[str, Any], yaml.Event]:
         result: dict[str, Any] = {}
         while True:
             key_event = next(self._events)
             if isinstance(key_event, yaml.MappingEndEvent):
-                return result
+                return result, key_event
             _check_event_forbidden(key_event)
             if not isinstance(key_event, yaml.ScalarEvent):
                 raise YamlSubsetError("YAML mapping keys must be strings.")
@@ -132,15 +216,29 @@ class _SubsetEventParser:
             if key in result:
                 raise YamlSubsetError(f"Duplicate YAML key '{key}' is not allowed.")
             value_event = next(self._events)
-            result[key] = self.parse_value(value_event, depth)
+            result[key] = self.parse_value(
+                value_event,
+                depth,
+                parent_block_indent=block_indent,
+            )
 
-    def _parse_sequence(self, depth: int) -> list[Any]:
+    def _parse_sequence(
+        self,
+        depth: int,
+        block_indent: int | None,
+    ) -> tuple[list[Any], yaml.Event]:
         items: list[Any] = []
         while True:
             item_event = next(self._events)
             if isinstance(item_event, yaml.SequenceEndEvent):
-                return items
-            items.append(self.parse_value(item_event, depth))
+                return items, item_event
+            items.append(
+                self.parse_value(
+                    item_event,
+                    depth,
+                    parent_block_indent=block_indent,
+                )
+            )
 
 
 def _read_root_event(
@@ -216,6 +314,7 @@ def _parse_single_document(
 
         parser = _SubsetEventParser(
             events,
+            source_lines=normalized.splitlines(),
             max_depth=max_depth,
             max_nodes=max_nodes,
         )

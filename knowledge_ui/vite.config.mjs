@@ -146,7 +146,7 @@ function emitThirdPartyLicenses() {
         "Third-Party Software Licenses for Universal Agents Knowledge Workspace",
         "======================================================================",
         "Generated automatically during `npm run build` in `knowledge_ui/`.",
-        "Includes bundled JavaScript, CSS, and KaTeX WOFF2 font assets.",
+        "Includes bundled JavaScript, CSS, KaTeX WOFF2, and visual-language WOFF2 font assets.",
         "",
       ].join("\n");
 
@@ -156,6 +156,22 @@ function emitThirdPartyLicenses() {
         const body = pkg.licenseText || `License: ${pkg.license}`;
         return `${title}\n${rule}\n${body}\n`;
       });
+
+      // Include SIL OFL 1.1 notices for visual-language WOFF2 fonts imported via
+      // visual_language/visual_language.css (outside node_modules).
+      const fontLicensesPath = path.join(REPO_ROOT, "visual_language", "fonts", "LICENSES.txt");
+      if (!fs.existsSync(fontLicensesPath) || !fs.statSync(fontLicensesPath).isFile()) {
+        throw new Error(
+          `ua-emit-third-party-licenses: missing bundled font licenses file at ${fontLicensesPath}`,
+        );
+      }
+      const fontLicensesText = fs.readFileSync(fontLicensesPath, "utf8").trim();
+      if (!fontLicensesText) {
+        throw new Error(
+          `ua-emit-third-party-licenses: bundled font licenses file is empty at ${fontLicensesPath}`,
+        );
+      }
+      sections.push(`${fontLicensesText}\n`);
 
       this.emitFile({
         type: "asset",

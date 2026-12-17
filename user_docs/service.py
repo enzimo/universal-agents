@@ -188,7 +188,7 @@ class UserDocsService:
             raise web.HTTPNotFound(text="Visual language stylesheet not found.")
         return web.FileResponse(stylesheet)
 
-    async def _handle_visual_language_font(self, request: web.Request) -> web.Response:
+    async def _handle_visual_language_font(self, request: web.Request) -> web.FileResponse:
         font_name = str(request.match_info.get("font_name") or "")
         if not _VISUAL_LANGUAGE_FONT_PATTERN.fullmatch(font_name):
             raise web.HTTPNotFound(text="Font asset not found.")
@@ -196,10 +196,12 @@ class UserDocsService:
         candidate = (fonts_dir / font_name).resolve()
         if candidate.parent != fonts_dir or not candidate.is_file():
             raise web.HTTPNotFound(text="Font asset not found.")
-        return web.Response(
-            body=candidate.read_bytes(),
-            content_type="font/woff2",
-            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        return web.FileResponse(
+            candidate,
+            headers={
+                "Content-Type": "font/woff2",
+                "Cache-Control": "public, max-age=86400",
+            },
         )
 
     async def _handle_docs_root_redirect(self, _request: web.Request) -> web.Response:

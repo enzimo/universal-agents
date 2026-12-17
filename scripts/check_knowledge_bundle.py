@@ -28,6 +28,11 @@ SOURCE_TOP_FILES = (
     "vite.config.mjs",
 )
 SOURCE_DIRS = ("scripts", "src")
+SHARED_REPO_SOURCE_FILES = (
+    "visual_language/registry.json",
+    "visual_language/visual_language.css",
+)
+SHARED_REPO_SOURCE_DIRS = ("visual_language/fonts",)
 REQUIRED_BUNDLE_FILES = ("index.html", "THIRD_PARTY_LICENSES.txt")
 
 
@@ -70,6 +75,12 @@ def compute_knowledge_bundle_manifest(repo_root: Path = REPO_ROOT) -> dict[str, 
             source_paths.add(candidate.relative_to(repo_root).as_posix())
     for dir_name in SOURCE_DIRS:
         source_paths.update(_collect_tree(ui_dir / dir_name, repo_root))
+    for rel in SHARED_REPO_SOURCE_FILES:
+        candidate = repo_root / rel
+        if candidate.is_file():
+            source_paths.add(candidate.relative_to(repo_root).as_posix())
+    for dir_rel in SHARED_REPO_SOURCE_DIRS:
+        source_paths.update(_collect_tree(repo_root / dir_rel, repo_root))
 
     source_files = {
         rel: _sha256_file(repo_root / rel) for rel in sorted(source_paths)
