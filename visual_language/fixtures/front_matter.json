@@ -371,6 +371,131 @@
       },
       "expected_design": null,
       "expected_stripped_body": "Body.\n"
+    },
+    {
+      "id": "list-at-column-zero-with-design",
+      "source": "---\ntags:\n- a\n- b\ndesign:\n  style: atlas\n---\n\nBody.\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "tags": ["a", "b"],
+        "design": {
+          "style": "atlas"
+        }
+      },
+      "expected_design": {
+        "style": "atlas",
+        "accent": "cobalt",
+        "cover": "none",
+        "type": "modern",
+        "layout": "reference"
+      },
+      "expected_stripped_body": "Body.\n"
+    },
+    {
+      "id": "emoji-astral-char-in-title-with-design",
+      "source": "---\ntitle: \ud83d\ude80 Launch plan\ndesign:\n  style: atlas\n---\n\nBody.\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "title": "\ud83d\ude80 Launch plan",
+        "design": {
+          "style": "atlas"
+        }
+      },
+      "expected_design": {
+        "style": "atlas",
+        "accent": "cobalt",
+        "cover": "none",
+        "type": "modern",
+        "layout": "reference"
+      },
+      "expected_stripped_body": "Body.\n"
+    },
+    {
+      "id": "syntax-leading-star-scalar-is-body",
+      "source": "---\na: *important* thing\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: *important* thing\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-leading-bracket-scalar-is-body",
+      "source": "---\na: [draft] plan\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: [draft] plan\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-leading-backtick-scalar-is-body",
+      "source": "---\na: `code`\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: `code`\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-quoted-then-text-is-body",
+      "source": "---\na: \"x\" y\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: \"x\" y\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-pipe-then-text-is-body",
+      "source": "---\na: | not block\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: | not block\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-dash-space-scalar-is-body",
+      "source": "---\na: - b\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: - b\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-leading-at-scalar-is-body",
+      "source": "---\na: @home\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na: @home\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-tab-after-colon-is-body",
+      "source": "---\na:\tvalue\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\na:\tvalue\n---\n\nBody.\n"
+    },
+    {
+      "id": "syntax-mixed-indentation-is-body",
+      "source": "---\n  a: 1\nb: 2\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\n  a: 1\nb: 2\n---\n\nBody.\n"
+    },
+    {
+      "id": "unreadable-document-start-inside-block",
+      "source": "---\na: 1\n--- x\nb: 2\n---\n\nBody.\n",
+      "has_front_matter": true,
+      "unreadable_error": "Multiple YAML documents",
+      "expected_design": null,
+      "expected_stripped_body": "Body.\n",
+      "expected_export_blocks": 1,
+      "expected_export_comments": [
+        "# original front matter, not readable by this version:",
+        "# a: 1",
+        "# --- x",
+        "# b: 2"
+      ]
     }
   ],
   "rewrite_cases": [

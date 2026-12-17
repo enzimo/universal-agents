@@ -526,3 +526,55 @@ async def test_gateway_refuses_invalid_page_design_before_uploading_blobs(site) 
 
     assert site.blobs.objects == {}
     assert site.team.calls == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_page_and_contribution_reads_provide_stripped_display_body(site) -> None:
+    """A9 + C27: Gateway returns Python strip_front_matter(body) as display_body while keeping raw body intact."""
+    from pathlib import Path
+
+    fixtures = json.loads(
+        (Path(__file__).resolve().parents[1] / "visual_language" / "fixtures" / "front_matter.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        await _signed_in(client)
+        for case in fixtures["parse_cases"]:
+            if "expected_stripped_body" not in case:
+                continue
+            page = _page({"kind": "person", "person": REFERENCES["user_alpha"]})
+            page["content"] = {"type": "inline", "text": case["source"]}
+            site.team.reply = {"outcome": "ok", "page": page}
+            response = await client.get(f"/api/web-chat/knowledge/pages/team/deploys?session_key={SESSION_KEY}")
+            assert response.status == 200, case["id"]
+            payload = await response.json()
+            assert payload["page"]["body"] == case["source"], case["id"]
+            assert payload["page"]["display_body"] == case["expected_stripped_body"], case["id"]
+
+        # Contribution preview also carries display_body for proposed new pages with column-0 list + emoji.
+        proposal_body = "---\ntitle: 🚀 Launch plan\ntags:\n- a\n- b\ndesign:\n  style: atlas\n---\n\nLaunch body.\n"
+        site.team.reply = {
+            "outcome": "ok",
+            "contribution": {
+                "contribution_id": "kc_1",
+                "kind": "create",
+                "page": "launch-plan",
+                "title": "Launch plan",
+                "page_type": "reference",
+                "summary": "",
+                "tags": [],
+                "content": {"type": "inline", "text": proposal_body},
+                "change_summary": "Add launch plan",
+                "base_revision": 0,
+                "author": {"kind": "agent", "agent_type": "TeamLead"},
+                "created_at": "2026-10-10T12:00:00.000Z",
+                "review_flags": [],
+            },
+        }
+        contrib_resp = await client.get(f"/api/web-chat/knowledge/contributions/kc_1?session_key={SESSION_KEY}")
+        assert contrib_resp.status == 200
+        contrib_payload = await contrib_resp.json()
+        assert contrib_payload["contribution"]["body"] == proposal_body
+        assert contrib_payload["contribution"]["display_body"] == "Launch body.\n"

@@ -227,9 +227,12 @@ def test_merge_front_matter_produces_single_block_keeping_design() -> None:
         {"title": "Authoritative title", "slug": "net", "revision": 4},
         page_body,
     )
-    # Exactly one front-matter block at the top.
+    # Exactly one front-matter block at the top; overridden author keys kept as comments (C30).
     assert merged.startswith("---\n")
     assert merged.count("\n---\n") == 1
+    header_block = merged.split("\n---\n", 1)[0]
+    assert "# page front matter keys replaced by the export:" in header_block
+    assert "# title: Author title should be overridden" in header_block
     parsed = parse_front_matter(merged)
     assert parsed.has_front_matter
     assert parsed.data["title"] == "Authoritative title"
@@ -265,6 +268,202 @@ def _make_knowledge_service(tmp_path: Path):
     with knowledge_storage("sqlite", tmp_path) as settings:
         repo = create_knowledge_repository(settings)
         return KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
+
+
+def test_knowledge_service_revert_archive_metadata_and_preupgrade_proposal(tmp_path: Path) -> None:
+    """C07 + C28: Revert refuses invalid designs; archive, metadata-only edits, and leading rules succeed; pre-upgrade proposals validate on publish."""
+    from knowledge_base.records import (
+        CODE_INVALID,
+        KnowledgeContribution,
+        KnowledgeError,
+        PageChange,
+        PageDraft,
+        PageKey,
+    )
+    from knowledge_base.service import DraftInput
+    from knowledge_base.text import text_fingerprint
+    from knowledge_base.vocabulary import (
+        ChangeKind,
+        ContributionKind,
+        ContributionStatus,
+        KnowledgeSpace,
+        PageStatus,
+    )
+    from tests.knowledge_support import NOW, agent, person
+
+    service = _make_knowledge_service(tmp_path)
+    repo = service._repository
+    alice = person("person_alice")
+    writer = agent("agent_writer", person="person_alice")
+
+    # Seed a pre-upgrade revision whose body carries an unknown design style directly via the store.
+    legacy_invalid_body = "---\ndesign:\n  style: old-theme\n---\n\nLegacy content."
+    key = PageKey(alice.team_id, KnowledgeSpace.TEAM, "", "legacy-designed")
+    seeded_draft = PageDraft("Legacy Designed", "reference", "Old summary", ("ops",), legacy_invalid_body)
+    rev1 = repo.apply_page_change(
+        PageChange(
+            key=key,
+            base_revision=0,
+            draft=seeded_draft,
+            status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.CREATE,
+            change_summary="Pre-upgrade seed",
+            actor=alice,
+            link_targets=(),
+            fingerprint=text_fingerprint(
+                seeded_draft.title,
+                seeded_draft.page_type,
+                seeded_draft.summary,
+                "ops",
+                seeded_draft.body,
+                PageStatus.ACTIVE.value,
+            ),
+        ),
+        limits=None,
+        now=NOW,
+    )
+    assert rev1.revision == 1
+
+    # 1. Metadata-only edit (no body supplied) on a page with a stored invalid design succeeds and keeps body untouched.
+    meta_edit = service.write(
+        alice,
+        "team/legacy-designed",
+        DraftInput(title="Legacy Designed Renamed", summary="Updated summary"),
+        base_revision=rev1.revision,
+    )
+    assert meta_edit.page is not None
+    assert meta_edit.page.revision == 2
+    assert meta_edit.page.body == legacy_invalid_body
+
+    # 2. Updating the body to a valid design creates revision 3, then revision 4.
+    rev3 = service.write(
+        alice,
+        "team/legacy-designed",
+        DraftInput(body="---\ndesign:\n  style: studio\n---\n\nFixed content."),
+        base_revision=meta_edit.page.revision,
+    )
+    assert rev3.page is not None and rev3.page.revision == 3
+    rev4 = service.write(
+        alice,
+        "team/legacy-designed",
+        DraftInput(body="---\ndesign:\n  style: editorial\n---\n\nNewer content."),
+        base_revision=rev3.page.revision,
+    )
+    assert rev4.page is not None and rev4.page.revision == 4
+
+    # 3. revert() to revision 1 (invalid design) is refused with a plain message naming revision 1 and advising to edit.
+    with pytest.raises(KnowledgeError) as revert_exc:
+        service.revert(
+            alice,
+            "team/legacy-designed",
+            to_revision=1,
+            base_revision=rev4.page.revision,
+            reason="Roll back",
+        )
+    assert revert_exc.value.code == CODE_INVALID
+    assert "Revision 1" in revert_exc.value.message
+    assert "Unknown page design style" in revert_exc.value.message
+    assert "Edit the page instead" in revert_exc.value.message
+
+    # 4. revert() to revision 3 (valid design) succeeds.
+    reverted = service.revert(
+        alice,
+        "team/legacy-designed",
+        to_revision=3,
+        base_revision=rev4.page.revision,
+        reason="Restore clean design",
+    )
+    assert reverted.page is not None
+    assert "style: studio" in reverted.page.body
+
+    # 5. archive() on a page whose current stored body has an invalid design succeeds (C07).
+    archive_key = PageKey(alice.team_id, KnowledgeSpace.TEAM, "", "legacy-to-archive")
+    arch_seed = repo.apply_page_change(
+        PageChange(
+            key=archive_key,
+            base_revision=0,
+            draft=seeded_draft,
+            status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.CREATE,
+            change_summary="Pre-upgrade seed",
+            actor=alice,
+            link_targets=(),
+            fingerprint=text_fingerprint(
+                seeded_draft.title,
+                seeded_draft.page_type,
+                seeded_draft.summary,
+                "ops",
+                seeded_draft.body,
+                PageStatus.ACTIVE.value,
+            ),
+        ),
+        limits=None,
+        now=NOW,
+    )
+    archived = service.archive(
+        alice,
+        "team/legacy-to-archive",
+        base_revision=arch_seed.revision,
+        reason="Retired page",
+    )
+    assert archived.page is not None
+    assert archived.page.status is PageStatus.ARCHIVED
+    assert archived.page.body == legacy_invalid_body
+
+    # 6. A page opening with an ordinary horizontal rule is never refused on write (C07).
+    hr_body = "---\n\nOpening paragraph under a horizontal rule.\n\n---\n\nSecond section."
+    hr_created = service.write(
+        alice,
+        "team/horizontal-rule",
+        DraftInput(title="Horizontal Rule", body=hr_body),
+    )
+    assert hr_created.page is not None
+    assert hr_created.page.body == hr_body
+
+    # 7. Pre-upgrade pending proposal stored with an invalid design is refused on publish,
+    #    and succeeds once the reviewer supplies corrected text.
+    preupgrade_proposal = KnowledgeContribution(
+        contribution_id="kc_preupgrade_invalid",
+        team_id=alice.team_id,
+        owner_person_id=alice.work_person_id,
+        kind=ContributionKind.CREATE,
+        page_id="",
+        slug="preupgrade-proposal",
+        base_revision=0,
+        title="Pre-upgrade Proposal",
+        page_type="reference",
+        summary="Stored before release",
+        tags=("ops",),
+        body=legacy_invalid_body,
+        change_summary="Proposed before upgrade",
+        review_kinds=(),
+        status=ContributionStatus.PENDING,
+        actor_kind=writer.kind.value,
+        actor_id=writer.actor_id,
+        actor_agent_type=writer.agent_type,
+        task_id=writer.task_id,
+        work_id=writer.work_id,
+        created_at_utc="",
+        decided_at_utc=None,
+        decided_by_kind="",
+        decided_by_id="",
+        decision_reason="",
+        published_revision=0,
+    )
+    repo.add_contribution(preupgrade_proposal, limits=None, now=NOW)
+
+    with pytest.raises(KnowledgeError) as pub_exc:
+        service.publish_contribution(alice, preupgrade_proposal.contribution_id)
+    assert pub_exc.value.code == CODE_INVALID
+    assert "Unknown page design style" in pub_exc.value.message
+
+    fixed_pub = service.publish_contribution(
+        alice,
+        preupgrade_proposal.contribution_id,
+        draft=DraftInput(body="---\ndesign:\n  style: atlas\n---\n\nCorrected content."),
+    )
+    assert fixed_pub.page is not None
+    assert "style: atlas" in fixed_pub.page.body
 
 
 def test_knowledge_service_validates_design_across_all_write_paths(tmp_path: Path) -> None:

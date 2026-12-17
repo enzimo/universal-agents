@@ -585,6 +585,8 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, "Say why the page should be archived.")
         # The reason goes into the page's history, so it is checked like page text.
         review = self._check_content(actor, page.key, (summary,), page_id=page.page_id, action=WriteAction.ARCHIVE)
+        # Archiving changes status only and keeps the stored body untouched, so
+        # older pages with legacy or invalid design front matter stay archivable (C07).
         draft = PageDraft(page.title, page.page_type, page.summary, page.tags, page.body)
         direct_summary = self._direct_summary(actor, page.key, review, ChangeKind.ARCHIVE, summary, page_id=page.page_id)
         if direct_summary is None:
@@ -833,6 +835,7 @@ class KnowledgeService:
         summary = " ".join((reason or "").split())[: self._limits.max_summary_chars]
         if not summary:
             raise KnowledgeError(CODE_INVALID, "Say why the page is reverted.")
+        _validate_revert_body_design(snapshot.revision, snapshot.body)
         draft = PageDraft(snapshot.title, snapshot.page_type, snapshot.summary, snapshot.tags, snapshot.body)
         self._require_not_blocked(actor, (draft.title, draft.summary, draft.body, summary), page_id=page.page_id)
         # A review explanation may contain private facts. Team history records
@@ -1293,6 +1296,18 @@ def _validate_draft_body_design(body: str) -> None:
         validate_page_design(body)
     except DesignValidationError as exc:
         raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+
+
+def _validate_revert_body_design(revision: int, body: str) -> None:
+    """Refuse reverting to an earlier revision whose ``design:`` block is invalid (C07, C28)."""
+    try:
+        validate_page_design(body)
+    except DesignValidationError as exc:
+        raise KnowledgeError(
+            CODE_INVALID,
+            f"Revision {revision} has an invalid page design ({exc}). "
+            "Edit the page instead to fix its design block.",
+        ) from exc
 
 
 def _space(value: str) -> Optional[KnowledgeSpace]:

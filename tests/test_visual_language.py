@@ -342,3 +342,23 @@ def test_cover_svg_generation_is_deterministic_and_local_only() -> None:
         assert dark_a.startswith("<svg ")
         assert not re.search(r"(?:https?:|javascript:|<script)", light_a, re.IGNORECASE)
         assert not re.search(r"(?:https?:|javascript:|<script)", dark_a, re.IGNORECASE)
+
+
+def test_every_css_data_vl_part_is_emitted_by_fixture_components() -> None:
+    """C29: Every data-vl-part selector in visual_language.css and offline wiki CSS must match emitted HTML."""
+    from knowledge_base.export_html import _STATIC_WIKI_CSS
+
+    emitted_parts: set[str] = set()
+    for case in _load_component_fixtures()["valid_cases"]:
+        normalized = parse_component_yaml(case["kind"], case["source"])
+        for offline in (False, True):
+            rendered = render_component_html(case["kind"], normalized, offline=offline)
+            emitted_parts.update(re.findall(r'data-vl-part="([^"]+)"', rendered))
+
+    part_re = re.compile(r'data-vl-part="([^"]+)"')
+    shared_css = (VL_DIR / "visual_language.css").read_text(encoding="utf-8")
+    shared_parts = set(part_re.findall(shared_css))
+    offline_parts = set(part_re.findall(_STATIC_WIKI_CSS))
+
+    assert shared_parts <= emitted_parts, f"Stale parts in visual_language.css: {sorted(shared_parts - emitted_parts)}"
+    assert offline_parts <= emitted_parts, f"Stale parts in _STATIC_WIKI_CSS: {sorted(offline_parts - emitted_parts)}"

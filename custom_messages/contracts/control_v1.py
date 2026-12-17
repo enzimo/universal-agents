@@ -651,6 +651,9 @@ class KnowledgeLinkPayload(BaseModel):
 
 class KnowledgePageDetailPayload(KnowledgePageSummaryPayload):
     body: str
+    # Page text with leading YAML front matter stripped by ``visual_language.design.strip_front_matter``
+    # for classic read views; editors and diffs still use the verbatim stored ``body``.
+    display_body: Optional[str] = None
     created_at_utc: str
     # Agents may not edit the page before this time (people may); empty when not frozen.
     frozen_until_utc: str = ""
@@ -700,6 +703,7 @@ class KnowledgeContributionPayload(BaseModel):
     summary: str = ""
     tags: List[str] = Field(default_factory=list)
     body: str = ""
+    display_body: Optional[str] = None
     change_summary: str = ""
     base_revision: int = Field(default=0, ge=0)
     agent_type: str = ""

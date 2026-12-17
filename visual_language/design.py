@@ -486,9 +486,9 @@ def validate_site_design(raw: Any) -> PageDesign | None:
     return _validate_design_mapping(raw, context_label="Site")
 
 
-def _comment_out_unreadable_front_matter(raw_block: str) -> str:
-    """Preserve unreadable mapping front matter as YAML comments inside the exporter block (C23)."""
-    lines = ["# original front matter, not readable by this version:"]
+def _comment_out_yaml_block(heading: str, raw_block: str) -> str:
+    """Preserve raw or replaced YAML lines as ``# `` comments inside the exporter block (C23, C30)."""
+    lines = [heading]
     for raw_line in _split_lines_keepends(raw_block):
         plain = _strip_line_ending(raw_line)
         lines.append(f"# {plain}" if plain else "#")
@@ -502,10 +502,11 @@ def render_merged_front_matter(
     """Build one merged YAML front-matter block and return ``(front_matter, stripped_body)``.
 
     Exporter keys take precedence; non-conflicting readable page keys (including
-    ``design``) are merged into the single block. When the page had unreadable
-    YAML mapping front matter (anchors, tags, duplicate keys, or exceeded
-    limits), its original lines are kept as ``# `` comments inside that same
-    block so nothing is silently lost on export (C23).
+    ``design``) are merged into the single block, while page keys replaced by
+    exporter fields are kept as ``# `` comments (C30). When the page had
+    unreadable YAML mapping front matter (anchors, tags, duplicate keys, or
+    exceeded limits), its original lines are kept as ``# `` comments inside that
+    same block so nothing is silently lost on export (C23).
     """
     merged: dict[str, Any] = dict(exporter_fields)
     parsed = parse_front_matter(page_body)
@@ -513,16 +514,28 @@ def render_merged_front_matter(
         dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
         return f"---\n{dumped}---\n\n", parsed.body
 
-    unreadable_comments = ""
+    preserved_comments = ""
     if parsed.unreadable_reason is None:
+        overridden: dict[str, Any] = {}
         for key, value in parsed.data.items():
             if key not in merged:
                 merged[key] = value
+            else:
+                overridden[key] = value
+        if overridden:
+            overridden_yaml = yaml.safe_dump(overridden, sort_keys=False, allow_unicode=True)
+            preserved_comments = _comment_out_yaml_block(
+                "# page front matter keys replaced by the export:",
+                overridden_yaml,
+            )
     else:
-        unreadable_comments = _comment_out_unreadable_front_matter(parsed.raw_front_matter)
+        preserved_comments = _comment_out_yaml_block(
+            "# original front matter, not readable by this version:",
+            parsed.raw_front_matter,
+        )
 
     dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
-    return f"---\n{dumped}{unreadable_comments}---\n\n", _strip_leading_blank_line(parsed.body)
+    return f"---\n{dumped}{preserved_comments}---\n\n", _strip_leading_blank_line(parsed.body)
 
 
 def merge_front_matter(exporter_fields: Mapping[str, Any], page_body: str) -> str:

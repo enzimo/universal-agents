@@ -1927,11 +1927,15 @@ def test_markdown_vault_export_merges_design_front_matter_into_single_block() ->
     )
     files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN, include_history=True))
 
-    # 1. Designed page & history revision each have exactly one front-matter block keeping design + author keys.
+    # 1. Designed page & history revision each have exactly one front-matter block keeping design + author keys,
+    #    with exporter-replaced page keys preserved as YAML comments (C30).
     for relpath in ("team/network.md", "_history/team/network/rev-0001.md"):
         md_text = files[relpath].decode("utf-8")
         assert md_text.startswith("---\n")
         assert md_text.count("\n---\n") == 1
+        md_header = md_text.split("\n---\n", 1)[0]
+        assert "# page front matter keys replaced by the export:" in md_header
+        assert "# title: Author title should be overridden" in md_header
         parsed = parse_front_matter(md_text)
         assert parsed.has_front_matter and parsed.unreadable_reason is None
         assert parsed.data["title"] == "Authoritative Network Title"
@@ -2037,3 +2041,90 @@ def test_static_html_export_strips_design_front_matter_and_renders_ua_components
     assert "falls back to code block" in page_html
     # Front-matter [[target-page]] did not create a spurious backlink on target-page.
     assert "Editorial Note" not in target_html
+
+
+def test_static_html_export_renders_checklist_and_status_in_text_with_valid_css_parts() -> None:
+    """C29: Offline HTML checklist/timeline/infobox preserve state in plain text and wiki.css matches emitted parts."""
+    import re as _re
+
+    component_body = (
+        "```ua-checklist\n"
+        "title: Launch gate\n"
+        "items:\n"
+        "  - text: Verify backup\n"
+        "    checked: true\n"
+        "  - text: Announce rollout\n"
+        "    checked: false\n"
+        "```\n\n"
+        "```ua-timeline\n"
+        "title: Rollout\n"
+        "items:\n"
+        "  - date: 2026-10-09\n"
+        "    title: Canary\n"
+        "    status: done\n"
+        "  - date: 2026-10-10\n"
+        "    title: Full release\n"
+        "    status: current\n"
+        "```\n\n"
+        "```ua-infobox\n"
+        "title: Service\n"
+        "rows:\n"
+        "  - label: Release\n"
+        "    value: v2.4\n"
+        "    status: warning\n"
+        "```\n\n"
+        "```ua-stats\n"
+        "columns: 2\n"
+        "items:\n"
+        "  - label: Latency\n"
+        "    value: 14ms\n"
+        "    detail: -3ms\n"
+        "    trend: down\n"
+        "```\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="launch-gate",
+                title="Launch Gate",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=component_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+    page_html = files["pages/team/launch-gate.html"].decode("utf-8")
+    wiki_css = files["assets/wiki.css"].decode("utf-8")
+
+    # Strip tags to check plain text / screen-reader / copy-paste state preservation.
+    plain_text = _re.sub(r"<[^>]+>", " ", page_html)
+    assert "✓" in plain_text and "Done" in plain_text
+    assert "☐" in plain_text and "Not done" in plain_text
+    assert "Verify backup" in plain_text and "Announce rollout" in plain_text
+    assert "Current" in plain_text and "Warning" in plain_text
+
+    # Checked and unchecked items have distinct rendered text.
+    items = _re.findall(r'<li data-vl-part="item"[^>]*>.*?</li>', page_html, _re.DOTALL)
+    assert len(items) == 2
+    checked_text = _re.sub(r"<[^>]+>", " ", items[0])
+    unchecked_text = _re.sub(r"<[^>]+>", " ", items[1])
+    assert "✓" in checked_text and "Done" in checked_text
+    assert "☐" in unchecked_text and "Not done" in unchecked_text
+    assert checked_text != unchecked_text
+
+    # Offline CSS targets real parts and attribute states (no stale tile/check/meta selectors).
+    for stale in ('data-vl-part="tile"', 'data-vl-part="check"', 'data-vl-part="meta"'):
+        assert stale not in wiki_css
+    for expected in ('data-vl-checked="true"', 'data-vl-status="warning"', 'data-vl-trend="down"', 'data-vl-cols="2"'):
+        assert expected in wiki_css

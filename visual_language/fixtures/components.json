@@ -42,7 +42,7 @@
           }
         ]
       },
-      "expected_html": "<aside data-vl-component=\"infobox\"><h4 data-vl-part=\"title\">At a glance</h4><dl data-vl-part=\"rows\"><dt data-vl-part=\"label\">Owner</dt><dd data-vl-part=\"value\">Platform team</dd><dt data-vl-part=\"label\">Reviewed</dt><dd data-vl-part=\"value\">2024-01-15</dd><dt data-vl-part=\"label\">Window</dt><dd data-vl-part=\"value\">12:30</dd><dt data-vl-part=\"label\">Approved</dt><dd data-vl-part=\"value\">yes</dd><dt data-vl-part=\"label\">Status</dt><dd data-vl-part=\"value\" data-vl-status=\"current\">Current</dd></dl></aside>"
+      "expected_html": "<aside data-vl-component=\"infobox\"><h4 data-vl-part=\"title\">At a glance</h4><dl data-vl-part=\"rows\"><dt data-vl-part=\"label\">Owner</dt><dd data-vl-part=\"value\">Platform team</dd><dt data-vl-part=\"label\">Reviewed</dt><dd data-vl-part=\"value\">2024-01-15</dd><dt data-vl-part=\"label\">Window</dt><dd data-vl-part=\"value\">12:30</dd><dt data-vl-part=\"label\">Approved</dt><dd data-vl-part=\"value\">yes</dd><dt data-vl-part=\"label\">Status</dt><dd data-vl-part=\"value\" data-vl-status=\"current\">Current <span data-vl-part=\"status\">Current</span></dd></dl></aside>"
     },
     {
       "id": "figure-base64-png",
@@ -158,7 +158,7 @@
           }
         ]
       },
-      "expected_html": "<section data-vl-component=\"timeline\"><h4 data-vl-part=\"title\">Rollout milestones</h4><ol data-vl-part=\"list\"><li data-vl-part=\"entry\" data-vl-status=\"done\"><time data-vl-part=\"date\">2024-01-15</time><strong data-vl-part=\"entry-title\">Canary started</strong><p data-vl-part=\"entry-body\">Routed 5% traffic.</p></li><li data-vl-part=\"entry\" data-vl-status=\"current\"><time data-vl-part=\"date\">2024-01-16</time><strong data-vl-part=\"entry-title\">Full rollout</strong></li></ol></section>"
+      "expected_html": "<section data-vl-component=\"timeline\"><h4 data-vl-part=\"title\">Rollout milestones</h4><ol data-vl-part=\"list\"><li data-vl-part=\"entry\" data-vl-status=\"done\"><time data-vl-part=\"date\">2024-01-15</time> <span data-vl-part=\"status\">Done</span><strong data-vl-part=\"entry-title\">Canary started</strong><p data-vl-part=\"entry-body\">Routed 5% traffic.</p></li><li data-vl-part=\"entry\" data-vl-status=\"current\"><time data-vl-part=\"date\">2024-01-16</time> <span data-vl-part=\"status\">Current</span><strong data-vl-part=\"entry-title\">Full rollout</strong></li></ol></section>"
     },
     {
       "id": "comparison-matrix",
@@ -207,7 +207,7 @@
           }
         ]
       },
-      "expected_html": "<section data-vl-component=\"checklist\"><h4 data-vl-part=\"title\">Before tagging</h4><ul data-vl-part=\"list\"><li data-vl-part=\"item\" data-vl-checked=\"true\"><span data-vl-part=\"box\"></span><span data-vl-part=\"text\">Run upgrade checks</span></li><li data-vl-part=\"item\" data-vl-checked=\"false\"><span data-vl-part=\"box\"></span><span data-vl-part=\"text\">Read release notes</span><span data-vl-part=\"note\">Owner sign-off required</span></li></ul></section>"
+      "expected_html": "<section data-vl-component=\"checklist\"><h4 data-vl-part=\"title\">Before tagging</h4><ul data-vl-part=\"list\"><li data-vl-part=\"item\" data-vl-checked=\"true\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">✓</span><span data-vl-part=\"state\">Done</span></span><span data-vl-part=\"text\">Run upgrade checks</span></li><li data-vl-part=\"item\" data-vl-checked=\"false\"><span data-vl-part=\"box\"><span data-vl-part=\"mark\" aria-hidden=\"true\">☐</span><span data-vl-part=\"state\">Not done</span></span><span data-vl-part=\"text\">Read release notes</span><span data-vl-part=\"note\">Owner sign-off required</span></li></ul></section>"
     },
     {
       "id": "callout-preserves-nbsp-boundaries",

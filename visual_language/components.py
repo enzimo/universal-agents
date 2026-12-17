@@ -433,18 +433,33 @@ def _render_callout(data: Mapping[str, Any], *, offline: bool = False) -> str:
     return f'<aside data-vl-component="callout" data-vl-tone="{tone}">{title_html}{body_html}</aside>'
 
 
+_INFOBOX_STATUS_LABELS: dict[str, str] = {
+    "current": "Current",
+    "draft": "Draft",
+    "warning": "Warning",
+    "archived": "Archived",
+}
+_TIMELINE_STATUS_LABELS: dict[str, str] = {
+    "done": "Done",
+    "current": "Current",
+    "upcoming": "Upcoming",
+}
+
+
 def _render_infobox(data: Mapping[str, Any], *, offline: bool = False) -> str:
     del offline
     rows_parts: list[str] = []
     for row in data["rows"]:
-        status_attr = (
-            f' data-vl-status="{escape_html(row["status"])}"'
-            if row.get("status")
+        status = row.get("status")
+        status_attr = f' data-vl-status="{escape_html(status)}"' if status else ""
+        status_html = (
+            f' <span data-vl-part="status">{escape_html(_INFOBOX_STATUS_LABELS.get(status, status))}</span>'
+            if status
             else ""
         )
         rows_parts.append(
             f'<dt data-vl-part="label">{escape_html(row["label"])}</dt>'
-            f'<dd data-vl-part="value"{status_attr}>{escape_html(row["value"])}</dd>'
+            f'<dd data-vl-part="value"{status_attr}>{escape_html(row["value"])}{status_html}</dd>'
         )
     return (
         f'<aside data-vl-component="infobox">'
@@ -588,9 +603,11 @@ def _render_timeline(data: Mapping[str, Any], *, offline: bool = False) -> str:
     )
     parts: list[str] = []
     for item in data["items"]:
-        status_attr = (
-            f' data-vl-status="{escape_html(item["status"])}"'
-            if item.get("status")
+        status = item.get("status")
+        status_attr = f' data-vl-status="{escape_html(status)}"' if status else ""
+        status_html = (
+            f' <span data-vl-part="status">{escape_html(_TIMELINE_STATUS_LABELS.get(status, status))}</span>'
+            if status
             else ""
         )
         body_html = (
@@ -600,7 +617,7 @@ def _render_timeline(data: Mapping[str, Any], *, offline: bool = False) -> str:
         )
         parts.append(
             f'<li data-vl-part="entry"{status_attr}>'
-            f'<time data-vl-part="date">{escape_html(item["date"])}</time>'
+            f'<time data-vl-part="date">{escape_html(item["date"])}</time>{status_html}'
             f'<strong data-vl-part="entry-title">{escape_html(item["title"])}</strong>'
             f"{body_html}"
             f"</li>"
@@ -647,7 +664,10 @@ def _render_checklist(data: Mapping[str, Any], *, offline: bool = False) -> str:
     )
     parts: list[str] = []
     for item in data["items"]:
-        checked_str = "true" if item.get("checked") else "false"
+        checked = bool(item.get("checked"))
+        checked_str = "true" if checked else "false"
+        mark = "✓" if checked else "☐"
+        state_label = "Done" if checked else "Not done"
         note_html = (
             f'<span data-vl-part="note">{escape_html(item["note"])}</span>'
             if item.get("note")
@@ -655,7 +675,10 @@ def _render_checklist(data: Mapping[str, Any], *, offline: bool = False) -> str:
         )
         parts.append(
             f'<li data-vl-part="item" data-vl-checked="{checked_str}">'
-            f'<span data-vl-part="box"></span>'
+            f'<span data-vl-part="box">'
+            f'<span data-vl-part="mark" aria-hidden="true">{mark}</span>'
+            f'<span data-vl-part="state">{state_label}</span>'
+            f"</span>"
             f'<span data-vl-part="text">{escape_html(item["text"])}</span>'
             f"{note_html}"
             f"</li>"
