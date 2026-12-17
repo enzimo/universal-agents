@@ -169,6 +169,14 @@ def _read_root_event(
     return root_event
 
 
+def _format_yaml_error(exc: yaml.YAMLError) -> str:
+    if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark is not None:
+        line = exc.problem_mark.line + 1
+        problem = exc.problem or str(exc)
+        return f"Invalid YAML syntax on line {line}: {problem}"
+    return f"Invalid YAML syntax: {exc}"
+
+
 def _parse_single_document(
     source: str,
     *,
@@ -177,6 +185,7 @@ def _parse_single_document(
     max_nodes: int,
     require_mapping: bool,
     syntax_error_returns_none: bool,
+    disallowed_char_returns_none: bool,
     allow_leading_bom: bool,
 ) -> tuple[bool, Any]:
     if not isinstance(source, str):
@@ -186,10 +195,15 @@ def _parse_single_document(
             f"YAML block exceeds the maximum size of {max_bytes} bytes."
         )
 
-    normalized = _validate_and_normalize_yaml_source(
-        source,
-        allow_leading_bom=allow_leading_bom,
-    )
+    try:
+        normalized = _validate_and_normalize_yaml_source(
+            source,
+            allow_leading_bom=allow_leading_bom,
+        )
+    except YamlSubsetError:
+        if disallowed_char_returns_none:
+            return (False, None)
+        raise
     try:
         events = iter(yaml.parse(normalized, Loader=yaml.BaseLoader))
         root_event = _read_root_event(
@@ -217,7 +231,7 @@ def _parse_single_document(
     except yaml.YAMLError as exc:
         if syntax_error_returns_none:
             return (False, None)
-        raise YamlSubsetError(f"Invalid YAML syntax: {exc}") from exc
+        raise YamlSubsetError(_format_yaml_error(exc)) from exc
 
 
 def parse_yaml_subset(
@@ -243,6 +257,7 @@ def parse_yaml_subset(
         max_nodes=max_nodes,
         require_mapping=require_mapping,
         syntax_error_returns_none=False,
+        disallowed_char_returns_none=False,
         allow_leading_bom=allow_leading_bom,
     )
     if not ok:
@@ -260,14 +275,14 @@ def parse_yaml_mapping_or_none(
 ) -> tuple[bool, dict[str, Any] | None]:
     """Parse a potential front-matter block as a failsafe YAML mapping.
 
-    Returns ``(False, None)`` when ``source`` is empty, is a scalar or sequence,
+    Returns ``(False, None)`` when ``source`` is empty, contains a disallowed
+    control/line-break/BOM/surrogate character (C23), is a scalar or sequence,
     or is ordinary text that does not parse as a YAML mapping (for example a
     page opening with a horizontal rule ``---``).
 
-    Raises ``YamlSubsetError`` when the block contains disallowed characters or
-    when the root IS a YAML mapping that uses forbidden features (anchors,
-    aliases, tags, directives, duplicate keys, multiple documents, or exceeded
-    bounds).
+    Raises ``YamlSubsetError`` only when the root IS a YAML mapping that uses
+    forbidden features (anchors, aliases, tags, directives, duplicate keys,
+    multiple documents, or exceeded depth/item bounds).
     """
     ok, value = _parse_single_document(
         source,
@@ -276,6 +291,7 @@ def parse_yaml_mapping_or_none(
         max_nodes=max_nodes,
         require_mapping=True,
         syntax_error_returns_none=True,
+        disallowed_char_returns_none=True,
         allow_leading_bom=allow_leading_bom,
     )
     if not ok:

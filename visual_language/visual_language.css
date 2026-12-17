@@ -76,9 +76,14 @@
   font-display: swap;
 }
 
-/* ---------------- Fallback tokens when no [data-vl-style] is set (C17) ---------------- */
+/* ---------------- Fallback tokens when no [data-vl-style] is set (C17, C26) ---------------- */
 /* Zero-specificity :where(:root) yields to every style block and derives light/dark
-   component surfaces from the host page's variables (generated site or /knowledge). */
+   component surfaces from the host page's variables (generated site or /knowledge).
+   IMPORTANT cycle-avoidance invariant (C26): html:root[data-vl-style] maps host site
+   variables (--paper, --ink, --muted, etc.) back to --vl-* tokens. Every --vl-* token
+   defined here MUST also be defined with a non-host-referencing value in the base
+   [data-vl-style] block below, or designed sites would form a CSS custom-property
+   cycle and lose those colours. Enforced by tests/test_visual_language.py. */
 :where(:root) {
   --vl-ui: var(--kb-font-sans, "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   --vl-mono: var(--kb-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace);

@@ -25,6 +25,232 @@ export const PROPOSAL_WORDS = Object.freeze({
 export const SPACE_WORDS = Object.freeze({ team: "Team page", personal: "Personal page" });
 // Above this many line pairs the diff would be slow; the page shows before and after instead.
 export const DIFF_LIMIT = 250000;
+const FRONT_MATTER_MAX_LINES = 50;
+const FRONT_MATTER_MAX_BYTES = 8192;
+const FRONT_MATTER_DELIM = /^---[ \t]*$/;
+const DISALLOWED_FM_CHAR = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u2028\u2029\ufeff\ud800-\udfff]/;
+const YAML_BLOCK_KEY = /^(?:[^:\s"'\[{#?!&*][^:]*|"(?:\\.|[^"\\])*"|'(?:''|[^'])*')[ \t]*:(?:[ \t]+(.*)|[ \t]*)$/;
+const YAML_EXPLICIT_KEY = /^\?(?:[ \t]|$)/;
+const YAML_EXPLICIT_VAL = /^:(?:[ \t]|$)/;
+
+function splitLinesKeepEnds(textValue) {
+  const lines = [];
+  let start = 0;
+  for (let i = 0; i < textValue.length; i += 1) {
+    const ch = textValue[i];
+    if (ch === "\r") {
+      const step = textValue[i + 1] === "\n" ? 2 : 1;
+      lines.push(textValue.slice(start, i + step));
+      i += step - 1;
+      start = i + 1;
+    } else if (ch === "\n") {
+      lines.push(textValue.slice(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < textValue.length) lines.push(textValue.slice(start));
+  return lines;
+}
+
+function stripLineEnding(line) {
+  if (line.endsWith("\r\n")) return line.slice(0, -2);
+  if (line.endsWith("\n") || line.endsWith("\r")) return line.slice(0, -1);
+  return line;
+}
+
+function utf8ByteLength(value) {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function stripAsciiWhitespace(value) {
+  return value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, "");
+}
+
+function hasUnbalancedQuotesOrFlow(block) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let inComment = false;
+  for (let i = 0; i < block.length; i += 1) {
+    const ch = block[i];
+    if (ch === "\n" || ch === "\r") {
+      inComment = false;
+      escaped = false;
+      continue;
+    }
+    if (inComment) continue;
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && block[i + 1] === "'") i += 1;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || block[i - 1] === " " || block[i - 1] === "\t" || block[i - 1] === "\n" || block[i - 1] === "\r")) {
+      inComment = true;
+      continue;
+    }
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth -= 1;
+    if (braceDepth < 0 || bracketDepth < 0) return true;
+  }
+  return inSingle || inDouble || braceDepth !== 0 || bracketDepth !== 0;
+}
+
+function unquotedValueHasNestedMappingColon(rawValue) {
+  const value = stripAsciiWhitespace(rawValue);
+  if (!value || value.startsWith('"') || value.startsWith("'") || value.startsWith("{") || value.startsWith("[")) {
+    return false;
+  }
+  const withoutComment = value.replace(/[ \t]+#.*$/, "");
+  return /:[ \t]/.test(withoutComment) || withoutComment.endsWith(":");
+}
+
+function advanceScanState(line, state) {
+  let { inSingle, inDouble, braceDepth, bracketDepth } = state;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && line[i + 1] === "'") i += 1;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) break;
+    if (ch === '"') inDouble = true;
+    else if (ch === "'") inSingle = true;
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth -= 1;
+  }
+  return { inSingle, inDouble, braceDepth, bracketDepth };
+}
+
+function looksLikeYamlMapping(rawBlock) {
+  if (DISALLOWED_FM_CHAR.test(rawBlock)) return false;
+  const rawLines = splitLinesKeepEnds(rawBlock).map(stripLineEnding);
+  const meaningful = [];
+  for (const line of rawLines) {
+    const trimmed = stripAsciiWhitespace(line);
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    meaningful.push(line);
+  }
+  while (meaningful.length && stripAsciiWhitespace(meaningful[meaningful.length - 1]) === "...") {
+    meaningful.pop();
+  }
+  if (!meaningful.length) return false;
+  const firstTrimmed = stripAsciiWhitespace(meaningful[0]);
+  if (firstTrimmed.startsWith("%")) return false;
+  if (hasUnbalancedQuotesOrFlow(rawBlock)) return false;
+  if (firstTrimmed.startsWith("{")) {
+    const joined = meaningful.map(stripAsciiWhitespace).join(" ");
+    return joined.endsWith("}") && joined.includes(":");
+  }
+  let minIndent = Infinity;
+  for (const line of meaningful) {
+    let indent = 0;
+    while (indent < line.length && (line[indent] === " " || line[indent] === "\t")) {
+      if (line[indent] === "\t") return false;
+      indent += 1;
+    }
+    if (indent < minIndent) minIndent = indent;
+  }
+  let sawKey = false;
+  let expectExplicitValue = false;
+  let scanState = { inSingle: false, inDouble: false, braceDepth: 0, bracketDepth: 0 };
+  for (const line of meaningful) {
+    const inContinuation = scanState.inSingle || scanState.inDouble
+      || scanState.braceDepth > 0 || scanState.bracketDepth > 0;
+    let indent = 0;
+    while (indent < line.length && line[indent] === " ") indent += 1;
+    if (!inContinuation && indent === minIndent) {
+      const candidate = line.slice(minIndent);
+      if (expectExplicitValue && YAML_EXPLICIT_VAL.test(candidate)) {
+        expectExplicitValue = false;
+        sawKey = true;
+      } else if (YAML_EXPLICIT_KEY.test(candidate)) {
+        expectExplicitValue = true;
+      } else {
+        const keyMatch = YAML_BLOCK_KEY.exec(candidate);
+        if (!keyMatch) return false;
+        if (unquotedValueHasNestedMappingColon(keyMatch[1] || "")) return false;
+        sawKey = true;
+      }
+    }
+    scanState = advanceScanState(line, scanState);
+  }
+  return sawKey;
+}
+
+/**
+ * Strip a leading bounded YAML front-matter block (`--- ... ---`) before
+ * rendering a page in the classic Knowledge view, keeping ordinary prose
+ * between horizontal rules untouched (matches `visual_language.design.strip_front_matter`).
+ */
+export function stripFrontMatter(markdown) {
+  const source = String(markdown || "");
+  if (!source) return source;
+  const withoutBom = source.startsWith("\uFEFF") ? source.slice(1) : source;
+  const lines = splitLinesKeepEnds(withoutBom);
+  if (lines.length < 2) return source;
+  const first = lines[0];
+  if ((!first.endsWith("\n") && !first.endsWith("\r")) || !FRONT_MATTER_DELIM.test(stripLineEnding(first))) {
+    return source;
+  }
+  let closeIdx = -1;
+  let blockBytes = 0;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (FRONT_MATTER_DELIM.test(stripLineEnding(line))) {
+      closeIdx = i;
+      break;
+    }
+    if (i - 1 >= FRONT_MATTER_MAX_LINES) return source;
+    blockBytes += utf8ByteLength(line);
+    if (blockBytes > FRONT_MATTER_MAX_BYTES) return source;
+  }
+  if (closeIdx === -1) return source;
+  const rawBlock = lines.slice(1, closeIdx).join("");
+  if (!looksLikeYamlMapping(rawBlock)) return source;
+  let body = lines.slice(closeIdx + 1).join("");
+  if (body.startsWith("\r\n")) body = body.slice(2);
+  else if (body.startsWith("\n")) body = body.slice(1);
+  return body;
+}
 
 /** "How-to", "Reference": a page type as a word. */
 export function pageTypeWord(value) {

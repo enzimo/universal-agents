@@ -39,6 +39,7 @@ import {
 } from "./settings_support.mjs";
 import {
   CHANGE_WORDS, PROPOSAL_WORDS, SPACE_WORDS, diffBlock, fieldChanges, flagList, linkify, pageEditor, pageTypeWord,
+  stripFrontMatter,
 } from "./knowledge_render.mjs";
 import { HOME_PAGE, knowledgeAddress, readKnowledgeAddress } from "./knowledge_navigation.mjs";
 
@@ -755,7 +756,7 @@ export function createKnowledgePage({
   /** Page text through the Markdown renderer, then its `[[links]]` made clickable. */
   function bodyNode(markdown, links = [], className = "workspace-markdown knowledge-body") {
     const node = element(document, "article", className);
-    renderMarkdown(node, String(markdown || ""));
+    renderMarkdown(node, stripFrontMatter(markdown));
     linkify(document, node, links, (space, page) => openPage(space, page));
     return node;
   }

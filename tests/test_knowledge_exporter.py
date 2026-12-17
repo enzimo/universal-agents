@@ -1817,3 +1817,223 @@ def test_overwrite_retains_backup_on_concurrent_user_note_and_carries_latest_obs
     assert "my-unsaved-note.md" in caplog.text
     assert "Move any files you want to keep into" in caplog.text
     assert f"then delete {backups[0]}" in caplog.text
+
+
+def test_markdown_vault_export_merges_design_front_matter_into_single_block() -> None:
+    """A9 + C23: Markdown export keeps one front-matter block, preserves design & unreadable comments, and keeps prose."""
+
+    from knowledge_base.exporter import ExportRevision
+    from visual_language import parse_front_matter
+
+    designed_body = (
+        "---\n"
+        "title: Author title should be overridden\n"
+        "owner: Platform\n"
+        "design:\n"
+        "  style: blueprint\n"
+        "  accent: cyan\n"
+        "  cover: grid\n"
+        "  type: technical\n"
+        "  layout: reference\n"
+        "---\n\n"
+        "# Network\n\nSee [[Target Page]]."
+    )
+    unreadable_body = "---\ntags: &t [alpha, beta]\naliases: *t\n---\n\nUnreadable fm body."
+    prose_with_u2028 = (
+        "---\n"
+        "Intro paragraph with stray\u2028char.\n\n"
+        "Second paragraph.\n"
+        "---\n"
+        "Rest of page."
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        include_history=True,
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="network",
+                title="Authoritative Network Title",
+                page_type="reference",
+                summary="Topology",
+                tags=("ops",),
+                body=designed_body,
+                status=PageStatus.ACTIVE,
+                revision=2,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+                revisions=(
+                    ExportRevision(
+                        revision=1,
+                        title="Authoritative Network Title",
+                        page_type="reference",
+                        summary="Initial",
+                        tags=("ops",),
+                        body=designed_body,
+                        status=PageStatus.ACTIVE,
+                        change_kind="create",
+                        change_summary="Initial",
+                        author="Person",
+                        created_at_utc="2026-10-09T12:00:00Z",
+                    ),
+                ),
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="target-page",
+                title="Target Page",
+                page_type="reference",
+                summary="",
+                tags=(),
+                body="Target body.",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="legacy-anchor",
+                title="Legacy Anchor",
+                page_type="note",
+                summary="",
+                tags=(),
+                body=unreadable_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="stray-prose",
+                title="Stray Prose",
+                page_type="note",
+                summary="",
+                tags=(),
+                body=prose_with_u2028,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.MARKDOWN, include_history=True))
+
+    # 1. Designed page & history revision each have exactly one front-matter block keeping design + author keys.
+    for relpath in ("team/network.md", "_history/team/network/rev-0001.md"):
+        md_text = files[relpath].decode("utf-8")
+        assert md_text.startswith("---\n")
+        assert md_text.count("\n---\n") == 1
+        parsed = parse_front_matter(md_text)
+        assert parsed.has_front_matter and parsed.unreadable_reason is None
+        assert parsed.data["title"] == "Authoritative Network Title"
+        assert parsed.data["owner"] == "Platform"
+        assert parsed.data["design"] == {
+            "style": "blueprint",
+            "accent": "cyan",
+            "cover": "grid",
+            "type": "technical",
+            "layout": "reference",
+        }
+        assert "[[team/target-page|Target Page]]" in parsed.body
+
+    # 2. Unreadable YAML mapping front matter is preserved as YAML comments inside the single block (C23).
+    legacy_md = files["team/legacy-anchor.md"].decode("utf-8")
+    assert legacy_md.count("\n---\n") == 1
+    header = legacy_md.split("\n---\n", 1)[0]
+    assert "# original front matter, not readable by this version:" in header
+    assert "# tags: &t [alpha, beta]" in header
+    assert "# aliases: *t" in header
+    assert "Unreadable fm body." in legacy_md
+
+    # 3. Ordinary prose between horizontal rules with a stray U+2028 is never dropped (C23).
+    prose_md = files["team/stray-prose.md"].decode("utf-8")
+    assert "Intro paragraph with stray\u2028char." in prose_md
+    assert "Rest of page." in prose_md
+
+
+def test_static_html_export_strips_design_front_matter_and_renders_ua_components() -> None:
+    """A9: Offline HTML never shows design front matter as text and renders ua-* components safely offline."""
+
+    designed_body = (
+        "---\n"
+        "related: \"[[target-page]]\"\n"
+        "design:\n"
+        "  style: editorial\n"
+        "  accent: vermilion\n"
+        "---\n\n"
+        "# Editorial Note\n\n"
+        "```ua-callout\n"
+        "tone: tip\n"
+        "title: Offline safe\n"
+        "body: Rendered without inline scripts.\n"
+        "```\n\n"
+        "```ua-figure\n"
+        "src: data:image/png;base64,iVBORw0KGgo=\n"
+        "alt: Architecture diagram\n"
+        "caption: Offline figure placeholder\n"
+        "```\n\n"
+        "```ua-unknown\n"
+        "body: falls back to code block\n"
+        "```\n"
+    )
+    bundle = ExportBundle(
+        team_id=TEAM,
+        space=ExportSpace.TEAM,
+        exported_at_utc="2026-10-10T12:00:00Z",
+        pages=(
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="editorial-note",
+                title="Editorial Note",
+                page_type="guide",
+                summary="",
+                tags=(),
+                body=designed_body,
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+            ExportPage(
+                space=KnowledgeSpace.TEAM,
+                slug="target-page",
+                title="Target Page",
+                page_type="note",
+                summary="",
+                tags=(),
+                body="Target body.",
+                status=PageStatus.ACTIVE,
+                revision=1,
+                created_at_utc="2026-10-09T12:00:00Z",
+                updated_at_utc="2026-10-10T12:00:00Z",
+                updated_by="Person",
+            ),
+        ),
+    )
+    files = render_export_files(bundle, ExportOptions(format=ExportFormat.HTML))
+    page_html = files["pages/team/editorial-note.html"].decode("utf-8")
+    target_html = files["pages/team/target-page.html"].decode("utf-8")
+
+    # Design front matter is never displayed as text.
+    assert "style: editorial" not in page_html
+    assert "accent: vermilion" not in page_html
+    # Valid ua-callout and ua-figure render cleanly; offline figure emits no <img> under img-src 'none'.
+    assert 'data-vl-component="callout"' in page_html
+    assert "Offline safe" in page_html
+    assert 'data-vl-component="figure"' in page_html
+    assert "Offline figure placeholder" in page_html
+    assert "<img" not in page_html.lower()
+    # Unknown ua-* block falls back cleanly to an escaped code block.
+    assert "falls back to code block" in page_html
+    # Front-matter [[target-page]] did not create a spurious backlink on target-page.
+    assert "Editorial Note" not in target_html

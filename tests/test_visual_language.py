@@ -151,6 +151,21 @@ def test_stylesheet_colors_swatches_dark_parity_and_site_mapping() -> None:
     assert "--line" in fallback["--vl-rule"]
     assert "--accent" in fallback["--vl-acc"]
 
+    # C26: Every --vl-* token in the :where(:root) fallback MUST be defined in the
+    # base [data-vl-style] rule without referencing host site variables, or designed
+    # sites would form a CSS custom-property cycle with html:root[data-vl-style].
+    base_style = _extract_css_block(css, "\n[data-vl-style] {")
+    fallback_vl_tokens = {key for key in fallback if key.startswith("--vl-")}
+    missing_in_base = sorted(fallback_vl_tokens - set(base_style))
+    assert not missing_in_base, f"Fallback tokens missing from [data-vl-style]: {missing_in_base}"
+    site_mapped_tokens = set(site_common)
+    for token_name, token_val in base_style.items():
+        if not token_name.startswith("--vl-"):
+            continue
+        referenced = set(re.findall(r"var\(\s*(--[a-z0-9-]+)", token_val))
+        overlap = sorted(referenced & site_mapped_tokens)
+        assert not overlap, f"[data-vl-style] {token_name} creates a cycle via {overlap}"
+
     # Base [data-vl-style] defaults must not carry :root[data-vl-style] (would out-weigh
     # [data-vl-style="<name>"] on <html> in light mode).
     assert "[data-vl-style],\n:root[data-vl-style]" not in css

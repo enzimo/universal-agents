@@ -92,6 +92,7 @@ from knowledge_base.vocabulary import (
     WriteAction,
 )
 from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from visual_language.design import DesignValidationError, validate_page_design
 
 if TYPE_CHECKING:
     from storage.knowledge_repository import KnowledgeRepository
@@ -1171,6 +1172,7 @@ class KnowledgeService:
     def _draft(self, draft: DraftInput, current: Optional[KnowledgePage]) -> PageDraft:
         limits = self._limits
         title = " ".join((draft.title or (current.title if current else "")).split())
+        body_supplied = bool((draft.body or "").strip())
         body = (draft.body or (current.body if current else "")).strip()
         raw_summary = draft.summary if draft.summary is not None else (current.summary if current else "")
         summary = " ".join(raw_summary.split())
@@ -1178,17 +1180,9 @@ class KnowledgeService:
             raise KnowledgeError(CODE_INVALID, "A new page needs a title.")
         if not body:
             raise KnowledgeError(CODE_INVALID, "A page needs text in its body.")
-        for label, value, maximum in (
-            ("title", title, limits.max_title_chars),
-            ("summary", summary, limits.max_summary_chars),
-            ("body", body, limits.max_body_chars),
-        ):
-            if len(value) > maximum:
-                raise KnowledgeError(
-                    CODE_INVALID,
-                    f"The {label} has {len(value)} characters; the limit is {maximum}. "
-                    + ("Split the page into smaller linked pages." if label == "body" else "Shorten it."),
-                )
+        _check_draft_field_lengths(title=title, summary=summary, body=body, limits=limits)
+        if body_supplied:
+            _validate_draft_body_design(body)
         raw_tags = draft.tags if draft.tags is not None else (list(current.tags) if current else [])
         tags = tuple(dict.fromkeys(tag for tag in (slugify(str(t)) for t in raw_tags) if tag))
         if len(tags) > limits.max_tags:
@@ -1267,6 +1261,38 @@ class KnowledgeService:
         )
         receipt = self._write_receipt(actor, write_key)
         return WriteResult(page=current, contribution=stored, review_kinds=review, receipt=receipt)
+
+
+def _body_too_long_hint(body: str) -> str:
+    if "data:image/" in body.lower():
+        return (
+            "Embedded images count toward the page limit. "
+            "Use a smaller image or split the page into smaller linked pages."
+        )
+    return "Split the page into smaller linked pages."
+
+
+def _check_draft_field_lengths(
+    *, title: str, summary: str, body: str, limits: KnowledgeWriteLimits
+) -> None:
+    for label, value, maximum in (
+        ("title", title, limits.max_title_chars),
+        ("summary", summary, limits.max_summary_chars),
+        ("body", body, limits.max_body_chars),
+    ):
+        if len(value) > maximum:
+            hint = _body_too_long_hint(value) if label == "body" else "Shorten it."
+            raise KnowledgeError(
+                CODE_INVALID,
+                f"The {label} has {len(value)} characters; the limit is {maximum}. {hint}",
+            )
+
+
+def _validate_draft_body_design(body: str) -> None:
+    try:
+        validate_page_design(body)
+    except DesignValidationError as exc:
+        raise KnowledgeError(CODE_INVALID, str(exc)) from exc
 
 
 def _space(value: str) -> Optional[KnowledgeSpace]:

@@ -18,6 +18,7 @@ import re
 import unicodedata
 
 from knowledge_base.vocabulary import KnowledgeSpace
+from visual_language.design import strip_front_matter
 
 SLUG_MAX_CHARS = 80
 _SLUG_SEPARATORS_RE = re.compile(r"[^a-z0-9]+")
@@ -44,7 +45,7 @@ def written_links(body: str) -> list[tuple[str, str]]:
     """Each distinct ``[[link]]`` target as written (before any ``|label``) and as ``parse_links`` names it."""
 
     found: dict[str, str] = {}
-    for raw in _LINK_RE.findall(body or ""):
+    for raw in _LINK_RE.findall(strip_front_matter(body or "")):
         written = raw.strip()
         named = parse_links(f"[[{written}]]")
         if written not in found and named:
@@ -56,7 +57,7 @@ def parse_links(body: str) -> list[str]:
     """Link targets in order of first appearance, as ``slug`` or ``team/slug``."""
 
     targets: list[str] = []
-    for raw in _LINK_RE.findall(body or ""):
+    for raw in _LINK_RE.findall(strip_front_matter(body or "")):
         target = raw.strip()
         prefix = ""
         if "/" in target:

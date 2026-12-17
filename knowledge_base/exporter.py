@@ -20,8 +20,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-import yaml
-
 from knowledge_base.export_errors import (
     ExportCancelledError,
     ExportSizeLimitError,
@@ -32,6 +30,7 @@ from knowledge_base.export_errors import (
 from knowledge_base.export_html import render_static_html_files
 from knowledge_base.export_links import PageTarget, rewrite_vault_wikilinks
 from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
+from visual_language.design import render_merged_front_matter
 
 LOGGER = logging.getLogger(__name__)
 
@@ -223,11 +222,6 @@ def _vault_target_stem(page: ExportPage) -> str:
     return f"{page.space.value}/{page.slug}"
 
 
-def _render_front_matter(fields: Mapping[str, Any]) -> str:
-    dumped = yaml.safe_dump(dict(fields), sort_keys=False, allow_unicode=True)
-    return f"---\n{dumped}---\n\n"
-
-
 def _render_vault_readme(bundle: ExportBundle) -> str:
     if not bundle.include_notes:
         notes_line = "no"
@@ -309,7 +303,7 @@ def _render_markdown_page(
     redirects: Mapping[PageTarget, PageTarget],
     include_notes: bool,
 ) -> str:
-    front_matter = _render_front_matter(
+    front_matter, stripped_body = render_merged_front_matter(
         {
             "title": page.title,
             "slug": page.slug,
@@ -322,11 +316,12 @@ def _render_markdown_page(
             "created_at": page.created_at_utc,
             "updated_at": page.updated_at_utc,
             "updated_by": page.updated_by,
-        }
+        },
+        page.body,
     )
     body = rewrite_vault_wikilinks(
         page.space,
-        page.body,
+        stripped_body,
         vault_paths=vault_paths,
         redirects=redirects,
     ).rstrip()
@@ -347,7 +342,7 @@ def _render_markdown_revision(
     vault_paths: Mapping[PageTarget, str],
     redirects: Mapping[PageTarget, PageTarget],
 ) -> str:
-    front_matter = _render_front_matter(
+    front_matter, stripped_body = render_merged_front_matter(
         {
             "title": rev.title,
             "slug": page.slug,
@@ -361,11 +356,12 @@ def _render_markdown_revision(
             "tags": list(rev.tags),
             "created_at": rev.created_at_utc,
             "updated_by": rev.author,
-        }
+        },
+        rev.body,
     )
     body = rewrite_vault_wikilinks(
         page.space,
-        rev.body,
+        stripped_body,
         vault_paths=vault_paths,
         redirects=redirects,
     ).rstrip()

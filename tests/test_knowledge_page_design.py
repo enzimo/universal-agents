@@ -36,22 +36,25 @@ def _load_front_matter_fixtures() -> dict:
     ids=lambda c: c["id"],
 )
 def test_front_matter_parse_fixtures(case: dict) -> None:
+    if "has_front_matter" in case:
+        parsed = parse_front_matter(case["source"])
+        assert parsed.has_front_matter is case["has_front_matter"]
+        if "unreadable_error" in case:
+            assert parsed.unreadable_reason is not None
+            assert case["unreadable_error"] in parsed.unreadable_reason
+            assert parsed.data == {}
+        else:
+            assert parsed.unreadable_reason is None
+            assert parsed.data == case["expected_data"]
+        assert strip_front_matter(case["source"]) == case["expected_stripped_body"]
+
     if "expect_error" in case:
         with pytest.raises(DesignValidationError) as exc_info:
             validate_page_design(case["source"])
         assert case["expect_error"] in str(exc_info.value)
+        if case.get("has_front_matter") is False:
+            assert resolve_page_design_lenient(case["source"]) is None
         return
-
-    parsed = parse_front_matter(case["source"])
-    assert parsed.has_front_matter is case["has_front_matter"]
-
-    if "unreadable_error" in case:
-        assert parsed.unreadable_reason is not None
-        assert case["unreadable_error"] in parsed.unreadable_reason
-        assert parsed.data == {}
-    else:
-        assert parsed.unreadable_reason is None
-        assert parsed.data == case["expected_data"]
 
     design = validate_page_design(case["source"])
     if case["expected_design"] is None:
@@ -60,13 +63,22 @@ def test_front_matter_parse_fixtures(case: dict) -> None:
         assert design is not None
         assert design.to_dict() == case["expected_design"]
 
-    assert strip_front_matter(case["source"]) == case["expected_stripped_body"]
-
     if "expected_export_blocks" in case:
         exported = merge_front_matter({"title": "Exported", "slug": "page"}, case["source"])
         assert exported.startswith("---\n")
         assert exported.count("\n---\n") == case["expected_export_blocks"]
         assert case["expected_stripped_body"] in exported
+        header_block = exported.split("\n---\n", 1)[0]
+        for expected_comment in case.get("expected_export_comments", ()):
+            assert expected_comment in header_block
+        reparsed = parse_front_matter(exported)
+        assert reparsed.has_front_matter
+        assert reparsed.unreadable_reason is None
+        assert reparsed.data["title"] == "Exported"
+        assert reparsed.data["slug"] == "page"
+    elif case.get("has_front_matter") is False:
+        exported = merge_front_matter({"title": "Exported", "slug": "page"}, case["source"])
+        assert exported.endswith(case["source"])
 
 
 @pytest.mark.parametrize(
@@ -87,26 +99,29 @@ def test_front_matter_rewrite_fixtures(case: dict) -> None:
 
 def test_lone_surrogate_in_front_matter_refused_plainly_without_unicode_encode_error() -> None:
     # Unpaired surrogate without design: does not raise UnicodeEncodeError,
-    # accepted on write, hidden on strip, single block on export.
+    # stays ordinary page text on read/strip/export, and is accepted on write (C23).
     no_design = "---\ntitle: bad\ud800value\n---\n\nBody.\n"
     parsed = parse_front_matter(no_design)
-    assert parsed.has_front_matter
-    assert parsed.unreadable_reason is not None
-    assert "surrogate" in parsed.unreadable_reason
+    assert not parsed.has_front_matter
+    assert parsed.unreadable_reason is None
     assert validate_page_design(no_design) is None
-    assert strip_front_matter(no_design) == "Body.\n"
+    assert strip_front_matter(no_design) == no_design
     exported = merge_front_matter({"title": "T"}, no_design)
-    assert exported.count("\n---\n") == 1
+    assert exported.endswith(no_design)
 
-    # Unpaired surrogate with design: refused plainly as DesignValidationError.
+    # Unpaired surrogate with design: page text on read, refused plainly on write (C23, C24).
     with_design = "---\ndesign:\n  style: studio\ntitle: bad\ud800value\n---\n\nBody.\n"
+    assert not parse_front_matter(with_design).has_front_matter
     with pytest.raises(DesignValidationError, match="surrogate"):
         validate_page_design(with_design)
 
 
 def test_rewrite_refuses_8kb_overflow_and_unreadable_front_matter() -> None:
     near_limit = f"---\nnote: {'a' * 8160}\n---\nBody.\n"
-    with pytest.raises(DesignValidationError, match="Design panel cannot change safely"):
+    with pytest.raises(
+        DesignValidationError,
+        match=r"front matter is too long to add a design \(limit 50 lines, 8 KB\)",
+    ):
         rewrite_design_front_matter(near_limit, {"style": "studio"})
 
     unreadable = "---\ntags: &t [a, b]\naliases: *t\n---\nBody.\n"
@@ -239,3 +254,171 @@ def test_yaml_subset_guards() -> None:
 
     with pytest.raises(YamlSubsetError, match="directives"):
         parse_yaml_subset("%YAML 1.2\n---\na: 1\n")
+
+
+def _make_knowledge_service(tmp_path: Path):
+    from knowledge_base.service import KnowledgeService
+    from runtime_settings.knowledge import KnowledgeSettings
+    from storage.knowledge_repository import create_knowledge_repository
+    from tests.knowledge_support import NOW, knowledge_storage
+
+    with knowledge_storage("sqlite", tmp_path) as settings:
+        repo = create_knowledge_repository(settings)
+        return KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
+
+
+def test_knowledge_service_validates_design_across_all_write_paths(tmp_path: Path) -> None:
+    from knowledge_base.records import CODE_INVALID, KnowledgeError
+    from knowledge_base.service import DraftInput
+    from tests.knowledge_support import agent, person
+
+    service = _make_knowledge_service(tmp_path)
+    alice = person("person_alice")
+    writer = agent("agent_writer", person="person_alice")
+    system_curator = agent("agent_curator")
+
+    # 1. Person direct create with valid design succeeds and preserves unrelated front matter verbatim.
+    valid_body = (
+        "---\n"
+        "# Keep this comment\n"
+        "owner: Platform\n"
+        "design:\n"
+        "  style: blueprint\n"
+        "  accent: cyan\n"
+        "  cover: grid\n"
+        "  type: technical\n"
+        "  layout: reference\n"
+        "---\n\n"
+        "# Network topology\n\nSee [[release-process]]."
+    )
+    created = service.write(
+        alice,
+        "team/network-topology",
+        DraftInput(title="Network topology", body=valid_body),
+    )
+    assert created.page is not None
+    assert created.page.body == valid_body
+
+    # 2. Person direct create and edit refuse unknown style, non-mapping design, and broken YAML with design:.
+    for bad_body, match in (
+        ("---\ndesign:\n  style: cyber-neon\n---\nBody.", "Unknown page design style"),
+        ("---\ndesign: studio\n---\nBody.", "must be a mapping"),
+        ("---\ndesign:\n  style: studio\ntitle: \"unterminated\n---\nBody.", "Invalid YAML syntax"),
+        ("---\ndesign:\n  style: studio\ntitle: a\u2028b\n---\nBody.", "line-break"),
+    ):
+        with pytest.raises(KnowledgeError) as exc_info:
+            service.write(alice, "team/bad-design", DraftInput(title="Bad", body=bad_body))
+        assert exc_info.value.code == CODE_INVALID
+        assert match in exc_info.value.message
+
+        with pytest.raises(KnowledgeError) as edit_exc:
+            service.write(
+                alice,
+                "team/network-topology",
+                DraftInput(body=bad_body),
+                base_revision=created.page.revision,
+            )
+        assert edit_exc.value.code == CODE_INVALID
+        assert match in edit_exc.value.message
+
+    # 3. Agent proposing a team page change is also refused on invalid design and creates proposal on valid design.
+    with pytest.raises(KnowledgeError) as agent_exc:
+        service.write(
+            writer,
+            "team/network-topology",
+            DraftInput(body="---\ndesign:\n  cover: rainbow\n---\nUpdated."),
+            base_revision=created.page.revision,
+        )
+    assert agent_exc.value.code == CODE_INVALID
+    assert "Unknown page design cover" in agent_exc.value.message
+
+    proposed = service.write(
+        writer,
+        "team/network-topology",
+        DraftInput(
+            body="---\ndesign:\n  style: dossier\n  accent: teal\n---\nUpdated.",
+        ),
+        base_revision=created.page.revision,
+    )
+    assert proposed.contribution is not None
+
+    # 4. publish_contribution refuses an invalid edited design and succeeds when valid.
+    with pytest.raises(KnowledgeError) as pub_exc:
+        service.publish_contribution(
+            alice,
+            proposed.contribution.contribution_id,
+            draft=DraftInput(body="---\ndesign:\n  type: comic-sans\n---\nEdited."),
+        )
+    assert pub_exc.value.code == CODE_INVALID
+    assert "Unknown page design type" in pub_exc.value.message
+
+    published = service.publish_contribution(alice, proposed.contribution.contribution_id)
+    assert published.page is not None
+    assert "style: dossier" in published.page.body
+
+    # 5. merge() refuses an invalid design in the merged body.
+    other = service.write(
+        alice, "team/old-topology", DraftInput(title="Old topology", body="Legacy notes.")
+    )
+    assert other.page is not None
+    with pytest.raises(KnowledgeError) as merge_exc:
+        service.merge(
+            system_curator,
+            "team/old-topology",
+            "team/network-topology",
+            DraftInput(body="---\ndesign:\n  layout: mega\n---\nMerged."),
+            base_revision=published.page.revision,
+            source_revision=other.page.revision,
+        )
+    assert merge_exc.value.code == CODE_INVALID
+    assert "Unknown page design layout" in merge_exc.value.message
+
+
+def test_knowledge_service_keeps_legacy_unreadable_front_matter_editable_and_notes_data_image_limit(
+    tmp_path: Path,
+) -> None:
+    from knowledge_base.records import CODE_INVALID, KnowledgeError
+    from knowledge_base.service import DraftInput
+    from tests.knowledge_support import person
+
+    service = _make_knowledge_service(tmp_path)
+    alice = person("person_alice")
+
+    # Unreadable legacy front matter WITHOUT design: stays writable and editable (C15).
+    legacy_body = "---\ntags: &t [a, b]\naliases: *t\n---\n\nLegacy content."
+    created = service.write(alice, "team/legacy", DraftInput(title="Legacy", body=legacy_body))
+    assert created.page is not None
+
+    # Metadata-only edit (empty body) succeeds cleanly without re-validating untouched body.
+    meta_only = service.write(
+        alice,
+        "team/legacy",
+        DraftInput(title="Legacy Renamed", summary="Updated summary"),
+        base_revision=created.page.revision,
+    )
+    assert meta_only.page is not None
+    assert meta_only.page.body == legacy_body
+
+    # C22: Over-limit body containing data:image/ explains that embedded images count toward the limit.
+    huge_img = f"```ua-figure\nsrc: data:image/png;base64,{'A' * 25000}\nalt: Big\n```"
+    with pytest.raises(KnowledgeError) as exc_info:
+        service.write(alice, "team/big-img", DraftInput(title="Big", body=huge_img))
+    assert exc_info.value.code == CODE_INVALID
+    assert "Embedded images count toward the page limit" in exc_info.value.message
+
+
+def test_knowledge_text_link_extraction_ignores_front_matter() -> None:
+    from knowledge_base.text import link_targets, parse_links, written_links
+    from knowledge_base.vocabulary import KnowledgeSpace
+
+    body = (
+        "---\n"
+        "related: \"[[front-matter-only]]\"\n"
+        "design:\n"
+        "  style: studio\n"
+        "---\n\n"
+        "Real link to [[release-process]].\n"
+    )
+    assert parse_links(body) == ["release-process"]
+    assert written_links(body) == [("release-process", "release-process")]
+    assert link_targets(KnowledgeSpace.TEAM, body) == ((KnowledgeSpace.TEAM, "release-process"),)

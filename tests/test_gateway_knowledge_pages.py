@@ -477,3 +477,52 @@ async def test_f7_gateway_refuses_disabled_missing_title_and_over_limit_before_u
 
     assert site.blobs.objects == {}
     assert site.team.calls == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_refuses_invalid_page_design_before_uploading_blobs(site) -> None:
+    """A2: Gateway HTTP write/edit/publish-edited routes refuse invalid design: with 400 plain message before blob upload."""
+
+    bad_design = "---\ndesign:\n  style: neon-cyber\n---\n\n# Heading\n"
+    broken_yaml_design = "---\ndesign:\n  style: studio\ntitle: \"unterminated\n---\nBody.\n"
+
+    async with TestClient(TestServer(site.app.build_app())) as client:
+        headers = await _signed_in(client)
+
+        create_resp = await client.post(
+            "/api/web-chat/knowledge/pages/team",
+            headers=headers,
+            json={"session_key": SESSION_KEY, "title": "Bad", "body": bad_design},
+        )
+        assert create_resp.status == 400
+        create_payload = await create_resp.json()
+        assert create_payload["error"]["code"] == "invalid_request"
+        assert "Unknown page design style" in create_payload["error"]["message"]
+
+        edit_resp = await client.post(
+            "/api/web-chat/knowledge/pages/team/deploys/save",
+            headers=headers,
+            json={"session_key": SESSION_KEY, "base_revision": 2, "body": broken_yaml_design},
+        )
+        assert edit_resp.status == 400
+        edit_payload = await edit_resp.json()
+        assert edit_payload["error"]["code"] == "invalid_request"
+        assert "Invalid YAML syntax" in edit_payload["error"]["message"]
+
+        publish_resp = await client.post(
+            "/api/web-chat/knowledge/contributions/kb_c_1/publish",
+            headers=headers,
+            json={
+                "session_key": SESSION_KEY,
+                "edited": True,
+                "title": "Deploys",
+                "body": "---\ndesign: studio\n---\nBody.",
+            },
+        )
+        assert publish_resp.status == 400
+        publish_payload = await publish_resp.json()
+        assert publish_payload["error"]["code"] == "invalid_request"
+        assert "must be a mapping" in publish_payload["error"]["message"]
+
+    assert site.blobs.objects == {}
+    assert site.team.calls == []

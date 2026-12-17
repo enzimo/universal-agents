@@ -7,14 +7,17 @@ Front matter is defined narrowly (C07):
   ``front_matter_max_bytes`` (8192 bytes)
 - Content that parses as a YAML mapping under the pinned failsafe subset
 
-A bounded ``--- ... ---`` block that violates the failsafe YAML subset (for
-example anchors, aliases, explicit tags, duplicate keys, disallowed control or
-Unicode line-break characters, lone surrogates, or excessive depth/items) is
-reported as unreadable front matter rather than raising during parsing (C15).
-``validate_page_design`` refuses an unreadable block only when it contains a
-top-level ``design`` key, so existing pages with unrelated front matter remain
-editable; ``strip_front_matter`` hides unreadable blocks on display and
-``merge_front_matter`` emits a single exporter block.
+A bounded ``--- ... ---`` block whose root is a YAML mapping that violates the
+failsafe YAML subset (for example anchors, aliases, explicit tags, duplicate
+keys, or excessive depth/items) is reported as unreadable front matter rather
+than raising during parsing (C15). Bounded blocks containing disallowed control
+or non-standard line-break characters or ordinary prose/syntax errors stay
+ordinary page text on read so existing pages are never hidden or truncated
+(C23). On write, ``validate_page_design`` refuses any unreadable or unparseable
+bounded block that defines a top-level ``design`` key (C15, C24), while leaving
+unrelated blocks editable; ``strip_front_matter`` hides unreadable mappings on
+display and ``render_merged_front_matter`` / ``merge_front_matter`` preserve an
+unreadable mapping's lines as comments inside the single exporter block (C23).
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ import yaml
 from visual_language.yaml_subset import (
     YamlSubsetError,
     parse_yaml_mapping_or_none,
+    parse_yaml_subset,
     strip_ascii_whitespace,
     utf8_byte_length,
 )
@@ -390,16 +394,37 @@ def _validate_design_mapping(raw_design: Any, *, context_label: str) -> PageDesi
     )
 
 
+def _refuse_unparsed_design_block(body: str) -> None:
+    """Refuse a bounded ``--- ... ---`` block that failed to parse when it has a ``design:`` key (C24)."""
+    raw = _split_leading_front_matter_raw(str(body or ""))
+    if raw is None or not _raw_block_mentions_design_key(raw.raw_block):
+        return
+    limits = load_registry()["limits"]
+    try:
+        parse_yaml_subset(
+            raw.raw_block,
+            max_bytes=int(limits["front_matter_max_bytes"]),
+            max_depth=int(limits["yaml_max_depth"]),
+            max_nodes=int(limits["yaml_max_nodes"]),
+            require_mapping=True,
+            allow_leading_bom=False,
+        )
+    except YamlSubsetError as exc:
+        raise DesignValidationError(f"Invalid page front matter: {exc}") from exc
+
+
 def validate_page_design(body: str) -> PageDesign | None:
     """Validate optional ``design:`` front matter on a knowledge page write.
 
     Returns ``None`` when the page has no front matter, no ``design`` key, or
-    unreadable legacy front matter that does not define a top-level ``design``
-    key (C15). Raises ``DesignValidationError`` with a plain-language message
-    when a ``design`` block is unreadable or invalid.
+    unreadable/unparseable front matter without a top-level ``design`` key
+    (C15, C23). Raises ``DesignValidationError`` with a plain-language message
+    when a ``design`` block is unreadable, has YAML syntax or character errors,
+    or uses unknown fields/values (C15, C24).
     """
     parsed = parse_front_matter(body)
     if not parsed.has_front_matter:
+        _refuse_unparsed_design_block(body)
         return None
     if parsed.unreadable_reason is not None:
         if _raw_block_mentions_design_key(parsed.raw_front_matter):
@@ -461,35 +486,49 @@ def validate_site_design(raw: Any) -> PageDesign | None:
     return _validate_design_mapping(raw, context_label="Site")
 
 
-def merge_front_matter_fields(
+def _comment_out_unreadable_front_matter(raw_block: str) -> str:
+    """Preserve unreadable mapping front matter as YAML comments inside the exporter block (C23)."""
+    lines = ["# original front matter, not readable by this version:"]
+    for raw_line in _split_lines_keepends(raw_block):
+        plain = _strip_line_ending(raw_line)
+        lines.append(f"# {plain}" if plain else "#")
+    return "\n".join(lines) + "\n"
+
+
+def render_merged_front_matter(
     exporter_fields: Mapping[str, Any],
     page_body: str,
-) -> tuple[dict[str, Any], str]:
-    """Merge page front matter with authoritative exporter fields.
+) -> tuple[str, str]:
+    """Build one merged YAML front-matter block and return ``(front_matter, stripped_body)``.
 
-    Returns ``(merged_fields, stripped_body)`` where exporter keys take
-    precedence and non-conflicting readable page keys (including ``design``)
-    are preserved in one front-matter block. Unreadable legacy front matter is
-    dropped from the exported block so the exported file still has exactly one
-    front-matter block (C15).
+    Exporter keys take precedence; non-conflicting readable page keys (including
+    ``design``) are merged into the single block. When the page had unreadable
+    YAML mapping front matter (anchors, tags, duplicate keys, or exceeded
+    limits), its original lines are kept as ``# `` comments inside that same
+    block so nothing is silently lost on export (C23).
     """
     merged: dict[str, Any] = dict(exporter_fields)
     parsed = parse_front_matter(page_body)
     if not parsed.has_front_matter:
-        return merged, parsed.body
+        dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
+        return f"---\n{dumped}---\n\n", parsed.body
 
+    unreadable_comments = ""
     if parsed.unreadable_reason is None:
         for key, value in parsed.data.items():
             if key not in merged:
                 merged[key] = value
-    return merged, _strip_leading_blank_line(parsed.body)
+    else:
+        unreadable_comments = _comment_out_unreadable_front_matter(parsed.raw_front_matter)
+
+    dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
+    return f"---\n{dumped}{unreadable_comments}---\n\n", _strip_leading_blank_line(parsed.body)
 
 
 def merge_front_matter(exporter_fields: Mapping[str, Any], page_body: str) -> str:
     """Render one merged YAML front-matter block followed by the stripped page body."""
-    merged, body = merge_front_matter_fields(exporter_fields, page_body)
-    dumped = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
-    return f"---\n{dumped}---\n\n{body}"
+    front_matter, body = render_merged_front_matter(exporter_fields, page_body)
+    return f"{front_matter}{body}"
 
 
 def _step_flow_char(
@@ -665,6 +704,19 @@ def _build_updated_front_matter_lines(
     return updated
 
 
+def _check_front_matter_bounds(lines: list[str]) -> None:
+    """Refuse rewrites that would exceed the front-matter line or byte bounds (C25)."""
+    limits = load_registry()["limits"]
+    max_lines = int(limits["front_matter_max_lines"])
+    max_bytes = int(limits["front_matter_max_bytes"])
+    if len(lines) > max_lines or utf8_byte_length("".join(lines)) > max_bytes:
+        kb = max_bytes // 1024
+        raise DesignValidationError(
+            f"This page's front matter is too long to add a design "
+            f"(limit {max_lines} lines, {kb} KB). Shorten the front matter first."
+        )
+
+
 def rewrite_design_front_matter(
     text: str,
     design: Mapping[str, Any] | PageDesign | None,
@@ -672,9 +724,10 @@ def rewrite_design_front_matter(
     """Rewrite or insert only the ``design:`` block in page front matter.
 
     Preserves BOM, CRLF/LF line endings, comments, and all unrelated keys above
-    and below byte for byte (C08). Re-parses and verifies the result before
-    returning so unusual YAML layouts or bound overflows raise a plain
-    ``DesignValidationError`` instead of corrupting the page (C16).
+    and below byte for byte (C08). Checks front-matter size bounds before
+    building (C25) and re-parses the result before returning so unusual YAML
+    layouts raise a plain ``DesignValidationError`` instead of corrupting the
+    page (C16).
     """
     source = str(text or "")
     normalized_design = _normalize_optional_design(design)
@@ -709,6 +762,7 @@ def rewrite_design_front_matter(
     )
     if new_lines is None:
         return source
+    _check_front_matter_bounds(new_lines)
 
     if not any(strip_ascii_whitespace(_strip_line_ending(line)) for line in new_lines):
         candidate = f"{raw.bom}{_strip_leading_blank_line(raw.body)}"

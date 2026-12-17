@@ -44,7 +44,7 @@
     },
     {
       "id": "valid-bom-crlf-comments-quoted-scalars",
-      "source": "﻿---\r\n# Author metadata\r\ntitle: \"Q4: Plan & Review\"\r\ndate: 2024-01-15\r\ntime: 12:30\r\nactive: yes\r\narchived: no\r\ncount: 1_000\r\ncode: 010\r\ndesign:\r\n  # Chosen look\r\n  style: editorial\r\n  accent: 'vermilion'\r\n---\r\n\r\nHello world.\r\n",
+      "source": "\ufeff---\r\n# Author metadata\r\ntitle: \"Q4: Plan & Review\"\r\ndate: 2024-01-15\r\ntime: 12:30\r\nactive: yes\r\narchived: no\r\ncount: 1_000\r\ncode: 010\r\ndesign:\r\n  # Chosen look\r\n  style: editorial\r\n  accent: 'vermilion'\r\n---\r\n\r\nHello world.\r\n",
       "has_front_matter": true,
       "expected_data": {
         "title": "Q4: Plan & Review",
@@ -132,7 +132,12 @@
       "unreadable_error": "anchors and aliases",
       "expected_design": null,
       "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_export_blocks": 1,
+      "expected_export_comments": [
+        "# original front matter, not readable by this version:",
+        "# tags: &t [a, b]",
+        "# aliases: *t"
+      ]
     },
     {
       "id": "unreadable-duplicate-key-without-design",
@@ -141,7 +146,12 @@
       "unreadable_error": "Duplicate",
       "expected_design": null,
       "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_export_blocks": 1,
+      "expected_export_comments": [
+        "# original front matter, not readable by this version:",
+        "# tags: a",
+        "# tags: b"
+      ]
     },
     {
       "id": "unreadable-tag-without-design",
@@ -150,7 +160,11 @@
       "unreadable_error": "tags",
       "expected_design": null,
       "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_export_blocks": 1,
+      "expected_export_comments": [
+        "# original front matter, not readable by this version:",
+        "# date: !!timestamp 2024-01-01"
+      ]
     },
     {
       "id": "unreadable-oversize-items-without-design",
@@ -159,7 +173,11 @@
       "unreadable_error": "500 items",
       "expected_design": null,
       "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_export_blocks": 1,
+      "expected_export_comments": [
+        "# original front matter, not readable by this version:",
+        "# tags: [t0, t1,"
+      ]
     },
     {
       "id": "refuse-oversize-items-with-design",
@@ -168,62 +186,123 @@
     },
     {
       "id": "unreadable-nel-without-design",
-      "source": "---\ntitle: ab: c\n---\n\nBody.\n",
-      "has_front_matter": true,
-      "unreadable_error": "line-break",
+      "source": "---\ntitle: a\u0085b: c\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
       "expected_design": null,
-      "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_stripped_body": "---\ntitle: a\u0085b: c\n---\n\nBody.\n"
     },
     {
       "id": "refuse-nel-with-design",
-      "source": "---\ndesign:\n  style: studio\ntitle: ab\n---\nBody.\n",
+      "source": "---\ndesign:\n  style: studio\ntitle: a\u0085b\n---\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_stripped_body": "---\ndesign:\n  style: studio\ntitle: a\u0085b\n---\nBody.\n",
       "expect_error": "line-break"
     },
     {
       "id": "unreadable-u2028-without-design",
-      "source": "---\ntitle: a b\n---\n\nBody.\n",
-      "has_front_matter": true,
-      "unreadable_error": "line-break",
+      "source": "---\ntitle: a\u2028b\n---\n\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
       "expected_design": null,
-      "expected_stripped_body": "Body.\n",
-      "expected_export_blocks": 1
+      "expected_stripped_body": "---\ntitle: a\u2028b\n---\n\nBody.\n"
     },
     {
       "id": "refuse-u2028-with-design",
-      "source": "---\ndesign:\n  style: studio\ntitle: a b\n---\nBody.\n",
+      "source": "---\ndesign:\n  style: studio\ntitle: a\u2028b\n---\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_stripped_body": "---\ndesign:\n  style: studio\ntitle: a\u2028b\n---\nBody.\n",
       "expect_error": "line-break"
     },
     {
       "id": "refuse-u2029-with-design",
-      "source": "---\ndesign:\n  style: studio\ntitle: a b\n---\nBody.\n",
+      "source": "---\ndesign:\n  style: studio\ntitle: a\u2029b\n---\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_stripped_body": "---\ndesign:\n  style: studio\ntitle: a\u2029b\n---\nBody.\n",
       "expect_error": "line-break"
     },
     {
       "id": "refuse-misplaced-bom-with-design",
-      "source": "---\n﻿design:\n  style: studio\n---\nBody.\n",
+      "source": "---\n\ufeffdesign:\n  style: studio\n---\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_stripped_body": "---\n\ufeffdesign:\n  style: studio\n---\nBody.\n",
       "expect_error": "byte-order mark"
     },
     {
       "id": "refuse-control-char-with-design",
       "source": "---\ndesign:\n  style: studio\ntitle: bad\u001fval\n---\nBody.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_stripped_body": "---\ndesign:\n  style: studio\ntitle: bad\u001fval\n---\nBody.\n",
       "expect_error": "control character"
+    },
+    {
+      "id": "prose-between-rules-with-u2028",
+      "source": "---\nIntro paragraph with a stray\u2028character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\u2028character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
+    },
+    {
+      "id": "prose-between-rules-with-u2029",
+      "source": "---\nIntro paragraph with a stray\u2029character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\u2029character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
+    },
+    {
+      "id": "prose-between-rules-with-nel",
+      "source": "---\nIntro paragraph with a stray\u0085character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\u0085character, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
+    },
+    {
+      "id": "prose-between-rules-with-bom",
+      "source": "---\nIntro paragraph with a stray\ufeffcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\ufeffcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
+    },
+    {
+      "id": "prose-between-rules-with-form-feed",
+      "source": "---\nIntro paragraph with a stray\fcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\fcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
+    },
+    {
+      "id": "prose-between-rules-with-vertical-tab",
+      "source": "---\nIntro paragraph with a stray\u000bcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nIntro paragraph with a stray\u000bcharacter, no mapping here.\n\nSecond paragraph.\n---\nRest of page.\n"
     },
     {
       "id": "syntax-tab-indentation-is-body",
       "source": "---\ndesign:\n\tstyle: studio\n---\nBody.\n",
       "has_front_matter": false,
       "expected_data": {},
-      "expected_design": null,
-      "expected_stripped_body": "---\ndesign:\n\tstyle: studio\n---\nBody.\n"
+      "expected_stripped_body": "---\ndesign:\n\tstyle: studio\n---\nBody.\n",
+      "expect_error": "Invalid YAML syntax on line 2"
     },
     {
       "id": "syntax-error-with-design-key-is-body",
       "source": "---\ndesign: {style: nosuch}\ntitle: \"unterminated\n---\nBody.\n",
       "has_front_matter": false,
       "expected_data": {},
-      "expected_design": null,
-      "expected_stripped_body": "---\ndesign: {style: nosuch}\ntitle: \"unterminated\n---\nBody.\n"
+      "expected_stripped_body": "---\ndesign: {style: nosuch}\ntitle: \"unterminated\n---\nBody.\n",
+      "expect_error": "Invalid YAML syntax on line 3"
     },
     {
       "id": "syntax-explicit-question-key",
@@ -309,7 +388,7 @@
     },
     {
       "id": "rewrite-inline-flow-preserves-bom-and-crlf",
-      "source": "﻿---\r\n# Keep comment\r\nflag: yes\r\ndesign: {style: studio}\r\n# Trailing comment\r\nref: 12:30\r\n---\r\n\r\nBody.\r\n",
+      "source": "\ufeff---\r\n# Keep comment\r\nflag: yes\r\ndesign: {style: studio}\r\n# Trailing comment\r\nref: 12:30\r\n---\r\n\r\nBody.\r\n",
       "new_design": {
         "style": "console",
         "accent": "green",
@@ -317,7 +396,7 @@
         "type": "mono",
         "layout": "reference"
       },
-      "expected": "﻿---\r\n# Keep comment\r\nflag: yes\r\ndesign:\r\n  style: console\r\n  accent: green\r\n  cover: pixels\r\n  type: mono\r\n  layout: reference\r\n# Trailing comment\r\nref: 12:30\r\n---\r\n\r\nBody.\r\n"
+      "expected": "\ufeff---\r\n# Keep comment\r\nflag: yes\r\ndesign:\r\n  style: console\r\n  accent: green\r\n  cover: pixels\r\n  type: mono\r\n  layout: reference\r\n# Trailing comment\r\nref: 12:30\r\n---\r\n\r\nBody.\r\n"
     },
     {
       "id": "rewrite-inserts-into-plain-page",
@@ -425,7 +504,7 @@
         "type": "scholarly",
         "layout": "essay"
       },
-      "expect_error": "Design panel cannot change safely"
+      "expect_error": "This page's front matter is too long to add a design (limit 50 lines, 8 KB). Shorten the front matter first."
     }
   ]
 }

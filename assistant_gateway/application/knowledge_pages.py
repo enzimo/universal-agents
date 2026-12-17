@@ -39,6 +39,7 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
+from visual_language.design import DesignValidationError, validate_page_design
 from custom_messages.contracts.control_v1 import (
     KNOWLEDGE_READ_ACTIONS,
     KnowledgeCommandAction,
@@ -161,12 +162,28 @@ class GatewayKnowledgePages:
 
     @staticmethod
     def _check_text_limit(text: str | None, limit: int, label: str) -> None:
-        length = len(text or "")
+        raw = text or ""
+        length = len(raw)
         if length > limit:
+            hint = (
+                " Embedded images count toward the page limit."
+                if "data:image/" in raw.lower()
+                else ""
+            )
             raise GatewayKnowledgeRefused(
                 "invalid_request",
-                f"{label} is {length:,} characters; at most {limit:,} are allowed.",
+                f"{label} is {length:,} characters; at most {limit:,} are allowed.{hint}",
             )
+
+    @staticmethod
+    def _check_page_design(body: str | None) -> None:
+        cleaned = (body or "").strip()
+        if not cleaned:
+            return
+        try:
+            validate_page_design(cleaned)
+        except DesignValidationError as exc:
+            raise GatewayKnowledgeRefused("invalid_request", str(exc)) from exc
 
     def _check_before_blobs(self, payload: KnowledgeCommandPayload) -> None:
         """Refuse disabled or locally invalid requests before uploading blobs to ``OBJ_UA1_BLOBS`` (F7)."""
@@ -177,10 +194,12 @@ class GatewayKnowledgePages:
             if not (payload.page or "").strip() and not (payload.title or "").strip():
                 raise GatewayKnowledgeRefused("invalid_request", MISSING_TITLE_TEXT)
             self._check_text_limit(payload.body, self._max_body_chars, "Page text")
+            self._check_page_design(payload.body)
         elif payload.action is KnowledgeCommandAction.ADD_NOTE:
             self._check_text_limit(payload.note, self._max_note_chars, "Note text")
         elif payload.action is KnowledgeCommandAction.PUBLISH_CONTRIBUTION and payload.edited:
             self._check_text_limit(payload.body, self._max_body_chars, "Edited proposal text")
+            self._check_page_design(payload.body)
 
     async def run(
         self, context: GatewayRouteContextV1, payload: KnowledgeCommandPayload

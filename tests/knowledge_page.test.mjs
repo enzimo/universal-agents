@@ -1239,3 +1239,36 @@ test("lookups of the conversation asked at the same time share one request and c
   old.catch(() => {});
   fresh.catch(() => {});
 });
+
+test("classic Knowledge view stripFrontMatter matches every shared front_matter.json fixture", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { stripFrontMatter } = await import("../assistant_gateway/onboarding_web/assets/knowledge_render.mjs");
+  const fixtures = JSON.parse(
+    readFileSync(new URL("../visual_language/fixtures/front_matter.json", import.meta.url), "utf8"),
+  );
+  for (const entry of fixtures.parse_cases) {
+    if (!("expected_stripped_body" in entry)) continue;
+    assert.equal(stripFrontMatter(entry.source), entry.expected_stripped_body, entry.id);
+  }
+  assert.equal(stripFrontMatter("---\n\"a: b\": value\n---\n\nBody.\n"), "Body.\n");
+  assert.equal(stripFrontMatter("---\ntitle: \"hello\nworld\"\n---\n\nBody.\n"), "Body.\n");
+});
+
+test("classic Knowledge view hides design front matter when reading while preserving it in the editor", async () => {
+  const f = fixture();
+  const designedBody = "---\ndesign:\n  style: blueprint\n  accent: cyan\n---\n\nDeploy on **Tuesdays**.";
+  await openDeploys(f, { body: designedBody });
+
+  assert.deepEqual(f.rendered, ["Deploy on **Tuesdays**."]);
+  const viewer = f.nodes["knowledge-viewer"].textContent;
+  assert.match(viewer, /Deploy on \*\*Tuesdays\*\*\./);
+  assert.doesNotMatch(viewer, /style:\s*blueprint/);
+  assert.doesNotMatch(viewer, /accent:\s*cyan/);
+
+  click(buttonNamed(f.nodes["knowledge-viewer-tools"], "Edit"));
+  const editor = byClass(f.nodes["knowledge-viewer"], "knowledge-editor")[0];
+  const textarea = byTag(editor, "textarea")[0];
+  assert.ok(textarea, "Edit opens the inline editor textarea");
+  assert.equal(textarea.value, designedBody, "Editor keeps design: front matter verbatim");
+  f.page.clear();
+});

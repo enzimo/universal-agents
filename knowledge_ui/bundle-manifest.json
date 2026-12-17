@@ -31,8 +31,8 @@
   "schema_version": 1,
   "source_files": {
     "assistant_gateway/onboarding_web/assets/knowledge_navigation.mjs": "589597775ae6e4afea58d03addb3034d76e2d113697a6321357e25097843836c",
-    "assistant_gateway/onboarding_web/assets/knowledge_page.mjs": "39132e100ca14a2bfdb1d8ce93759d3db1289566dabeac004d3c2dd57c67ad9c",
-    "assistant_gateway/onboarding_web/assets/knowledge_render.mjs": "4d3bcc19b8097fe80445421f0e3031cef9620ec08925dfc69b82060cb9f4078b",
+    "assistant_gateway/onboarding_web/assets/knowledge_page.mjs": "94dc8563af52b5d0c6cb15cc74a1d8fe3a0b9c1ad352f2726b8b8ca29a8c40cb",
+    "assistant_gateway/onboarding_web/assets/knowledge_render.mjs": "2d14afa1d2e47a03d895aa0e02f0b41ebdc7566284f337099ac3cbad404b59ab",
     "assistant_gateway/onboarding_web/assets/settings_support.mjs": "4543cca38491f8722a83e341b90313a161c871f5416011f9ffff025e3d74f4e9",
     "knowledge_ui/index.html": "a7668cfa60bc046b973892d111b0a5990a6f31e3d0f5fc43b4f42df6c5217dec",
     "knowledge_ui/package-lock.json": "426a827581488203940e6c7bebd215a01c1977f9ca1a0214609ff28ea66a9fa9",
