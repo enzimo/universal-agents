@@ -342,9 +342,34 @@ and supports every page, history, note, and proposal workflow from the classic v
 - **Quick switcher**: press `Cmd+K` (macOS) or `Ctrl+K` (Windows and Linux) anywhere in
   `/knowledge` to search pages, switch between **Wiki Health** and **My proposals**, change
   themes, or start an export.
-- **Themes and reading controls**: switch between **Paper** (light), **Ink** (dark),
-  **Warm Sepia**, and **High Contrast** themes, choose **Sans** or **Serif** text, and toggle
-  **Normal** or **Wide** reading width from the top bar. Preferences stay saved in your browser.
+- **Reading preferences and shortcuts**: open **Reading preferences** in the top bar to pick
+  **Light**, **Dark**, or **System** appearance, reading width (**Page's choice**, **Comfortable**,
+  **Wide** — the default — or **Full**), text size (**S**, **M**, **L**), **High contrast** (which
+  also honors your system high-contrast preference), and switches to show or hide the left sidebar,
+  the **On this page** rail and margin notes, and page designs. Preferences are saved per browser
+  and always override a page's own design. Keyboard shortcuts work anywhere outside text inputs and
+  the editor: `W` cycles reading width, `[` toggles the sidebar, `Cmd/Ctrl+J` opens or minimizes
+  the Ask window, `Esc` closes the preferences popover or minimizes Ask, and `Cmd/Ctrl+K` opens the
+  quick switcher.
+- **Page designs and shared content components**: pages can carry a validated `design:` YAML
+  front-matter block (`style`, `accent`, `cover`, `type`, `layout`) choosing from 11 light/dark
+  styles, 13 accents, 7 generated covers, 7 locally bundled type pairings, and 3 layouts. Open the
+  **Design** panel on any page to preview styles in light or dark mode, inspect the YAML, and save
+  a design change as an ordinary page revision (agent design changes on team pages still wait for
+  review in **My proposals**). Pages can also include 10 trusted content components written as
+  fenced YAML blocks (`ua-callout`, `ua-infobox`, `ua-figure`, `ua-pullquote`, `ua-stats`,
+  `ua-cards`, `ua-steps`, `ua-timeline`, `ua-comparison`, `ua-checklist`), rendered safely without
+  scripts, inline styles, or raw HTML and preserved untouched by the visual and raw editors.
+- **Ask window with live view context**: press `Cmd/Ctrl+J`, select **Ask** in the top bar, click
+  **Ask** on a section heading, or highlight a passage and select **Ask about this** to discuss the
+  page with TeamLead. The Ask window can float, drag, resize, dock to the side, or minimize to a
+  compact pill showing the active section. It uses a dedicated per-person Web Chat thread
+  (**Ask · Knowledge · <your name>**, also visible in Web Chat's thread list) and sends your
+  question along with what you are looking at (page, revision, active or pinned section, visible
+  blocks, and any highlighted passage—inspectable in **What's sent** and toggleable with **Share my
+  view**). Replies stream live with progress steps, turn citations into clickable chips that scroll
+  to and highlight the cited passage on the current page (or open another cited page), and show
+  inline proposal cards whenever the agent proposes an edit to the page.
 - **Visual and Raw Markdown editing**: select **Edit** or **New page** to write in the live
   Markdown editor with Markdown typing shortcuts, a `/` insert menu (headings, callouts, tables,
   code blocks, math, diagrams, dividers), `[[` wikilink autocomplete, and a formatting toolbar.
@@ -411,6 +436,10 @@ command as the owner of the instance files or mount the data folder writable.
 
 - **Personal pages**: pass `--space personal --person-id <id>` or `--space all --person-id <id>`.
   Run `/user list` in chat to find a person's ID.
+- **Page designs and components in exports**: Markdown vault exports merge each page's own front
+  matter with exporter metadata into one YAML front-matter block so `design:` is preserved. Offline
+  static HTML exports strip front matter from body text and render valid `ua-*` component blocks
+  with built-in styles.
 - **Optional content**: open notes are included unless you pass `--no-notes`. Archived
   pages (`--include-archived`) and full revision history (`--include-history`) are opt-in.
   Merged page names redirect to their kept target page and are not written as separate

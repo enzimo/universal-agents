@@ -7009,6 +7009,111 @@ entire module load before sign-in can start, even when the independent backgroun
 animation still runs. The operator UI HTTP test follows nested imports and
 checks that each file is served with `Cache-Control: no-store`.
 
+**Shared visual language, page designs, and `/knowledge` Ask (Phase 2).**
+`visual_language/` is a pure leaf package (`registry.json`, `yaml_subset.py`,
+`design.py`, `components.py`, `visual_language.css`, and locally bundled
+`@fontsource` `.woff2` fonts with SIL OFL license texts) imported directly by
+Python services and by `knowledge_ui/` via Vite so both stacks share one
+registry, one pinned YAML subset parser, and one stylesheet with zero package
+cycles and zero external network requests. `KnowledgeService` validates any
+leading `design:` YAML front-matter block (`style`, `accent`, `cover`, `type`,
+`layout`) on every write path (`_draft`, `publish_contribution`, `merge`) and
+refuses unknown names or non-mapping values with plain errors while preserving
+unrelated front matter verbatim. Markdown vault exports
+(`knowledge_base/exporter.py`) merge the page's front matter with exporter
+metadata into a single YAML block preserving `design:`; offline HTML exports
+(`knowledge_base/export_html.py`) and classic `/webchat?view=knowledge`
+(`knowledge_render.mjs`) strip leading front matter before rendering. In
+`/knowledge`, browser-local reading preferences (`ua.knowledge.workspace.prefs.v2`,
+Wide default) always override page designs; the Design panel edits only the
+`design:` block and saves an ordinary revision (so agent design edits on team
+pages go through normal proposal review); `ua-*` fenced component blocks render
+as structural `data-vl-*` HTML with no `style`, `class`, `id`, or script
+attributes; and the Ask window opens or reuses one dedicated per-person Web
+Chat thread (`POST /api/web-chat/knowledge/ask-thread`, titled
+`Ask · Knowledge · <name>`) and sends messages through `POST /api/web-chat/chat`
+with an optional Protocol 1.4 `knowledge_view` payload. Generated sites
+(`custom_tools/single_page_site_tools.py`, `user_docs/service.py`) share the
+same `visual_language` registry, component renderer, stylesheet
+(`/docs/assets/ua-visual-language.css`), and local fonts
+(`/docs/assets/fonts/*.woff2`) for `article`, `comparison`, `how_to`, and `app`
+kinds while keeping the default look congruent with the main interface and
+leaving `report` unchanged.
+
+### Browser and UI security boundaries
+
+Security-relevant invariants enforced across browser surfaces and tests
+(consolidated here during the `ui/DESIGN.md` clean-up so visual-design rules
+remain concise without losing enforcement records):
+
+- **Team transfer review (`team_review.js`, onboarding import):** Runs on a
+  temporary loopback page with `Cache-Control: no-store` and a review token
+  separate from the person's gateway session; the token is never stored in
+  browser storage. Credential rows list name and owner only and never display
+  secret values. Every selected schedule requires fresh confirmation after its
+  last edit; ownership and approval-provenance edits are refused; and import
+  re-verifies the exact saved digest on the server. During onboarding import,
+  no review folder path is exposed and the private review folder is deleted
+  after import (`tests/team_transfer_review.test.mjs`,
+  `tests/test_broker_private_files.py`).
+- **Sign-in, tokens, and Device OAuth:** The pre-sign-in greeting name
+  (`ua.webchat.greeting_name`) is browser-local only so no lasting server
+  cookie identifies whose device opened the page before authentication.
+  Reusable Web Chat tokens and one-time invitation codes are exchanged via POST
+  for HTTP-only sessions and never placed in URLs. Permanent enrollment tokens
+  (`uauser_...`) are shown once in page memory only (never in a URL, cookie,
+  `localStorage`, or `sessionStorage`), stay pending until confirmed, and
+  replacement revokes the prior pending credential. One-time `/user` capability
+  notices live in page memory only and clear on refresh. Onboarding Device
+  OAuth returns only display-safe fields (verification URL, user code, expiry,
+  status); device codes, access tokens, refresh tokens, and token files stay
+  server-side (`tests/test_gateway_website_app.py`,
+  `tests/test_xai_oauth_onboarding.py`).
+- **Broker forms, follow-up links, and Safety:** Broker bearer URLs are never
+  printed as text and never enter transcript history, replay events,
+  `localStorage`, or `sessionStorage`; forms open inside a sandboxed frame
+  (`assets/broker_card.mjs`) or a separate tab with `noopener noreferrer`.
+  Pre-claim validation failures clear secret fields while keeping non-secret
+  inputs; non-Sealbox write sources refuse temporary expiry at the handler.
+  Opened proposal follow-up links (`frame_url`, `expires_at_utc`) are tracked
+  per `request_id` scoped strictly to `approver_person_id` and never exposed to
+  other viewers (`tests/test_proposal_follow_ups.py`). Manual-signup actions
+  reject non-HTTP(S) URLs and URLs containing credentials. Onboarding Safety
+  offers no switch or security-mode option to disable the secure tool broker.
+- **Server-authoritative controls and untrusted agent text:** Browser storage
+  and Activity Collector projections never authorize actions or infer
+  administrator status (`can_change` and available actions come only from the
+  gateway). Opening a tab, following a link, toggling checkboxes, viewing info
+  popups, or typing free-text replies ("approve", "yes") never approves a
+  request. Decision buttons submit only gateway-owned choice keys (or proposal
+  IDs for installed procedures, never handler IDs, schemas, risk text, or
+  digests) with the signed session and same-origin CSRF token. All server and
+  agent text in Tasks, Inbox, Access, Team, and Web Chat renders as escaped
+  plain text (never raw HTML); agent prose never defines button labels,
+  choices, keys, trusted impact copy, or executable workflow edges. Host join,
+  team link, and federation approvals remain admin-only and never go through
+  agents; unpinned administrator invites open a confirmation card rather than
+  auto-admitting.
+- **Workspace Files sandboxing and path filtering:** Direct path reads enforce
+  the exact same exclusions as directory listings (sensitive paths, VCS
+  internals, dependency trees, virtual environments, every symlink, and every
+  multi-linked file). HTML previews render only inside a separate iframe with
+  an empty `sandbox` attribute and a CSP blocking scripts, forms, network
+  access, nested frames, and parent-document access. Audio/video native
+  controls render only for served safe content types. Unauthenticated non-HTML
+  requests to `/api/web-chat/workspace/download` return `401 Unauthorized`.
+- **Errors, alerts, diagnostics, offline guides, and dashboards:** Error copy
+  never exposes secrets, keys, tokens, or raw stack traces; authorization API
+  failures keep internal exceptions in logs only. Browser notifications carry
+  generic text with no message bodies or request details and close on sign-out.
+  Workflow diagnostic exports come exclusively from authenticated, owner-scoped,
+  redacted server records (excluding credentials, bearer links, raw provider
+  responses, and conversation/post content) and never grant authority. Offline
+  `setup-guide.html` never collects credentials or writes configuration to
+  browser storage. Performance Dashboard queries and analyst tools are
+  read-only, owner/team-scoped, bounded, and never silently change runtime
+  settings, deploy models, or promote policies.
+
 ## Deployment and observability
 
 `config.yaml` contains generic runtime settings. Onboarded assistants use the
@@ -10425,3 +10530,54 @@ direct database connections or widening trust boundaries:
 - **Verification:** `tests/test_phase7_protocol13_contract.py`,
   `tests/test_phase7_peer_and_nested_topologies.py`, and live NATS JetStream
   end-to-end coverage in `tests/test_live_phase7_topologies.py`.
+
+### Protocol 1.4 Knowledge View Context (`knowledge_view`)
+
+- **Additive Protocol `1.4` message contract (`contracts/messages/v1/`):**
+  Adds `$defs/knowledge_view` (`knowledge_view_block`,
+  `knowledge_view_selection`, `knowledge_view`) to `schemas/common.schema.json`
+  and references it as an optional field on `task.request`, `task.answer`,
+  `tasks.steer`, and `task.steer` (`action.type == "guidance"`). Bounds
+  `page` to `(team|personal)/<slug>`, positive integer `revision`, up to 20
+  `blocks_in_view` (`label <= 80` chars), and `selection.text <= 4,000` chars
+  with `char_count >= len(text)`. Recorded in
+  `data/schemas/message-contract/released.json` and documented in
+  `contracts/messages/v1/README.md`.
+- **Wire enforcement (`custom_messages/wire/frame.py`):**
+  `_verify_knowledge_view_body_rules` refuses `knowledge_view` unless:
+  `task.request` has `work.origin == "person_request"` and a `gateway` issuer;
+  `task.answer` or `tasks.steer` comes from a `gateway` issuer; or `task.steer`
+  is `guidance` with `source` in `("person_as_is", "person_after_timeout")` from
+  `team_services`. It also enforces `selection.char_count >= len(selection.text)`.
+  Lead-made delegations never copy `knowledge_view`.
+- **Authority digest, blobs, and steering hold persistence:**
+  `access_control/ownership.py` adds `"knowledge_view"` to
+  `_ALLOWED_REQUEST_FIELDS` and includes the canonical vouched view in
+  `request_context_id` only when present, leaving every digest without
+  `knowledge_view` byte-for-byte unchanged.
+  `custom_transport/protocol1/work_blobs.py` accounts for `knowledge_view` in
+  `needs_root_request_blob`, stores/restores it via `RootRequestBlobPayload`
+  when offloaded, and omits it inline when offloaded.
+  `storage/team_steering_sql.py` adds nullable `knowledge_view_json TEXT` to
+  `team_services_steering_sessions` via forward-only `ensure_table_column` on
+  open so held steering turns retain their view across subtask waits.
+- **Gateway read check and prompt fencing:**
+  Before storing uploads or dispatching any Web Chat turn carrying
+  `knowledge_view` (`assistant_gateway/interactive_apps/website_handlers/conversation.py`),
+  the gateway enforces strict schema/size bounds and verifies that the
+  signed-in person can read that exact `page` and `revision` through
+  `GatewayKnowledgePages` (`KnowledgeService.read`), replacing client-supplied
+  `title` with the authoritative page title and refusing unauthorized or
+  missing pages without dispatching work.
+  `custom_agents/prompt_context_sanitization.py` renders `knowledge_view` as a
+  labelled, fenced background block (`<<<BEGIN SELECTED PASSAGE>>>` /
+  `<<<END SELECTED PASSAGE>>>`), never as instructions, and TeamLead's prompt
+  (`ua_definitions/agent_definitions/prompts/team_architect.md`,
+  `custom_agents/agent_instructions.py`) directs it to call
+  `knowledge_read(page, revision)`, emit page-qualified fragment citations
+  (`[Label](team/<slug>#<id>)`) that `/knowledge` turns into scroll-and-flash
+  chips, and propose edits via `knowledge_write`.
+- **Verification:** `tests/test_message_contract.py`, `tests/test_ownership.py`,
+  `tests/test_protocol1_work_blobs.py`, `tests/test_knowledge_view_context.py`,
+  `tests/test_gateway_website_app.py`, `tests/test_gateway_knowledge_workspace.py`,
+  and `tests/test_knowledge_workspace_browser.py` (`RUN_CHROMIUM_TESTS=1`).

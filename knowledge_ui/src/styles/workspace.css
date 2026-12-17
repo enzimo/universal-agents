@@ -2281,6 +2281,13 @@ a {
   outline-offset: 2px;
 }
 
+@media (hover: none) {
+  .kb-section-ask-btn {
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+}
+
 .kb-citation-flash {
   animation: kb-cite-flash 1.6s ease;
   border-radius: 6px;

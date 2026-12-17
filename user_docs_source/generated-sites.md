@@ -2,8 +2,10 @@
 
 Generated sites are browser pages the agent can create when information is
 easier to use visually than in a chat thread. Articles, comparisons, how-tos
-and apps have embedded chat and use the same saved visual theme as the rest of
-the website. A work report keeps its own design and has no chat.
+and apps have embedded chat; by default they use the same saved visual theme
+as the rest of the website, or the agent can pick a look and structured content
+components from the shared visual language (served locally with zero external
+requests). A work report keeps its own design and has no chat.
 
 ## Site Types
 
@@ -42,6 +44,33 @@ The agent chooses the content shape before publishing:
 These elements are building blocks, not required template sections. Generated
 sites omit empty elements and should not add filler merely to populate a
 layout.
+
+## Visual Designs and Shared Components
+
+For **Article**, **Comparison**, **How-to**, and **App** sites (not **Work
+reports**), the agent can either omit `design` to keep the default runtime
+theme congruent with the main interface, or choose a look from the same shared
+visual language used by Knowledge page designs:
+
+- **Styles (11, light and dark):** `studio`, `editorial`, `blueprint`,
+  `fieldnotes`, `dossier`, `atlas`, `journal`, `gazette`, `glass`, `console`,
+  `swiss`.
+- **Accents (13):** `indigo`, `vermilion`, `teal`, `cyan`, `forest`, `amber`,
+  `plum`, `lime`, `cobalt`, `graphite`, `oxblood`, `green`, `rose`.
+- **Covers (7):** `facets`, `aurora`, `topo`, `grid`, `shapes`, `pixels`,
+  `none` (rendered server-side as inline SVG, with no scripts).
+- **Type pairings (7, bundled locally):** `literary`, `classic`, `modern`,
+  `technical`, `scholarly`, `headline`, `mono`.
+- **Layouts (3):** `essay`, `reference`, `wide`.
+- **Shared content components (10):** `callout`, `infobox`, `figure`,
+  `pullquote`, `stats`, `cards`, `steps`, `timeline`, `comparison`,
+  `checklist`.
+
+All styles, SVG covers, and local typefaces load from the instance itself
+(`/docs/assets/ua-visual-language.css` and `/docs/assets/fonts/`), with zero
+external requests. Agents supply named choices and structured plain text only;
+unknown names, unknown fields, unsafe URLs, raw HTML, CSS, `style` attributes,
+and scripts are refused without writing a page.
 
 Interactive state is stored in the browser for that page. It is useful for
 personal progress tracking, but it is not a durable source of record for
