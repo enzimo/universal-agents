@@ -14,7 +14,10 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from custom_messages.enums import ProgressState
 
 from custom_messages.contracts.runtime_snapshot_v3 import PlanStepTaskLink, RecoverablePauseRecord, RecoveryTaskLink, RuntimeMailboxEventRecord, TaskRuntimeLeaseRecord, TaskStateProjectionRecord, TaskTerminalizationRecord, TurnActionBatchRecord, TurnActionOutboxRecord
 from custom_agents.task_records import TaskInfo
@@ -284,14 +287,24 @@ _CALLBACK_LOGGER = logging.getLogger(__name__)
 class TaskLifecycleCallbackRegistry:
     """In-process task lifecycle callbacks owned by a TaskManager instance (C11)."""
 
+    # Called once after a task is archived to completed_tasks and before it is
+    # removed from memory (``add_task_archive_callback``).
     _archive_callbacks: list[Callable[[str, str], None]] = field(default_factory=list)
+    # Called once when protocol 1 custody first confirms for a task
+    # (``add_task_custody_confirmed_callback``).
     _custody_confirmed_callbacks: list[Callable[[str], None]] = field(default_factory=list)
-    _terminal_callbacks: list[Callable[[str, Any, str], None]] = field(default_factory=list)
+    # Called for successful terminal transitions.
+    _terminal_callbacks: list[Callable[[str, ProgressState, str], None]] = field(default_factory=list)
+    # Called for a task another agent took over, before it is dropped
+    # (``add_task_release_callback``).
     _release_callbacks: list[Callable[[str, Optional[str]], None]] = field(default_factory=list)
 
     def add_archive_callback(self, callback: Callable[[str, str], None]) -> None:
         if callback not in self._archive_callbacks:
             self._archive_callbacks.append(callback)
+
+    def clear_archive_callbacks(self) -> None:
+        self._archive_callbacks.clear()
 
     def run_archive_callbacks(
         self, task_id: str, status: str, *, logger: logging.Logger | None = None
@@ -301,6 +314,7 @@ class TaskLifecycleCallbackRegistry:
             try:
                 callback(task_id, status)
             except Exception:
+                # The archive row is already committed; finished-task recovery catches missed callbacks.
                 active_logger.exception(
                     "Task archive callback failed. event=task_archive_callback_failed task_id=%s status=%s",
                     task_id,
@@ -311,6 +325,9 @@ class TaskLifecycleCallbackRegistry:
         if callback not in self._custody_confirmed_callbacks:
             self._custody_confirmed_callbacks.append(callback)
 
+    def clear_custody_confirmed_callbacks(self) -> None:
+        self._custody_confirmed_callbacks.clear()
+
     def run_custody_confirmed_callbacks(
         self, task_id: str, *, logger: logging.Logger | None = None
     ) -> None:
@@ -319,19 +336,24 @@ class TaskLifecycleCallbackRegistry:
             try:
                 callback(task_id)
             except Exception:
+                # Custody is already confirmed and persisted; periodic recovery will retry.
                 active_logger.exception(
                     "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
                     task_id,
                 )
 
-    def add_terminal_callback(self, callback: Callable[[str, Any, str], None]) -> None:
+    def add_terminal_callback(self, callback: Callable[[str, ProgressState, str], None]) -> None:
         if callback not in self._terminal_callbacks:
             self._terminal_callbacks.append(callback)
 
+    def clear_terminal_callbacks(self) -> None:
+        self._terminal_callbacks.clear()
+
     def run_terminal_callbacks(
-        self, task_id: str, state: Any, timestamp: str, *, logger: logging.Logger | None = None
+        self, task_id: str, state: ProgressState, timestamp: str, *, logger: logging.Logger | None = None
     ) -> None:
         active_logger = logger or _CALLBACK_LOGGER
+        state_label = state.value if hasattr(state, "value") else state
         for callback in tuple(self._terminal_callbacks):
             try:
                 callback(task_id, state, timestamp)
@@ -339,28 +361,33 @@ class TaskLifecycleCallbackRegistry:
                 active_logger.exception(
                     "Task terminal callback failed. event=task_terminal_callback_failed task_id=%s state=%s",
                     task_id,
-                    state,
+                    state_label,
                 )
 
     def add_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
         if callback not in self._release_callbacks:
             self._release_callbacks.append(callback)
 
+    def clear_release_callbacks(self) -> None:
+        self._release_callbacks.clear()
+
     def run_release_callbacks(
         self,
         task_id: str,
-        replacement_agent_id: str | None,
+        reason: str | None,
         *,
         logger: logging.Logger | None = None,
     ) -> None:
         active_logger = logger or _CALLBACK_LOGGER
         for callback in tuple(self._release_callbacks):
             try:
-                callback(task_id, replacement_agent_id)
+                callback(task_id, reason)
             except Exception:
+                # The task is still dropped: its new holder runs it.
                 active_logger.exception(
-                    "Task release callback failed. event=task_release_callback_failed task_id=%s",
+                    "Task release callback failed. event=task_release_callback_failed task_id=%s reason=%s",
                     task_id,
+                    reason,
                 )
 
 

@@ -938,7 +938,7 @@ async def enqueue_heartbeat_items(
         return False
 
     store = HeartbeatStore(
-        db_path=agent.task_manager._db_path,
+        db_path=agent.task_manager.db_path,
         logger_=agent.logger,
         storage_settings=agent.task_manager.storage_settings,
     )

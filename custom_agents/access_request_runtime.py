@@ -382,7 +382,7 @@ async def _resume_live_interrupt(
     )
 
     # Persist the deterministic recovery directive and history entry BEFORE staging in-memory
-    # resume and BEFORE JetStream ACK (Step 8 F6), so a crash before _resume_interrupted_task_turn
+    # resume and BEFORE JetStream ACK (Step 8 F6), so a crash before resume_interrupted_task_turn
     # recovers the exact same directive on restart without stacking duplicates (C04).
     await run(manager.append_runtime_resume_directive, task_id, recovery_directive)
     await run(

@@ -79,7 +79,7 @@ class _Agent:
         )
         self.task_manager = _TaskManager(signed_for=signed_for, claimed=claimed or (signed_for or ""))
         self.task_manager.storage_settings = settings
-        self.task_manager._db_path = str(db_path)
+        self.task_manager.db_path = str(db_path)
         if self.task_manager.signed is not None and signed_for is not None:
             ChangeRequestStore(settings).open(
                 team_id=TEAM,

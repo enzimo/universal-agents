@@ -1097,7 +1097,7 @@ def test_c24_assign_partition_agent_id_honors_should_exit_while_waiting_for_join
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C24: assign_partition_agent_id exits promptly without adopting an ID when agent._should_exit fires while waiting for host join."""
+    """C24: assign_partition_agent_id exits promptly without adopting an ID when agent.should_exit fires while waiting for host join."""
 
     import threading
 
@@ -1188,7 +1188,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F1: A freshly launched replacement worker (_worker_launch is not None) must NOT apply
+    """F1: A freshly launched replacement worker (protocol1.worker_launch is not None) must NOT apply
     its own _started_at startup grace to a dead configured worker, and adopts its saved work."""
 
     import sqlite3
@@ -1248,7 +1248,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         started_at=now,
         logger=logging.getLogger("test.f1.replacement"),
         _recovered_previous_agent_ids=[],
-        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+        task_manager=SimpleNamespace(db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids), "top_level_task_ids": ["task_dead_f1"]}
             ))),
         stores=AgentStoreRegistry(agent_state_store=None),
@@ -1278,7 +1278,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
             )),
             started_at=now,
             logger=logging.getLogger(f"test.c31.{non_takeover_source}"),
-            task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+            task_manager=SimpleNamespace(db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                     adopted_owners.extend(oids) or {"task_count": len(oids)}
                 ))),
             stores=AgentStoreRegistry(agent_state_store=None),
@@ -1292,7 +1292,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
             is True
         )
 
-    # Configured startup worker without _worker_launch still preserves startup grace (C16).
+    # Configured startup worker without protocol1.worker_launch still preserves startup grace (C16).
     startup_peer = SimpleNamespace(
         id="peer_worker_f1",
         team_id=TEAM,
@@ -1301,7 +1301,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         started_at=now,
         logger=logging.getLogger("test.f1.peer"),
         task_manager=SimpleNamespace(
-            _db_path=str(tmp_path / "f1_takeover.db"),
+            db_path=str(tmp_path / "f1_takeover.db"),
             storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
             runtime_state_store=store,
         ),
@@ -1341,7 +1341,7 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         started_at=now,
         logger=logging.getLogger("test.c31.pool_exec"),
         _recovered_previous_agent_ids=[],
-        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+        task_manager=SimpleNamespace(db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids)}
             ))),
         stores=AgentStoreRegistry(agent_state_store=None),
@@ -1361,7 +1361,7 @@ def test_f2_resolve_stable_agent_id_wakes_on_should_exit_and_connect_nats_bails_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """F2: resolve_stable_agent_id wakes immediately on agent._should_exit during pending partition
+    """F2: resolve_stable_agent_id wakes immediately on agent.should_exit during pending partition
     wait (returning None without mutating DB), and _connect_nats returns before attach_agent."""
 
     store = RuntimeStateStore(storage_settings=_storage_settings(tmp_path, "f2_exit.db"))
@@ -1400,7 +1400,7 @@ def test_f2_resolve_stable_agent_id_wakes_on_should_exit_and_connect_nats_bails_
     still_active = store.get_stable_agent_identity(team_id=TEAM, identity_slot=slot)
     assert still_active is not None and still_active.agent_id == persisted_id
 
-    # Verify UniversalAgent._connect_nats bails right after assign_partition_agent_id when _should_exit is set.
+    # Verify UniversalAgent._connect_nats bails right after assign_partition_agent_id when should_exit is set.
     from custom_agents.strands_agent import UniversalAgent
 
     attached: list[Any] = []

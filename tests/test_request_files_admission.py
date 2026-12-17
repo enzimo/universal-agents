@@ -11,7 +11,7 @@ files known, none", so nothing told the model to ask for them again (review
 FAIL-2, DATA-1 and CRIT-1).
 
 Each test admits Ann's request through the real admission path
-(``task_message_runtime._handle_task_request``) with the task manager and the
+(``task_message_runtime.handle_task_request``) with the task manager and the
 conversation store on SQLite and on PostgreSQL (``LIVE_TEST_POSTGRES_DSN``, a
 schema of its own per test), and reads the stored records back. Covers:
 

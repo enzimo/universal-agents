@@ -247,7 +247,7 @@ def _agent_uses_access_bridge(agent: Any) -> bool:
     """Only auto-attach the fake access bridge + background loop on lightweight access test doubles."""
     if agent is None:
         return False
-    # Never stub _protocol1_work_bridge or _runtime_loop on a real UniversalAgent instance.
+    # Never stub protocol1.work_bridge or turn_execution.runtime_loop on a real UniversalAgent instance.
     if type(agent).__name__ == "UniversalAgent":
         return False
     auth_cfg = getattr(agent, "authorization_config", None)

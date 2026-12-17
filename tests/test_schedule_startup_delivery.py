@@ -50,7 +50,7 @@ def startup_probe(tmp_path):
         _bind_task_manager_authority_verifier=lambda: None,
         team_comms=SimpleNamespace(nats_adapter=None),
         task_manager=SimpleNamespace(
-            _db_path=str(tmp_path / "runtime.db"),
+            db_path=str(tmp_path / "runtime.db"),
             storage_settings=resolve_storage_settings(
                 None, sqlite_fallback_path=str(tmp_path / "runtime.db")
             ),

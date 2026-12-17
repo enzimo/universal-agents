@@ -91,7 +91,7 @@ async def _resolve_holder_reachability(
     - Rate-limits direct KV refresh lookups for missing holders to at most once per
       ``_MISSING_ROSTER_REFRESH_INTERVAL_SECONDS`` per holder (C15).
     - Distinguishes holders deleted from the roster because they left for good
-      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``_agent_state_store``)
+      (``TeamAgents.left_for_good``) or have stale/exiting local heartbeats (``stores.agent_state_store``)
       from remote holders never seen on this team (C16).
     """
 

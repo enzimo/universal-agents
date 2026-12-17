@@ -87,7 +87,7 @@ def _lead(tmp_path, monkeypatch, *, children: int, interactive: bool = True, par
         team_id="team",
         task_manager=manager,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger("delegation-wake-test"),
+        logger=logging.getLogger("delegation-wake-test"),
     )
     from tests.protocol1_work_support import attach_agent_protocol1_work
 

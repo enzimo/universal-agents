@@ -265,7 +265,7 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
     )
     keep_files = functools.partial(
         verify_and_keep_protocol1_steer_attachments,
-        blob_store=blob_store if blob_store is not None else (getattr(agent, "_blob_store", None) or _TEST_BLOBS),
+        blob_store=blob_store if blob_store is not None else (agent.protocol1.blob_store or _TEST_BLOBS),
     )
     return await apply_person_task_steer(agent, task_info=task_info, decoded=decoded, keep_files=keep_files)
 
@@ -287,10 +287,10 @@ def _own(task_manager: TaskManager, store: Any, task_id: str = TASK) -> list[str
 def _restarted(agent, tmp_path: Path) -> tuple[TaskManager, ConversationStore]:
     """The task and conversation stores as a restarted lead opens them."""
 
-    manager = TaskManager(db_path=agent.task_manager._db_path)
+    manager = TaskManager(db_path=agent.task_manager.db_path)
     manager.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
-    store = ConversationStore(agent.task_manager._db_path, artifacts_dir=tmp_path / "conversation_artifacts")
+    store = ConversationStore(agent.task_manager.db_path, artifacts_dir=tmp_path / "conversation_artifacts")
     return manager, store
 
 

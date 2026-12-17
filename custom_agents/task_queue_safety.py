@@ -4,12 +4,31 @@ from __future__ import annotations
 
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Protocol
 
 from custom_agents.execution_lanes import lane_for_task
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import ProgressState, TaskHistoryImportance, TaskHistoryType
 from runtime_hosting.agent_execution import MAIN_LANE
+from ua_kernel.agent_roles import (
+    TaskCommands,
+    TaskLookup,
+    TaskPlanLinks,
+    TaskQueueStats,
+    TaskStatePredicates,
+)
+
+
+class _ReadyTaskHost(TaskLookup, TaskStatePredicates, Protocol):
+    pass
+
+
+class _QueueSafetyHost(TaskLookup, TaskQueueStats, TaskStatePredicates, TaskCommands, TaskPlanLinks, Protocol):
+    @property
+    def runtime_snapshot_coordinator(self) -> Any: ...
+    @property
+    def runtime_operations_coordinator(self) -> Any: ...
+    def can_start_new_task(self) -> bool: ...
 
 QUEUE_REPAIR_EVENT = "task_queue_nonrunnable_removed"
 QUEUE_NOTICE_EVENT = "task_queue_safety_notice_sent"
@@ -20,7 +39,7 @@ SAFETY_EVENTS = frozenset(
 )
 
 
-def is_awaiting_custody(manager: Any, task_id: str) -> bool:
+def is_awaiting_custody(manager: TaskLookup, task_id: str) -> bool:
     """Whether ``task_id`` was admitted locally on protocol 1 and still waits for ``custody.confirmed``."""
 
     info = manager.get_task_info(task_id)
@@ -34,7 +53,7 @@ def is_steering_held(manager: Any, task_id: str) -> bool:
     return bool(callable(checker) and checker(task_id))
 
 
-def is_ready(manager: Any, task_id: str) -> bool:
+def is_ready(manager: _ReadyTaskHost, task_id: str) -> bool:
     info = manager.get_task_info(task_id)
     return bool(
         info is not None
@@ -45,14 +64,14 @@ def is_ready(manager: Any, task_id: str) -> bool:
     )
 
 
-def remove_queue_entry(manager: Any, task_id: str) -> None:
+def remove_queue_entry(manager: TaskStatePredicates, task_id: str) -> None:
     """Called within the state transition's persistence boundary."""
     manager.task_state.task_queue = deque(
         item for item in manager.task_state.task_queue if item != task_id
     )
 
 
-def enqueue_priority_task(manager: Any, task_id: str) -> bool:
+def enqueue_priority_task(manager: _QueueSafetyHost, task_id: str) -> bool:
     """Place ``task_id`` at the front of ``task_queue`` without duplicating it (Phase 4 Step 5, C39).
 
     Delegates to ``manager.enqueue_task(task_id, front=True)`` whenever ``manager`` provides
@@ -79,7 +98,7 @@ def enqueue_priority_task(manager: Any, task_id: str) -> bool:
     return True
 
 
-def reconcile_queue(manager: Any) -> None:
+def reconcile_queue(manager: _QueueSafetyHost) -> None:
     """Remove invalid entries once instead of polling them forever.
 
     Retain task and blocker records. Only their authoritative resolution path
@@ -90,7 +109,7 @@ def reconcile_queue(manager: Any) -> None:
             continue
         info = manager.get_task_info(task_id)
         remove_queue_entry(manager, task_id)
-        manager._logger.warning(
+        manager.logger.warning(
             "Removed non-runnable task from execution queue. event=%s task_id=%s state=%s",
             QUEUE_REPAIR_EVENT,
             task_id,
@@ -107,7 +126,7 @@ def reconcile_queue(manager: Any) -> None:
         manager.runtime_snapshot_coordinator._persist_runtime_state()
 
 
-def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
+def next_ready_task(manager: _QueueSafetyHost, lane: str = MAIN_LANE) -> str | None:
     """Take the first ready task of ``lane`` off the queue (``custom_agents.execution_lanes``).
 
     The main lane takes one only while the main slot is free; a parallel
@@ -139,12 +158,12 @@ def next_ready_task(manager: Any, lane: str = MAIN_LANE) -> str | None:
     except Exception:
         manager.task_state.task_queue = previous
         raise
-    manager._logger.info("Next task to process: %s lane=%s", task_id, lane)
-    manager._check_queue_backlog_warning()
+    manager.logger.info("Next task to process: %s lane=%s", task_id, lane)
+    manager.check_queue_backlog_warning()
     return str(task_id)
 
 
-def queued_parallel_lanes(manager: Any) -> list[str]:
+def queued_parallel_lanes(manager: _QueueSafetyHost) -> list[str]:
     """The parallel lanes with a ready task waiting in the queue, in queue order."""
 
     reconcile_queue(manager)
@@ -158,7 +177,7 @@ def queued_parallel_lanes(manager: Any) -> list[str]:
     return lanes
 
 
-def _inspect_final_review(manager: Any, info: Any) -> None:
+def _inspect_final_review(manager: _QueueSafetyHost, info: Any) -> None:
     task_id = info.task.task_id
     if (
         not manager.plan_coordinator.is_final_review_pending(task_id)
@@ -189,7 +208,7 @@ def _inspect_final_review(manager: Any, info: Any) -> None:
         if waiting
         else "The final review stopped without a recorded reason to wait. The runtime paused the task instead of retrying it."
     )
-    manager._logger.warning("event=%s task_id=%s", event, task_id)
+    manager.logger.warning("event=%s task_id=%s", event, task_id)
     manager.append_history_entry(
         task_id,
         summary,
@@ -199,7 +218,7 @@ def _inspect_final_review(manager: Any, info: Any) -> None:
     )
 
 
-def pending_safety_notices(manager: Any) -> list[tuple[Any, Any]]:
+def pending_safety_notices(manager: _QueueSafetyHost) -> list[tuple[Any, Any]]:
     """Run on the scheduler's existing tick, even when no model turn can run."""
     reconcile_queue(manager)
     notices: list[tuple[Any, Any]] = []

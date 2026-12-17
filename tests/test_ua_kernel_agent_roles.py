@@ -18,12 +18,16 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
+from custom_agents.deferred_message_runtime import DeferredMessageInbox
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import (
     ArchivedLineageCache,
     TaskLifecycleCallbackRegistry,
 )
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import MessageMetaType, ProgressState
 from ua_kernel.agent_roles import (
     AgentContext,
     AgentIdentity,
@@ -31,28 +35,32 @@ from ua_kernel.agent_roles import (
     AgentSettingsView,
     AgentStores,
     AgentStoresHost,
+    DeferredInboxView,
     HostRuntime,
     PendingWorkState,
     Protocol1Collaborators,
     ScheduleSettingsView,
     StrandsRuntimeParts,
+    TaskCommands,
+    TaskLifecycleCallbackHost,
     TaskLifecycleCallbacks,
+    TaskLookup,
+    TaskPlanLinks,
+    TaskQueueStats,
+    TaskStatePredicates,
     TurnExecutionState,
 )
 
 
 def _static_protocol_conformance_checks() -> None:
-    """Mypy-checked static conformance assignments (never called at runtime; C02, C09).
-
-    Remaining UniversalAgent composite roles and TaskManager assignments are added
-    in Checkpoints 3-5 as each facade adopts the typed public role interfaces.
-    """
+    """Mypy-checked static conformance assignments (never called at runtime; C02, C09)."""
     _stores: AgentStores = cast(AgentStoreRegistry, None)
     _pending: PendingWorkState = cast(AgentPendingWorkState, None)
     _turn: TurnExecutionState = cast(AgentTurnExecutionState, None)
     _strands: StrandsRuntimeParts = cast(AgentStrandsRuntimeState, None)
     _p1: Protocol1Collaborators = cast(AgentProtocol1Collaborators, None)
     _callbacks: TaskLifecycleCallbacks = cast(TaskLifecycleCallbackRegistry, None)
+    _inbox: DeferredInboxView = cast(DeferredMessageInbox, None)
     _identity: AgentIdentity = cast(UniversalAgent, None)
     _settings: AgentSettingsView = cast(UniversalAgent, None)
     _schedule_settings: ScheduleSettingsView = cast(UniversalAgent, None)
@@ -60,6 +68,12 @@ def _static_protocol_conformance_checks() -> None:
     _pending_work_host: AgentPendingWorkHost = cast(UniversalAgent, None)
     _agent_context: AgentContext = cast(UniversalAgent, None)
     _host: HostRuntime = cast(AgentProcessHost, None)
+    _tm_lookup: TaskLookup = cast(TaskManager, None)
+    _tm_queue: TaskQueueStats = cast(TaskManager, None)
+    _tm_predicates: TaskStatePredicates = cast(TaskManager, None)
+    _tm_commands: TaskCommands = cast(TaskManager, None)
+    _tm_plans: TaskPlanLinks = cast(TaskManager, None)
+    _tm_cb_host: TaskLifecycleCallbackHost = cast(TaskManager, None)
     del (
         _stores,
         _pending,
@@ -67,6 +81,7 @@ def _static_protocol_conformance_checks() -> None:
         _strands,
         _p1,
         _callbacks,
+        _inbox,
         _identity,
         _settings,
         _schedule_settings,
@@ -74,6 +89,12 @@ def _static_protocol_conformance_checks() -> None:
         _pending_work_host,
         _agent_context,
         _host,
+        _tm_lookup,
+        _tm_queue,
+        _tm_predicates,
+        _tm_commands,
+        _tm_plans,
+        _tm_cb_host,
     )
 
 
@@ -150,10 +171,10 @@ def test_lifecycle_callback_registry_deduplicates_and_isolates_failures(
     assert custody_seen == ["t2"]
     assert "event=task_custody_confirmed_callback_failed" in caplog.text
 
-    terminal_seen: list[tuple[str, str, str]] = []
-    registry.add_terminal_callback(lambda tid, st, ts: terminal_seen.append((tid, str(st), ts)))
-    registry.run_terminal_callbacks("t3", "failed", "2026-01-01T00:00:00Z")
-    assert terminal_seen == [("t3", "failed", "2026-01-01T00:00:00Z")]
+    terminal_seen: list[tuple[str, ProgressState, str]] = []
+    registry.add_terminal_callback(lambda tid, st, ts: terminal_seen.append((tid, st, ts)))
+    registry.run_terminal_callbacks("t3", ProgressState.FAILED, "2026-01-01T00:00:00Z")
+    assert terminal_seen == [("t3", ProgressState.FAILED, "2026-01-01T00:00:00Z")]
 
     release_seen: list[tuple[str, str | None]] = []
     registry.add_release_callback(lambda tid, rep: release_seen.append((tid, rep)))
@@ -205,3 +226,39 @@ def test_universal_agent_repr_and_model_dump_exclude_runtime_holders(tmp_path: P
         "should_exit",
     ):
         assert field_name not in dumped
+
+
+def test_task_manager_archived_lineage_survives_snapshot_restore_and_adoption_merge(
+    tmp_path: Path,
+) -> None:
+    """In-process archived_lineage stays intact across real snapshot restore and adoption merge (C10)."""
+    db_path = str(tmp_path / "lineage_restore.db")
+    origin = TaskManager(db_path=db_path)
+    origin.set_owner_identity("worker_1", "Worker 1", "team_1", "Worker")
+    origin.add_task(
+        Task(task_id="task-adopted", task_type=MessageMetaType.REQUEST, problem_statement="Adopted work"),
+        MessageHeader(),
+        MessageMeta(),
+        owner_person_id="person_1",
+    )
+
+    receiver = TaskManager(db_path=db_path)
+    receiver.set_owner_identity("worker_2", "Worker 2", "team_1", "Worker")
+    receiver.add_task(
+        Task(task_id="task-own", task_type=MessageMetaType.REQUEST, problem_statement="Own work"),
+        MessageHeader(),
+        MessageMeta(),
+        owner_person_id="person_1",
+    )
+    receiver.archived_lineage.remember("task-earlier-archived", "archive-row-42")
+
+    # Restore own snapshot: archived_lineage is in-process (not persisted) and must survive untouched.
+    assert receiver.runtime_snapshot_coordinator.restore_runtime_state() is not None
+    assert receiver.archived_lineage.lookup("task-earlier-archived") == "archive-row-42"
+
+    # Adoption merge of worker_1's saved snapshot must also keep archived_lineage intact.
+    adopted = receiver.runtime_snapshot_coordinator.adopt_tasks_from_owner("worker_1", ["task-adopted"])
+    assert adopted is not None
+    assert receiver.get_task_info("task-adopted") is not None
+    assert receiver.get_task_info("task-own") is not None
+    assert receiver.archived_lineage.lookup("task-earlier-archived") == "archive-row-42"

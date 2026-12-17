@@ -1808,7 +1808,7 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
             lead1.mid_turn_steering = {}
             lead1.runtime_housekeeping.agent_id_by_name = {}
             lead1.named_agent_type_queue_map = {}
-            lead1._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead1.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
             lead1.team_comms = SimpleNamespace(send_message=AsyncMock())
 
             flow = run_tool(lead1, wf_tools.submit_access_workflow, proposal(), f"f1-{branch}")
@@ -1867,7 +1867,7 @@ async def test_f1_change_approved_or_denied_during_restart_rebinds_and_applies(
             lead2.mid_turn_steering = {}
             lead2.runtime_housekeeping.agent_id_by_name = {}
             lead2.named_agent_type_queue_map = {}
-            lead2._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+            lead2.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
             lead2.team_comms = SimpleNamespace(send_message=AsyncMock())
             access_runtime.register_task_access_cleanup(lead2)
 
@@ -2852,8 +2852,9 @@ def test_f10_multi_request_step_reports_task_moved_until_each_target_replaced(tm
 async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_only_once(
     tmp_path: Path,
 ) -> None:
-    """F12: _task_custody_confirmed_callbacks is declared on TaskManager and fires only when awaiting_custody first clears."""
+    """F12: lifecycle_callbacks is declared on TaskManager and fires custody-confirmed hooks only when awaiting_custody first clears."""
     from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
+    from custom_agents.task_runtime_state import TaskLifecycleCallbackRegistry
 
     async def _noop_handback(*_args: Any, **_kwargs: Any) -> bool:
         return True
@@ -2862,8 +2863,7 @@ async def test_f12_custody_confirmed_callback_declared_on_task_manager_and_runs_
     agent, tm, _tok = _make_agent(db_path, agent_id="worker-f12", task_id="task-f12", awaiting_custody=True)
     # Declared directly in TaskManager.__init__ (present before any registration).
     fresh_tm = TaskManager(db_path=str(tmp_path / "fresh.db"))
-    assert hasattr(fresh_tm, "_task_custody_confirmed_callbacks")
-    assert fresh_tm._task_custody_confirmed_callbacks == []
+    assert isinstance(fresh_tm.lifecycle_callbacks, TaskLifecycleCallbackRegistry)
 
     calls: list[str] = []
     add_task_custody_confirmed_callback(tm, calls.append)
@@ -2963,7 +2963,7 @@ async def test_c11_periodic_recovery_withdraws_late_stale_holder_request_and_spa
 def test_c12_missing_callback_and_predecessor_lookup_guards_log_warnings(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C12: Missing _task_custody_confirmed_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
+    """C12: Missing lifecycle_callbacks or store.waiting_for_task_id logs a warning instead of skipping silently."""
     from custom_agents.task_manager_ports import add_task_custody_confirmed_callback
 
     with caplog.at_level(logging.WARNING):

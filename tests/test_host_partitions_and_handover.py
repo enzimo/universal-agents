@@ -764,7 +764,7 @@ def test_message_host_renewal_due_tracks_connection_lifetime_and_respects_pause(
 
 
 def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subsystems() -> None:
-    """A3: _adopt_agent_id updates id, name suffix, task_manager, and context engine without marking id explicit."""
+    """A3: adopt_agent_id updates id, name suffix, task_manager, and context engine without marking id explicit."""
 
     from custom_agents.strands_agent import UniversalAgent
 
@@ -799,7 +799,7 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
 
 
 def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_path: Path) -> None:
-    """C25: _adopt_agent_id rebuilds _strands_agent so offloaded tool results record adopted agent_id and pass _owns_artifact."""
+    """C25: adopt_agent_id rebuilds strands_runtime.strands_agent so offloaded tool results record adopted agent_id and pass _owns_artifact."""
 
     from custom_agents.strands_agent import UniversalAgent
     from custom_agents.strands_agent_builder import build_strands_parts
@@ -1746,7 +1746,7 @@ async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rena
     ) is False
     assert empty_agent.id == kept_id
 
-    # 3. _adopt_agent_id raising is caught and returns False instead of crashing _open_session.
+    # 3. adopt_agent_id raising is caught and returns False instead of crashing _open_session.
     caplog.clear()
     failing_agent = _make_fake_agent(
         kept_id,
@@ -1769,7 +1769,7 @@ async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rena
     assert hosted_fail.adopting_new_id is None
     assert "event=agent_host_lost_partition_adopt_failed" in caplog.text
 
-    # 4. wait_for_initial_identity_settlement skips when not pending, wakes on settle, and wakes on _should_exit.
+    # 4. wait_for_initial_identity_settlement skips when not pending, wakes on settle, and wakes on should_exit.
     no_wait_agent = SimpleNamespace(_protocol1_pending_unowned_claim=False)
     await asyncio.wait_for(wait_for_initial_identity_settlement(no_wait_agent, timeout_seconds=5.0), timeout=0.2)
 

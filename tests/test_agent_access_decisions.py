@@ -878,7 +878,7 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     monkeypatch.setattr(worker.task_manager, "append_runtime_resume_directive", original_append)
 
     # 4. C04 TurnStartNotes.append_trailing_directive release semantics:
-    # Simulate _resume_interrupted_task_turn moving pending_recovery_directive into TurnStartNotes
+    # Simulate resume_interrupted_task_turn moving pending_recovery_directive into TurnStartNotes
     # and verify release_turn_start_notes removes only that exact block while preserving other notes.
     prior_note = "Earlier restart note kept for turn."
     worker.task_manager.task_state.runtime_resume_directives["task_c04"] = f"{prior_note}\n\n{persisted_directive}"
@@ -890,7 +890,7 @@ async def test_c04_durable_live_resume_crash_dedupe_resuming_guard_and_turn_note
     assert worker.task_manager.task_state.runtime_resume_directives["task_c04"] == prior_note
 
     # 5. C04 crash window: restore persisted_directive as if agent crashed right after live persist
-    # (before _resume_interrupted_task_turn ran), clear live session, and run resume_decided_access_waits.
+    # (before resume_interrupted_task_turn ran), clear live session, and run resume_decided_access_waits.
     worker.task_manager.task_state.runtime_resume_directives["task_c04"] = persisted_directive
     worker.turn_execution.interrupted_turn_sessions.clear()
     worker.turn_execution.pending_interrupt_responses.clear()

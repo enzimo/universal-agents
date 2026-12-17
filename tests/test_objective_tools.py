@@ -65,7 +65,7 @@ class _FakeAgent:
         self.logger = logging.getLogger("test.objective_tools")
         self.stores = AgentStoreRegistry(
             schedule_store=ScheduleStore(
-                db_path=task_manager._db_path,
+                db_path=task_manager.db_path,
                 storage_settings=task_manager.storage_settings,
             ),
         )
@@ -290,7 +290,7 @@ def test_objective_links_schedule_and_heartbeat_lifecycle(tmp_path: Path) -> Non
     assert paused["objective"]["status"] == "paused"
     assert agent.stores.schedule_store.get_scheduled_message(schedule_id).enabled is False
     heartbeat_store = HeartbeatStore(
-        db_path=manager._db_path,
+        db_path=manager.db_path,
         storage_settings=manager.storage_settings,
     )
     assert heartbeat_store.get_item(heartbeat_item_id).enabled is False

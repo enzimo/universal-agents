@@ -245,7 +245,7 @@ def _reconstruct_from_schedule_store(
     custody_row: Any,
     launch: Any,
 ) -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
-    """Reconstruct handed-back task payload from ``_schedule_store`` + ``team_services`` custody."""
+    """Reconstruct handed-back task payload from ``stores.schedule_store`` + ``team_services`` custody."""
 
     store = agent.stores.schedule_store
     records = getattr(store, "worker_records", None)

@@ -87,7 +87,7 @@ class _FakeTaskManager:
         from custom_agents.task_operation_runtime import TaskOperationRuntime
 
         self.operations_runtime = TaskOperationRuntime()
-        self._db_path = db_path
+        self.db_path = db_path
         self.storage_settings = resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": db_path}},
             base_dir=str(Path(db_path).parent),

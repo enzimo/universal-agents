@@ -117,7 +117,7 @@ def _heartbeat_writer(agent: "UniversalAgent") -> HeartbeatWriter | None:
 
 def _heartbeat_store(agent: "UniversalAgent") -> HeartbeatStore:
     return HeartbeatStore(
-        db_path=agent.task_manager._db_path,
+        db_path=agent.task_manager.db_path,
         storage_settings=agent.task_manager.storage_settings,
     )
 

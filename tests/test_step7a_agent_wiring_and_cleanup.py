@@ -1311,7 +1311,7 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C31: Draining deferred protocol 1 task.report and blocking task.question turns through
-    UniversalAgent._dispatch_message -> _handle_task_request writes ZERO runtime_task_custody rows,
+    UniversalAgent._dispatch_message -> handle_task_request writes ZERO runtime_task_custody rows,
     emits ZERO outbound task.claimed frames, and skips report_held_delegated_tasks on restart."""
 
     clock = _FakeClock()

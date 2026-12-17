@@ -806,7 +806,7 @@ def test_decode_task_request_envelope_refuses_binding_and_origin_violations(tmp_
 async def test_protocol1_bridge_real_key_admission_and_tampered_text_refusal(tmp_path: Path) -> None:
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)
-    # Register the test trust store's authority verifier so _handle_task_request verifies gw_id's real Ed25519 signature
+    # Register the test trust store's authority verifier so handle_task_request verifies gw_id's real Ed25519 signature
     from access_control.authority_verifier import (
         AuthorityTokenVerifier,
         set_process_verifier,
@@ -1362,7 +1362,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
     assert int_info is not None
     assert int_info.owner_person_id is None
 
-    # Isolated recovery tasks are added directly via TaskManager.add_task (never _handle_task_request)
+    # Isolated recovery tasks are added directly via TaskManager.add_task (never handle_task_request)
     recovery_task = Task(
         task_id="recovery_1",
         task_type=MessageMetaType.REQUEST,

@@ -84,7 +84,7 @@ class _LeadMiniTaskManager:
             task_queue=deque(),
             human_interaction_blockers={},
         )
-        self._logger = logging.getLogger("test.cp8.lead_tm")
+        self.logger = logging.getLogger("test.cp8.lead_tm")
         self.runtime_operations_coordinator = SimpleNamespace(
             resolve_root_task_id=self._resolve_root_task_id,
             get_active_runtime_lease=lambda _task_id: None,
@@ -162,7 +162,7 @@ class _LeadMiniTaskManager:
             q.append(task_id)
         return True
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         return None
 
     def append_history_entry(
@@ -833,7 +833,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
     assert inside_flags == [True], "update_main_task_state must run inside TaskOperationRuntime"
     assert list(tm.task_state.task_queue)[0] == "root_lane"
 
-    # --- C35: REAL _check_and_process_next_task path — mid-turn wake & failure settlement (no manual state writes) ---
+    # --- C35: REAL check_and_process_next_task path — mid-turn wake & failure settlement (no manual state writes) ---
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_message_runtime import check_and_process_next_task
 
@@ -906,7 +906,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         ),
     )
 
-    # 1. Running turn is IN_PROGRESS -> mid-turn wake defers -> _apply_task_processing_result settles WAITING
+    # 1. Running turn is IN_PROGRESS -> mid-turn wake defers -> apply_task_processing_result settles WAITING
     #    -> finally runs post-steering check -> root_live automatically promoted to ACCEPTED at index 0!
     turn_task = asyncio.create_task(check_and_process_next_task(live_lead))
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
@@ -1138,7 +1138,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """F7 + C45: steering arriving while lead root is blocked on a local interrupt is promoted to queue index 0
-    by the real post-steering check when _resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
+    by the real post-steering check when resume_interrupted_task_turn settles (unless shutdown-cancelled)."""
 
     from custom_agents.lead_steering_runtime import request_priority_steering_turn
     from custom_agents.task_human_interaction_blockers import TIMED_WAIT_BLOCKER
@@ -1182,7 +1182,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     async def _fake_run_resumed_ok(
         agent: Any, _session: Any, _steering: Any, _task_info: Any, _blocks: Any, _stop: Any
     ) -> str:
-        # Simulate resumed turn settling back to WAITING after blocker was cleared by _resume_interrupted_task_turn.
+        # Simulate resumed turn settling back to WAITING after blocker was cleared by resume_interrupted_task_turn.
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.update_main_task_state,
             "root_f7",
@@ -1249,7 +1249,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
     assert get_lead_steering_coordinator(lead).is_priority_requested("root_f7") is True
     assert list(tm.task_state.task_queue) == ["root_other"]
 
-    # 2. Local blocker clears and _resume_interrupted_task_turn runs -> REAL handle_post_steering_turn_check
+    # 2. Local blocker clears and resume_interrupted_task_turn runs -> REAL handle_post_steering_turn_check
     #    promotes root_f7 to queue index 0 ahead of root_other and wakes it to ACCEPTED!
     result = await _resume_interrupted_task_turn(lead, "root_f7", TaskWork(task_id="root_f7"))
     assert result == "resumed_ok"

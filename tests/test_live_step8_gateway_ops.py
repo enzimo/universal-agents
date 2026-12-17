@@ -1469,7 +1469,7 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
         assert worker_steers[0].action_type == "hold"
         assert worker_steers[0].guidance_text is None
 
-        # 2) C02: Clarifying-question answer sent over tasks.steer reaches lead's _pending_interrupt_responses!
+        # 2) C02: Clarifying-question answer sent over tasks.steer reaches lead's turn_execution.pending_interrupt_responses!
         started_at = now
         asked_at = now + timedelta(seconds=2)
         lead_root_info.task.task_state = [

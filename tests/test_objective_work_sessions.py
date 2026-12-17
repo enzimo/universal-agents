@@ -177,12 +177,12 @@ def _tool_agent(
     manager.task_state.current_in_progress_task_id = task_id
     bind_task(manager.task_state.current_in_progress_task_id)
     schedule_store = ScheduleStore(
-        db_path=manager._db_path,
+        db_path=manager.db_path,
         storage_settings=manager.storage_settings,
         default_cron_timezone="UTC",
     )
     # The test database sits directly in the instance root.
-    layout = InstanceLayout.at(Path(manager._db_path).parent)
+    layout = InstanceLayout.at(Path(manager.db_path).parent)
     agent = SimpleNamespace(
         id="manager",
         name="Manager",

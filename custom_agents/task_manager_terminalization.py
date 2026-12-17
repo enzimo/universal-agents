@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from custom_agents.task_manager_plans import PlanCoordinator
     from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
     from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
+    from custom_agents.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
 
 from custom_agents.task_manager_ports import run_task_archive_callbacks
 from custom_agents.task_records import TaskInfo
@@ -45,7 +46,6 @@ from storage.runtime_custody import RuntimeCustodyLost
 MIN_SPACED_RETRY_INTERVAL_SECONDS = 30.0
 MAX_SPACED_TERMINALIZATION_ATTEMPTS = 5
 MIN_FORCE_ARCHIVE_AGE_SECONDS = 300.0
-_MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS = 1024
 _MAX_TIMED_OUT_AWAITING_ARCHIVES = 256
 
 _TERMINAL_ALLOWED_FROM = frozenset(
@@ -113,11 +113,9 @@ def _lineage_archive_id_for_task(manager: Any, task_id: str) -> Optional[str]:
         archive_id = getattr(record, "archive_id", None) if record is not None else None
         if isinstance(archive_id, str) and archive_id:
             return archive_id
-    remembered = getattr(manager, "_archived_lineage_ids", None)
-    if isinstance(remembered, dict):
-        archive_id = remembered.get(task_id)
-        if isinstance(archive_id, str) and archive_id:
-            return archive_id
+    archived_lineage = getattr(manager, "archived_lineage", None)
+    if archived_lineage is not None:
+        return archived_lineage.lookup(task_id)
     return None
 
 
@@ -253,7 +251,9 @@ def _elapsed_seconds(start_ts: Optional[str], end_ts: str) -> float:
 class TaskManagerTerminalizationMixin:
     """Apply terminal side effects idempotently after a durable CAS state transition."""
 
-    _logger: logging.Logger
+    logger: logging.Logger
+    lifecycle_callbacks: TaskLifecycleCallbackRegistry
+    archived_lineage: ArchivedLineageCache
     _owner_agent_id: Optional[str]
     _owner_agent_name: Optional[str]
     objective_work_coordinator: Any
@@ -269,14 +269,7 @@ class TaskManagerTerminalizationMixin:
 
     def _remember_archived_lineage(self, task_id: str, archive_id: str) -> None:
         """Remember the archive row id of a task whose archive insert was skipped as already present."""
-        remembered = getattr(self, "_archived_lineage_ids", None)
-        if not isinstance(remembered, dict):
-            remembered = {}
-            self._archived_lineage_ids = remembered
-        remembered.pop(task_id, None)
-        remembered[task_id] = archive_id
-        while len(remembered) > _MAX_REMEMBERED_ARCHIVED_LINEAGE_IDS:
-            remembered.pop(next(iter(remembered)))
+        self.archived_lineage.remember(task_id, archive_id)
 
     def _record_timed_out_awaiting_custody_archive(
         self, meta: AwaitingCustodyArchiveMeta
@@ -354,7 +347,7 @@ class TaskManagerTerminalizationMixin:
             except RuntimeCustodyLost:
                 raise
             except Exception as exc:
-                self._logger.warning(
+                self.logger.warning(
                     "Could not finish pending subtask terminalization before archiving parent; "
                     "keeping subtask record for later sweep. "
                     "event=pending_child_terminalization_before_parent_archive_failed "
@@ -385,7 +378,7 @@ class TaskManagerTerminalizationMixin:
                 else:
                     subtask_lists.pop(direct_parent, None)
             detached.append(sub_id)
-            self._logger.warning(
+            self.logger.warning(
                 "Detaching subtask with pending terminalization record while archiving parent "
                 "so a later sweep still archives it. "
                 "event=detached_pending_terminal_subtask_on_parent_forget "
@@ -405,7 +398,7 @@ class TaskManagerTerminalizationMixin:
         try:
             self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         except Exception:
-            self._logger.warning(
+            self.logger.warning(
                 "Plan sync failed before task archive; continuing archive. "
                 "event=plan_sync_before_archive_failed task_id=%s status=%s",
                 task_id,
@@ -423,7 +416,7 @@ class TaskManagerTerminalizationMixin:
             )
             if existing_lineage_row is not None and lineage_archive_id:
                 self._remember_archived_lineage(task_id, lineage_archive_id)
-                self._logger.info(
+                self.logger.info(
                     "Task %s already has its lineage completed_tasks row %s; skipping duplicate archive insert. "
                     "event=task_archive_already_present task_id=%s archive_id=%s status=%s",
                     task_id,
@@ -454,13 +447,13 @@ class TaskManagerTerminalizationMixin:
                     task_json=json.dumps(task_info.task.model_dump()),
                     status=status,
                 )
-                self._logger.info(
+                self.logger.info(
                     "Task %s gracefully archived to database with status %s.", task_id, status
                 )
         except RuntimeCustodyLost:
             raise
         except Exception:
-            self._logger.error(
+            self.logger.error(
                 "Failed to save task %s to archive repository. "
                 "event=task_archive_save_failed task_id=%s status=%s",
                 task_id,
@@ -479,7 +472,7 @@ class TaskManagerTerminalizationMixin:
             raise
         except Exception:
             # Already archived in task_archive_repository and removed from memory by _forget_task.
-            self._logger.warning(
+            self.logger.warning(
                 "Post-archive snapshot persist failed after task was archived and removed from memory. "
                 "event=post_archive_snapshot_persist_failed task_id=%s status=%s",
                 task_id,
@@ -507,7 +500,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception:
-            self._logger.warning(
+            self.logger.warning(
                 "Failed to persist terminalization progress record. "
                 "event=terminalization_record_persist_failed task_id=%s terminal_state=%s context=%s",
                 record.task_id,
@@ -539,16 +532,9 @@ class TaskManagerTerminalizationMixin:
         task_id = record.task_id
         remove_queue_entry(self, task_id)
         apply_task_state_tracking(self, task_info, record.terminal_state, record.timestamp)
-        for callback in tuple(getattr(self, "_task_terminal_callbacks", ())):
-            try:
-                callback(task_id, record.terminal_state, record.timestamp)
-            except Exception:
-                self._logger.exception(
-                    "Task terminal callback failed. event=task_terminal_callback_failed "
-                    "task_id=%s state=%s",
-                    task_id,
-                    record.terminal_state.value,
-                )
+        self.lifecycle_callbacks.run_terminal_callbacks(
+            task_id, record.terminal_state, record.timestamp, logger=self.logger
+        )
         self.runtime_snapshot_coordinator._persist_runtime_state()
 
     def _run_errors_effect(
@@ -641,7 +627,7 @@ class TaskManagerTerminalizationMixin:
         try:
             self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         except Exception:
-            self._logger.warning(
+            self.logger.warning(
                 "Plan sync failed before objective review; continuing review. "
                 "event=plan_sync_before_objective_review_failed task_id=%s status=%s",
                 task_id,
@@ -834,7 +820,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception:
-            self._logger.warning(
+            self.logger.warning(
                 "Failed to clear plan step state before forced archive. "
                 "event=forced_archive_clear_plan_step_failed task_id=%s plan_id=%s step_id=%s",
                 link.step_task_id,
@@ -885,7 +871,7 @@ class TaskManagerTerminalizationMixin:
                 },
             )
             self.enqueue_task(parent_task_id, front=True)
-            self._logger.warning(
+            self.logger.warning(
                 "Resumed waiting parent task before forced archive of terminal child. "
                 "event=forced_archive_resumed_waiting_parent task_id=%s parent_task_id=%s "
                 "link_kind=%s terminal_state=%s",
@@ -897,7 +883,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception:
-            self._logger.warning(
+            self.logger.warning(
                 "Failed to resume waiting parent task before forced archive. "
                 "event=forced_archive_resume_parent_failed task_id=%s parent_task_id=%s "
                 "link_kind=%s terminal_state=%s",
@@ -997,7 +983,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception as exc:
-            self._logger.error(
+            self.logger.error(
                 "Terminal effect failed; continuing remaining effects. "
                 "event=terminal_effect_failed effect=aar_window task_id=%s "
                 "terminal_state=%s error_type=%s attempt=%d",
@@ -1075,7 +1061,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception as exc:
-            self._logger.error(
+            self.logger.error(
                 "Terminal effect failed; continuing remaining effects. "
                 "event=terminal_effect_failed effect=%s task_id=%s "
                 "terminal_state=%s error_type=%s attempt=%d",
@@ -1173,7 +1159,7 @@ class TaskManagerTerminalizationMixin:
                 if raise_on_failure and first_error is not None:
                     raise first_error
                 return False
-            self._logger.warning(
+            self.logger.warning(
                 "Forcing task archive after repeated terminal effect failures. "
                 "event=terminal_archive_forced_after_effect_failures task_id=%s "
                 "terminal_state=%s failed_effects=%s failed_attempts=%d first_failed_at=%s",
@@ -1208,7 +1194,7 @@ class TaskManagerTerminalizationMixin:
                     record, context="awaiting_requester_notification"
                 )
                 return False
-            self._logger.warning(
+            self.logger.warning(
                 "Forcing task archive after repeated requester notification failures. "
                 "event=terminal_archive_forced_after_requester_notify_failures task_id=%s "
                 "terminal_state=%s failed_attempts=%d first_failed_at=%s",
@@ -1293,7 +1279,7 @@ class TaskManagerTerminalizationMixin:
         except RuntimeCustodyLost:
             raise
         except Exception as exc:
-            self._logger.error(
+            self.logger.error(
                 "Terminal effect failed; task remains unarchived in memory for retry. "
                 "event=terminal_effect_failed effect=%s task_id=%s "
                 "terminal_state=%s error_type=%s attempt=%d",
@@ -1322,7 +1308,7 @@ class TaskManagerTerminalizationMixin:
             )
 
         if awaiting_timed_out and archive_meta is not None:
-            self._logger.warning(
+            self.logger.warning(
                 "Forcing task archive after awaiting_custody confirmation never arrived; "
                 "archiving without sending a reply. "
                 "event=protocol1_terminal_custody_outcome task_id=%s terminal_state=%s "
@@ -1358,10 +1344,10 @@ class TaskManagerTerminalizationMixin:
     ) -> Optional[TerminalizationResult]:
         task_info = self.get_task_info(task_id)
         if not task_info:
-            self._logger.warning("Tried to mark non-existent task %s as %s", task_id, to_state.value)
+            self.logger.warning("Tried to mark non-existent task %s as %s", task_id, to_state.value)
             return None
         if self.is_terminal_state(task_info.state):
-            self._logger.warning(
+            self.logger.warning(
                 "Ignoring %s transition for terminal task %s in state %s.",
                 to_state.value,
                 task_id,
@@ -1405,7 +1391,7 @@ class TaskManagerTerminalizationMixin:
 
         if not transitioned or self.get_task_info(task_id) is not task_info:
             self._restore_or_drop_terminalization_record(task_id, previous_record)
-            self._logger.warning(
+            self.logger.warning(
                 "Task %s could not transition to %s; terminal side effects were skipped.",
                 task_id,
                 to_state.value,
@@ -1520,7 +1506,7 @@ class TaskManagerTerminalizationMixin:
         now_ts = timestamp or datetime.now(timezone.utc).isoformat()
         record = self.execution_state.terminalization_records.get(task_id)
         if record is not None and record.terminal_state != task_info.state:
-            self._logger.warning(
+            self.logger.warning(
                 "Dropping terminalization record whose terminal state disagrees with the task's current state. "
                 "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
                 task_id,
@@ -1603,7 +1589,7 @@ class TaskManagerTerminalizationMixin:
                 )
                 continue
             if task_info.state != record.terminal_state:
-                self._logger.warning(
+                self.logger.warning(
                     "Dropping terminalization record whose terminal state disagrees with the task's current state. "
                     "event=terminalization_record_state_mismatch task_id=%s record_state=%s task_state=%s",
                     task_id,

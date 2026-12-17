@@ -1594,20 +1594,62 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
         }),
     ),
 }
-FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
-    "custom_agents.agent_liveness": 1,
-    "custom_agents.manager_bootstrap_runtime": 1,
-    "custom_agents.scheduled_runtime": 1,
-    "custom_agents.strands_agent": 6,
-    "custom_agents.task_manager_ports": 6,
-    "custom_agents.task_manager_terminalization": 1,
-    "custom_agents.task_queue_safety": 4,
-    "custom_agents.task_state_transitions": 4,
-    "custom_tools.providers.context_memory": 2,
-    "custom_tools.providers.heartbeat": 1,
+FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {}
+MAX_R1_PRIVATE_FIELD_CHANNELS = 0
+MAX_R1_PRIVATE_FIELD_SITES = 0
+
+# Sibling shrink-only ratchet (C20): undeclared private attributes dynamically attached to or
+# read from R1 owner receivers (UniversalAgent, TaskManager, AgentProcessHost) outside their
+# owner module. Tracked as a counted, strictly shrink-only follow-up; includes 14 read-only
+# (never-written in prod) names, two of which (_remote_access_decider, _custody_window_guard
+# in custom_agents.access_runtime) are inactive Protocol 1.1/1.2 enforcers left untouched.
+FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE: dict[str, int] = {
+    "custom_agents.access_request_runtime": 4,
+    "custom_agents.access_runtime": 14,
+    "custom_agents.access_workflows": 2,
+    "custom_agents.agent_host": 16,
+    "custom_agents.agent_instantiation_service": 1,
+    "custom_agents.change_review_runtime": 5,
+    "custom_agents.change_writers": 2,
+    "custom_agents.context_debug_dump": 2,
+    "custom_agents.contract_drain": 3,
+    "custom_agents.contract_drain_state": 1,
+    "custom_agents.delegated_work_runtime": 4,
+    "custom_agents.internal_improvement_runtime": 14,
+    "custom_agents.lease_loss_wind_down": 2,
+    "custom_agents.orphaned_subtasks": 4,
+    "custom_agents.orphaned_work_takeover": 2,
+    "custom_agents.pending_report_runtime": 6,
+    "custom_agents.protocol1_control_work": 2,
+    "custom_agents.protocol1_reconnect_barrier": 2,
+    "custom_agents.protocol1_work": 10,
+    "custom_agents.record_busy_enrichment": 1,
+    "custom_agents.relayed_task_controls": 2,
+    "custom_agents.runtime_recovery": 11,
+    "custom_agents.shared_work_context": 3,
+    "custom_agents.shared_work_runtime": 12,
+    "custom_agents.stable_agent_identity": 3,
+    "custom_agents.strands_team": 1,
+    "custom_agents.subtask_watchdog_runtime": 4,
+    "custom_agents.task_queue_safety": 1,
+    "custom_agents.task_steering_runtime": 2,
+    "custom_agents.task_terminalization_runtime": 4,
+    "custom_agents.timed_wait_runtime": 5,
+    "custom_agents.tool_setup_run_runtime": 6,
+    "custom_agents.verified_sender": 4,
+    "custom_agents.work_ledger": 1,
+    "custom_agents.worker_handback_runtime": 4,
+    "custom_agents.worker_pool_controller": 1,
+    "custom_agents.worker_pool_limits": 2,
+    "custom_agents.worker_steering_hold": 4,
+    "custom_tools.providers.access_workflows": 2,
+    "custom_tools.providers.change_review": 2,
+    "custom_tools.providers.runtime_control": 2,
+    "custom_tools.providers.telemetry": 1,
+    "storage.tool_setup_run_repository": 2,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 10
-MAX_R1_PRIVATE_FIELD_SITES = 27
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES = 71
+MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES = 176
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -1697,6 +1739,73 @@ def test_r1_external_private_field_access_ratchet() -> None:
     )
     assert sites == MAX_R1_PRIVATE_FIELD_SITES, (
         f"R1 private-field site count changed to {sites} (recorded {MAX_R1_PRIVATE_FIELD_SITES})"
+    )
+
+
+def _count_dynamic_owner_private_attr_accesses(
+    trees_by_module: dict[str, ast.AST],
+) -> tuple[int, int, dict[str, int]]:
+    """Count undeclared private attributes dynamically attached to or read from R1 owner receivers (C20)."""
+    owner_fields = _collect_owner_private_fields(trees_by_module)
+    distinct_names: set[str] = set()
+    site_count = 0
+    by_module: dict[str, int] = {}
+    for mod, tree in trees_by_module.items():
+        hits: dict[str, set[tuple[str, int]]] = collections.defaultdict(set)
+        for node in ast.walk(tree):
+            recv: str | None = None
+            attr: str | None = None
+            if isinstance(node, ast.Attribute) and node.attr.startswith("_") and not node.attr.startswith("__"):
+                recv, attr = ast.unparse(node.value), node.attr
+            elif (
+                isinstance(node, ast.Call)
+                and (
+                    (isinstance(node.func, ast.Name) and node.func.id in {"getattr", "setattr", "hasattr", "delattr"})
+                    or (
+                        isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Name)
+                        and node.func.value.id == "object"
+                        and node.func.attr in {"__setattr__", "__getattribute__"}
+                    )
+                )
+                and len(node.args) > 1
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value.startswith("_")
+                and not node.args[1].value.startswith("__")
+            ):
+                recv, attr = ast.unparse(node.args[0]), node.args[1].value
+            if recv is None or attr is None:
+                continue
+            for cls, (owner_mod, receivers) in _R1_OWNERS.items():
+                if mod == owner_mod:
+                    continue
+                if recv in receivers and attr not in owner_fields[cls]:
+                    hits[cls].add((attr, node.lineno))
+                    distinct_names.add(attr)
+        if hits:
+            mod_sites = sum(len(sites) for sites in hits.values())
+            site_count += mod_sites
+            by_module[mod] = mod_sites
+    return len(distinct_names), site_count, by_module
+
+
+def test_dynamic_owner_private_attr_ratchet() -> None:
+    """Ensure undeclared dynamic private attributes on R1 owner receivers never grow (C20)."""
+    trees = {mod: _parsed_ast(path) for mod, path in _production_module_map().items()}
+    names, sites, by_module = _count_dynamic_owner_private_attr_accesses(trees)
+    _assert_shrink_only_counts(
+        by_module,
+        FROZEN_DYNAMIC_OWNER_PRIVATE_ATTR_SITES_BY_MODULE,
+        label="Dynamic undeclared owner private-attribute access",
+    )
+    assert names == MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES, (
+        f"Dynamic undeclared owner private-attribute name count changed to {names} "
+        f"(recorded {MAX_DYNAMIC_OWNER_PRIVATE_ATTR_NAMES})"
+    )
+    assert sites == MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES, (
+        f"Dynamic undeclared owner private-attribute site count changed to {sites} "
+        f"(recorded {MAX_DYNAMIC_OWNER_PRIVATE_ATTR_SITES})"
     )
 
 
@@ -3538,130 +3647,8 @@ _PHASE3A_ALL_PRIVATE_NAMES: frozenset[str] = frozenset(
     }
 )
 
-# Names not yet migrated in the current checkpoint; shrinks per checkpoint to empty by Checkpoint 5.
-_FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = _PHASE3A_ALL_PRIVATE_NAMES - frozenset(
-    {
-        # Checkpoint 2 migrated: HostRuntime (4) + UniversalAgent identity/lifecycle (2) + AgentStores (12).
-        # (_logger remains pending until TaskManager._logger migrates in Checkpoint 5.)
-        "_joined",
-        "_stop",
-        "_drain_started",
-        "_on_host_loop",
-        "_started_at",
-        "_should_exit",
-        "_ensure_schedule_store",
-        "_agent_state_store",
-        "_schedule_store",
-        "_conversation_store",
-        "_conversation_compactor",
-        "_conversation_artifact_offloader",
-        "_conversation_summary_generator",
-        "_memory_review_store",
-        "_pinned_memory_repository",
-        "_knowledge_repository",
-        "_memory_graph_repository",
-        "_memory_graph_degraded_reason",
-        # Checkpoint 3 migrated: PendingWorkState (9) + TurnExecutionState (11) +
-        # StrandsRuntimeParts (13) + 19 promoted methods.
-        "_pending_work_task",
-        "_pending_work_requested",
-        "_pending_work_failures",
-        "_pending_work_retry",
-        "_pending_work_timers",
-        "_owned_tasks",
-        "_scheduler_wake",
-        "_provider_cooldown_until",
-        "_provider_cooldown",
-        "_running_turns",
-        "_runtime_loop",
-        "_execution_lanes",
-        "_parallel_lanes",
-        "_interrupted_turn_sessions",
-        "_pending_interrupt_responses",
-        "_pending_proactive_task_steering",
-        "_processed_task_steering_ids",
-        "_consumed_task_steering_ids",
-        "_lead_steering_coordinator",
-        "_worker_hold_registry",
-        "_strands_agent",
-        "_strands_model",
-        "_strands_parts",
-        "_strands_generation",
-        "_person_models",
-        "_context_engine",
-        "_context_debug_dump_plugin",
-        "_mcp_server_failures",
-        "_skills_fingerprint",
-        "_skill_catalog_runtime_state",
-        "_configured_model_provider",
-        "_configured_model_id",
-        "_persistent_model_capabilities",
-        "_can_continue_pending_work",
-        "_continue_pending_work",
-        "_start_parallel_lanes",
-        "_execution_scope",
-        "_runtime_coordinator",
-        "_drain_due_turn_action_outbox",
-        "_dispatch_deferred_envelope",
-        "_check_and_process_next_task",
-        "_resume_interrupted_task_turn",
-        "_create_strands_agent",
-        "_new_strands_parts",
-        "_rebuild_runtime_llm_components",
-        "_refresh_skills_plugins",
-        "_configure_model",
-        "_configure_model_for_profile",
-        "_resolved_context_window_tokens",
-        "_resolved_max_tool_calls_per_task",
-        "_finalize_conversation_turn",
-        "_notify_context_after_turn",
-        # Checkpoint 4 migrated: Protocol1Collaborators (9) + AgentWorkerPoolState (6) +
-        # AgentRuntimeHousekeepingState (11) + _parse_iso_timestamp + 16 promoted methods.
-        "_agent_host",
-        "_protocol1_work_bridge",
-        "_protocol1_custody_coordinator",
-        "_custody_release",
-        "_local_team_runtime",
-        "_worker_launch",
-        "_worker_ready",
-        "_queue_pressure_notifications",
-        "_lease_loss_wind_down",
-        "_pool_draining",
-        "_pool_wait_started_at",
-        "_pool_missing_consumers_in_row",
-        "_pool_rate_limited_types",
-        "_pool_refusals_in_row",
-        "_worker_pool_snapshot",
-        "_liveness_observation",
-        "_agent_id_by_name",
-        "_ambiguous_team_names",
-        "_agent_row_prune_after",
-        "_decided_access_check_after",
-        "_orphaned_work_check_after",
-        "_orphaned_work_takeovers",
-        "_stop_reasons_by_task_id",
-        "_stop_reply_owner_counts",
-        "_untracked_subtask_warnings",
-        "_consume_stop_reason",
-        "_parse_iso_timestamp",
-        "_adopt_agent_id",
-        "_apply_task_processing_result",
-        "_build_team_routing_prompt_context",
-        "_ensure_nats_transport_adapter",
-        "_ensure_request_timezone",
-        "_handle_after_action_report",
-        "_handle_secure_credential_collection_result",
-        "_handle_task_request",
-        "_recovery_retry_deadline_seconds",
-        "_refresh_self_agent_state",
-        "_report_record_state",
-        "_resume_parent_task_if_ready",
-        "_runtime_resume_directive",
-        "_schedule_after_action_report_batch_review",
-        "_schedule_provider_cooldown_retry",
-        "_send_task_error_response",
-    }
-)
+# All 122 Phase 3A private names have been migrated and are permanently banned.
+_FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = frozenset()
 
 # Exact shrink-only (rel_path, receiver_or_kind, name) allowlist for unrelated non-self
 # references or domain string constants sharing generic private names (C07, C08).
@@ -3671,22 +3658,38 @@ _FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset
     {
         ("assistant_gateway/gateway.py", "<str>", "_joined"),
         ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
+        ("custom_agents/protocol1_work.py", "<str>", "_logger"),
+        ("custom_agents/task_records.py", "instance", "_logger"),
+        ("storage/objective_repository.py", "<str>", "_db_path"),
         ("team_services/custody.py", "self", "_schedule_store"),
         ("team_services/objectives.py", "self", "_schedule_store"),
         ("team_services/person_standing.py", "self", "_schedule_store"),
         ("team_services/tasks.py", "self", "_schedule_store"),
         ("team_services/team_view.py", "self", "_schedule_store"),
         ("tests/live_protocol1_work_support.py", "handle", "_stop"),
+        ("tests/scheduled_run_support.py", "store._repository", "_db_path"),
+        ("tests/test_conversation_attachments.py", "store", "_db_path"),
+        ("tests/test_conversation_compaction_bounds.py", "store", "_db_path"),
+        ("tests/test_focused_conversation_tool.py", "conversation_store", "_db_path"),
         ("tests/test_gateway_authority_tokens.py", "gw_host", "_joined"),
         ("tests/test_gateway_authority_tokens.py", "host_wrapper", "_joined"),
         ("tests/test_gateway_protocol1_work.py", "gmh", "_stop"),
         ("tests/test_gateway_protocol1_work.py", "gw_host", "_joined"),
+        ("tests/test_knowledge_curation_schedules.py", "world.manager.stores.schedule_store._repository", "_db_path"),
         ("tests/test_phase4_foundation_defects.py", "<kwarg>", "_joined"),
         ("tests/test_phase4_foundation_defects.py", "<str>", "_joined"),
         ("tests/test_phase4_foundation_defects.py", "fake_message_host", "_joined"),
+        ("tests/test_phase4_ledger_facts_and_questions.py", "br", "_logger"),
+        ("tests/test_phase4_ledger_facts_and_questions.py", "bridge", "_logger"),
+        ("tests/test_phase4_work_digest_and_intent.py", "br", "_logger"),
+        ("tests/test_phase4_work_ledger_and_labels.py", "bridge", "_logger"),
+        ("tests/test_phase4_worker_mediation.py", "bridge", "_logger"),
         ("tests/test_step7a_gateway_team_view.py", "mh", "_stop"),
         ("tests/test_step7b_protocol1_handbacks_and_redispatch.py", "env['custody_svc']", "_schedule_store"),
         ("tests/test_step7b_team_services_withdrawal_and_custody_decide.py", "ops", "_started_at"),
+        ("tests/test_step8_objectives_operations.py", "env['obj_ops']", "_logger"),
+        ("tests/test_step8_objectives_operations.py", "ops", "_logger"),
+        ("tests/test_step8_tasks_progress_probe_steer.py", "ops", "_logger"),
     }
 )
 

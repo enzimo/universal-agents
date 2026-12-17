@@ -196,7 +196,7 @@ def own_process_identity(agent: Any) -> str | None:
 
 def _state_store(agent: Any) -> AgentStateStore:
     return agent.stores.agent_state_store or AgentStateStore(
-        db_path=agent.task_manager._db_path,
+        db_path=agent.task_manager.db_path,
         logger=agent.logger,
         storage_settings=agent.task_manager.storage_settings,
     )

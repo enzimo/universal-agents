@@ -10,7 +10,7 @@ message.
 The test uses real parts end to end: the gateway's own upload storage
 (``assistant_gateway.inbound_attachments``), an Ed25519-signed task context
 for the person, the real admission path
-(``task_message_runtime._handle_task_request``), real SQLite task and
+(``task_message_runtime.handle_task_request``), real SQLite task and
 conversation stores, the lead's real ``DefaultContextEngine`` and the real
 tools. Turn 2 runs in a restarted lead over the same databases, so nothing
 depends on memory kept from turn 1.
@@ -134,7 +134,7 @@ def _lead(tmp_path: Path, layout: InstanceLayout):
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks, instance_root=str(layout.root))
     agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
-    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
+    agent.protocol1.blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent.supports_image_input = True
     # The engine reads the conversation store it was built with.
     agent._create_context_engine()
@@ -220,7 +220,7 @@ async def follow_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FollowU
             del max_bytes
             return blob_payloads[str(ref["sha256"])]
 
-    lead._blob_store = _BlobStore()
+    lead.protocol1.blob_store = _BlobStore()
     await _admit(lead, task_id=FOLLOW_UP, text="How often should I water the plant in that photo?", attachments=[])
     use_agent(lead, FOLLOW_UP)
     return _FollowUp(lead=lead, layout=layout, photo=stored.attachment, upload=stored.local_path)

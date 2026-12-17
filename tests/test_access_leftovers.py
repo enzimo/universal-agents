@@ -1513,7 +1513,10 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     foreign_req = _submit_waiting_request(
         worker, requester_agent_id="worker-prev", task_id=task_id, work_id=token.bound_to.id
     )
-    tm._task_archive_callbacks[:] = [lambda *_args: (_ for _ in ()).throw(RuntimeError("transient store error"))]
+    tm.lifecycle_callbacks.clear_archive_callbacks()
+    tm.lifecycle_callbacks.add_archive_callback(
+        lambda *_args: (_ for _ in ()).throw(RuntimeError("transient store error"))
+    )
     assert tm.fail_task(task_id, "Stopped by person.", GAP2_NOW.isoformat()) is True
     assert _store(worker).get_request(foreign_req.request_id).status is AccessRequestStatus.WAITING
 
@@ -1523,8 +1526,8 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     own_req = _submit_waiting_request(
         own_worker, requester_agent_id="worker-local-own", task_id=own_task, work_id=own_tok.bound_to.id
     )
-    own_tm._task_terminal_callbacks[:] = []
-    own_tm._task_archive_callbacks[:] = []
+    own_tm.lifecycle_callbacks.clear_terminal_callbacks()
+    own_tm.lifecycle_callbacks.clear_archive_callbacks()
     assert own_tm.cancel_task(own_task, "local_cancel", GAP2_NOW.isoformat()) is True
     assert _store(own_worker).get_request(own_req.request_id).status is AccessRequestStatus.WAITING
 
@@ -1547,7 +1550,7 @@ async def test_gap2_c03_recovery_withdraws_finished_task_requests_when_archive_c
     periodic_req = _submit_waiting_request(
         worker2, requester_agent_id="worker-prev-2", task_id=task_id_2, work_id=token2.bound_to.id
     )
-    tm2._task_archive_callbacks[:] = []
+    tm2.lifecycle_callbacks.clear_archive_callbacks()
     assert tm2.cancel_task(task_id_2, "Stopped.", GAP2_NOW.isoformat()) is True
     assert _store(worker2).get_request(periodic_req.request_id).status is AccessRequestStatus.WAITING
 
@@ -1616,8 +1619,8 @@ def test_f4_custody_cleanup_clauses_pinned_independently(tmp_path: Path, case: s
             else None
         )
         if trigger == "recovery":
-            tm._task_terminal_callbacks[:] = []
-            tm._task_archive_callbacks[:] = []
+            tm.lifecycle_callbacks.clear_terminal_callbacks()
+            tm.lifecycle_callbacks.clear_archive_callbacks()
         assert tm.cancel_task(task_id, "ended", GAP2_NOW.isoformat()) is True
         if trigger == "recovery":
             withdrawn = access_runtime.withdraw_requests_of_finished_tasks(
@@ -1738,7 +1741,10 @@ async def test_f6_ending_task_stops_waiting_tool_setup_runs_on_archive_and_recov
         _call_set_up_tools(lead2, [GITHUB], ToolCall("tu-f6-recovery", "set_up_tools"), purpose="check GitHub")
     await pause_turn(lead2, raised2.value.interrupt)
     run2 = the_run(lead2)
-    lead2.task_manager._task_archive_callbacks[:] = [lambda *_a: (_ for _ in ()).throw(RuntimeError("store glitch"))]
+    lead2.task_manager.lifecycle_callbacks.clear_archive_callbacks()
+    lead2.task_manager.lifecycle_callbacks.add_archive_callback(
+        lambda *_a: (_ for _ in ()).throw(RuntimeError("store glitch"))
+    )
     assert lead2.task_manager.cancel_task("task-lead", "Stopped.", GAP2_NOW.isoformat()) is True
     assert run_repository(lead2).get(run2.run_id).status == RUN_WAITING
 
@@ -1811,7 +1817,7 @@ async def test_f8_periodic_sweep_isolates_earlier_errors_and_deduplicates_no_cus
     worker1, tm1, tok1 = _make_custody_agent(db_path, agent_id="worker-f8-1", task_id=t_sweep)
     _seed_custody_row(db_path, task_id=t_sweep, holder_agent_id="worker-f8-1", stop_requested=True)
     req_sweep = _submit_waiting_request(worker1, requester_agent_id="worker-prev", task_id=t_sweep, work_id=tok1.bound_to.id)
-    tm1._task_archive_callbacks[:] = []
+    tm1.lifecycle_callbacks.clear_archive_callbacks()
     assert tm1.cancel_task(t_sweep, "stopped", GAP2_NOW.isoformat()) is True
 
     # Task 2: archived without custody row with foreign request (should warn only once across passes).
@@ -1899,7 +1905,7 @@ async def test_c16_auth_off_recovery_stops_waiting_setup_runs_on_startup_and_swe
     )
 
     # Drop archive callbacks so cancel leaves the setup run waiting.
-    lead.task_manager._task_archive_callbacks[:] = []
+    lead.task_manager.lifecycle_callbacks.clear_archive_callbacks()
     assert lead.task_manager.cancel_task("task-lead", "Stopped by person.", GAP2_NOW.isoformat()) is True
     assert run_repository(lead).get(run_sweep.run_id).status == RUN_WAITING
     await access_request_runtime.resume_decided_access_waits(lead, now=3_000.0)
@@ -1916,7 +1922,7 @@ async def test_c16_auth_off_recovery_stops_waiting_setup_runs_on_startup_and_swe
         _call_set_up_tools(lead2, [GITHUB], ToolCall("tu-c16-startup", "set_up_tools"), purpose="check GitHub")
     await pause_turn(lead2, raised2.value.interrupt)
     run_startup = the_run(lead2)
-    lead2.task_manager._task_archive_callbacks[:] = []
+    lead2.task_manager.lifecycle_callbacks.clear_archive_callbacks()
     assert lead2.task_manager.cancel_task("task-lead", "Stopped by person.", GAP2_NOW.isoformat()) is True
     assert run_repository(lead2).get(run_startup.run_id).status == RUN_WAITING
 

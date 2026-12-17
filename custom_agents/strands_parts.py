@@ -15,7 +15,7 @@ one agent:
 Two turns sharing them would unload each other's groups and write each
 other's registries. A turn finds its parts through its work record
 (``custom_tools.runtime_context.TaskWork.strands``); outside a turn the
-agent's main parts serve (``UniversalAgent._strands_parts``).
+agent's main parts serve (``UniversalAgent.strands_runtime.strands_parts``).
 
 ``replace_before_next_turn`` marks parts whose Strands agent still holds an
 interrupt that no session will resume (or that a session holds until its
@@ -29,7 +29,7 @@ fail on it the same way. Saving the session sets it again, and a finished
 resume clears it (``task_steering_runtime._mark_strands_resumable``).
 
 ``generation`` is the agent's model generation the parts were built for
-(``UniversalAgent._strands_generation``): a turn whose parts are older than the
+(``UniversalAgent.strands_runtime.strands_generation``): a turn whose parts are older than the
 agent's model rebuilds them before its next model call
 (``custom_agents.turn_registry.pin_turn_strands``).
 """

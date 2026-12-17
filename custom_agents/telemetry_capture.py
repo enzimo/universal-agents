@@ -767,9 +767,9 @@ def resolve_telemetry_context(
     top_level_task_id: Optional[str] = None
     tm = getattr(agent, "task_manager", None) if agent is not None else None
     lookup_tid = resolved_task_id or parent_task_id
-    if lookup_tid and tm is not None and hasattr(tm, "_get_top_level_task_id"):
+    if lookup_tid and tm is not None and hasattr(tm, "get_top_level_task_id"):
         try:
-            top_level_task_id = _clean_optional_str(tm._get_top_level_task_id(lookup_tid))
+            top_level_task_id = _clean_optional_str(tm.get_top_level_task_id(lookup_tid))
         except Exception:  # noqa: BLE001
             top_level_task_id = None
     p1_root = (

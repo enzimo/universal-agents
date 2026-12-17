@@ -4,7 +4,7 @@ When a ``set_up_tools`` run ends while the task's paused turn is still in
 memory, the answer waits for the task's lane. The task's saved record of the
 wait (its ``tool_setup_run`` blocker) stays, marked, and only the answer the
 resumed turn takes removes it, just before that turn runs
-(``task_steering_runtime._resume_interrupted_task_turn``). Real TaskManager
+(``task_steering_runtime.resume_interrupted_task_turn``). Real TaskManager
 and setup-run store (SQLite); the paused turn is a stand-in session and the
 resumed turn a stub, so the tests see what is saved when the turn starts.
 """

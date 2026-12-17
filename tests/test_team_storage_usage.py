@@ -176,7 +176,7 @@ def test_measure_team_manager_side_and_record_manager_usage_do_not_create_tables
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     assert tables == {"sentinel"}
 
-    # record_manager_usage with _knowledge_repository=None must not create knowledge tables either.
+    # record_manager_usage with stores.knowledge_repository=None must not create knowledge tables either.
     agent = SimpleNamespace(
         id="lead_1",
         team_id=TEAM,

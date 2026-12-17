@@ -846,7 +846,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
     monkeypatch.setattr(delegated_work_runtime, "current_holders", lambda _agent, _root, ids: {i: "worker_1" for i in ids})
 
     async def _run() -> None:
-        # Sequence 1: Follow-up guidance during a running resumed turn (session still in _interrupted_turn_sessions).
+        # Sequence 1: Follow-up guidance during a running resumed turn (session still in turn_execution.interrupted_turn_sessions).
         lead1 = _lead(tmp_path / "s1")
         info1 = lead1.task_manager.add_task("root_s1", to_named_agent_type=None)
         lead1.task_manager.add_task("sub_s1", parent_task_id="root_s1", to_named_agent_type="Researcher")
@@ -868,7 +868,7 @@ def test_c13_interrupt_answer_routing_and_deduplication_all_four_sequences(
         assert [item.steering_id for item in lead1.turn_execution.pending_proactive_task_steering["root_s1"]] == ["steer_s2"]
         assert forwarded == []
 
-        # Sequence 2: Second message while an answer s1 is queued in _pending_interrupt_responses.
+        # Sequence 2: Second message while an answer s1 is queued in turn_execution.pending_interrupt_responses.
         lead2 = _lead(tmp_path / "s2")
         info2 = lead2.task_manager.add_task("root_s2", to_named_agent_type=None)
         _ask_requester(info2, started=NOW - timedelta(minutes=5), asked=NOW - timedelta(minutes=1))
@@ -1203,7 +1203,7 @@ def test_f14_accept_person_steer_rejects_stopping_task_and_concurrent_duplicate_
 
 
 def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """F6 / CON-3: transient DB failure does not poison _processed_task_steering_ids, and live resume persists recovery directive."""
+    """F6 / CON-3: transient DB failure does not poison turn_execution.processed_task_steering_ids, and live resume persists recovery directive."""
 
     from custom_agents.protocol1_control_work import DecodedTaskSteer
     from custom_agents.requester_waits import (
@@ -1227,7 +1227,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         TaskHistoryType,
     )
 
-    # Case A: transient DB error during recovery branch leaves _processed_task_steering_ids clean so redelivery succeeds!
+    # Case A: transient DB error during recovery branch leaves turn_execution.processed_task_steering_ids clean so redelivery succeeds!
     manager = TaskManager(db_path=str(tmp_path / "f6_a.db"))
     manager.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
     task = Task(task_id="task_f6_a", task_type=MessageMetaType.REQUEST)
@@ -1373,7 +1373,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         # Durable recovery directive was persisted BEFORE returning ANSWER_TAKEN_LIVE!
         assert "Ship the report now" in (manager_b.read_runtime_resume_directive("task_f6_b") or "")
 
-        # Simulate crash before _resume_interrupted_task_turn runs: fresh TaskManager + recover_task_states.
+        # Simulate crash before resume_interrupted_task_turn runs: fresh TaskManager + recover_task_states.
         manager_restarted = TaskManager(db_path=str(tmp_path / "f6_b.db"))
         manager_restarted.set_owner_identity("lead_1", "TeamArchitect", TEAM, "TeamArchitect")
         manager_restarted.runtime_snapshot_coordinator.restore_runtime_state()

@@ -1400,7 +1400,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
     delivery_refs = DeliveryRefs(TEAM, b"test-delivery-ref-key-0123456789")
     dref = delivery_refs.ref("web:alice:c31")
 
-    # Start a dedicated event loop on a separate OS thread to simulate UniversalAgent._runtime_loop.
+    # Start a dedicated event loop on a separate OS thread to simulate UniversalAgent.turn_execution.runtime_loop.
     agent_loop = asyncio.new_event_loop()
     agent_loop_ready = threading.Event()
     agent_thread_id: dict[str, int] = {}
@@ -2610,7 +2610,7 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
     replacement_lead.named_agent_type = "TeamArchitect"
     replacement_lead.protocol1.work_bridge = bridge
     state_store = AgentStateStore(
-        db_path=replacement_lead.task_manager._db_path,
+        db_path=replacement_lead.task_manager.db_path,
         storage_settings=replacement_lead.task_manager.storage_settings,
     )
     stale_seen = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
@@ -2732,7 +2732,7 @@ async def test_c45_paused_agent_keeps_pulling_protocol1_inbox_while_record_accep
 async def test_c46_admit_request_refuses_non_replay_status_instead_of_coercing_to_new(
     tmp_path: Path,
 ) -> None:
-    """C46: build_agent_protocol1_work_bridge._admit_request raises TypeError if _handle_task_request
+    """C46: build_agent_protocol1_work_bridge._admit_request raises TypeError if handle_task_request
     returns None or a non-ReplayStatus instead of silently coercing it to ReplayStatus.NEW."""
 
     from unittest.mock import AsyncMock
@@ -3542,7 +3542,7 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
     lead_agent.is_team_lead = True
     lead_agent.protocol1.work_bridge = bridge
     state_store = AgentStateStore(
-        db_path=lead_agent.task_manager._db_path,
+        db_path=lead_agent.task_manager.db_path,
         storage_settings=lead_agent.task_manager.storage_settings,
     )
     stale_ts = (clock.now - timedelta(hours=2)).isoformat()
@@ -4247,7 +4247,7 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
         lead_agent.is_team_lead = True
         lead_agent.protocol1.work_bridge = bridge
         state_store = AgentStateStore(
-            db_path=lead_agent.task_manager._db_path,
+            db_path=lead_agent.task_manager.db_path,
             storage_settings=lead_agent.task_manager.storage_settings,
         )
         stale_ts = (clock.now - timedelta(hours=2)).isoformat()

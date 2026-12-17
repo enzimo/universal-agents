@@ -368,7 +368,7 @@ class MiniTaskManager:
         self._cancelled: set[str] = set()
         self._archived: dict[str, Any] = {}
         self._parents: dict[str, str] = {}
-        self._logger = logging.getLogger("test.mini_tm")
+        self.logger = logging.getLogger("test.mini_tm")
 
     def add_task(
         self,
@@ -482,7 +482,7 @@ class MiniTaskManager:
         _ = task_id
         return None
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         return None
 
     def record_execution_graph_cancelled(self, **kwargs: Any) -> None:

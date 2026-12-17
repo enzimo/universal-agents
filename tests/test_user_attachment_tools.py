@@ -101,7 +101,7 @@ def _set_person_agent(
             instance_root=str(layout.root),
             workspace_dir=str(layout.workspaces_dir),
             stores=AgentStoreRegistry(),
-            _blob_store=blob_store,
+            blob_store=blob_store,
             turn_execution=AgentTurnExecutionState(),
             test_task_id="task_1",  # the tool calls are this task's turn
         )

@@ -72,7 +72,7 @@ def list_archived_tasks(limit: int = 10, status: str = "") -> str:
     )
     return json.dumps(
         {
-            "db_path": agent.task_manager._db_path,
+            "db_path": agent.task_manager.db_path,
             "returned": len(archived_tasks),
             "tasks": archived_tasks,
         },
@@ -108,7 +108,7 @@ def list_conversations(limit: int = 10) -> str:
     )
     return json.dumps(
         {
-            "db_path": agent.task_manager._db_path,
+            "db_path": agent.task_manager.db_path,
             "returned": len(conversations),
             "conversations": conversations,
         },

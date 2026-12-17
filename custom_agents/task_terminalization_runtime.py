@@ -961,8 +961,8 @@ async def _finalize_recovered_failed_turn(
         else:
             finalized_ok = True
     elif callable(notify_context):
-        # UniversalAgent._finalize_conversation_turn already calls
-        # _notify_context_after_turn; only call it directly when absent.
+        # UniversalAgent.finalize_conversation_turn already calls
+        # notify_context_after_turn; only call it directly when absent.
         try:
             await notify_context(task_info=task_info, task_status=ProgressState.FAILED.value)
         except asyncio.CancelledError:

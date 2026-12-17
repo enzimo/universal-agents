@@ -494,7 +494,7 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
 
     The resumed turn uses the work-session wiring a manager has (the real
     coordinator and start notes). Its outbox records the decisions it is given
-    and answers for the task; ``_apply_task_processing_result`` is recorded,
+    and answers for the task; ``apply_task_processing_result`` is recorded,
     not run. Returns the turn's result and the decisions carried out.
     """
 

@@ -181,7 +181,7 @@ class _MiniTaskManager:
             human_interaction_blockers={},
         )
         self._terminal_callbacks: list[Any] = []
-        self._logger = logging.getLogger("test.a3.tm")
+        self.logger = logging.getLogger("test.a3.tm")
 
     def get_task_info(self, task_id: str) -> Any:
         return self._tasks.get(task_id)
@@ -235,7 +235,7 @@ class _MiniTaskManager:
         if task_id not in self.task_state.task_queue:
             self.task_state.task_queue.append(task_id)
 
-    def _check_queue_backlog_warning(self) -> None:
+    def check_queue_backlog_warning(self) -> None:
         return None
 
     def add_task_terminal_callback(self, cb: Any) -> None:
@@ -1523,7 +1523,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
 async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30_commit_window_hold_flushes_safe_point(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """C29 + C30: Stop during commit-time hold cancels before outbox even if _stop_reasons_by_task_id is empty; hold during commit stays turn-active and flushes safe_point after commit."""
+    """C29 + C30: Stop during commit-time hold cancels before outbox even if runtime_housekeeping.stop_reasons_by_task_id is empty; hold during commit stays turn-active and flushes safe_point after commit."""
 
     from custom_agents.context_engine import AssembledContext
     from custom_agents.strands_agent import UniversalAgent
@@ -1640,7 +1640,7 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
         ]
     )
 
-    # --- Part 1 (C29): Stop arrives during commit-time hold wait BEFORE _stop_reasons_by_task_id is set ---
+    # --- Part 1 (C29): Stop arrives during commit-time hold wait BEFORE runtime_housekeeping.stop_reasons_by_task_id is set ---
     sub_c29 = _make_subtask_info("sub_c29", state=ProgressState.IN_PROGRESS)
     worker1, bridge1, tm1 = _make_worker_agent({"sub_c29": sub_c29})
     worker1.runtime_housekeeping.stop_reasons_by_task_id = {}  # Real raise_if_stop_requested sees NO stop reason yet!
@@ -1692,7 +1692,7 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
         await asyncio.sleep(0.02)
     assert [a["stage_type"] for a in bridge1.accounts] == ["immediate", "safe_point"]
 
-    # Simulate control plane calling mark_stopped BEFORE stop_task_execution writes _stop_reasons_by_task_id!
+    # Simulate control plane calling mark_stopped BEFORE stop_task_execution writes runtime_housekeeping.stop_reasons_by_task_id!
     reg1.mark_stopped("sub_c29")
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(turn_task, timeout=2.0)
@@ -1767,7 +1767,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     """C33: Real handle_task_stop -> stop_task_execution + handle_interrupted_turn -> cancel_task_tree_locally
     on a turn waiting at the steering-hold commit barrier preserves the stop's own reason, never duplicates
     replies (and sends zero premature replies on awaiting_custody), executes zero outbox commits, and leaves
-    no unconsumed entry in agent._stop_reasons_by_task_id."""
+    no unconsumed entry in agent.runtime_housekeeping.stop_reasons_by_task_id."""
 
     from dataclasses import fields
 
@@ -2070,8 +2070,8 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     monkeypatch: pytest.MonkeyPatch,
     awaiting_custody: bool,
 ) -> None:
-    """C38: When a running turn registered in _running_turns outlasts ACTIVE_STOP_GRACE_SECONDS,
-    handle_task_stop's finally block preserves _stop_reasons_by_task_id until handle_interrupted_turn
+    """C38: When a running turn registered in turn_execution.running_turns outlasts ACTIVE_STOP_GRACE_SECONDS,
+    handle_task_stop's finally block preserves runtime_housekeeping.stop_reasons_by_task_id until handle_interrupted_turn
     consumes it — yielding exactly 1 cancel reply with the real reason (0 on awaiting_custody)."""
 
     from custom_agents.control_runtime import handle_interrupted_turn

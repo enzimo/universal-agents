@@ -702,7 +702,7 @@ def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(
     )
     agent = _minimal_agent_for_admission(tmp_path, storage, is_team_lead=True, agent_type="TeamArchitect")
 
-    # Stub non-identity admission side-effects so _handle_task_request exercises real async identity admission.
+    # Stub non-identity admission side-effects so handle_task_request exercises real async identity admission.
     monkeypatch.setattr("custom_agents.task_message_runtime._custody_for_new_task", AsyncMock(return_value=SimpleNamespace(admit=True, takeover_from=None, reason="free")))
     async def _admit_immediate(_s: Any, admit: Any, *_a: Any) -> Any:
         return await admit()

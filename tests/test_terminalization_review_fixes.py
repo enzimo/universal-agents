@@ -303,7 +303,7 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
             team_id=TEAM,
             named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
             task_manager=mgr,
-            logger=mgr._logger,
+            logger=mgr.logger,
             finalize_conversation_turn=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
             send_task_error_response=AsyncMock(),
@@ -595,7 +595,11 @@ async def test_f4_stale_custody_moved_and_late_refusal_preserve_held_terminal_ta
 
 class _AwaitingHost(TaskManagerTerminalizationMixin):
     def __init__(self) -> None:
-        self._logger = logging.getLogger("f5_test")
+        from custom_agents.task_runtime_state import ArchivedLineageCache, TaskLifecycleCallbackRegistry
+
+        self.logger = logging.getLogger("f5_test")
+        self.lifecycle_callbacks = TaskLifecycleCallbackRegistry()
+        self.archived_lineage = ArchivedLineageCache()
         self.runtime_snapshot_coordinator = SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
 
 
@@ -1163,7 +1167,7 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
         team_id=TEAM,
         named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
         task_manager=mgr,
-        logger=mgr._logger,
+        logger=mgr.logger,
         notify_context_after_turn=AsyncMock(),
         send_task_error_response=_flaky_send,
         stores=AgentStoreRegistry(

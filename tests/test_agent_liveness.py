@@ -287,9 +287,9 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
     """Two agents of one type start together; the one that loses must keep starting."""
     held_work(team, owner="gone_owner", signed=True)
     report(team, "rival")  # alive: the loser's second read must not take the rival's work
-    rival = TaskManager(db_path=team.task_manager._db_path)
+    rival = TaskManager(db_path=team.task_manager.db_path)
     rival.set_owner_identity(agent_id="rival", agent_name="rival", team_id="team", named_agent_type="Worker")
-    starting = TaskManager(db_path=team.task_manager._db_path)
+    starting = TaskManager(db_path=team.task_manager.db_path)
     starting.set_owner_identity(agent_id="starting", agent_name="starting", team_id="team", named_agent_type="Worker")
     store = starting.runtime_state_store
     read = store.load_task_runtime_by_owner

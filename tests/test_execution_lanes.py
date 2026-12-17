@@ -229,7 +229,7 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
     """An agent with the real lane gate, release callback, start pass and lane workers.
 
     ``queued`` lists the lanes with a queued task; ``next_task(lane)`` stands for
-    starting the lane's next task (``_check_and_process_next_task``).
+    starting the lane's next task (``check_and_process_next_task``).
     """
 
     lanes = AgentExecutionLanes()
@@ -268,7 +268,7 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
             async with lanes.hold(lane):
                 yield
         finally:
-            # Like UniversalAgent._execution_scope, which reports the agent's
+            # Like UniversalAgent.execution_scope, which reports the agent's
             # state after the release, so the worker ends a little later.
             await asyncio.sleep(0.01)
 

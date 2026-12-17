@@ -988,7 +988,7 @@ def _hopeless_timed_wait_snapshot(
         return None
     if answer_held(blocker):
         return None
-    if task_id in (agent.turn_execution.pending_interrupt_responses or {}):
+    if task_id in agent.turn_execution.pending_interrupt_responses:
         return None
     pending_subtasks = tuple(manager.get_pending_subtasks(task_id))
     return task_info, blocker, pending_subtasks

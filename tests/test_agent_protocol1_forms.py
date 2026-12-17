@@ -1368,7 +1368,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             correlation={"form_id": form_id, "task_id": task_id, "agent_id": "lead", "reply_edge": "web"},
         )
 
-        # While _runtime_loop is None, handle_agent_outbox_expired raises retryable RuntimeError and does not admit.
+        # While turn_execution.runtime_loop is None, handle_agent_outbox_expired raises retryable RuntimeError and does not admit.
         agent.turn_execution.runtime_loop = None
         with pytest.raises(RuntimeError, match="not running"):
             await handle_agent_outbox_expired(
@@ -1379,7 +1379,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
             )
         assert len(agent.deferred_inbox) == 0
 
-        # Once _runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
+        # Once turn_execution.runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
         agent.turn_execution.runtime_loop = asyncio.get_running_loop()
         agent.should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
         await handle_agent_outbox_expired(
@@ -1507,7 +1507,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     finally:
         agent_p1_work.register_expired_tool_setup_handler(orig_handler)
 
-    # 2. _runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
+    # 2. turn_execution.runtime_loop is None never runs on host.loop and causes _report_expired to schedule retry (FA-2 / CON-2).
     ran_on_host: list[bool] = []
 
     async def _spy_handler(*_args: Any) -> None:

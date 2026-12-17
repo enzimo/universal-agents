@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -184,6 +184,13 @@ class AgentStoresHost(Protocol):
     def ensure_schedule_store(self) -> Any: ...
 
 
+class DeferredInboxView(Protocol):
+    """Read-only view of queued messages waiting in an agent's deferred inbox."""
+
+    @property
+    def messages(self) -> Sequence[Any]: ...
+
+
 class AgentPendingWorkHost(Protocol):
     """Narrow agent view for pending-work drain and owned-task scheduling helpers."""
 
@@ -202,6 +209,6 @@ class AgentPendingWorkHost(Protocol):
     @property
     def turn_execution(self) -> TurnExecutionState: ...
     @property
-    def deferred_inbox(self) -> Any: ...
+    def deferred_inbox(self) -> DeferredInboxView: ...
     async def continue_pending_work(self) -> bool: ...
     async def start_parallel_lanes(self) -> None: ...

@@ -944,7 +944,7 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
     assert agent.is_executing is False
 
     # 3. Parallel-lane nested deferred-message turn (drain_lane_messages -> process_llm_interaction
-    # without going through _check_and_process_next_task): STILL announces busy before model & idle after!
+    # without going through check_and_process_next_task): STILL announces busy before model & idle after!
     timeline.clear()
     nested_task = Task(task_id="task_b5_par2", task_type=MessageMetaType.REQUEST, problem_statement="Parallel 2")
     agent.task_manager.add_task(
@@ -953,7 +953,7 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
         par_meta,
         owner_person_id="owner",
     )
-    # Mark already WAITING so _check_and_process_next_task won't pick it up; deferred message triggers the turn.
+    # Mark already WAITING so check_and_process_next_task won't pick it up; deferred message triggers the turn.
     agent.task_manager.update_main_task_state(
         "task_b5_par2",
         ProgressState.WAITING,
@@ -1001,7 +1001,7 @@ async def test_b5_parallel_lane_announces_busy_before_model_no_spurious_idle_sta
     assert post_announces[-1] == ("announce", "idle", False)
     assert agent.is_executing is False
 
-    # 4. Direct _check_and_process_next_task(parallel_lane) without pre-held lane also announces busy -> idle.
+    # 4. Direct check_and_process_next_task(parallel_lane) without pre-held lane also announces busy -> idle.
     timeline.clear()
     agent.deferred_inbox = None
     direct_par = Task(task_id="task_b5_par3", task_type=MessageMetaType.REQUEST, problem_statement="Direct parallel")
@@ -1029,7 +1029,7 @@ async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_sco
 ) -> None:
     """C25: A parallel-lane resumed interrupted turn (not calling process_llm_interaction) announces
     busy once before its resumed model call and idle once after the lane ends; a turn nested inside
-    an already-announcing _execution_scope produces exactly one busy announcement."""
+    an already-announcing execution_scope produces exactly one busy announcement."""
 
     import custom_agents.strands_agent as strands_agent_mod
 
@@ -1064,7 +1064,7 @@ async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_sco
 
     monkeypatch.setattr(strands_agent_mod, "resume_interrupted_task_turn", _fake_resume_interrupted)
 
-    # 1. Parallel lane runs _resume_interrupted_task_turn (which enters nested _execution_scope):
+    # 1. Parallel lane runs resume_interrupted_task_turn (which enters nested execution_scope):
     # busy is announced EXACTLY ONCE before resumed_model_enter, idle EXACTLY ONCE after lane ends!
     await run_parallel_lane(agent, parallel_lane("task_c25_res"))
 
@@ -1077,7 +1077,7 @@ async def test_c25_parallel_lane_resumed_interrupt_announces_busy_and_nested_sco
     assert post_announces == [("announce", "idle", False)]
     assert agent.is_executing is False
 
-    # 2. A turn nested inside an already-announcing _execution_scope produces EXACTLY ONE busy notice.
+    # 2. A turn nested inside an already-announcing execution_scope produces EXACTLY ONE busy notice.
     timeline.clear()
     nested_main = Task(task_id="task_c25_nested", task_type=MessageMetaType.REQUEST, problem_statement="Nested")
     agent.task_manager.add_task(
@@ -1238,7 +1238,7 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
             }
         ]
 
-        # 3. Even when _agent_state_store is None, query_agent_state(live="true") without target_agent
+        # 3. Even when stores.agent_state_store is None, query_agent_state(live="true") without target_agent
         # succeeds using the verified TeamViewReader roster, and skips offline roster entries (C28)!
         from custom_messages.wire.encoding import format_timestamp
         from team_services.team_view import TEAM_VIEW_RECORD, team_view_roster_key

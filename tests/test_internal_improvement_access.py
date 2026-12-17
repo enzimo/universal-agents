@@ -385,7 +385,7 @@ def _team_lead(world, store: ScheduleStore) -> SimpleNamespace:
 
 
 def _admit(world, lead, meta: MessageMeta) -> MessageMeta:
-    """What the team lead's admission does (task_message_runtime._handle_task_request)."""
+    """What the team lead's admission does (task_message_runtime.handle_task_request)."""
 
     admitted = sign_system_escalation(lead, meta, task_id=ESCALATION_TASK)
     world.tasks.add_task(Task(task_id=ESCALATION_TASK, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)

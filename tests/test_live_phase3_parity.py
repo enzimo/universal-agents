@@ -3310,7 +3310,7 @@ async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
     tmp_path: Path,
     isolated_broker: Any,  # noqa: F811 - pytest fixture
 ) -> None:
-    """F3 + F1 live proof: real gateway -> NATS -> team_services -> AgentProtocol1WorkBridge -> real _handle_task_request.
+    """F3 + F1 live proof: real gateway -> NATS -> team_services -> AgentProtocol1WorkBridge -> real handle_task_request.
 
     Covers:
     1. Genuine inline request with conversation_id, replied_message (offset sent_at, padded author_name), and attachment.

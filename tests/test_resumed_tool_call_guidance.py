@@ -240,7 +240,7 @@ async def _send_guidance(runtime: SimpleNamespace, *, while_waiting: bool = True
     )
     assert runtime.turn_execution.pending_proactive_task_steering[TASK][0].guidance_text == GUIDANCE
     if while_waiting:
-        # The resume sets the task running again (_resume_interrupted_task_turn).
+        # The resume sets the task running again (resume_interrupted_task_turn).
         manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, _now())
 
 

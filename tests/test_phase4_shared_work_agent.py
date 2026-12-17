@@ -1411,7 +1411,7 @@ def test_c39c_claim_granted_replaces_held_fallback_timeout_or_releases_and_c40_a
         assert delay is not None and abs(delay - FALLBACK_GRACE_SECONDS) < 0.1
         assert len(tm.operations_runtime.calls) == ops_before + 1
 
-        # End-time fallback fires while lane is busy -> holds fallback timed_out in _pending_interrupt_responses!
+        # End-time fallback fires while lane is busy -> holds fallback timed_out in turn_execution.pending_interrupt_responses!
         due = ends_by + timedelta(seconds=FALLBACK_GRACE_SECONDS + 1)
         assert await resume_due_shared_work_waits(agent, now=due) == 1
         held_fallback = agent.turn_execution.pending_interrupt_responses["task_fb_live"]

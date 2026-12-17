@@ -196,7 +196,7 @@ class StrandsInterruptedTurnSession:
     # releases it (TurnStartNotes). Lost with the session at a restart, when
     # the notes are still saved and the task's fresh turn reads them again.
     start_notes: Optional[TurnStartNotes] = None
-    # True once ``_resume_interrupted_task_turn`` has popped the answer and is running
+    # True once ``resume_interrupted_task_turn`` has popped the answer and is running
     # the resumed turn. Keeps follow-up messages out of ``turn_execution.pending_interrupt_responses``
     # while the session still holds ``strands`` for rotation tracking (C13).
     resuming: bool = False
@@ -644,7 +644,7 @@ async def _take_interrupt_response(
         if restart_allowed:
             # CON-3: Durably persist the received interrupt answer BEFORE returning
             # ANSWER_TAKEN_LIVE (and before JetStream ACK) so a crash before
-            # _resume_interrupted_task_turn executes recovers the answer on restart.
+            # resume_interrupted_task_turn executes recovers the answer on restart.
             await agent.task_manager.operations_runtime.run(
                 agent.task_manager.append_runtime_resume_directive,
                 task_id,
@@ -1255,7 +1255,7 @@ async def send_interrupt_request_for_result(
     ]
     # Only local waits (access requests, tool setup runs, timed waits) pause a
     # Strands turn on protocol 1. Upstream Strands interrupts are not supported;
-    # fail cleanly BEFORE mutating _interrupted_turn_sessions,
+    # fail cleanly BEFORE mutating turn_execution.interrupted_turn_sessions,
     # INTERRUPT_REQUEST_EVENT, or ProgressState.WAITING so the task is never
     # stranded in WAITING.
     access_interrupts = [record for record in interrupt_records if _is_access_request(record)]

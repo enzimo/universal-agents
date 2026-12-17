@@ -47,7 +47,7 @@ def _checkpointed_timer(tmp_path, *, schedule_changes=None):
         owner_canonical_user_id="objective-user",
     )
     agent = _make_agent(tmp_path, task_manager=manager)
-    agent.stores.schedule_store = ScheduleStore(db_path=manager._db_path)
+    agent.stores.schedule_store = ScheduleStore(db_path=manager.db_path)
     info = manager.get_task_info(task.task_id)
     schedule = _build_objective_work_schedule(
         agent,

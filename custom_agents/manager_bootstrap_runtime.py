@@ -351,7 +351,7 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     heartbeat_source_id = str(config.get("heartbeat_source_id") or "").strip()
     if heartbeat_source_id:
         heartbeat_store = HeartbeatStore(
-            db_path=agent.task_manager._db_path,
+            db_path=agent.task_manager.db_path,
             logger_=agent.logger,
             storage_settings=agent.task_manager.storage_settings,
         )

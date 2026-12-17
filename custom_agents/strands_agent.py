@@ -1297,13 +1297,13 @@ class UniversalAgent(BaseModel):
         self.task_manager.set_activity_emitter(self.emit_activity_event)
         shared_storage_settings = self.task_manager.storage_settings
         self.stores.conversation_store = ConversationStore(
-            db_path=self.task_manager._db_path,
+            db_path=self.task_manager.db_path,
             artifacts_dir=agent_layout(self).conversation_artifacts_dir,
             logger=self.logger,
             storage_settings=shared_storage_settings,
         )
         self.stores.memory_review_store = MemoryReviewStore(
-            db_path=self.task_manager._db_path,
+            db_path=self.task_manager.db_path,
             logger=self.logger,
             storage_settings=shared_storage_settings,
         )
@@ -1701,7 +1701,7 @@ class UniversalAgent(BaseModel):
         )
         effective_top_level_task_id = (
             top_level_task_id
-            or self.task_manager._get_top_level_task_id(
+            or self.task_manager.get_top_level_task_id(
                 effective_task_id or effective_parent_task_id
             )
         )
@@ -2506,7 +2506,7 @@ class UniversalAgent(BaseModel):
     def ensure_schedule_store(self) -> ScheduleStore:
         if self.stores.schedule_store is None:
             self.stores.schedule_store = ScheduleStore(
-                db_path=self.task_manager._db_path,
+                db_path=self.task_manager.db_path,
                 logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
                 default_cron_timezone=self.instance_timezone,
@@ -2984,7 +2984,7 @@ class UniversalAgent(BaseModel):
         review_task_id = batch.scheduled_review_task_id or new_id("task_aar_review")
         if self.stores.schedule_store is None:
             self.stores.schedule_store = ScheduleStore(
-                db_path=self.task_manager._db_path,
+                db_path=self.task_manager.db_path,
                 logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
                 default_cron_timezone=self.instance_timezone,
@@ -4122,7 +4122,7 @@ class UniversalAgent(BaseModel):
         """A Strands agent of its own for a parallel lane (custom_agents.execution_lanes_runtime).
 
         ``loaded`` carries the groups the lane's request loaded over to a
-        rebuilt agent, as ``_create_strands_agent`` does for the main one.
+        rebuilt agent, as ``create_strands_agent`` does for the main one.
         """
         return build_strands_parts(self, agent_class=Agent, loaded=loaded)
 
@@ -4379,7 +4379,7 @@ class UniversalAgent(BaseModel):
             # Every agent refreshes its own status row here (custom_agents.agent_liveness);
             # who else is on the team comes from the team's agent records (custom_agents.team_directory).
             self.stores.agent_state_store = AgentStateStore(
-                db_path=self.task_manager._db_path,
+                db_path=self.task_manager.db_path,
                 logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
             )
@@ -5247,7 +5247,7 @@ class UniversalAgent(BaseModel):
             is_team_lead=bool(self.is_team_lead),
             max_waits_per_task=MAX_WAITS_PER_TASK,
             blob_store=(
-                getattr(self, "_blob_store", None)
+                self.protocol1.blob_store
                 or getattr(self.protocol1.work_bridge, "_blob_store", None)
             ),
         ))

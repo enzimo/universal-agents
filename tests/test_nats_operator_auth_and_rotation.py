@@ -508,7 +508,7 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                             AssertionError("worker must not create a new NatsTransportAdapter")
                         ),
                     )
-                    self.task_manager = SimpleNamespace(_db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
+                    self.task_manager = SimpleNamespace(db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
                     self.should_exit = asyncio.Event()
                     self.stores = AgentStoreRegistry()
                     self.pending_work = AgentPendingWorkState()

@@ -449,7 +449,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
     assert "- Agent ID: worker-stable-02" in worker_block
     assert contact_texts["worker"] in worker_block
 
-    # Idempotent refresh when agent.id changes (simulating _adopt_agent_id).
+    # Idempotent refresh when agent.id changes (simulating adopt_agent_id).
     stub_agent = SimpleNamespace(
         id="auto-tmp-1111",
         name="Researcher-1111",
@@ -521,7 +521,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
     assert contact_texts["worker"] in live_prompt
     assert "Custom worker instructions." in live_prompt
 
-    # Verify real UniversalAgent._build_system_prompt and _adopt_agent_id update system_prompt + context_engine idempotently.
+    # Verify real UniversalAgent._build_system_prompt and adopt_agent_id update system_prompt + context_engine idempotently.
     from custom_agents.strands_agent import UniversalAgent
 
     ua_stub = SimpleNamespace(

@@ -221,6 +221,8 @@ class AgentProtocol1Collaborators(_PydanticInstanceHolder):
     queue_pressure_notifications: QueuePressureNotifications | None = None
     # Set once this worker loses its launch lease; see lease_loss_wind_down.
     lease_loss_wind_down: LeaseLossWindDown | None = None
+    # Explicit blob store override used when no live work_bridge supplies one.
+    blob_store: Any = None
 
 
 @dataclass(slots=True, repr=False)

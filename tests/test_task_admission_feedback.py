@@ -211,7 +211,7 @@ async def test_internal_review_backlog_uses_only_its_owners_configured_notificat
 async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_expired_now(
     tmp_path, monkeypatch
 ):
-    """F10 (EA-2): real on_nats_delivery -> _handle_task_request admits a queued task whose
+    """F10 (EA-2): real on_nats_delivery -> handle_task_request admits a queued task whose
     token was valid at JetStream stored_at even though it has already expired at arrival time."""
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_transport.protocol1.authority_tokens import root_task_token
@@ -282,7 +282,7 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
 async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     tmp_path, monkeypatch
 ):
-    """F10 (EA-2): real protocol 1 bridge -> _handle_task_request refuses a queued task whose
+    """F10 (EA-2): real protocol 1 bridge -> handle_task_request refuses a queued task whose
     token had already expired before JetStream stored_at."""
     from custom_agents.pending_work_runtime import close_pending_work
     from custom_transport.protocol1.authority_tokens import root_task_token

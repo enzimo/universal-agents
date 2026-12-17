@@ -1434,7 +1434,7 @@ async def test_c24_restart_rearm_and_admission_window_custody_confirmed_for_pool
         cancelled=set(),
         plans_enabled=False,
         objectives_enabled=False,
-        logger=tm_after._logger,
+        logger=tm_after.logger,
     )
     tm_after.task_state.tasks.update(restored.task_state.tasks)
     tm_after.task_state.task_queue.extend(restored.task_state.task_queue)
@@ -2197,7 +2197,7 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
         )
     assert del_repo.get(TEAM, "sub_c27").status == DELEGATED_QUEUED
 
-    # 2. Stopped or None _runtime_loop raises retryable RuntimeError and leaves subtask untouched.
+    # 2. Stopped or None turn_execution.runtime_loop raises retryable RuntimeError and leaves subtask untouched.
     stopped_loop = asyncio.new_event_loop()
     stopped_loop.close()
     for bad_loop in (None, stopped_loop):
@@ -2250,7 +2250,7 @@ async def test_c27_expired_delegated_task_request_retries_unavailable_loop_and_w
 async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_owned_task(
     tmp_path: Path,
 ) -> None:
-    """C28: _fail_expired_delegated_task_request schedules _resume_parent_task_if_ready via start_owned_task
+    """C28: _fail_expired_delegated_task_request schedules resume_parent_task_if_ready via start_owned_task
     so the shared outbox drainer returns immediately and transient LLM errors cannot block mark_failure_reported."""
 
     from custom_agents.delegated_work_runtime import delegated_tasks, record_publication

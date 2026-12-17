@@ -182,10 +182,10 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     lead = SimpleNamespace(id="lead", team_id="team", task_manager=manager, logger=logging.getLogger(__name__))
     record_publication(lead, subtask_id="child", parent_task_id="parent", named_agent_type="Worker", target_agent_name=None, publish_sequence=1)
     delegated_tasks(lead).record_claim(team_id="team", task_id="child", worker_agent_id="old_worker", worker_agent_name="Old worker", claimed_at=datetime.now(timezone.utc))
-    worker = TaskManager(db_path=manager._db_path)
+    worker = TaskManager(db_path=manager.db_path)
     worker.set_owner_identity("current_worker", "Current worker", "team", "Worker")
     assert worker.add_task(child.model_copy(deep=True), MessageHeader(), MessageMeta(), owner_person_id=None)
-    _seed_team_custody(manager._db_path, team_id="team", task_id="child", holder_agent_id="current_worker")
+    _seed_team_custody(manager.db_path, team_id="team", task_id="child", holder_agent_id="current_worker")
     if worker_finished:
         worker.complete_task("child", datetime.now(timezone.utc).isoformat())
     await handle_delegated_task_claimed(

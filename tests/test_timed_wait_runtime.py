@@ -270,7 +270,7 @@ async def _run_real_scheduler_pass(agent: Any, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(scheduled_runtime, "_report_stuck_work_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "_emit_scheduled_telemetry_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "check_stuck_work", AsyncMock(), raising=False)
-    # Ensure agent has _scheduler_last_prune_at / _worker_launch None so _scheduler_pass runs cleanly.
+    # Ensure agent has _scheduler_last_prune_at / protocol1.worker_launch None so _scheduler_pass runs cleanly.
     if not (agent.protocol1.worker_launch is not None):
         agent.protocol1.worker_launch = None
     if not hasattr(agent, "is_heartbeat_enabled"):
@@ -477,7 +477,7 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     )
     record_human_interaction_blocker(before.task_manager, "task-already-due", due_rec)
 
-    # Simulate restart at +5m: brand-new TaskManager on same SQLite, empty _interrupted_turn_sessions.
+    # Simulate restart at +5m: brand-new TaskManager on same SQLite, empty turn_execution.interrupted_turn_sessions.
     now_box[0] = BASE_TIME + timedelta(minutes=5)
     restarted_mgr = TaskManager(db_path=str(db_path))
     restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")

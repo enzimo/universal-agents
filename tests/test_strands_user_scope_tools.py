@@ -38,7 +38,7 @@ class _FakeTaskManager:
 
         self.operations_runtime = TaskOperationRuntime()
         self._canonical_user_id = canonical_user_id
-        self._db_path = "task_history.db"
+        self.db_path = "task_history.db"
         # Signed once, as the gateway signs a request: every call is the same request.
         self.task_context = (
             signed_task_token(canonical_user_id, team_id=TEAM, roles=("member",), root_task_id=self.current_task_id)

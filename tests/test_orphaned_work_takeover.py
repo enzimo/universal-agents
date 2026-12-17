@@ -199,7 +199,7 @@ async def _run_series_to_give_up(lead, owner: str, start: datetime, clock: float
 
 def _saved_at(lead, owner: str, when: datetime) -> None:
     """Set when the owner last saved its work (saves stamp the current time)."""
-    with sqlite3.connect(lead.task_manager._db_path) as connection:
+    with sqlite3.connect(lead.task_manager.db_path) as connection:
         changed = connection.execute(
             "UPDATE active_task_runtime SET updated_at = ? WHERE owner_agent_id = ?", (when.isoformat(), owner)
         ).rowcount

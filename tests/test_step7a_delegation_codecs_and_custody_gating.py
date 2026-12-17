@@ -691,7 +691,7 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
         cancelled=set(),
         plans_enabled=False,
         objectives_enabled=False,
-        logger=manager._logger,
+        logger=manager.logger,
     )
     restored_info = restored.task_state.tasks["task_p1_pool"]
     assert restored_info.protocol1_custody is True and restored_info.awaiting_custody is True

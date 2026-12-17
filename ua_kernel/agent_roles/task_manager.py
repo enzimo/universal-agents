@@ -70,7 +70,22 @@ class TaskCommands(Protocol):
     def logger(self) -> logging.Logger: ...
     def enqueue_task(self, task_id: str, *, front: bool = False) -> bool: ...
     def update_main_task_state(self, task_id: str, new_state: Any, timestamp: str) -> bool: ...
-    def append_history_entry(self, task_id: str, summary: str, **kwargs: Any) -> Any: ...
+    def append_history_entry(
+        self,
+        task_id: str,
+        summary: str,
+        *,
+        source: Any = ...,
+        entry_type: Any = ...,
+        importance: Any = ...,
+        timestamp: str | None = None,
+        agent_name: str | None = None,
+        agent_id: str | None = None,
+        related_task_id: str | None = None,
+        plan_step_id: str | None = None,
+        tracks_to_plan: bool | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> Any: ...
     def mark_terminal_requester_notified(
         self, task_id: str, *, clear_awaiting_custody: bool = False
     ) -> None: ...
@@ -94,7 +109,21 @@ class TaskCommands(Protocol):
         spaced_pass: bool = False,
         defer_archive_until_notified: bool = False,
     ) -> Any: ...
-    def build_history_entry(self, summary: str, **kwargs: Any) -> Any: ...
+    def build_history_entry(
+        self,
+        summary: str,
+        *,
+        source: Any = ...,
+        entry_type: Any = ...,
+        importance: Any = ...,
+        timestamp: str | None = None,
+        agent_name: str | None = None,
+        agent_id: str | None = None,
+        related_task_id: str | None = None,
+        plan_step_id: str | None = None,
+        tracks_to_plan: bool | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> Any: ...
     def take_main_slot(self, task_id: str, timestamp: str) -> None: ...
 
 

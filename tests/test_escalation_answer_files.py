@@ -186,7 +186,7 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
     agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
     from tests.conversation_attachment_support import _TestUploadDirBlobStore
 
-    agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
+    agent.protocol1.blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent._create_context_engine()
     return agent
 
@@ -555,7 +555,7 @@ class _WorkerTurns:
 
 
 def _restarted_worker(worker: Any, tmp_path: Path) -> TaskManager:
-    manager = TaskManager(db_path=worker.task_manager._db_path)
+    manager = TaskManager(db_path=worker.task_manager.db_path)
     manager.set_owner_identity(worker.id, "Researcher", TEAM, WORKER_TYPE)
     assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     return manager
