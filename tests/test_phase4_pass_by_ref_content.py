@@ -722,6 +722,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
 
     import base64
     import hashlib
+    import json
 
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader
@@ -817,10 +818,15 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     assert put_calls == 1
     assert sent_delegations[1]["root_request_blob_ref"] == ref1
 
-    # Materializing a short root task that carries knowledge_view preserves it inside root_request.json.
-    from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
+    # C03/C38: materializing a short root task for delegation omits knowledge_view from root_request.json.
+    from custom_messages.contracts.knowledge_view_v1 import KnowledgeView, KnowledgeViewSelection
 
-    kv = KnowledgeView(page="team/q4-revenue", revision=3, title="Q4 Revenue")
+    kv = KnowledgeView(
+        page="personal/private-notes",
+        revision=3,
+        title="Private Notes",
+        selection=KnowledgeViewSelection(text="Sensitive note", char_count=14, shortened=False),
+    )
     root_kv_meta = MessageMeta(
         gateway_context=GatewayContext(delivery_ref="dr_short_kv", canonical_user_id="alice")
     )
@@ -857,9 +863,11 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
     )
     ref_kv = sent_delegations[-1]["root_request_blob_ref"]
     assert ref_kv is not None
+    raw_kv_blob = json.loads((await blobs.get(ref_kv, max_bytes=1024 * 1024)).decode("utf-8"))
+    assert "knowledge_view" not in raw_kv_blob
     decoded_kv_root = await decode_root_request_blob(blobs, ref_kv)  # type: ignore[arg-type]
     assert decoded_kv_root.instructions == "Check EU Q4 revenue."
-    assert decoded_kv_root.knowledge_view == {"page": "team/q4-revenue", "revision": 3, "title": "Q4 Revenue"}
+    assert decoded_kv_root.knowledge_view is None
 
 
 def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_validation(
