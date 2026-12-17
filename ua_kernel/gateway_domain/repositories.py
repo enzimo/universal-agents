@@ -137,6 +137,16 @@ class SessionRepository(Protocol):
 
     def get_session_by_alias(self, session_alias: str) -> SessionRecord | None: ...
 
+    def find_web_chat_session_by_alias_prefix(
+        self,
+        *,
+        owner_canonical_user_id: str,
+        channel_name: str,
+        chat_id: str,
+        alias_prefix: str,
+        include_archived: bool = True,
+    ) -> SessionRecord | None: ...
+
     def resolve_session_reference(
         self,
         reference: str,

@@ -45,9 +45,15 @@ from assistant_gateway.application.knowledge_health import (
     GatewayKnowledgeHealthAndExport,
     KnowledgeExportBusyError,
 )
-from assistant_gateway.application.knowledge_pages import GatewayKnowledgeRefused
+from assistant_gateway.application.knowledge_pages import (
+    KNOWLEDGE_OFF_TEXT,
+    GatewayKnowledgeRefused,
+)
 from assistant_gateway.application.route_context import GatewayRouteContextV1
-from assistant_gateway.application.website_application import WebsiteGatewayApplication
+from assistant_gateway.application.website_application import (
+    GatewaySessionAliasConflict,
+    WebsiteGatewayApplication,
+)
 from assistant_gateway.interactive_apps.website_handlers.operations import WebsiteKnowledgeHandlersOperations
 from assistant_gateway.interactive_apps.website_handlers.workspace_download import (
     build_content_disposition,
@@ -211,6 +217,18 @@ def _parse_format_query(raw: str | None) -> ExportFormat | None:
         return None
 
 
+def _ask_thread_session_payload(session: Any) -> dict[str, Any] | None:
+    if session is None:
+        return None
+    return {
+        "session_key": session.session_key,
+        "session_alias": session.session_alias,
+        "conversation_id": session.conversation_id,
+        "updated_at": session.updated_at,
+        "parallel_thread": session.parallel_thread,
+    }
+
+
 class WebsiteKnowledgeHandlers:
     """The Knowledge page's routes (module docstring)."""
 
@@ -233,6 +251,83 @@ class WebsiteKnowledgeHandlers:
         self._signed_in(request)
         return self.operations._permission_json_response(
             {"status": "ok", "enabled": self.application.knowledge.enabled}
+        )
+
+    @staticmethod
+    def _registered_owner(web_session: WebChatSession) -> str:
+        owner = str(web_session.canonical_user_id or "").strip()
+        if not owner:
+            raise web.HTTPForbidden(
+                text="Sign in with a registered user account to use the Knowledge Base."
+            )
+        return owner
+
+    def _read_ask_thread_sync(self, owner: str) -> tuple[Any, str]:
+        session = self.application.sessions.find_knowledge_ask_session(
+            owner_canonical_user_id=owner,
+        )
+        event_cursor = self.application.transcripts.snapshot_cursor()
+        return session, event_cursor
+
+    def _ensure_ask_thread_sync(
+        self, owner: str, display_name: str | None
+    ) -> tuple[Any, str]:
+        result = self.application.sessions.find_or_create_knowledge_ask_session(
+            owner_canonical_user_id=owner,
+            display_name=display_name,
+        )
+        event_cursor = self.application.transcripts.snapshot_cursor()
+        return result, event_cursor
+
+    async def get_ask_thread(self, request: web.Request) -> web.Response:
+        """Find the signed-in person's active Knowledge Ask thread without creating or reopening one."""
+
+        web_session = self._signed_in(request)
+        owner = self._registered_owner(web_session)
+        if not self.application.knowledge.enabled:
+            return self._refused("knowledge_off", KNOWLEDGE_OFF_TEXT)
+        session, event_cursor = await asyncio.to_thread(self._read_ask_thread_sync, owner)
+        return self.operations._permission_json_response(
+            {
+                "status": "ok",
+                "canonical_user_id": owner,
+                "session": _ask_thread_session_payload(session),
+                "event_cursor": event_cursor,
+            }
+        )
+
+    async def ensure_ask_thread(self, request: web.Request) -> web.Response:
+        """Find, reopen if archived, or create the signed-in person's Knowledge Ask thread.
+
+        Owner and display name come strictly from the signed-in browser session,
+        never from the request body. Protected by cookie session, Origin,
+        Sec-Fetch-Site, and X-UA-Permission-CSRF write checks.
+        """
+
+        web_session = self.operations._require_permission_write_authority(request)
+        owner = self._registered_owner(web_session)
+        if not self.application.knowledge.enabled:
+            return self._refused("knowledge_off", KNOWLEDGE_OFF_TEXT)
+        try:
+            result, event_cursor = await asyncio.to_thread(
+                self._ensure_ask_thread_sync,
+                owner,
+                web_session.display_name,
+            )
+        except GatewaySessionAliasConflict as exc:
+            raise web.HTTPConflict(
+                text="Could not create an Ask thread right now. Try again."
+            ) from exc
+        return self.operations._permission_json_response(
+            {
+                "status": "ok",
+                "canonical_user_id": owner,
+                "session": _ask_thread_session_payload(result.session),
+                "created": result.created,
+                "reopened": result.reopened,
+                "event_cursor": event_cursor,
+            },
+            status=201 if result.created else 200,
         )
 
     async def list_pages(self, request: web.Request) -> web.Response:

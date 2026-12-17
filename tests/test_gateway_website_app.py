@@ -3360,3 +3360,378 @@ async def test_web_chat_ask_fixture_enforces_real_knowledge_service_permissions(
         assert "revision 99" in (await resp_bad_rev.text())
         assert len(gateway.sent_user_messages) == 1
 
+
+class _MultiUserKnowledgeStatefulFakeGateway(_StatefulFakeGateway):
+    """Multi-user real-store gateway test harness for Ask thread resolution (C49)."""
+
+    def __init__(
+        self,
+        state_store: GatewayStateStore,
+        tokens: dict[str, tuple[str, str]],
+        *,
+        knowledge_enabled: bool = True,
+    ) -> None:
+        super().__init__(state_store)
+        self._tokens = dict(tokens)
+        self.knowledge = SimpleNamespace(enabled=knowledge_enabled)
+
+    def resolve_web_user_token(self, raw_token: str):
+        entry = self._tokens.get(raw_token)
+        if entry is None:
+            return None
+        canonical_user_id, display_name = entry
+        return SimpleNamespace(
+            user=SimpleNamespace(
+                canonical_user_id=canonical_user_id,
+                display_name=display_name,
+            )
+        )
+
+
+async def _sign_in_browser_with_csrf(
+    client: TestClient,
+    token: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Sign in via /api/web-chat/auth and return (read_headers, write_headers)."""
+
+    auth = await client.post("/api/web-chat/auth", json={"token": token})
+    assert auth.status == 200, await auth.text()
+    auth_body = await auth.json()
+    cookie_val = auth.cookies["ua_web_chat_session"].value
+    # Clear the shared aiohttp cookie jar so explicit per-person Cookie headers stay isolated.
+    client.session.cookie_jar.clear()
+    csrf = auth_body["permission_csrf_token"]
+    origin = f"http://{client.host}:{client.port}"
+    read_headers = {"Cookie": f"ua_web_chat_session={cookie_val}"}
+    write_headers = {
+        **read_headers,
+        "Origin": origin,
+        "Sec-Fetch-Site": "same-origin",
+        "X-UA-Permission-CSRF": csrf,
+    }
+    return read_headers, write_headers
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_multi_person_archived_beyond_100_display_rename_and_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: real-store server-side Ask thread works per person, reopens archived, beats 100-row cap, keeps old name, and disambiguates collisions."""
+
+    from assistant_gateway.application.website_services import knowledge_ask_thread_code
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    tokens = {
+        "tok_alice_1": ("user_alice_1", "Alice"),
+        "tok_alice_1_renamed": ("user_alice_1", "Alice Renamed"),
+        "tok_bob": ("user_bob", "Bob"),
+        "tok_alice_2": ("user_alice_2", "Alice"),
+    }
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(store, tokens)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        alice1_read, alice1_write = await _sign_in_browser_with_csrf(client, "tok_alice_1")
+        bob_read, bob_write = await _sign_in_browser_with_csrf(client, "tok_bob")
+        alice2_read, alice2_write = await _sign_in_browser_with_csrf(client, "tok_alice_2")
+
+        # 1. Read-only GET before creation returns session=None and creates no rows.
+        pre_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice1_read)
+        assert pre_get.status == 200
+        pre_body = await pre_get.json()
+        assert pre_body["session"] is None
+        assert pre_body["canonical_user_id"] == "user_alice_1"
+        assert store.list_sessions(owner_canonical_user_id="user_alice_1") == []
+
+        # 2. Person A (Alice 1) creates her Ask thread; spoofed body owner/display_name are ignored.
+        a1_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_write,
+            json={"owner_canonical_user_id": "user_bob", "display_name": "Spoofed"},
+        )
+        assert a1_post.status == 201
+        a1_body = await a1_post.json()
+        assert a1_body["created"] is True
+        assert a1_body["reopened"] is False
+        assert a1_body["canonical_user_id"] == "user_alice_1"
+        a1_key = a1_body["session"]["session_key"]
+        assert a1_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert store.get_session(a1_key).owner_canonical_user_id == "user_alice_1"
+
+        # 3. Person B (Bob) creates his own Ask thread without conflicting with Alice 1.
+        bob_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=bob_write,
+            json={},
+        )
+        assert bob_post.status == 201
+        bob_body = await bob_post.json()
+        bob_key = bob_body["session"]["session_key"]
+        assert bob_key != a1_key
+        assert bob_body["session"]["session_alias"] == "Ask · Knowledge · Bob"
+        assert store.get_session(bob_key).owner_canonical_user_id == "user_bob"
+
+        # 4. Person C (Alice 2, same display name 'Alice') collides on base alias -> gets stable person code.
+        a2_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice2_write,
+            json={},
+        )
+        assert a2_post.status == 201
+        a2_body = await a2_post.json()
+        a2_key = a2_body["session"]["session_key"]
+        expected_a2_alias = f"Ask · Knowledge · Alice · {knowledge_ask_thread_code('user_alice_2')}"
+        assert a2_body["session"]["session_alias"] == expected_a2_alias
+        assert a2_key not in {a1_key, bob_key}
+
+        # Second call by Alice 2 reuses her exact suffixed thread.
+        a2_again = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice2_write,
+            json={},
+        )
+        assert a2_again.status == 200
+        a2_again_body = await a2_again.json()
+        assert a2_again_body["created"] is False
+        assert a2_again_body["session"]["session_key"] == a2_key
+        assert a2_again_body["session"]["session_alias"] == expected_a2_alias
+
+        # 5. Archiving Alice 1's Ask thread via the real archive route: GET sees None, POST reopens it.
+        archive_resp = await client.post(
+            f"/api/web-chat/sessions/{a1_key}/archive",
+            headers=alice1_read,
+        )
+        assert archive_resp.status == 200
+        assert store.get_session(a1_key).status == "archived"
+
+        after_archive_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice1_read)
+        assert after_archive_get.status == 200
+        assert (await after_archive_get.json())["session"] is None
+
+        reopen_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_write,
+            json={},
+        )
+        assert reopen_post.status == 200
+        reopen_body = await reopen_post.json()
+        assert reopen_body["created"] is False
+        assert reopen_body["reopened"] is True
+        assert reopen_body["session"]["session_key"] == a1_key
+        assert reopen_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert store.get_session(a1_key).status == "active"
+
+        # 6. Beyond the 100 most recent Web Chat threads: Bob adds 105 newer sessions; Ask still finds Bob's original thread.
+        for idx in range(105):
+            store.create_session(
+                session_key=f"website:web-chat:bob-extra-{idx:03d}",
+                conversation_id=f"conv-bob-extra-{idx:03d}",
+                manager_agent_id="manager_1",
+                channel_name="website",
+                user_id="user_bob",
+                chat_id="web-chat",
+                owner_canonical_user_id="user_bob",
+            )
+        bob_list = await client.get("/api/web-chat/sessions", headers=bob_read)
+        assert bob_list.status == 200
+        listed_keys = {item["session_key"] for item in (await bob_list.json())["sessions"]}
+        assert len(listed_keys) == 100
+        assert bob_key not in listed_keys
+
+        bob_get_after_100 = await client.get("/api/web-chat/knowledge/ask-thread", headers=bob_read)
+        assert bob_get_after_100.status == 200
+        assert (await bob_get_after_100.json())["session"]["session_key"] == bob_key
+
+        bob_post_after_100 = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=bob_write,
+            json={},
+        )
+        assert bob_post_after_100.status == 200
+        bob_post_after_100_body = await bob_post_after_100.json()
+        assert bob_post_after_100_body["created"] is False
+        assert bob_post_after_100_body["session"]["session_key"] == bob_key
+        assert bob_post_after_100_body["session"]["session_alias"] == "Ask · Knowledge · Bob"
+
+        # 7. Display name change: Alice 1 signs in as 'Alice Renamed' -> existing Ask thread keeps 'Ask · Knowledge · Alice'.
+        _, alice1_renamed_write = await _sign_in_browser_with_csrf(client, "tok_alice_1_renamed")
+        renamed_post = await client.post(
+            "/api/web-chat/knowledge/ask-thread",
+            headers=alice1_renamed_write,
+            json={},
+        )
+        assert renamed_post.status == 200
+        renamed_body = await renamed_post.json()
+        assert renamed_body["created"] is False
+        assert renamed_body["session"]["session_key"] == a1_key
+        assert renamed_body["session"]["session_alias"] == "Ask · Knowledge · Alice"
+
+        # GET for Alice 2 still returns only Alice 2's own thread.
+        a2_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=alice2_read)
+        assert a2_get.status == 200
+        assert (await a2_get.json())["session"]["session_key"] == a2_key
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_concurrent_creates_adopt_one_thread_real_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: concurrent POSTs hitting SQLite UNIQUE(session_alias) converge cleanly with zero orphan rows."""
+
+    import asyncio
+    import threading
+    from assistant_gateway.application.website_services import knowledge_ask_thread_code
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    tokens = {
+        "tok_alice": ("user_alice", "Alice"),
+        "tok_clara_1": ("user_clara_1", "Clara"),
+        "tok_clara_2": ("user_clara_2", "Clara"),
+    }
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(store, tokens)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    # Synchronize the first two concurrent create_session calls right before INSERT
+    # so both requests pass the pre-checks and genuinely race on SQLite's UNIQUE constraint.
+    from ua_kernel.gateway_domain.sessions import SessionAliasAlreadyExistsError
+
+    barrier_holder: dict[str, threading.Barrier | None] = {"barrier": threading.Barrier(2, timeout=5)}
+    barrier_lock = threading.Lock()
+    barrier_hits = {"count": 0}
+    alias_conflicts = {"count": 0}
+    real_create_session = store.session_repository.create_session
+
+    def _synchronized_create_session(*args, **kwargs):
+        with barrier_lock:
+            active_barrier = barrier_holder["barrier"]
+            should_wait = active_barrier is not None and barrier_hits["count"] < 2
+            if should_wait:
+                barrier_hits["count"] += 1
+        if should_wait and active_barrier is not None:
+            active_barrier.wait()
+        try:
+            return real_create_session(*args, **kwargs)
+        except SessionAliasAlreadyExistsError:
+            with barrier_lock:
+                alias_conflicts["count"] += 1
+            raise
+
+    monkeypatch.setattr(store.session_repository, "create_session", _synchronized_create_session)
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # Subcase A: same person (two tabs) racing on first Ask create -> adopt ONE thread, zero orphans.
+        _, tab1_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+        _, tab2_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        r1, r2 = await asyncio.gather(
+            client.post("/api/web-chat/knowledge/ask-thread", headers=tab1_headers, json={}),
+            client.post("/api/web-chat/knowledge/ask-thread", headers=tab2_headers, json={}),
+        )
+        assert sorted([r1.status, r2.status]) == [200, 201]
+        assert alias_conflicts["count"] == 1
+        b1, b2 = await r1.json(), await r2.json()
+        assert b1["session"]["session_key"] == b2["session"]["session_key"]
+        assert b1["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert b2["session"]["session_alias"] == "Ask · Knowledge · Alice"
+        assert sorted([b1["created"], b2["created"]]) == [False, True]
+        alice_rows = store.list_sessions(owner_canonical_user_id="user_alice")
+        assert len(alice_rows) == 1
+        assert alice_rows[0].session_key == b1["session"]["session_key"]
+
+        # Subcase B: two different people both named 'Clara' racing simultaneously -> one gets base name,
+        # the other hits SQLite UNIQUE conflict, re-reads own sessions (None), and creates coded suffix.
+        with barrier_lock:
+            barrier_holder["barrier"] = threading.Barrier(2, timeout=5)
+            barrier_hits["count"] = 0
+            alias_conflicts["count"] = 0
+
+        _, clara1_headers = await _sign_in_browser_with_csrf(client, "tok_clara_1")
+        _, clara2_headers = await _sign_in_browser_with_csrf(client, "tok_clara_2")
+
+        rc1, rc2 = await asyncio.gather(
+            client.post("/api/web-chat/knowledge/ask-thread", headers=clara1_headers, json={}),
+            client.post("/api/web-chat/knowledge/ask-thread", headers=clara2_headers, json={}),
+        )
+        assert rc1.status == 201
+        assert rc2.status == 201
+        assert alias_conflicts["count"] == 1
+        bc1, bc2 = await rc1.json(), await rc2.json()
+        assert bc1["session"]["session_key"] != bc2["session"]["session_key"]
+        aliases = {
+            "user_clara_1": bc1["session"]["session_alias"],
+            "user_clara_2": bc2["session"]["session_alias"],
+        }
+        assert "Ask · Knowledge · Clara" in aliases.values()
+        suffixed_user = next(u for u, a in aliases.items() if a != "Ask · Knowledge · Clara")
+        assert aliases[suffixed_user] == f"Ask · Knowledge · Clara · {knowledge_ask_thread_code(suffixed_user)}"
+        assert len(store.list_sessions(owner_canonical_user_id="user_clara_1")) == 1
+        assert len(store.list_sessions(owner_canonical_user_id="user_clara_2")) == 1
+
+
+@pytest.mark.asyncio
+async def test_knowledge_ask_thread_auth_csrf_origin_and_knowledge_off_enforcement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C49: /api/web-chat/knowledge/ask-thread enforces cookie auth, CSRF/Origin on POST, registered user, and knowledge.enabled."""
+
+    config = _config(tmp_path)
+    _enable_web_chat(config, monkeypatch)
+    store = GatewayStateStore(str(tmp_path / "gateway.db"))
+    gateway = _MultiUserKnowledgeStatefulFakeGateway(
+        store,
+        {"tok_alice": ("user_alice", "Alice")},
+        knowledge_enabled=True,
+    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    async with TestClient(TestServer(app.build_app())) as client:
+        # 1. Unauthenticated requests -> 401.
+        assert (await client.get("/api/web-chat/knowledge/ask-thread")).status == 401
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", json={})).status == 401
+
+        read_headers, write_headers = await _sign_in_browser_with_csrf(client, "tok_alice")
+
+        # 2. Missing or wrong CSRF token on POST -> 403.
+        no_csrf = {k: v for k, v in write_headers.items() if k != "X-UA-Permission-CSRF"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=no_csrf, json={})).status == 403
+        bad_csrf = {**write_headers, "X-UA-Permission-CSRF": "wrong-token"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=bad_csrf, json={})).status == 403
+
+        # 3. Cross-origin POST -> 403.
+        bad_origin = {**write_headers, "Origin": "https://evil.example"}
+        assert (await client.post("/api/web-chat/knowledge/ask-thread", headers=bad_origin, json={})).status == 403
+
+        # 4. Non-cookie Authorization header -> 403.
+        auth_hdr = {**read_headers, "Authorization": "Bearer something"}
+        assert (await client.get("/api/web-chat/knowledge/ask-thread", headers=auth_hdr)).status == 403
+
+        # 5. Unbound (non-registered) bootstrap session -> 403.
+        config_unbound = _config(tmp_path / "unbound")
+        config_unbound.user.canonical_user_id = None
+        _enable_web_chat(config_unbound, monkeypatch)
+        unbound_app = InternalWebsiteInteractiveApp(config_unbound, gateway=gateway, bridge=SimpleNamespace())
+        async with TestClient(TestServer(unbound_app.build_app())) as unbound_client:
+            unbound_read, unbound_write = await _sign_in_browser_with_csrf(unbound_client, "uaweb_test_token")
+            assert (await unbound_client.get("/api/web-chat/knowledge/ask-thread", headers=unbound_read)).status == 403
+            assert (
+                await unbound_client.post("/api/web-chat/knowledge/ask-thread", headers=unbound_write, json={})
+            ).status == 403
+
+        # 6. Disabled knowledge base -> 503 knowledge_off.
+        gateway.knowledge.enabled = False
+        off_get = await client.get("/api/web-chat/knowledge/ask-thread", headers=read_headers)
+        assert off_get.status == 503
+        assert (await off_get.json())["error"]["code"] == "knowledge_off"
+        off_post = await client.post("/api/web-chat/knowledge/ask-thread", headers=write_headers, json={})
+        assert off_post.status == 503
+        assert (await off_post.json())["error"]["code"] == "knowledge_off"
+        assert store.list_sessions(owner_canonical_user_id="user_alice") == []
+
+

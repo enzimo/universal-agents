@@ -41,10 +41,10 @@ export {
 };
 
 export const KNOWLEDGE_API_BASE = "/api/web-chat/knowledge";
+export const ASK_THREAD_ENDPOINT = `${KNOWLEDGE_API_BASE}/ask-thread`;
 export const SIGN_IN_REDIRECT_URL = "/webchat?view=knowledge";
 export const SESSION_RESTORE_TIMEOUT_MS = 5000;
 export const ASK_THREAD_BASE_TITLE = "Ask · Knowledge";
-export const ASK_SESSION_STORAGE_KEY = "ua.knowledge.ask.thread.v1";
 export const PERSON_CHANGED_MESSAGE =
   "A different person is now signed in in another tab. Reload to switch accounts.";
 export const NOT_REGISTERED_MESSAGE =
@@ -91,15 +91,6 @@ function buildSessionInfo(payload) {
   };
 }
 
-function resolveAskStorage(explicitStorage) {
-  if (explicitStorage !== undefined) return explicitStorage;
-  try {
-    return globalThis.sessionStorage || null;
-  } catch {
-    return null;
-  }
-}
-
 function generateClientRequestId() {
   if (typeof globalThis.crypto?.randomUUID === "function") {
     return `kb-ask-${globalThis.crypto.randomUUID()}`;
@@ -112,14 +103,11 @@ export function createKnowledgeApiClient({
   onUnauthorized = null,
   onSessionRestored = null,
   restoreTimeoutMs = SESSION_RESTORE_TIMEOUT_MS,
-  askStorage = undefined,
   eventSourceFactory = null,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new Error("A fetch implementation is required.");
   }
-
-  const resolvedAskStorage = resolveAskStorage(askStorage);
 
   let generation = 0;
   let csrfToken = "";
@@ -134,53 +122,6 @@ export function createKnowledgeApiClient({
   let askThreadTitle = ASK_THREAD_BASE_TITLE;
   let askSessionLookup = null;
   let lastAskEventCursor = "";
-
-  function readStoredAskThread(expectedPersonId) {
-    if (!resolvedAskStorage || !expectedPersonId) return null;
-    try {
-      const raw = resolvedAskStorage.getItem(ASK_SESSION_STORAGE_KEY);
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      if (
-        !parsed ||
-        typeof parsed !== "object" ||
-        String(parsed.personId || "") !== String(expectedPersonId)
-      ) {
-        return null;
-      }
-      const storedKey = String(parsed.sessionKey || "").trim();
-      if (!storedKey) return null;
-      const storedTitle = String(parsed.title || ASK_THREAD_BASE_TITLE).trim() || ASK_THREAD_BASE_TITLE;
-      return { sessionKey: storedKey, title: storedTitle };
-    } catch {
-      return null;
-    }
-  }
-
-  function writeStoredAskThread(personId, key, title) {
-    if (!resolvedAskStorage || !personId || !key) return;
-    try {
-      resolvedAskStorage.setItem(
-        ASK_SESSION_STORAGE_KEY,
-        JSON.stringify({
-          personId: String(personId),
-          sessionKey: String(key),
-          title: String(title || ASK_THREAD_BASE_TITLE),
-        }),
-      );
-    } catch {
-      // Ignore storage quota or private-mode restrictions.
-    }
-  }
-
-  function clearStoredAskThread() {
-    if (!resolvedAskStorage) return;
-    try {
-      resolvedAskStorage.removeItem(ASK_SESSION_STORAGE_KEY);
-    } catch {
-      // Ignore storage access restrictions.
-    }
-  }
 
   function assertGeneration(expectedGen) {
     if (expectedGen !== generation) {
@@ -197,7 +138,6 @@ export function createKnowledgeApiClient({
   function clearAuthState({
     keepBoundPerson = false,
     lockPersonChanged = false,
-    clearAskStorage = false,
   } = {}) {
     generation += 1;
     csrfToken = "";
@@ -209,9 +149,6 @@ export function createKnowledgeApiClient({
     askThreadTitle = ASK_THREAD_BASE_TITLE;
     askSessionLookup = null;
     lastAskEventCursor = "";
-    if (lockPersonChanged || clearAskStorage) {
-      clearStoredAskThread();
-    }
     if (lockPersonChanged) {
       personChangedLocked = true;
     } else if (!keepBoundPerson) {
@@ -453,102 +390,40 @@ export function createKnowledgeApiClient({
     return lookup.promise;
   }
 
-  function findActiveAskThread(sessions) {
-    if (!Array.isArray(sessions)) return null;
-    for (const row of sessions) {
-      if (!row || typeof row !== "object") continue;
-      if (row.archived === true) continue;
-      const key = String(row.session_key || "").trim();
-      const alias = String(row.session_alias || "").trim();
-      if (key && alias === ASK_THREAD_BASE_TITLE) {
-        return { sessionKey: key, title: ASK_THREAD_BASE_TITLE };
-      }
+  function assertAskResponsePerson(payload) {
+    const respPerson = String(payload?.canonical_user_id || "").trim();
+    if (boundPersonId && respPerson && respPerson !== boundPersonId) {
+      clearAuthState({ keepBoundPerson: true, lockPersonChanged: true });
+      notifyUnauthorized(403, "person_changed");
+      throw buildSessionError(PERSON_CHANGED_MESSAGE, 403, "person_changed");
     }
-    return null;
-  }
-
-  async function listWebChatSessions(activeGen) {
-    const listResp = await fetchImpl("/api/web-chat/sessions", {
-      cache: "no-store",
-      credentials: "same-origin",
-    });
-    assertGeneration(activeGen);
-    const listPayload = await parseGatewayResponse(
-      listResp,
-      "Unable to load Web Chat sessions.",
-      activeGen,
-    );
-    const sessions = Array.isArray(listPayload?.sessions) ? listPayload.sessions : [];
-    const eventCursor = String(listPayload?.event_cursor || "").trim();
-    return { sessions, eventCursor };
-  }
-
-  async function archiveAskSpareSession(key, activeGen) {
-    if (!key) return;
-    const resp = await fetchImpl(
-      `/api/web-chat/sessions/${encodeURIComponent(key)}/archive`,
-      {
-        method: "POST",
-        credentials: "same-origin",
-      },
-    );
-    assertGeneration(activeGen);
-    if (resp.status === 401) {
-      await parseGatewayResponse(resp, EXPIRED_SESSION_MESSAGE, activeGen);
-    }
-    resp.body?.cancel?.().catch(() => {});
-  }
-
-  async function renameAskSessionPlain(key, activeGen) {
-    const patchResp = await fetchImpl(
-      `/api/web-chat/sessions/${encodeURIComponent(key)}`,
-      {
-        method: "PATCH",
-        credentials: "same-origin",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_alias: ASK_THREAD_BASE_TITLE }),
-      },
-    );
-    assertGeneration(activeGen);
-    if (patchResp.status === 409) {
-      patchResp.body?.cancel?.().catch(() => {});
-      return { status: "conflict" };
-    }
-    if (patchResp.ok) {
-      await parseGatewayResponse(patchResp, "Unable to name the Ask thread.", activeGen);
-      return { status: "ok" };
-    }
-    if (patchResp.status === 401) {
-      await parseGatewayResponse(patchResp, EXPIRED_SESSION_MESSAGE, activeGen);
-    }
-    patchResp.body?.cancel?.().catch(() => {});
-    return { status: "error" };
   }
 
   /**
-   * Resolves the person's dedicated `/knowledge` Ask thread by its exact unique
-   * alias (`'Ask · Knowledge'`) via `GET /api/web-chat/sessions` (C09, C48).
+   * Resolves the signed-in person's dedicated `/knowledge` Ask thread via the
+   * gateway's owner-scoped `/api/web-chat/knowledge/ask-thread` route (C49).
    *
-   * - Never reuses an unnamed or differently-named general Web Chat thread.
-   * - When `createIfMissing` is false (e.g. opening Ask before sending), returns
-   *   `sessionKey: ""` if no `'Ask · Knowledge'` thread exists yet.
-   * - When `createIfMissing` is true (first send), creates a thread and renames
-   *   it to `'Ask · Knowledge'`. On `409` (another tab won the race), re-lists
-   *   sessions, adopts the winner, and archives the spare thread via
-   *   `POST /api/web-chat/sessions/{key}/archive`.
+   * - `createIfMissing: false` sends `GET /api/web-chat/knowledge/ask-thread`
+   *   (read-only: finds an active Ask thread across all of the person's
+   *   sessions without creating or reopening one).
+   * - `createIfMissing: true` sends `POST /api/web-chat/knowledge/ask-thread`
+   *   with `X-UA-Permission-CSRF`, finding an existing Ask thread, reopening an
+   *   archived one, or creating `'Ask · Knowledge · <display name>'` (with a
+   *   short stable code only on global alias collision).
    */
   async function ensureAskSessionKey({ createIfMissing = true, expectedGen = undefined } = {}) {
     assertNotPersonChanged();
     const activeGen = expectedGen === undefined ? generation : expectedGen;
     assertGeneration(activeGen);
-    if (needsSessionVerification({ requireCsrf: false })) {
-      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    if (needsSessionVerification({ requireCsrf: Boolean(createIfMissing) })) {
+      await ensureVerifiedSession({ requireCsrf: Boolean(createIfMissing), expectedGen: activeGen });
     }
     if (askSessionKey) {
       return {
         sessionKey: askSessionKey,
-        title: ASK_THREAD_BASE_TITLE,
+        title: askThreadTitle,
         created: false,
+        reopened: false,
         eventCursor: lastAskEventCursor,
       };
     }
@@ -564,8 +439,9 @@ export function createKnowledgeApiClient({
       if (askSessionKey) {
         return {
           sessionKey: askSessionKey,
-          title: ASK_THREAD_BASE_TITLE,
+          title: askThreadTitle,
           created: false,
+          reopened: false,
           eventCursor: lastAskEventCursor,
         };
       }
@@ -576,104 +452,99 @@ export function createKnowledgeApiClient({
 
     const lookup = { generation: activeGen, createIfMissing: Boolean(createIfMissing), promise: null };
     lookup.promise = (async () => {
-      const { sessions, eventCursor } = await listWebChatSessions(activeGen);
-      if (eventCursor) lastAskEventCursor = eventCursor;
-
-      const stored = readStoredAskThread(boundPersonId);
-      const existing = findActiveAskThread(sessions);
-
-      const storedMissing = Boolean(stored && (!existing || existing.sessionKey !== stored.sessionKey));
-      const bootstrapSessionMissing = Boolean(
-        sessionKey && !sessions.some(row => String(row?.session_key || "").trim() === sessionKey),
-      );
-      if (storedMissing || bootstrapSessionMissing) {
-        const refreshed = await refreshSession();
-        if (!refreshed.ok) {
-          throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
-        }
-        assertGeneration(activeGen);
-      }
-
-      if (existing) {
-        askSessionKey = existing.sessionKey;
-        askThreadTitle = ASK_THREAD_BASE_TITLE;
-        writeStoredAskThread(boundPersonId, existing.sessionKey, ASK_THREAD_BASE_TITLE);
-        return {
-          sessionKey: existing.sessionKey,
-          title: ASK_THREAD_BASE_TITLE,
-          created: false,
-          eventCursor: lastAskEventCursor,
-        };
-      }
-
-      if (stored) {
-        clearStoredAskThread();
-      }
       if (!createIfMissing) {
-        return {
-          sessionKey: "",
-          title: ASK_THREAD_BASE_TITLE,
-          created: false,
-          eventCursor: lastAskEventCursor,
-        };
-      }
-
-      const createResp = await fetchImpl("/api/web-chat/sessions", {
-        method: "POST",
-        credentials: "same-origin",
-      });
-      assertGeneration(activeGen);
-      const createdPayload = await parseGatewayResponse(
-        createResp,
-        "Unable to start an Ask thread.",
-        activeGen,
-      );
-      const createdKey = String(createdPayload?.session?.session_key || "").trim();
-      if (!createdKey) {
-        throw new Error("The gateway did not return a session key for Ask.");
-      }
-      const createdCursor = String(createdPayload?.event_cursor || "").trim();
-      if (createdCursor) lastAskEventCursor = createdCursor;
-
-      const renamed = await renameAskSessionPlain(createdKey, activeGen);
-      assertGeneration(activeGen);
-      if (renamed.status === "conflict") {
-        const { sessions: retrySessions, eventCursor: retryCursor } = await listWebChatSessions(activeGen);
-        if (retryCursor) lastAskEventCursor = retryCursor;
-        const winner = findActiveAskThread(retrySessions);
-        if (winner && winner.sessionKey !== createdKey) {
-          await archiveAskSpareSession(createdKey, activeGen);
-          askSessionKey = winner.sessionKey;
-          askThreadTitle = ASK_THREAD_BASE_TITLE;
-          writeStoredAskThread(boundPersonId, winner.sessionKey, ASK_THREAD_BASE_TITLE);
+        const resp = await fetchImpl(ASK_THREAD_ENDPOINT, {
+          cache: "no-store",
+          credentials: "same-origin",
+        });
+        assertGeneration(activeGen);
+        const payload = await parseGatewayResponse(
+          resp,
+          "Could not load your Ask thread.",
+          activeGen,
+        );
+        assertAskResponsePerson(payload);
+        const cursor = String(payload?.event_cursor || "").trim();
+        if (cursor) lastAskEventCursor = cursor;
+        notifySessionRestored();
+        const foundKey = String(payload?.session?.session_key || "").trim();
+        if (!foundKey) {
           return {
-            sessionKey: winner.sessionKey,
+            sessionKey: "",
             title: ASK_THREAD_BASE_TITLE,
             created: false,
+            reopened: false,
             eventCursor: lastAskEventCursor,
           };
         }
-        const retryRename = await renameAskSessionPlain(createdKey, activeGen);
-        assertGeneration(activeGen);
-        if (retryRename.status !== "ok") {
-          await archiveAskSpareSession(createdKey, activeGen);
-          throw buildSessionError(
-            "Could not reuse or create the Ask thread. Please try again.",
-            409,
-            "ask_thread_conflict",
-          );
-        }
+        const foundTitle =
+          String(payload?.session?.session_alias || "").trim() || ASK_THREAD_BASE_TITLE;
+        askSessionKey = foundKey;
+        askThreadTitle = foundTitle;
+        return {
+          sessionKey: foundKey,
+          title: foundTitle,
+          created: false,
+          reopened: false,
+          eventCursor: lastAskEventCursor,
+        };
       }
 
-      askSessionKey = createdKey;
-      askThreadTitle = ASK_THREAD_BASE_TITLE;
-      writeStoredAskThread(boundPersonId, createdKey, ASK_THREAD_BASE_TITLE);
-      return {
-        sessionKey: createdKey,
-        title: ASK_THREAD_BASE_TITLE,
-        created: true,
-        eventCursor: lastAskEventCursor,
-      };
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        assertNotPersonChanged();
+        assertGeneration(activeGen);
+        if (needsSessionVerification({ requireCsrf: true })) {
+          await ensureVerifiedSession({ requireCsrf: true, expectedGen: activeGen });
+        }
+        const resp = await fetchImpl(ASK_THREAD_ENDPOINT, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "Content-Type": "application/json",
+            [CSRF_HEADER]: csrfToken,
+          },
+          body: "{}",
+        });
+        assertGeneration(activeGen);
+        let payload;
+        try {
+          payload = await parseGatewayResponse(
+            resp,
+            "Could not start your Ask thread.",
+            activeGen,
+          );
+        } catch (err) {
+          // Plain-text 403 (no JSON error.code) indicates a stale CSRF token from a cross-tab re-sign-in.
+          if (attempt === 0 && err?.status === 403 && !err.code) {
+            const refreshed = await refreshSession();
+            if (!refreshed.ok) {
+              throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+            }
+            continue;
+          }
+          throw err;
+        }
+        assertAskResponsePerson(payload);
+        const cursor = String(payload?.event_cursor || "").trim();
+        if (cursor) lastAskEventCursor = cursor;
+        const resolvedKey = String(payload?.session?.session_key || "").trim();
+        if (!resolvedKey) {
+          throw new Error("The gateway did not return a session key for Ask.");
+        }
+        const resolvedTitle =
+          String(payload?.session?.session_alias || "").trim() || ASK_THREAD_BASE_TITLE;
+        askSessionKey = resolvedKey;
+        askThreadTitle = resolvedTitle;
+        notifySessionRestored();
+        return {
+          sessionKey: resolvedKey,
+          title: resolvedTitle,
+          created: Boolean(payload?.created),
+          reopened: Boolean(payload?.reopened),
+          eventCursor: lastAskEventCursor,
+        };
+      }
+      throw new Error("Could not start your Ask thread.");
     })().finally(() => {
       if (askSessionLookup === lookup) {
         askSessionLookup = null;
@@ -738,7 +609,6 @@ export function createKnowledgeApiClient({
           }
           askSessionKey = "";
           askSessionLookup = null;
-          clearStoredAskThread();
           continue;
         }
         throw err;
@@ -787,7 +657,6 @@ export function createKnowledgeApiClient({
         }
         askSessionKey = "";
         askSessionLookup = null;
-        clearStoredAskThread();
       }
       throw err;
     }
@@ -830,7 +699,6 @@ export function createKnowledgeApiClient({
         }
         askSessionKey = "";
         askSessionLookup = null;
-        clearStoredAskThread();
       }
       throw err;
     }
@@ -928,7 +796,6 @@ export function createKnowledgeApiClient({
 
     if (sessionResp.status === 401) {
       sessionResp.body?.cancel?.().catch(() => {});
-      clearStoredAskThread();
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
 
@@ -938,7 +805,6 @@ export function createKnowledgeApiClient({
       activeGen,
     );
     if (payload.permanent_token_required) {
-      clearStoredAskThread();
       return {
         status: "enrollment_required",
         redirectUrl: SIGN_IN_REDIRECT_URL,
@@ -948,7 +814,6 @@ export function createKnowledgeApiClient({
 
     const info = buildSessionInfo(payload);
     if (payload.user_bound === false) {
-      clearStoredAskThread();
       return {
         status: "not_registered",
         redirectUrl: SIGN_IN_REDIRECT_URL,
@@ -960,9 +825,6 @@ export function createKnowledgeApiClient({
     sessionInfo = info;
     boundPersonId = info.personId;
     lastUnauthorizedReason = "";
-    if (!readStoredAskThread(boundPersonId)) {
-      clearStoredAskThread();
-    }
 
     const accessResp = await fetchImpl(`${KNOWLEDGE_API_BASE}/access`, {
       cache: "no-store",
@@ -1156,7 +1018,7 @@ export function createKnowledgeApiClient({
     ensureAskSessionKey,
     findAskSessionKey: () => ensureAskSessionKey({ createIfMissing: false }),
     refreshSession,
-    reset: () => clearAuthState({ keepBoundPerson: false, clearAskStorage: true }),
+    reset: () => clearAuthState({ keepBoundPerson: false }),
     getSessionInfo: () => sessionInfo,
     getSessionKey: () => sessionKey,
     getAskSessionKey: () => askSessionKey,

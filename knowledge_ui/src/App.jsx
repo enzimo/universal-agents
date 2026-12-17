@@ -681,7 +681,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       return undefined;
     }
     setActiveHeadingSlug(headings[0]?.slug || "");
-    const els = Array.from(document.querySelectorAll("[data-heading-slug]"));
+    const root = articleBodyRef.current;
+    const els = root ? Array.from(root.querySelectorAll("[data-heading-slug]")) : [];
     if (els.length === 0) return undefined;
     const observer = new IntersectionObserver(
       entries => {
@@ -695,7 +696,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     );
     for (const el of els) observer.observe(el);
     return () => observer.disconnect();
-  }, [headings]);
+  }, [headings, page?.space, page?.page, page?.revision, page?.shown_revision]);
 
   const openPage = useCallback(
     (targetSpace, targetSlug, revision = null) => {
@@ -984,7 +985,9 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
 
   const jumpToHeading = useCallback(slug => {
     setActiveHeadingSlug(slug);
-    const els = document.querySelectorAll("[data-heading-slug]");
+    const root = articleBodyRef.current;
+    if (!root) return;
+    const els = root.querySelectorAll("[data-heading-slug]");
     for (const el of els) {
       if (el.getAttribute("data-heading-slug") === slug) {
         el.scrollIntoView({ behavior: "smooth", block: "start" });
