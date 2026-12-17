@@ -4,8 +4,8 @@ import asyncio
 import json
 import logging
 import threading
-from unittest.mock import AsyncMock
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,14 +13,14 @@ from custom_agents.deferred_message_runtime import (
     DeferredInboxOwner,
     DeferredMessageInbox,
 )
-from storage.runtime_state_repository import SqliteRuntimeStateRepository
-from tests.test_deferred_message_inbox import _envelope
 from custom_agents.task_manager import TaskManager
+from custom_agents.task_message_runtime import check_and_process_next_task
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.records.task_results import TaskResultUpdate
 from custom_messages.enums import MessageMetaType
-from custom_agents.task_message_runtime import check_and_process_next_task
+from custom_messages.records.task_results import TaskResultUpdate
+from storage.runtime_state_repository import SqliteRuntimeStateRepository
+from tests.test_deferred_message_inbox import _envelope
 
 
 def _task_manager(tmp_path):
@@ -50,7 +50,12 @@ async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durab
 
     cancel_spy = AsyncMock()
     monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", cancel_spy)
-    from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentTurnExecutionState
+    from custom_agents.agent_runtime_state import (
+        AgentPendingWorkState,
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentTurnExecutionState,
+    )
 
     agent = SimpleNamespace(
         task_manager=manager,
@@ -60,9 +65,10 @@ async def test_runtime_shutdown_propagates_cancellation_without_cancelling_durab
         logger=logging.getLogger(__name__),
         pending_work=AgentPendingWorkState(),
         turn_execution=AgentTurnExecutionState(),
-        _refresh_self_agent_state=AsyncMock(),
+        protocol1=AgentProtocol1Collaborators(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        refresh_self_agent_state=AsyncMock(),
         process_llm_interaction=invocation,
-        _consume_stop_reason=lambda _: None,
     )
     task = asyncio.create_task(check_and_process_next_task(agent))
     await asyncio.wait_for(started.wait(), 2)

@@ -17,7 +17,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from custom_agents.agent_instantiation_service import launch_id_for
-from custom_agents.agent_liveness import LivenessPurpose, OwnerEvidence, gone_owner_ids, owner_liveness
+from custom_agents.agent_liveness import (
+    LivenessPurpose,
+    OwnerEvidence,
+    gone_owner_ids,
+    owner_liveness,
+)
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.orphaned_work_takeover import (
     MAX_TAKEOVER_ATTEMPTS,
@@ -29,16 +34,22 @@ from custom_agents.orphaned_work_takeover import (
     takeover_request_id,
     takeover_step,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    RuntimeSnapshotV3,
+    TaskSnapshotRecord,
+)
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
-from storage.agent_launch_repository import AgentLaunchRepository
-from storage.agent_launch_repository import LaunchCapacity
+from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
+from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
 from tests.test_schedule_worker_service import lead  # noqa: F401
 from tests.test_schedule_worker_transactions import make_launch
-from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
 
 DEAD = "agent_dead_worker"
 TEST = LivenessPurpose.STARTUP_TAKEOVER
@@ -87,10 +98,10 @@ def test_a_launch_record_decides_whether_its_worker_is_gone(lead):
     ended = owner_liveness(lead, DEAD, purpose=TEST)
     assert (ended.evidence, ended.gone) == (OwnerEvidence.LAUNCH_ENDED, True)
     launch_record(lead, AgentLaunchState.READY, agent_id="agent_alive")
-    lead._local_team_runtime.inspect_launch = lambda record: "ready"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "ready"
     running = owner_liveness(lead, "agent_alive", purpose=TEST)
     assert (running.evidence, running.gone) == (OwnerEvidence.LAUNCH_ACTIVE, False)
-    lead._local_team_runtime.inspect_launch = lambda record: "absent"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "absent"
     absent = owner_liveness(lead, "agent_alive", purpose=TEST)
     assert (absent.evidence, absent.gone) == (OwnerEvidence.LAUNCH_PROCESS_ABSENT, True)
 
@@ -99,10 +110,10 @@ def test_a_launch_record_decides_whether_its_worker_is_gone(lead):
 async def test_a_slow_worker_with_a_stale_heartbeat_keeps_its_work(lead):
     """Takeover used to trust a 30-second heartbeat alone."""
     launch_record(lead, AgentLaunchState.READY, agent_id="agent_slow")
-    lead._local_team_runtime.inspect_launch = lambda record: "ready"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "ready"
     lead.stores.agent_state_store = None
     assert await gone_owner_ids(lead, ["agent_slow"], purpose=TEST) == []
-    lead._local_team_runtime.inspect_launch = lambda record: "absent"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "absent"
     assert await gone_owner_ids(lead, ["agent_slow"], purpose=TEST) == ["agent_slow"]
 
 
@@ -124,13 +135,13 @@ async def test_the_lead_starts_one_replacement_for_a_dead_workers_work(lead):
 @pytest.mark.asyncio
 async def test_a_live_or_finished_owner_gets_no_replacement(lead):
     launch_record(lead, AgentLaunchState.READY)
-    lead._local_team_runtime.inspect_launch = lambda record: "ready"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "ready"
     held_work(lead)
     lead.is_team_lead = True
     lead.schedule_maintenance = {}
     assert await take_over_orphaned_work(lead, clock=1.0) == 0
     held_work(lead, state=ProgressState.COMPLETED)
-    lead._local_team_runtime.inspect_launch = lambda record: "absent"
+    lead.protocol1.local_team_runtime.inspect_launch = lambda record: "absent"
     assert await take_over_orphaned_work(lead, clock=100.0) == 0
     assert not [s for s in lead.starts if s.named_agent_type == "Worker"]
 
@@ -162,7 +173,8 @@ def _attempt(lead, attempt: int, owner: str = DEAD, person: str = "owner"):
 def _heartbeat(lead, agent_id: str, when: datetime) -> None:
     """A started worker's last heartbeat (it reports no process of its own)."""
 
-    from custom_messages.contracts.control_v1 import AgentStatus, ControlType, MessageMetaType as MetaType
+    from custom_messages.contracts.control_v1 import AgentStatus, ControlType
+    from custom_messages.contracts.control_v1 import MessageMetaType as MetaType
 
     AgentStateStore(storage_settings=lead.task_manager.storage_settings).upsert(
         AgentStatus(

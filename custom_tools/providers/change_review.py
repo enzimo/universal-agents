@@ -226,7 +226,7 @@ def ask_about_change(case_id: str, question: str, tool_context: ToolContext) -> 
                     case_id=clean_case_id,
                 )
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     wire_sender = getattr(bridge, "send_change_review_request", None) if bridge is not None else None
     if not callable(wire_sender):
         logger.warning(

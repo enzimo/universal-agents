@@ -69,7 +69,7 @@ async def _send_control_instruction_payload(
     from custom_transport.protocol1.live import NO_RESPONDERS, RequestRefused, ServiceUnavailable
     from id_generation import new_id
 
-    target_id = agent._agent_id_by_name.get(target_agent, target_agent)
+    target_id = agent.runtime_housekeeping.agent_id_by_name.get(target_agent, target_agent)
     if _is_self(agent, target_agent, target_id):
         logger.warning("An agent asked to control itself; nothing was sent. event=agent_control_self_refused "
                        "agent_id=%s instruction=%s", agent.id, instruction)

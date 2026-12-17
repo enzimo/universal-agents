@@ -8,16 +8,21 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-import uuid
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.prompt_context_sanitization import render_question_closed_summary
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
@@ -64,7 +69,12 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskQuery
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskQueryReason
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    TaskQueryReason,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
@@ -81,8 +91,8 @@ from storage.protocol1_replay_ledger import (
     ReplayAdmission,
     ReplayStatus,
 )
-from storage.thread_record_sql import TaskThreadDelegationRow, ThreadRecordChanges
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.thread_record_sql import TaskThreadDelegationRow, ThreadRecordChanges
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
 from team_services.ledger_facts import (
@@ -242,6 +252,9 @@ async def test_all_10_ledger_fact_variants_apply_idempotently_and_never_wake_mod
         team_id="team-1",
         task_manager=SimpleNamespace(runtime_state_store=store),
         _wake=lambda: wake_calls.append("woke"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     coordinator = Protocol1ControlCoordinator(agent_id="lead-1", logger=logging.getLogger("test_a2"))
 
@@ -970,6 +983,9 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         task_manager=fake_tm,
         _storage_settings=settings,
         logger=logging.getLogger("test.c21"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     fake_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1089,6 +1105,9 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         deferred_inbox=_WorkerDeferredInbox(),
         _storage_settings=worker_settings,
         logger=logging.getLogger("test.c21.worker"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1252,6 +1271,9 @@ async def test_c22_inbound_question_closed_validation_blocks_forged_pause_and_st
         deferred_inbox=_FakeDeferredInbox(),
         _storage_settings=settings,
         logger=logging.getLogger("test.c22"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     fake_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1798,7 +1820,14 @@ async def test_c25_cleanups_transactional_only_publisher_fail_closed_fact_and_lo
         fact=steering_seen_fact(steer_id="st-1", holder="worker-1"),
     )
     verified = _fake_verified_frame(kind=LEDGER_FACT_KIND, body=body, audience_id="lead-1")
-    fake_agent_no_store = SimpleNamespace(id="lead-1", team_id="team-1", task_manager=None)
+    fake_agent_no_store = SimpleNamespace(
+        id="lead-1",
+        team_id="team-1",
+        task_manager=None,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     with pytest.raises(RuntimeError, match="without runtime_state_store"):
         await coordinator.handle_ledger_fact(
             fake_agent_no_store,
@@ -1863,6 +1892,9 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1")),
         logger=logging.getLogger("test.f1"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. custody_confirmed for child-1

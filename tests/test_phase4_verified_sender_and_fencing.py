@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -12,11 +12,15 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
 )
 from custom_agents.context_engine.base import ContextAssemblyRequest
-from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+from custom_agents.context_engine.default import (
+    ContextEngineAdapters,
+    DefaultContextEngine,
+)
 from custom_agents.context_engine.thread_renderer import (
     BudgetedThreadContextRenderer,
     BudgetedThreadContextRendererConfig,
@@ -62,8 +66,8 @@ from custom_messages.enums import (
     RequesterType,
     TaskSteeringType,
 )
-from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 
 NOW_ISO = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc).isoformat()
 TEAM = "team_a3"
@@ -452,7 +456,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         named_agent_type="Researcher",
         team_id=TEAM,
         is_team_lead=False,
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         allowed_topologies=("hub_and_spoke",),
         logger=logging.getLogger("test.a3.identity"),
     )
@@ -504,7 +508,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         task_manager=tm,
         instance_root=str(tmp_path / "inst"),
         workspace_dir=str(tmp_path / "inst" / "workspaces"),
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         allowed_topologies=("hub_and_spoke",),
     )
     parts = build_strands_parts(builder_agent, agent_class=_DummyStrandsAgent)
@@ -537,13 +541,13 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
             context_engine=SimpleNamespace(agent_id="auto-id-1234", system_prompt="", memory_plugin_manager=None),
             strands_agent=None,
         ),
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         allowed_topologies=("hub_and_spoke",),
     )
     ua_stub.system_prompt = UniversalAgent._build_system_prompt(ua_stub)  # type: ignore[arg-type]
     assert "- Agent ID: auto-id-1234" in ua_stub.system_prompt
     assert contact_texts["worker"] in ua_stub.system_prompt
-    UniversalAgent._adopt_agent_id(ua_stub, "worker-adopted-9876")  # type: ignore[arg-type]
+    UniversalAgent.adopt_agent_id(ua_stub, "worker-adopted-9876")  # type: ignore[arg-type]
     assert "- Agent ID: worker-adopted-9876" in ua_stub.system_prompt
     assert "- Agent ID: auto-id-1234" not in ua_stub.system_prompt
     assert ua_stub.system_prompt.count(VERIFIED_IDENTITY_START_MARKER) == 1
@@ -578,7 +582,7 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         task_manager=tm,
         logger=logging.getLogger("test.a3.lead"),
         _team_view_reader=roster_reader,
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         _people_directory=None,
     )
 
@@ -1042,9 +1046,9 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
             named_agent_type="Researcher",
             team_id=TEAM,
             is_team_lead=False,
-            _protocol1_work_bridge=SimpleNamespace(
+            protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
                 _current_allowed_topologies=lambda: (_ for _ in ()).throw(RuntimeError("bridge broken"))
-            ),
+            )),
             logger=logging.getLogger("custom_agents.verified_sender"),
         )
         ensure_agent_identity_and_topology_prompt(broken_bridge_agent, "Base")
@@ -1139,7 +1143,7 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         is_team_lead=True,
         task_manager=tm,
         _team_view_reader=None,
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         logger=logging.getLogger("test.c24.cache"),
     )
     for _ in range(3):
@@ -1299,7 +1303,7 @@ def test_c25_system_work_subtask_names_lead_and_stored_schedule_fires_as_schedul
     fake_lead = SimpleNamespace(
         id="lead_1",
         name="Lead",
-        _ensure_request_timezone=lambda m, **_kw: m,
+        ensure_request_timezone=lambda m, **_kw: m,
     )
     fired_header, fired_meta = _fired_header_and_meta(fake_lead, sched_msg, sched_msg.payload)
     assert fired_header.verified_issuer_kind == "scheduler"
@@ -1435,7 +1439,10 @@ def test_f6_build_verified_sender_line_reads_task_query_id_and_question_row(tmp_
     TaskQuery.task_query_id and load the persisted TaskThreadQuestionRow."""
 
     from custom_agents.runtime_state_store import RuntimeStateStore
-    from custom_agents.verified_sender import _is_initial_task_request, build_verified_sender_line_for_agent
+    from custom_agents.verified_sender import (
+        _is_initial_task_request,
+        build_verified_sender_line_for_agent,
+    )
     from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3
     from storage.thread_record_sql import TaskThreadQuestionRow, ThreadRecordChanges
 
@@ -1483,7 +1490,7 @@ def test_f6_build_verified_sender_line_reads_task_query_id_and_question_row(tmp_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store),
-        _protocol1_work_bridge=SimpleNamespace(_current_team_view_reader=lambda: fake_reader),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(_current_team_view_reader=lambda: fake_reader)),
         logger=logging.getLogger("test.f6"),
     )
     line = build_verified_sender_line_for_agent(
@@ -1502,7 +1509,11 @@ def test_f9_agent_instructions_actor_sanitization_and_fenced_epoch_summary(tmp_p
     actor names; _render_epoch fences epoch.summary_markdown against section injection."""
 
     from custom_agents.agent_instructions import shared_agent_base_prompt
-    from custom_messages.enums import TaskHistoryImportance, TaskHistorySource, TaskHistoryType
+    from custom_messages.enums import (
+        TaskHistoryImportance,
+        TaskHistorySource,
+        TaskHistoryType,
+    )
 
     assert "msg_meta" not in shared_agent_base_prompt
 

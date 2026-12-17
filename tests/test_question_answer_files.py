@@ -47,7 +47,6 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.ownership import answer_context_id, request_context_id
 from assistant_gateway.channel_bridge import ChannelBridge
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.inbound_attachments import (
     InboundAttachmentStoragePolicy,
@@ -61,7 +60,12 @@ from custom_agents.conversation_attachments import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import (
     MessageMetaType,
@@ -70,19 +74,26 @@ from custom_messages.enums import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from ua_kernel.instance_layout import InstanceLayout
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests.broker_access_support import (
     bind_gateway_test_signer,
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.conversation_attachment_support import (
+    ANN,
+    CONVERSATION,
+    TEAM,
+    _admit,
+    _answer,
+    _lead,
+)
 from tests.protocol1_work_support import (
     CapturedProtocol1Frame,
     attach_gateway_protocol1_work,
 )
 from tests.task_work_support import use_agent
-from tests.conversation_attachment_support import ANN, CONVERSATION, TEAM, _admit, _answer, _lead
 from tests.test_gateway_parallel_threads import WEB_CHAT_TOKEN, _send, _web_chat_thread
 from tests.test_gateway_question_queue import _Chat
 from tests.test_gateway_website_app import InternalWebsiteInteractiveApp
@@ -97,6 +108,7 @@ from tests.test_turn_files_recording import (
     _turn_files,
     _upload,
 )
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -257,7 +269,7 @@ class _TeamLead:
             self.agent._protocol1_blob_store = self.p1.blob_store
         self.durable.append(envelope)
         if isinstance(content, Task):
-            await task_message_runtime._handle_task_request(
+            await task_message_runtime.handle_task_request(
                 self.agent, content, envelope.msg_header, envelope.msg_meta
             )
             if self.ask_next_request:

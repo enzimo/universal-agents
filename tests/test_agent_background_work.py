@@ -16,6 +16,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.pending_work_runtime import (
     AgentStopping,
     close_pending_work,
@@ -23,11 +28,6 @@ from custom_agents.pending_work_runtime import (
 from custom_agents.strands_agent import UniversalAgent
 from custom_tools.providers._runtime import _run_agent_coroutine
 from tests.broker_access_support import forget_task_context_keys
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
 
 
 def _stopping_agent(**extra):
@@ -48,7 +48,7 @@ def _stopping_agent(**extra):
         _self_refresh_task=None,
         _scheduler_task=None,
         logger=logging.getLogger("test_agent_background_work"),
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         stores=AgentStoreRegistry(agent_state_store=None),
     )
     agent._cancel_scheduler_pass = lambda: UniversalAgent._cancel_scheduler_pass(agent)
@@ -160,7 +160,7 @@ async def test_a_save_by_owned_work_started_during_a_dispatch_does_not_take_the_
     must stay in the deferred row for the retry.
     """
     from custom_agents.pending_work_runtime import start_owned_task
-    from tests.test_custody_loss import admit, deferred_ids, held_and_deferred, OLD
+    from tests.test_custody_loss import OLD, admit, deferred_ids, held_and_deferred
 
     task_manager, inbox = await held_and_deferred(tmp_path)
     agent = _tool_agent(asyncio.get_running_loop())

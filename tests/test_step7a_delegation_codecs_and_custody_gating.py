@@ -13,7 +13,9 @@ import pytest
 
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.pool_intake import may_take_pool_task
 from custom_agents.protocol1_delegation import (
@@ -40,8 +42,15 @@ from custom_agents.protocol1_delegation import (
     validate_custody_window_for_connection_class,
     verify_task_request_target,
 )
-from custom_agents.protocol1_work import build_task_question_body, build_task_result_body
-from custom_agents.runtime_snapshot_codec import SnapshotSource, capture_task, restore_snapshot_state
+from custom_agents.protocol1_work import (
+    build_task_question_body,
+    build_task_result_body,
+)
+from custom_agents.runtime_snapshot_codec import (
+    SnapshotSource,
+    capture_task,
+    restore_snapshot_state,
+)
 from custom_agents.task_manager import (
     TaskManager,
     admit_task_with_replay,
@@ -79,6 +88,7 @@ from custom_messages.enums import (
 )
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
+from custom_messages.wire.kinds import PROTOCOL
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.authority_tokens import root_task_token
 from protocol1_durable.durable_outbox import sign_durable_frame
@@ -92,7 +102,6 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     example_identity,
 )
-from custom_messages.wire.kinds import PROTOCOL
 
 NOW = FIXTURE_NOW
 
@@ -655,10 +664,10 @@ def test_protocol1_custody_gating_snapshot_persistence_and_zero_legacy_custody_w
     assert manager.get_next_task_to_process() is None
 
     fake_worker = SimpleNamespace(
-        _worker_ready=True,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
         get_exit_event=lambda: SimpleNamespace(is_set=lambda: False),
         paused=False,
-        _pool_draining=False,
+        worker_pool_state=AgentWorkerPoolState(draining=False),
         is_executing=False,
         task_manager=manager,
         pending_work=AgentPendingWorkState(),
@@ -1075,7 +1084,10 @@ def test_f16_task_failure_v1_round_trips_through_protocol1_task_result(tmp_path:
     provider_limited and worker_lost categories and validate against TaskResultBodyAdapter."""
 
     from custom_agents.protocol1_work import build_task_result_body
-    from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
+    from custom_messages.contracts.delegated_work_v1 import (
+        TaskFailureCategory,
+        TaskFailureV1,
+    )
     from custom_messages.wire.models import TaskResultBodyAdapter
     from custom_messages.wire.trust import sign_state
 

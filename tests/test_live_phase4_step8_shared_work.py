@@ -43,32 +43,44 @@ pytest process following the repository's live NATS harness pattern) generated f
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
-from datetime import datetime, timedelta
 import json
 import logging
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
+import uuid
+from contextlib import AsyncExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional
-import uuid
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.credential_workflow import (
     GatewayCredentialWorkflow,
     GatewayCredentialWorkflowSettings,
 )
+from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.store import GatewayStateStore
-from custom_agents.protocol1_control_work import DecodedWaitEnded, Protocol1ControlCoordinator
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
+from custom_agents.protocol1_control_work import (
+    DecodedWaitEnded,
+    Protocol1ControlCoordinator,
+)
 from custom_agents.protocol1_work import (
     DecodedProtocol1CredentialFormResult,
     create_agent_protocol1_work_bridge,
@@ -80,15 +92,27 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.work_ledger import WorkLedger
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ProgressState
-from custom_tools.providers.schedules import create_scheduled_job, manage_schedule_kind_defaults
+from custom_messages.enums import (
+    ChangeRecordKind,
+    ChangeRefusal,
+    MessageMetaType,
+    ProgressState,
+)
+from custom_messages.wire.frame import Receiver
+from custom_tools.providers.schedules import (
+    create_scheduled_job,
+    manage_schedule_kind_defaults,
+)
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from custom_messages.wire.frame import Receiver
 from custom_transport.protocol1.live import LiveHost, utc_now
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.change_ledger import (
     ChangeRefused,
     ChangeType,
@@ -98,7 +122,6 @@ from storage.change_ledger import (
     open_request,
     work_writer,
 )
-from custom_messages.enums import ChangeRecordKind, ChangeRefusal
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.coordination_repository import (
     WORK_CLAIMS_TABLE,
@@ -109,7 +132,11 @@ from storage.coordination_repository import (
     update_request_registry_metadata,
 )
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
@@ -136,11 +163,6 @@ from tests.test_live_message_contract import (
     isolated_broker,  # noqa: F401 - pytest fixture
 )
 from tests.test_live_step7b_stops_handbacks import _provision_step7b_topology
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -522,7 +544,7 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
             instance_root=inst_root,
             workspace_dir=str(ws_root),
             authorization_config={"enabled": False},
-            _protocol1_work_bridge=w2_bridge,
+            protocol1=AgentProtocol1Collaborators(work_bridge=w2_bridge),
             turn_execution=AgentTurnExecutionState(runtime_loop=loop),
             should_exit=asyncio.Event(),
             pending_work=AgentPendingWorkState(owned_tasks=set()),

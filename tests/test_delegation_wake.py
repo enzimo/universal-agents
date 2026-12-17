@@ -15,17 +15,26 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.task_work_support import TurnHost
 from custom_agents import delegation_wake, subtask_watchdog_runtime
-from custom_agents.task_resume_runtime import resume_task_with_directive as real_resume_task_with_directive
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_agents.task_resume_runtime import (
+    resume_task_with_directive as real_resume_task_with_directive,
+)
+from custom_messages.contracts.delegated_work_v1 import (
+    TaskFailureCategory,
+    TaskFailureV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 from runtime_settings.worker_pools import WorkerPoolsConfig
+from tests.task_work_support import TurnHost
 
 NOW = datetime(2026, 10, 4, 12, 0, tzinfo=timezone.utc)
 
@@ -208,7 +217,7 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
 
     agent.process_llm_interaction = process_llm_interaction
     agent._complete_task_and_schedule_aar_review = complete
-    agent._refresh_self_agent_state = AsyncMock()
+    agent.refresh_self_agent_state = AsyncMock()
     agent.notify_context_after_turn = AsyncMock()
     agent.stores.conversation_store = agent.stores.conversation_compactor = None
     agent.stores.conversation_artifact_offloader = agent.stores.conversation_summary_generator = None
@@ -227,7 +236,7 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
                 "child_0", allowed_from={ProgressState.ACCEPTED, ProgressState.IN_PROGRESS},
                 to_state=ProgressState.COMPLETED, timestamp=_iso(), reason="result", source="test",
             )
-            await subtask_watchdog_runtime._resume_parent_task_if_ready(agent, "root")
+            await subtask_watchdog_runtime.resume_parent_task_if_ready(agent, "root")
 
     delivery = asyncio.create_task(result_delivery(), name="result_delivery")
     await asyncio.sleep(0)

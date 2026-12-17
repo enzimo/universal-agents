@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
-from pathlib import Path
 import secrets
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock
@@ -15,13 +15,25 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import runtime_recovery, task_terminalization_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+)
 from custom_agents.protocol1_custody_runtime import (
     CONFIRMATION_TIMEOUT_REASON,
     Protocol1CustodyCoordinator,
 )
 from custom_agents.protocol1_delegation import DecodedCustodyMoved
-from custom_agents.protocol1_work import AgentProtocol1WorkBridge, DecodedProtocol1TaskRequest
-from custom_agents.runtime_snapshot_codec import ALREADY_FINISHED, HELD_BY_ANOTHER_AGENT, SnapshotSource
+from custom_agents.protocol1_work import (
+    AgentProtocol1WorkBridge,
+    DecodedProtocol1TaskRequest,
+)
+from custom_agents.runtime_snapshot_codec import (
+    ALREADY_FINISHED,
+    HELD_BY_ANOTHER_AGENT,
+    SnapshotSource,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_manager_terminalization import (
     MAX_SPACED_TERMINALIZATION_ATTEMPTS,
@@ -34,9 +46,17 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from protocol1_durable.durable_receiver import DurableDelivery
-from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
+from storage.config import (
+    PostgresStorageSettings,
+    SqliteStorageSettings,
+    StorageSettings,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_custody import RuntimeRecoveryConflict
 from storage.runtime_state_repository import TaskRuntimeSnapshotRow
 from storage.team_custody_repository import (
@@ -54,10 +74,6 @@ from tests.test_protocol1_durable_receiver import (
     TEAM,
     _BindOnlyFakeJetStream,
     _FakeClock,
-)
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
 )
 
 
@@ -198,14 +214,13 @@ def _fake_agent(
         logger=logging.getLogger(f"test.{agent_id}"),
         finalize_conversation_turn=AsyncMock(),
         notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=AsyncMock(),
-        _schedule_after_action_report_batch_review=AsyncMock(),
+        send_task_error_response=AsyncMock(),
+        schedule_after_action_report_batch_review=AsyncMock(),
         pending_work=AgentPendingWorkState(task=None),
         continue_pending_work=AsyncMock(),
-        _recovery_retry_deadline_seconds=lambda: None,
-        _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
+        recovery_retry_deadline_seconds=lambda: None,
         should_exit=SimpleNamespace(is_set=lambda: False),
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _team_custody_repository=custody_repo,
         stores=AgentStoreRegistry(
             conversation_store=None,
@@ -546,7 +561,7 @@ async def test_c02_pre_adoption_takeover_queues_unnotified_failed_and_confirmed_
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent_b, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent_b._send_task_error_response.await_count == 0
+    assert agent_b.send_task_error_response.await_count == 0
     assert mgr_b.get_task_info("t-p1-fail") is not None
 
     # Now custody.confirmed arrives -> clears awaiting_custody and runs finish_terminal_task_after_custody_confirmed.
@@ -559,8 +574,8 @@ async def test_c02_pre_adoption_takeover_queues_unnotified_failed_and_confirmed_
             agent_b, "t-p1-fail"
         )
     assert handled is True
-    assert agent_b._send_task_error_response.await_count == 1
-    assert agent_b._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+    assert agent_b.send_task_error_response.await_count == 1
+    assert agent_b.send_task_error_response.await_args.kwargs.get("custody_token") == 2
     assert mgr_b.get_task_info("t-p1-fail") is None
     assert mgr_b.get_task_from_db("t-p1-fail")["status"] == ProgressState.FAILED
     assert any(
@@ -626,7 +641,7 @@ async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archi
         custody_row_lookup=lambda tid: custody_repo.get(TEAM, tid),
         ack_wait_seconds=60.0,
     )
-    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=coord)
+    agent.protocol1.work_bridge = SimpleNamespace(custody_coordinator=coord)
 
     with caplog.at_level(logging.INFO):
         if outcome_case == "refused":
@@ -684,7 +699,7 @@ async def test_c02_non_confirmed_custody_outcomes_finish_local_effects_and_archi
             await runtime_recovery.prepare_protocol1_takeover_tasks(agent, {"t-out": "agent-a"})
             expected_outcome = f"custody_{STATE_HANDED_BACK}"
 
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr.get_task_info("t-out") is None
     assert "t-out" not in mgr.execution_state.terminalization_records
     archived = mgr.get_task_from_db("t-out")
@@ -755,8 +770,8 @@ async def test_c12_confirmation_timeout_claimed_by_self_confirms_sends_reply_wit
             resolved = await coord._on_confirmation_timeout("t-timeout-self")
         assert resolved is True
         assert timeout_handbacks == []
-        assert agent._send_task_error_response.await_count == 1
-        assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+        assert agent.send_task_error_response.await_count == 1
+        assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 2
         assert mgr.get_task_info("t-timeout-self") is None
         assert "t-timeout-self" not in mgr.execution_state.terminalization_records
         assert mgr.get_task_from_db("t-timeout-self")["status"] == ProgressState.FAILED
@@ -831,7 +846,7 @@ async def test_c12_confirmation_timeout_still_on_former_holder_rearms_timer_and_
         assert resolved is False
         assert coord.active_timer_count == 1
         assert timeout_handbacks == []
-        assert agent._send_task_error_response.await_count == 0
+        assert agent.send_task_error_response.await_count == 0
         assert mgr.get_task_info("t-timeout-former") is not None
         assert "t-timeout-former" in mgr.execution_state.terminalization_records
         assert any(
@@ -872,7 +887,7 @@ async def test_c02_awaiting_custody_forced_archive_clock_starts_from_awaiting_cu
             notify_failed_requesters=True,
         )
         assert mgr.get_task_info("t-bound") is not None
-        assert agent._send_task_error_response.await_count == 0
+        assert agent.send_task_error_response.await_count == 0
 
     rec = mgr.execution_state.terminalization_records["t-bound"]
     assert rec.awaiting_custody_attempts == MAX_SPACED_TERMINALIZATION_ATTEMPTS - 1
@@ -886,7 +901,7 @@ async def test_c02_awaiting_custody_forced_archive_clock_starts_from_awaiting_cu
             spaced_pass=True,
             notify_failed_requesters=True,
         )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr.get_task_info("t-bound") is None
     assert mgr.get_task_from_db("t-bound")["status"] == ProgressState.FAILED
     assert any(
@@ -1005,14 +1020,14 @@ async def test_c03_crash_between_outbox_send_and_custody_update_never_sends_seco
         )
         assert res.entry.message_id == first_msg_id
 
-    agent2._send_task_error_response = AsyncMock(side_effect=_send_via_bridge)
+    agent2.send_task_error_response = AsyncMock(side_effect=_send_via_bridge)
 
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent2, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
 
     # Zero duplicate frames published to work.team or work.edge!
-    assert agent2._send_task_error_response.await_count == 1
+    assert agent2.send_task_error_response.await_count == 1
     assert len(js.published) == 2
     assert mgr2.get_task_info("t-c03") is None
     assert mgr2.get_task_from_db("t-c03")["status"] == ProgressState.FAILED
@@ -1124,7 +1139,7 @@ async def test_c03_custody_already_closed_skips_second_send_and_archives(tmp_pat
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr.get_task_info("t-closed") is None
     assert mgr.get_task_from_db("t-closed")["status"] == ProgressState.FAILED
 
@@ -1294,14 +1309,14 @@ async def test_c13_sweep_claimed_stop_requested_held_by_self_sends_reply_and_clo
         assert transition.record is not None
         assert transition.record.state == STATE_FAILED
 
-    agent._send_task_error_response = AsyncMock(side_effect=_send_and_record_copy)
+    agent.send_task_error_response = AsyncMock(side_effect=_send_and_record_copy)
 
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
 
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 3
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 3
     assert mgr_restart.get_task_info("t-stop-self") is None
     assert mgr_restart.get_task_from_db("t-stop-self")["status"] == ProgressState.FAILED
     closed_row = custody_repo.get(TEAM, "t-stop-self")
@@ -1331,7 +1346,7 @@ async def test_c13_sweep_claimed_by_other_agent_skips_reply_and_archives(tmp_pat
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
 
-    assert agent._send_task_error_response.await_count == 0
+    assert agent.send_task_error_response.await_count == 0
     assert mgr.get_task_info("t-other-holder") is None
     assert mgr.get_task_from_db("t-other-holder")["status"] == ProgressState.FAILED
 
@@ -1371,7 +1386,7 @@ async def test_c13_prepare_takeover_stop_requested_gone_holder_vs_held_by_self(
     )
 
     agent = _fake_agent(mgr, agent_id="agent-b", custody_repo=custody_repo)
-    agent._protocol1_work_bridge = SimpleNamespace(custody_coordinator=None)
+    agent.protocol1.work_bridge = SimpleNamespace(custody_coordinator=None)
 
     with caplog.at_level(logging.INFO):
         await runtime_recovery.prepare_protocol1_takeover_tasks(
@@ -1398,8 +1413,8 @@ async def test_c13_prepare_takeover_stop_requested_gone_holder_vs_held_by_self(
     await task_terminalization_runtime.finish_unarchived_terminal_tasks(
         agent, _utc(10), spaced_pass=False, notify_failed_requesters=True
     )
-    assert agent._send_task_error_response.await_count == 1
-    assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+    assert agent.send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 2
     assert mgr.get_task_info("t-self-stop") is None
     assert mgr.get_task_from_db("t-self-stop")["status"] == ProgressState.FAILED
 
@@ -1469,8 +1484,8 @@ async def test_c13_rearm_awaiting_stop_requested_held_by_self_confirms_and_sends
             send_custody_decide=_send_decide,
         )
         assert claims_sent == []
-        assert agent._send_task_error_response.await_count == 1
-        assert agent._send_task_error_response.await_args.kwargs.get("custody_token") == 2
+        assert agent.send_task_error_response.await_count == 1
+        assert agent.send_task_error_response.await_args.kwargs.get("custody_token") == 2
         assert mgr.get_task_info("t-rearm-stop") is None
         assert mgr.get_task_from_db("t-rearm-stop")["status"] == ProgressState.FAILED
     finally:

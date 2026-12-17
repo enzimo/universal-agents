@@ -11,9 +11,12 @@ This module provides the UniversalAgent class, which:
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStoreRegistry,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.task_queue_notifications import QueuePressureNotifications
@@ -419,9 +422,9 @@ def _local_named_agent_types(
 async def _stop_local_team_members(agent: Any) -> None:
     """The team lead stops the workers it runs as threads before it leaves."""
 
-    if agent.is_team_lead and agent.team_id and agent._local_team_runtime is not None:
+    if agent.is_team_lead and agent.team_id and agent.protocol1.local_team_runtime is not None:
         await asyncio.to_thread(
-            agent._local_team_runtime.shutdown_agents,
+            agent.protocol1.local_team_runtime.shutdown_agents,
             agent.team_id,
             agent.id,
             5.0,
@@ -1111,17 +1114,30 @@ class UniversalAgent(BaseModel):
         exclude=True,
         repr=False,
     )
+    protocol1: AgentProtocol1Collaborators = Field(
+        default_factory=lambda: AgentProtocol1Collaborators(
+            queue_pressure_notifications=QueuePressureNotifications(),
+        ),
+        exclude=True,
+        repr=False,
+    )
+    worker_pool_state: AgentWorkerPoolState = Field(
+        default_factory=AgentWorkerPoolState,
+        exclude=True,
+        repr=False,
+    )
+    runtime_housekeeping: AgentRuntimeHousekeepingState = Field(
+        default_factory=lambda: AgentRuntimeHousekeepingState(
+            liveness_observation=LivenessObservation(),
+        ),
+        exclude=True,
+        repr=False,
+    )
 
     # Private attributes (not serialized by Pydantic)
     _scheduler_task: Optional[asyncio.Task] = PrivateAttr(default=None)
     _local_schedule_task: Optional[asyncio.Task] = PrivateAttr(default=None)
-    _worker_launch: Any = PrivateAttr(default=None)
-    _worker_ready: bool = PrivateAttr(default=False)
     _self_refresh_task: Optional[asyncio.Task] = PrivateAttr(default=None)
-    _liveness_observation: LivenessObservation = PrivateAttr(default_factory=LivenessObservation)
-    _agent_id_by_name: Dict[str, str] = PrivateAttr(default_factory=dict)
-    # Names two live agents share now, with their holders (custom_agents.team_directory).
-    _ambiguous_team_names: Dict[str, tuple[str, ...]] = PrivateAttr(default_factory=dict)
     _conversation_history: List[Dict[str, str]] = PrivateAttr(default_factory=list)
     _deferred_inbox: DeferredMessageInbox | None = PrivateAttr(default=None)
     _agent_result_transformer: Optional[Callable[[Any, Any, Any], Any]] = PrivateAttr(
@@ -1132,52 +1148,17 @@ class UniversalAgent(BaseModel):
     )
     _memory_graph_available: bool = PrivateAttr(default=False)
     _embedding_client: Optional[EmbeddingServiceClient] = PrivateAttr(default=None)
-    # Next time to look for decided access requests whose notice never arrived
-    # (access_request_runtime.resume_decided_access_waits).
-    _decided_access_check_after: float = PrivateAttr(default=0.0)
-    # Next time the lead looks for dead agents holding unfinished work, and what
-    # it remembers per dead owner: refusals and lines already logged
-    # (orphaned_work_takeover.take_over_orphaned_work).
-    _orphaned_work_check_after: float = PrivateAttr(default=0.0)
-    _orphaned_work_takeovers: Dict[str, Any] = PrivateAttr(default_factory=dict)
-    # Next time the lead removes status rows of agents that are gone
-    # (agent_liveness.prune_departed_agent_rows).
-    _agent_row_prune_after: float = PrivateAttr(default=0.0)
-    # Saved work this agent released after another agent took it over
-    # (custom_agents.custody_loss); set when the agent connects.
-    _custody_release: Any = PrivateAttr(default=None)
     # This agent's last liveness decision per purpose and owner, so each change
     # is logged once, and senders whose clocks run ahead (agent_liveness).
     _liveness_decisions: Dict[Any, Any] = PrivateAttr(default_factory=dict)
     _status_clock_ahead: set[str] = PrivateAttr(default_factory=set)
-    _stop_reasons_by_task_id: Dict[str, str] = PrivateAttr(default_factory=dict)
-    _stop_reply_owner_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
-    # Set once this worker loses its launch lease; see lease_loss_wind_down.
-    _lease_loss_wind_down: Any = PrivateAttr(default=None)
-    # Set by the worker pool controller when the pool is above its limit: the
-    # worker stops asking for work and exits once it holds none.
-    _pool_draining: bool = PrivateAttr(default=False)
-    # When the pool controller first saw waiting/unacknowledged work per type, and
-    # consecutive passes a type's protocol 1 pool consumer was missing
-    # (custom_agents.worker_pool_controller; read by inspect_worker_pools).
-    _pool_wait_started_at: Dict[str, datetime] = PrivateAttr(default_factory=dict)
-    _pool_missing_consumers_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
-    # Worker types whose starts the hourly start limit refuses right now; the
-    # controller logs when a type enters and leaves this set.
-    _pool_rate_limited_types: set[str] = PrivateAttr(default_factory=set)
-    # Refusals before a start record, in a row per worker type; the controller
-    # reports the type's start problem from the second on.
-    _pool_refusals_in_row: Dict[str, int] = PrivateAttr(default_factory=dict)
-    _worker_pool_snapshot: Dict[str, Any] = PrivateAttr(default_factory=dict)
     _activity_client: Optional[ActivityCollectorClient] = PrivateAttr(default=None)
-    _untracked_subtask_warnings: set[str] = PrivateAttr(default_factory=set)
     _task_runtime_coordinator: Optional[TaskRuntimeCoordinator] = PrivateAttr(
         default=None
     )
     _runtime_repair_anomaly_counts: Dict[str, int] = PrivateAttr(default_factory=dict)
     _runtime_repair_anomalies: List[Dict[str, Any]] = PrivateAttr(default_factory=list)
     _runtime_repair_anomaly_limit: int = PrivateAttr(default=50)
-    _local_team_runtime: LocalAgentTeamRuntime | None = PrivateAttr(default=None)
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
@@ -1205,11 +1186,11 @@ class UniversalAgent(BaseModel):
         try:
             async with self.turn_execution.execution_lanes.hold(lane):
                 if self.turn_execution.execution_lanes.mark_announced(lane):
-                    await self._refresh_self_agent_state()
+                    await self.refresh_self_agent_state()
                 yield
         finally:
             if not nested:
-                await self._refresh_self_agent_state()
+                await self.refresh_self_agent_state()
 
     def __init__(self, **kwargs):
         """
@@ -1235,7 +1216,7 @@ class UniversalAgent(BaseModel):
             # Keep auto-generated partition IDs out of model_fields_set so _agent_consumer_scope
             # treats them as PROCESS-scoped rather than operator-pinned ROUTE-scoped IDs.
             self.model_fields_set.discard("id")
-        self._local_team_runtime = local_team_runtime
+        self.protocol1.local_team_runtime = local_team_runtime
         # Work saved or freed while another holder had the slot gets a drain
         # pass when that holder lets go (pending_work_runtime).
         self.turn_execution.execution_lanes.on_release = partial(release_lane, self)
@@ -1453,7 +1434,7 @@ class UniversalAgent(BaseModel):
             )
         )
 
-    def _adopt_agent_id(self, new_agent_id: str) -> None:
+    def adopt_agent_id(self, new_agent_id: str) -> None:
         """Update an auto-generated agent ID before NATS routes subscribe (A3 partition-scoped IDs)."""
 
         old_id = self.id
@@ -1584,7 +1565,7 @@ class UniversalAgent(BaseModel):
                         request_text=request_text,
                     )
                 ),
-                build_team_routing_prompt_context=self._build_team_routing_prompt_context,
+                build_team_routing_prompt_context=self.build_team_routing_prompt_context,
                 verified_person_of=verified_person_of,
                 build_tool_setup_context=lambda meta: tool_setup_runtime.tool_setup_context(self, meta),
                 build_person_role_context=lambda meta: person_role_context(self, meta),
@@ -1826,17 +1807,6 @@ class UniversalAgent(BaseModel):
             explicit_context_window_tokens=self.context_window_tokens,
         )
 
-    def _parse_iso_timestamp(self, timestamp: Optional[str]) -> Optional[datetime]:
-        if not timestamp:
-            return None
-        try:
-            parsed = datetime.fromisoformat(timestamp)
-        except (TypeError, ValueError):
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
-        return parsed
-
     def _has_execution_capacity(self) -> bool:
         """Whether the main lane could start a task now (parallel requests have lanes of their own)."""
         return (
@@ -1845,7 +1815,7 @@ class UniversalAgent(BaseModel):
             and self.task_manager.can_start_new_task()
         )
 
-    def _recovery_retry_deadline_seconds(self) -> Optional[float]:
+    def recovery_retry_deadline_seconds(self) -> Optional[float]:
         raw = self.restart_executing_task_grace_seconds
         if raw is None:
             return None
@@ -1961,7 +1931,7 @@ class UniversalAgent(BaseModel):
             return provider_overload_pause_prompt(friendly_reason)
         return runtime_pause_prompt(friendly_reason)
 
-    def _runtime_resume_directive(self, decision: str, trigger: Optional[str]) -> str:
+    def runtime_resume_directive(self, decision: str, trigger: Optional[str]) -> str:
         if decision == TaskQueryDecision.RETRY.value:
             return (
                 "Runtime retry instruction: the requester selected option 1 after a provider overload. "
@@ -2175,14 +2145,14 @@ class UniversalAgent(BaseModel):
             return msg_content.parent_task_id or msg_content.source_task_id
         return None
 
-    def _build_team_routing_prompt_context(self) -> str:
+    def build_team_routing_prompt_context(self) -> str:
         # Worker types come from the current catalog on every turn, so a type
         # created while the team runs is listed at once.
         if not self.is_team_lead:
             return ""
         worker_types = [
             named_type
-            for named_type in _local_named_agent_types(self._local_team_runtime, self.named_agent_type)
+            for named_type in _local_named_agent_types(self.protocol1.local_team_runtime, self.named_agent_type)
             if named_type != self.named_agent_type
         ]
         if not worker_types:
@@ -2264,11 +2234,8 @@ class UniversalAgent(BaseModel):
             },
         )
 
-    def _consume_stop_reason(self, task_id: str) -> Optional[str]:
-        return self._stop_reasons_by_task_id.pop(task_id, None)
-
     def _raise_if_stop_requested(self, task_id: Optional[str]) -> None:
-        if task_id and task_id in self._stop_reasons_by_task_id:
+        if task_id and task_id in self.runtime_housekeeping.stop_reasons_by_task_id:
             raise asyncio.CancelledError
 
     def _validate_task_turn_llm_output(
@@ -2409,7 +2376,7 @@ class UniversalAgent(BaseModel):
 
         return effective_default_request_timezone(self.default_request_timezone, logger=self.logger, agent_id=self.id)
 
-    def _ensure_request_timezone(
+    def ensure_request_timezone(
         self, msg_meta: MessageMeta, *, top_level_request: bool
     ) -> MessageMeta:
         return ensure_request_timezone(
@@ -2420,17 +2387,14 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
         )
 
-    _queue_pressure_notifications: QueuePressureNotifications = PrivateAttr(default_factory=QueuePressureNotifications)
-
-
     _agent_state_io: BlockingIOLane = PrivateAttr(default_factory=BlockingIOLane)
 
-    def _report_record_state(self) -> None:
+    def report_record_state(self) -> None:
         """Tell this process's host the agent's state; kept as a hook so lower runtime modules do not import agent_host."""
 
         report_agent_state(self)
 
-    async def _refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
+    async def refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
         # The host writes the agent's signed record when this changed it (custom_agents.agent_host).
         report_agent_state(self)
         if self.stores.agent_state_store is None:
@@ -2451,9 +2415,9 @@ class UniversalAgent(BaseModel):
                 self.id, self.id, type(exc).__name__, exc,
             )
 
-    async def _resume_parent_task_if_ready(self, parent_task_id: str, *args, **kwargs):
+    async def resume_parent_task_if_ready(self, parent_task_id: str, *args, **kwargs):
         async with self.execution_scope(await lane_of(self, parent_task_id)):
-            return await subtask_watchdog_runtime._resume_parent_task_if_ready(
+            return await subtask_watchdog_runtime.resume_parent_task_if_ready(
                 self, parent_task_id, *args, **kwargs
             )
 
@@ -2469,7 +2433,7 @@ class UniversalAgent(BaseModel):
                 stale_lease_count,
             )
 
-    async def _send_task_error_response(
+    async def send_task_error_response(
         self,
         task_request: Task,
         msg_header: MessageHeader,
@@ -2510,7 +2474,7 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
-            agent_id_by_name=self._agent_id_by_name,
+            agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
             logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
@@ -2549,7 +2513,7 @@ class UniversalAgent(BaseModel):
             )
         return self.stores.schedule_store
 
-    async def _schedule_provider_cooldown_retry(
+    async def schedule_provider_cooldown_retry(
         self,
         *,
         task_info: TaskInfo,
@@ -2613,7 +2577,7 @@ class UniversalAgent(BaseModel):
         timestamp: str,
     ) -> ScheduledMessage:
         retry_at = datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)
-        schedule = await self._schedule_provider_cooldown_retry(
+        schedule = await self.schedule_provider_cooldown_retry(
             task_info=task_info,
             retry_at=retry_at,
             marker=pause_id or task_query_id or "unknown",
@@ -2735,7 +2699,7 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
-            agent_id_by_name=self._agent_id_by_name,
+            agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
             logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
@@ -2810,7 +2774,7 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
-            agent_id_by_name=self._agent_id_by_name,
+            agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
             logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
@@ -2884,7 +2848,7 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
-            agent_id_by_name=self._agent_id_by_name,
+            agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
             logger=self.logger,
         )
         meta = await build_outgoing_meta(
@@ -2930,7 +2894,7 @@ class UniversalAgent(BaseModel):
         )
         return True
 
-    async def _handle_after_action_report(
+    async def handle_after_action_report(
         self,
         report: AfterActionReport,
         msg_header: MessageHeader,
@@ -2987,7 +2951,7 @@ class UniversalAgent(BaseModel):
             and recorded.batch is not None
             and (recorded.schedule_required or recorded.batch.scheduled_message_id)
         ):
-            await self._schedule_after_action_report_batch_review(recorded.batch)
+            await self.schedule_after_action_report_batch_review(recorded.batch)
         self.logger.info(
             "[%s] Recorded AfterActionReport %s for manager review on task %s (accepted=%s stale=%s batch_id=%s).",
             self.id,
@@ -2998,7 +2962,7 @@ class UniversalAgent(BaseModel):
             recorded.batch.batch_id if recorded.batch else None,
         )
 
-    async def _schedule_after_action_report_batch_review(self, batch) -> Optional[str]:
+    async def schedule_after_action_report_batch_review(self, batch) -> Optional[str]:
         """Schedule the batch's review, owned by the person the reports are about.
 
         The review schedule is runtime-managed and owned by the batch's person
@@ -3094,12 +3058,12 @@ class UniversalAgent(BaseModel):
             custody_moved_event="task_complete_custody_moved",
         )
         for batch in outcome.aar_batches:
-            await self._schedule_after_action_report_batch_review(batch)
+            await self.schedule_after_action_report_batch_review(batch)
 
     def _setup_team_lead_queues(self):
         """Sets up queue mappings for team lead agents."""
         for named_type in _local_named_agent_types(
-            self._local_team_runtime,
+            self.protocol1.local_team_runtime,
             self.named_agent_type,
         ):
             self.named_agent_type_queue_map[named_type] = f"{self.team_id}_{named_type}"
@@ -3109,7 +3073,7 @@ class UniversalAgent(BaseModel):
         # self.named_agent_type_queue_map[user_queue_key] = user_queue_key
 
     def create_strands_agent(self, *, keep_loaded_tools: bool = False):
-        """Create the main Strands agent (``_strands_agent``) with its tool state.
+        """Create the main Strands agent (``strands_runtime.strands_agent``) with its tool state.
 
         ``keep_loaded_tools`` carries the groups loaded for the current task
         over to the new agent, for a model rebuild in the middle of a task.
@@ -3446,7 +3410,7 @@ class UniversalAgent(BaseModel):
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
-            agent_id_by_name=self._agent_id_by_name,
+            agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
             logger=self.logger,
         )
 
@@ -3648,7 +3612,7 @@ class UniversalAgent(BaseModel):
             is_response_requested=False,
             gateway_context=gateway_context,
         )
-        if getattr(self, "_protocol1_work_bridge", None) is not None:
+        if self.protocol1.work_bridge is not None:
             from custom_agents.scheduled_run_contexts import sign_memory_review_for_protocol1
 
             review_meta = await sign_memory_review_for_protocol1(
@@ -3804,7 +3768,7 @@ class UniversalAgent(BaseModel):
         elif isinstance(msg_content, AgentStatus):
             self._ignore_agent_status(msg_content, msg_header, msg_meta)
         elif isinstance(msg_content, AfterActionReport):
-            await self._handle_after_action_report(
+            await self.handle_after_action_report(
                 report=msg_content, msg_header=msg_header, msg_meta=msg_meta
             )
         elif isinstance(msg_content, DelegatedTaskClaimedV1):
@@ -3828,7 +3792,7 @@ class UniversalAgent(BaseModel):
                 # Synthetic protocol 1 report/escalation Task(REQUEST) envelopes admitted via
                 # deferred_inbox run with protocol1_custody=True, awaiting_custody=False so
                 # they never touch legacy runtime_task_custody or emit bogus task.claimed frames (C31).
-                is_protocol1_synthetic = getattr(self, "_protocol1_work_bridge", None) is not None and (
+                is_protocol1_synthetic = self.protocol1.work_bridge is not None and (
                     source_queue_name == "deferred"
                     or getattr(msg_meta, "manager_escalation", None) is not None
                 )
@@ -3836,7 +3800,7 @@ class UniversalAgent(BaseModel):
                 if is_protocol1_synthetic:
                     req_kwargs["protocol1_custody"] = True
                     req_kwargs["awaiting_custody"] = False
-                await self._handle_task_request(
+                await self.handle_task_request(
                     task_request=msg_content,
                     msg_header=msg_header,
                     msg_meta=msg_meta,
@@ -3858,7 +3822,7 @@ class UniversalAgent(BaseModel):
                 message_stored_at=message_stored_at,
             )
         elif isinstance(msg_content, SecureCredentialCollectionResult):
-            await self._handle_secure_credential_collection_result(
+            await self.handle_secure_credential_collection_result(
                 credential_result=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
@@ -4330,7 +4294,7 @@ class UniversalAgent(BaseModel):
         """
         return self.should_exit
 
-    def _ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
+    def ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
         adapter = self.team_comms._ensure_nats_adapter(self.team_id)
         adapter.team_id = self.team_id or DEFAULT_TEAM_ID
         return adapter
@@ -4356,7 +4320,7 @@ class UniversalAgent(BaseModel):
             if host.has_operator_credentials():
                 # C03: connect the primary host adapter only after two-phase bootstrap join
                 # obtains the scoped host JWT (or reuses a valid persisted nats-credential.json).
-                adapter = self._ensure_nats_transport_adapter()
+                adapter = self.ensure_nats_transport_adapter()
                 host.ensure_started(None, adapter=adapter)
                 join_task = asyncio.create_task(host.wait_until_joined())
                 exit_task = asyncio.create_task(self.should_exit.wait())
@@ -4382,7 +4346,7 @@ class UniversalAgent(BaseModel):
                     "Operator-mode NATS credentials (bootstrap-nats.json or nats-credential.json) "
                     f"are missing for agent host {host.runtime!r}; refusing unauthenticated NATS connection."
                 )
-        adapter = self._ensure_nats_transport_adapter()
+        adapter = self.ensure_nats_transport_adapter()
         await adapter.connect()
         return adapter, False
 
@@ -4441,7 +4405,7 @@ class UniversalAgent(BaseModel):
                         "[%s] Manager-owned bootstrap failed. event=manager_bootstrap_failed",
                         self.id,
                     )
-            await self._refresh_self_agent_state()
+            await self.refresh_self_agent_state()
 
             # Before recovery, which can end tasks: their delegated work stops too,
             # and the records of tasks this agent delegated close with them.
@@ -4455,7 +4419,7 @@ class UniversalAgent(BaseModel):
             register_delegated_task_endings(self)
             install_custody_listeners(self, interrupt_turn=_interrupt_active_execution)
             await self._recover_runtime_after_restart()
-            work_bridge = getattr(self, "_protocol1_work_bridge", None)
+            work_bridge = self.protocol1.work_bridge
             if work_bridge is not None and callable(getattr(work_bridge, "rearm_awaiting_tasks_if_ready", None)):
                 # F10 (FA-1/CON-6): Only re-arm here if the protocol 1 host has already joined and
                 # opened this agent's session; otherwise AgentProtocol1WorkBridge.run() re-arms
@@ -4470,12 +4434,12 @@ class UniversalAgent(BaseModel):
             from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 
             update_runtime_launch(self, state=AgentLaunchState.READY)
-            self._worker_ready = True
+            self.protocol1.worker_ready = True
             from custom_agents.agent_team_runtime import register_local_worker
             from custom_agents.schedule_worker_controller import local_schedule_runtime_loop
 
             register_local_worker(self)
-            if self.is_team_lead and self._local_team_runtime is not None:
+            if self.is_team_lead and self.protocol1.local_team_runtime is not None:
                 self._local_schedule_task = asyncio.create_task(local_schedule_runtime_loop(self))
             self._scheduler_task = asyncio.create_task(scheduler_loop(self))
             # Work recovered above runs in the retained drain, so a stop
@@ -4557,7 +4521,7 @@ class UniversalAgent(BaseModel):
         # The lead used to delete the whole team's rows here, so startup agents
         # that keep running through a manager-only restart looked gone; old rows
         # are now removed by agent_liveness.prune_departed_agent_rows.
-        await self._refresh_self_agent_state(is_exiting=True)
+        await self.refresh_self_agent_state(is_exiting=True)
 
     async def _self_refresh_loop(self) -> None:
         """Every ``SELF_REFRESH_SECONDS``: check the skill catalog and refresh this agent's own status row.
@@ -4576,7 +4540,7 @@ class UniversalAgent(BaseModel):
                     self,
                     reason="self_refresh",
                 )
-                await self._refresh_self_agent_state()
+                await self.refresh_self_agent_state()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -4813,13 +4777,13 @@ class UniversalAgent(BaseModel):
             current_task_status=current_task_status,
         )
 
-    async def _handle_secure_credential_collection_result(self, *args, **kwargs):
-        return await task_message_runtime._handle_secure_credential_collection_result(
+    async def handle_secure_credential_collection_result(self, *args, **kwargs):
+        return await task_message_runtime.handle_secure_credential_collection_result(
             self, *args, **kwargs
         )
 
-    async def _handle_task_request(self, *args, **kwargs):
-        return await task_message_runtime._handle_task_request(self, *args, **kwargs)
+    async def handle_task_request(self, *args, **kwargs):
+        return await task_message_runtime.handle_task_request(self, *args, **kwargs)
 
     async def check_and_process_next_task(self, lane: str = MAIN_LANE):
         """Start the lane's next queued task; hold ``lane`` unless this task already owns it (B5)."""
@@ -4840,10 +4804,10 @@ class UniversalAgent(BaseModel):
                 return started
         finally:
             if refresh_state:
-                await self._refresh_self_agent_state()
+                await self.refresh_self_agent_state()
 
-    async def _apply_task_processing_result(self, *args, **kwargs):
-        return await task_message_runtime._apply_task_processing_result(
+    async def apply_task_processing_result(self, *args, **kwargs):
+        return await task_message_runtime.apply_task_processing_result(
             self, *args, **kwargs
         )
 
@@ -5284,7 +5248,7 @@ class UniversalAgent(BaseModel):
             max_waits_per_task=MAX_WAITS_PER_TASK,
             blob_store=(
                 getattr(self, "_blob_store", None)
-                or getattr(getattr(self, "_protocol1_work_bridge", None), "_blob_store", None)
+                or getattr(self.protocol1.work_bridge, "_blob_store", None)
             ),
         ))
 
@@ -5313,7 +5277,7 @@ class UniversalAgent(BaseModel):
                 f"(bound: {getattr(work, 'task_id', None)}); wrap its handling in runtime_context.task_work."
             )
         # The turn runs in its task's execution lane; its runner usually holds
-        # it already (custom_agents.execution_lanes). _execution_scope announces
+        # it already (custom_agents.execution_lanes). execution_scope announces
         # busy once per held lane if the outer holder has not already done so (C25).
         async with self.execution_scope(await lane_of(self, task_id)):
             # A fresh turn must reread guidance whose previous turn ended
@@ -5340,13 +5304,13 @@ class UniversalAgent(BaseModel):
         """Pauses the agent, preventing it from processing new messages."""
         self.logger.info(f"[{self.id}] Pausing agent as per control message.")
         self.paused = True
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
 
     async def resume(self):
         """Resumes the agent, allowing it to process messages again."""
         self.logger.info(f"[{self.id}] Resuming agent as per control message.")
         self.paused = False
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
         schedule_pending_work(self)
 
     # ──────────────────────────────────────────────────────────────────────

@@ -52,10 +52,13 @@ from custom_agents.conversation_attachments import (
 )
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, RequesterType
-from ua_kernel.instance_layout import InstanceLayout
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.postgres_connection import connect_postgres
 from tests.broker_access_support import (
@@ -63,9 +66,16 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
-from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, TEAM, _admit
+from tests.conversation_attachment_support import (
+    ANN,
+    CONVERSATION,
+    SESSION,
+    TEAM,
+    _admit,
+)
 from tests.test_question_answer_files import _prompt, _sections
 from tests.test_turn_files_recording import _outside, _upload
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -154,7 +164,7 @@ async def _admit_signed_before_the_update(agent: Any, attachments: list[Any]) ->
         requester_type=RequesterType.USER_REQUESTER,
         gateway_context=GatewayContext(canonical_user_id=ANN, session_key=SESSION, task_context=signed),
     )
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         agent, task, MessageHeader(from_agent_id="gateway", response_routing_key="gateway_route"), meta
     )
 
@@ -250,7 +260,7 @@ async def test_a_count_entry_a_request_arrives_with_is_dropped(
     task = Task(task_id=TASK, task_type=MessageMetaType.REQUEST, problem_statement="Hello.", execution_history=[forged])
 
     with caplog.at_level(logging.WARNING, logger="custom_agents.conversation_attachments"):
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             agent,
             task,
             MessageHeader(from_agent_id="worker", response_routing_key="worker_route"),

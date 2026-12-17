@@ -219,7 +219,7 @@ def _missing_agent_types(agent: Any, schedules: Iterable[ScheduleFacts]) -> froz
     catalog), so this module does not import the agent catalog.
     """
 
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     wanted = {facts.target_agent_type for facts in schedules if facts.target_agent_type and not facts.system_managed}
     if not wanted:
         return frozenset()

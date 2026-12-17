@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,10 +31,15 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import TIMED_WAIT_RESPONSE_KIND
-from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskSteeringStatus,
+    TaskSteeringType,
+)
+from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 
 TASK = "task-wait"
 AGENT_ID = "agent-worker"
@@ -507,7 +512,9 @@ def test_c01_clear_answered_blocker_with_resume_note_and_turn_start_notes_releas
 ) -> None:
     """C01: clearing a timed-wait blocker saves its resume note atomically, and TurnStartNotes releases only it."""
     from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
+    from custom_agents.task_state_transitions import (
+        clear_answered_blocker_with_resume_note,
+    )
 
     record_human_interaction_blocker(manager, TASK, _timed_record("i-wait", held_by=AGENT_ID))
     manager.append_runtime_resume_directive(TASK, "Earlier restart note.")
@@ -543,7 +550,9 @@ def test_c17_repeated_live_waits_keep_only_the_latest_live_wait_note(
 ) -> None:
     """C17: consecutive live waits inside one turn replace the earlier live-wait note instead of accumulating."""
     from custom_agents.task_runtime_state import TurnStartNotes
-    from custom_agents.task_state_transitions import clear_answered_blocker_with_resume_note
+    from custom_agents.task_state_transitions import (
+        clear_answered_blocker_with_resume_note,
+    )
 
     manager.append_runtime_resume_directive(TASK, "Earlier restart note.")
     start_notes = TurnStartNotes.read(TASK, "Earlier restart note.", None)
@@ -603,7 +612,8 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     from datetime import timedelta
     from unittest.mock import AsyncMock
 
-    from custom_agents import task_steering_runtime, timed_wait_runtime, timed_waits as timed_waits_rules
+    from custom_agents import task_steering_runtime, timed_wait_runtime
+    from custom_agents import timed_waits as timed_waits_rules
     from custom_tools.tool_stop import ToolStop
 
     base = datetime(2026, 11, 26, 6, 0, 0, tzinfo=timezone.utc)
@@ -633,7 +643,7 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
         lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
     )
     monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
-    agent._refresh_self_agent_state = AsyncMock()
+    agent.refresh_self_agent_state = AsyncMock()
     agent.logger = logging.getLogger("test.c15")
 
     # 1. First pass marks the record and hands the answer to the live paused turn.
@@ -732,7 +742,7 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
         lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
     )
     monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
-    agent._refresh_self_agent_state = AsyncMock()
+    agent.refresh_self_agent_state = AsyncMock()
     agent.logger = logging.getLogger("test.c39")
 
     resumed_notes = await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
@@ -778,7 +788,7 @@ async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_al
 
     record_human_interaction_blocker(manager, TASK, {"kind": "timed_wait", "resume_at": "2026-11-19T12:00:00+00:00"})
     agent = _fake_agent(manager, interrupt_id="i-unreadable")
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     agent.finalize_conversation_turn = AsyncMock()
 
     # Executing task (IN_PROGRESS): untouched.
@@ -793,7 +803,7 @@ async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_al
         is False
     )
     assert get_human_interaction_blocker(manager, TASK) is not None
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
 
     # Simulate task already persisted as FAILED (deferred archive) before blocker cleared or requester notified.
     info = manager.get_task_info(TASK)
@@ -820,7 +830,7 @@ async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_al
     )
     assert get_human_interaction_blocker(manager, TASK) is None
     assert agent.finalize_conversation_turn.await_count == 1
-    assert agent._send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_count == 1
     assert TASK not in agent.turn_execution.interrupted_turn_sessions
 
     # Second call after blocker cleared and archived is a clean no-op.
@@ -834,7 +844,7 @@ async def test_fail_unreadable_wait_task_skips_executing_and_is_idempotent_on_al
         is False
     )
     assert agent.finalize_conversation_turn.await_count == 1
-    assert agent._send_task_error_response.await_count == 1
+    assert agent.send_task_error_response.await_count == 1
 
 
 def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_rows(tmp_path) -> None:
@@ -842,9 +852,16 @@ def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_row
 
     import json
 
-    from custom_messages.records.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        RUN_WAITING,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
     from storage.config import resolve_storage_settings
-    from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
+    from storage.tool_setup_run_repository import (
+        ToolSetupRunRepository,
+        UnreadableToolSetupRunError,
+    )
 
     repo = ToolSetupRunRepository(
         resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "setup_runs.db")}})
@@ -913,7 +930,7 @@ async def test_c20_already_failed_notified_and_finalized_archives_without_duplic
     assert manager.get_task_info(TASK).state == ProgressState.FAILED
 
     agent = _fake_agent(manager, interrupt_id="i-c20")
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     agent.finalize_conversation_turn = AsyncMock()
 
     assert (
@@ -930,7 +947,7 @@ async def test_c20_already_failed_notified_and_finalized_archives_without_duplic
     archived = manager.get_task_from_db(TASK)
     assert archived is not None and archived["status"] == ProgressState.FAILED
     agent.finalize_conversation_turn.assert_not_awaited()
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
 
 
 def test_c21_unreadable_waiting_setup_run_does_not_block_outlived_run_sweep(
@@ -1024,7 +1041,7 @@ async def test_c22_fail_unreadable_wait_task_never_fails_task_without_blocker(
 
     assert get_human_interaction_blocker(manager, TASK) is None
     agent = _fake_agent(manager, interrupt_id=None)
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
 
     assert (
         await paused_wait_resume.fail_unreadable_wait_task(
@@ -1038,4 +1055,4 @@ async def test_c22_fail_unreadable_wait_task_never_fails_task_without_blocker(
     )
     info = manager.get_task_info(TASK)
     assert info is not None and info.state == ProgressState.WAITING
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()

@@ -53,19 +53,26 @@ from access_control.entities import PersonPrincipal
 from custom_agents.access_runtime import AccessDecisionHook
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.protocol1_control_work import (
-    DecodedTaskSteer,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
+    DecodedTaskSteer,
     apply_protocol1_task_steer,
     register_task_steering_hooks,
 )
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_recovery import _transition_recovered_tasks
 from custom_agents.sdk.strands.turn import LLMTurnExecutor
-from custom_agents.sdk.strands.turn_ports import TurnRuntimeEffects, TurnRuntimeSettings, TurnTaskOperations
+from custom_agents.sdk.strands.turn_ports import (
+    TurnRuntimeEffects,
+    TurnRuntimeSettings,
+    TurnTaskOperations,
+)
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
@@ -118,12 +125,17 @@ from custom_tools.runtime_context import task_work
 from custom_tools.tool_stop import ToolStop
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from tests import message_contract_support as fixtures
+from tests import test_runtime_owner_boundaries as _turn_boundary_helpers
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
@@ -131,7 +143,6 @@ from tests.broker_access_support import (
 )
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM
 from tests.test_protocol1_trust_kernel import example_identity
-from tests import test_runtime_owner_boundaries as _turn_boundary_helpers
 
 
 class _MutableClock:
@@ -307,7 +318,7 @@ def _make_worker_agent(
         is_team_lead=False,
         named_agent_type="Researcher",
         task_manager=tm,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         turn_execution=AgentTurnExecutionState(
             pending_proactive_task_steering={},
             processed_task_steering_ids=set(),
@@ -324,6 +335,8 @@ def _make_worker_agent(
             task=None,
         ),
         logger=logging.getLogger("test.a3.worker"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     return agent, bridge, tm
 
@@ -667,11 +680,13 @@ async def test_a3_in_flight_tool_finishes_and_outward_tool_held_before_access_ho
             ),
             task_manager=tm,
             instance_root=None,
-            _protocol1_work_bridge=bridge,
+            protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
             turn_execution=AgentTurnExecutionState(
                 pending_proactive_task_steering={},
                 processed_task_steering_ids=set(),
             ),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
 
         hooks = HookRegistry()
@@ -1510,8 +1525,8 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
 ) -> None:
     """C29 + C30: Stop during commit-time hold cancels before outbox even if _stop_reasons_by_task_id is empty; hold during commit stays turn-active and flushes safe_point after commit."""
 
-    from custom_agents.strands_agent import UniversalAgent
     from custom_agents.context_engine import AssembledContext
+    from custom_agents.strands_agent import UniversalAgent
     from custom_agents.worker_steering_hold import mark_turn_ended_and_flush_safe_point
 
     monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
@@ -1628,7 +1643,7 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
     # --- Part 1 (C29): Stop arrives during commit-time hold wait BEFORE _stop_reasons_by_task_id is set ---
     sub_c29 = _make_subtask_info("sub_c29", state=ProgressState.IN_PROGRESS)
     worker1, bridge1, tm1 = _make_worker_agent({"sub_c29": sub_c29})
-    worker1._stop_reasons_by_task_id = {}  # Real raise_if_stop_requested sees NO stop reason yet!
+    worker1.runtime_housekeeping.stop_reasons_by_task_id = {}  # Real raise_if_stop_requested sees NO stop reason yet!
     reg1 = attach_hold_registry_to_task_manager(worker1)
     committed1: list[dict[str, Any]] = []
     model_entered = asyncio.Event()
@@ -1687,7 +1702,7 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
     # --- Part 2 (C30): Hold arrives during _complete_turn decision commit -> active until commit ends, then flushes safe_point ---
     sub_c30 = _make_subtask_info("sub_c30", state=ProgressState.IN_PROGRESS)
     worker2, bridge2, tm2 = _make_worker_agent({"sub_c30": sub_c30})
-    worker2._stop_reasons_by_task_id = {}
+    worker2.runtime_housekeeping.stop_reasons_by_task_id = {}
     reg2 = attach_hold_registry_to_task_manager(worker2)
     commit_entered = asyncio.Event()
     release_commit = asyncio.Event()
@@ -1754,8 +1769,16 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     replies (and sends zero premature replies on awaiting_custody), executes zero outbox commits, and leaves
     no unconsumed entry in agent._stop_reasons_by_task_id."""
 
-    from custom_agents.control_runtime import cancel_task_tree_locally, handle_interrupted_turn
-    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+    from dataclasses import fields
+
+    from custom_agents.control_runtime import (
+        cancel_task_tree_locally,
+        handle_interrupted_turn,
+    )
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskStop,
+        Protocol1ControlCoordinator,
+    )
     from custom_agents.sdk.strands.turn import LLMTurnExecutor
     from custom_agents.sdk.strands.turn_ports import (
         TurnRuntimeEffects,
@@ -1770,7 +1793,6 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         wait_for_steering_hold_before_commit,
     )
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
-    from dataclasses import fields
 
     now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
     clock = _MutableClock(now)
@@ -1815,7 +1837,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         is_team_lead=False,
         mid_turn_steering={"enabled": True},
         task_manager=tm,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         turn_execution=AgentTurnExecutionState(
             pending_proactive_task_steering={},
             processed_task_steering_ids=set(),
@@ -1823,14 +1845,14 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
             pending_interrupt_responses={},
             running_turns={},
         ),
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         _active_task_works={},
         logger=logging.getLogger("test.c33"),
+        worker_pool_state=AgentWorkerPoolState(),
     )
-
-    def _consume_stop_reason(tid: str) -> Optional[str]:
-        return worker._stop_reasons_by_task_id.pop(tid, None)
 
     import contextvars
 
@@ -1857,11 +1879,10 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
             )
         return await orig_cancel_tree(target_agent, **kwargs)
 
-    worker._consume_stop_reason = _consume_stop_reason
     monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", _cancel_tree_locally)
     worker.finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
-    worker._refresh_self_agent_state = AsyncMock(return_value=None)
+    worker.refresh_self_agent_state = AsyncMock(return_value=None)
 
     registry = attach_hold_registry_to_task_manager(worker)
     registry.apply_hold(
@@ -2039,7 +2060,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         assert cancel_replies == [], "awaiting_custody stop must never emit a premature reply"
     else:
         assert cancel_replies == [{"task_id": "sub_c33", "reason": "Lead pivoted away from this subtask."}]
-    assert "sub_c33" not in worker._stop_reasons_by_task_id
+    assert "sub_c33" not in worker.runtime_housekeeping.stop_reasons_by_task_id
 
 
 @pytest.mark.asyncio
@@ -2054,7 +2075,10 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     consumes it — yielding exactly 1 cancel reply with the real reason (0 on awaiting_custody)."""
 
     from custom_agents.control_runtime import handle_interrupted_turn
-    from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskStop,
+        Protocol1ControlCoordinator,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_agents.turn_registry import TaskWork
     from custom_tools.tool_stop import ToolStop
@@ -2102,7 +2126,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         is_team_lead=False,
         mid_turn_steering={"enabled": True},
         task_manager=tm,
-        _protocol1_work_bridge=_SpyBridge(clock=_MutableClock(now)),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_SpyBridge(clock=_MutableClock(now))),
         turn_execution=AgentTurnExecutionState(
             pending_proactive_task_steering={},
             processed_task_steering_ids=set(),
@@ -2110,14 +2134,16 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
             pending_interrupt_responses={},
             running_turns={},
         ),
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         logger=logging.getLogger("test.c38"),
+        worker_pool_state=AgentWorkerPoolState(),
     )
-    worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
     worker.finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
-    worker._refresh_self_agent_state = AsyncMock(return_value=None)
+    worker.refresh_self_agent_state = AsyncMock(return_value=None)
 
     turn_started = asyncio.Event()
     allow_unwind = asyncio.Event()
@@ -2177,13 +2203,13 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     )
     assert outcome == ("stopped_unconfirmed" if awaiting_custody else "stopped")
     # C38: Stop reason MUST still be preserved while the slow turn is unwinding!
-    assert worker._stop_reasons_by_task_id.get("sub_c38") == stop_reason_text
+    assert worker.runtime_housekeeping.stop_reasons_by_task_id.get("sub_c38") == stop_reason_text
 
     # Now let the slow turn finish unwinding into handle_interrupted_turn.
     allow_unwind.set()
     await asyncio.wait_for(host_task, timeout=2.0)
 
-    assert "sub_c38" not in worker._stop_reasons_by_task_id
+    assert "sub_c38" not in worker.runtime_housekeeping.stop_reasons_by_task_id
     if awaiting_custody:
         assert cancel_replies == [], "awaiting_custody must emit ZERO premature cancel replies even past grace"
     else:

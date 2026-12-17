@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.execution_lanes_runtime import lane_of
 from custom_agents.strands_parts import task_strands_messages
 from custom_tools.runtime_context import task_work
@@ -67,7 +68,7 @@ def _resolve_team_agents(agent: Any, team_view_reader: Any, explicit: Any = None
         return explicit
     for candidate in (
         getattr(agent, "_team_agents", None),
-        getattr(getattr(agent, "_agent_host", None), "team_agents", None),
+        getattr(agent.protocol1.agent_host, "team_agents", None),
         getattr(getattr(team_view_reader, "_host", None), "team_agents", None),
     ):
         if candidate is not None:
@@ -296,7 +297,7 @@ async def evaluate_subtask_standins(
 
     reader = team_view_reader
     if reader is None:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         sources_fn = getattr(bridge, "digest_sources", None)
         if callable(sources_fn):
             try:
@@ -559,7 +560,7 @@ async def evaluate_subtask_standins(
     )
 
 
-async def _resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
+async def resume_parent_task_if_ready(self: Any, parent_task_id: str) -> None:
     """Resume the parent once its subtasks finished, as that task's handling (``runtime_context.task_work``)."""
 
     with task_work(parent_task_id):
@@ -624,7 +625,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
 
     shutdown_cancelled = False
     try:
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
         result = await self.process_llm_interaction(
             msg_content=parent_task_info.task,
             msg_header=parent_task_info.header,
@@ -716,7 +717,7 @@ async def _resume_parent_task_when_ready(self: Any, parent_task_id: str) -> None
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
             await maybe_run_post_steering_turn_check(self, parent_task_id)
-        await self._refresh_self_agent_state()
+        await self.refresh_self_agent_state()
 
 
 async def _fail_subtask_and_reconcile_parent(
@@ -849,7 +850,7 @@ async def _fail_subtask_and_reconcile_parent(
                 self, parent_task_id=parent_task_id, subtask_info=subtask_info
             ):
                 return
-        await self._resume_parent_task_if_ready(parent_task_id)
+        await self.resume_parent_task_if_ready(parent_task_id)
         return
 
     self.logger.warning(
@@ -886,7 +887,7 @@ async def _fail_subtask_and_reconcile_parent(
         )
         if outcome.custody_lost or not outcome.terminalized:
             return
-        await self._send_task_error_response(
+        await self.send_task_error_response(
             parent_task_info.task,
             parent_task_info.header,
             parent_task_info.meta,
@@ -1351,8 +1352,8 @@ async def _subtask_probe_cycle_start(
     worker took it (its claim) and the last probe its worker answered.
     """
     latest = subtask.task.task_state[-1][1] if subtask.task.task_state else None
-    latest_at = agent._parse_iso_timestamp(latest)
-    claimed = agent._parse_iso_timestamp(claimed_at)
+    latest_at = parse_iso_timestamp(latest)
+    claimed = parse_iso_timestamp(claimed_at)
     if claimed is not None and (latest_at is None or claimed > latest_at):
         latest, latest_at = claimed_at, claimed
     entries = await agent.task_manager.operations_runtime.run(
@@ -1365,7 +1366,7 @@ async def _subtask_probe_cycle_start(
             or not entry.details.get("extends_wait")
         ):
             continue
-        probed_at = agent._parse_iso_timestamp(entry.timestamp)
+        probed_at = parse_iso_timestamp(entry.timestamp)
         if probed_at is not None and (latest_at is None or probed_at > latest_at):
             latest, latest_at = entry.timestamp, probed_at
     return latest
@@ -1457,7 +1458,7 @@ async def _never_published(agent: Any, record: Any) -> bool:
 
 def _warn_never_published(agent: Any, record: Any) -> None:
     key = f"never_published:{record.task_id}"
-    warned = agent._untracked_subtask_warnings
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
     if key in warned:
         return
     warned.add(key)
@@ -1475,7 +1476,7 @@ def _warn_never_published(agent: Any, record: Any) -> None:
 
 
 async def _warn_untracked_subtask(agent: Any, task_id: str) -> None:
-    warned = agent._untracked_subtask_warnings
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
     if task_id in warned:
         return
     warned.add(task_id)
@@ -1525,7 +1526,7 @@ def _log_probe_not_possible(agent: Any, parent_task_id: str, task_id: str, reaso
     event = "subtask_task_probe_deferred" if waits else "subtask_task_probe_not_possible"
     key = f"probe_not_possible:{task_id}:{event}:{reason}"
     # The agent's memory of warnings already given about its subtasks.
-    warned = getattr(agent, "_untracked_subtask_warnings", None)
+    warned = agent.runtime_housekeeping.untracked_subtask_warnings
     log = agent.logger.debug if warned is not None and key in warned else agent.logger.warning
     if warned is not None:
         warned.add(key)
@@ -1586,7 +1587,7 @@ async def _recover_stalled_subtasks(self) -> None:
             subtask_info,
             claimed_at=claimed_at,
         )
-        last_update_at = self._parse_iso_timestamp(last_timestamp)
+        last_update_at = parse_iso_timestamp(last_timestamp)
         if last_update_at is None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
@@ -1768,7 +1769,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 request_timestamp = query_event.timestamp
                 break
 
-        last_update_at = self._parse_iso_timestamp(request_timestamp)
+        last_update_at = parse_iso_timestamp(request_timestamp)
         if last_update_at is None:
             continue
         age_seconds = (now - last_update_at).total_seconds()
@@ -1820,7 +1821,7 @@ async def _recover_stalled_subtasks(self) -> None:
                 task_id,
                 custody_moved_event="task_query_timeout_custody_moved",
             )
-            await self._send_task_error_response(
+            await self.send_task_error_response(
                 task_info.task,
                 task_info.header,
                 task_info.meta,

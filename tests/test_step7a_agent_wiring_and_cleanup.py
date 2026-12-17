@@ -14,22 +14,41 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
-from custom_agents.conversation_store import ConversationStore
-from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-from custom_agents.delegated_work_runtime import record_publication, report_held_delegated_tasks
 import custom_agents.lease_loss_wind_down as wind_down
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.conversation_store import ConversationStore
+from custom_agents.deferred_message_runtime import (
+    DeferredInboxOwner,
+    DeferredMessageInbox,
+)
+from custom_agents.delegated_work_runtime import (
+    record_publication,
+    report_held_delegated_tasks,
+)
 from custom_agents.lease_loss_wind_down import (
     HANDBACK_INTERRUPTED,
     HANDBACK_NOT_STARTED,
-    LeaseLossWindDown,
     WIND_DOWN_LEASE_LOST,
+    LeaseLossWindDown,
     _handed_back,
     _publish_handback,
     _release_task,
 )
-from custom_agents.protocol1_delegation import build_setup_task_question_body, build_task_answer_body
+from custom_agents.protocol1_delegation import (
+    build_setup_task_question_body,
+    build_task_answer_body,
+)
 from custom_agents.protocol1_work import (
     AgentProtocol1WorkBridge,
     _resolve_delegated_task_authority,
@@ -53,11 +72,13 @@ from custom_agents.scheduled_runtime import _enqueue_owner_run
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager, confirm_protocol1_custody
 from custom_agents.task_message_runtime import (
-    _handle_secure_credential_collection_result,
-    _handle_task_request,
     _handle_task_response,
+    handle_secure_credential_collection_result,
+    handle_task_request,
 )
-from custom_agents.worker_handback_runtime import handle_protocol1_confirmation_timeout_handback
+from custom_agents.worker_handback_runtime import (
+    handle_protocol1_confirmation_timeout_handback,
+)
 from custom_messages.contracts.access_v2 import (
     PersonStanding,
     ScheduleRunIdentityV1,
@@ -98,7 +119,10 @@ from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PR
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
-from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+from custom_transport.protocol1.authority_tokens import (
+    root_task_token,
+    schedule_permit_token,
+)
 from custom_transport.protocol1.live import NO_ANSWER_IN_TIME, ServiceUnavailable
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
@@ -106,7 +130,11 @@ from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DELEGATED_FAILED, DelegatedTaskRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.work_inbox import TeamWorkInbox
 from tests.broker_access_support import broker_person_ref, broker_scheduler_identity
@@ -121,25 +149,21 @@ from tests.protocol1_receiver_support import example_identity
 from tests.scheduled_run_support import (
     ANN,
     SCHEDULE_ID,
-    TEAM as SCHED_TEAM,
     build_world,
     claim,
     issue_permits,
     record_ann,
     save_schedule,
 )
+from tests.scheduled_run_support import TEAM as SCHED_TEAM
 from tests.test_step7a_custody_runtime_and_bridge import (
     INSTALLATION,
     TEAM,
+    _build_identities,
     _FakeClock,
     _FakeJetStream,
-    _build_identities,
 )
 from tests.test_turn_action_outbox import _make_agent
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-)
 
 register_protocol1_test_hooks()
 
@@ -423,12 +447,20 @@ async def test_dispatch_agent_protocol1_outbound_covers_all_step7a_kinds_and_dec
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher", "TeamArchitect": f"{TEAM}_TeamArchitect"},
         known_agents=SimpleNamespace(
-            agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+            agent_map={"lead_1": SimpleNamespace(
+                is_team_lead=True,
+                named_agent_type="TeamArchitect",
+                protocol1=AgentProtocol1Collaborators(),
+                worker_pool_state=AgentWorkerPoolState(),
+                runtime_housekeeping=AgentRuntimeHousekeepingState(),
+            )}
         ),
         task_manager=manager,
         turn_execution=AgentTurnExecutionState(),
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         _protocol1_host=SimpleNamespace(ensure_pool_type_granted=_ensure_pool),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Pool Task(REQUEST) -> proactive catalog rejoin + pool dispatch with Decision 43 token.
@@ -675,8 +707,8 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
     worker_agent = _make_agent(tmp_path / "worker", task_manager=worker_tm)
     worker_agent._authority_verifier = verifier
     worker_agent.team_id, worker_agent.named_agent_type, worker_agent.id = TEAM, pool_type, "worker_1"
-    worker_agent.is_team_lead, worker_agent._worker_ready = False, True
-    monkeypatch.setattr(worker_agent, "_refresh_self_agent_state", AsyncMock())
+    worker_agent.is_team_lead, worker_agent.protocol1.worker_ready = False, True
+    monkeypatch.setattr(type(worker_agent), "refresh_self_agent_state", AsyncMock())
     worker_js = _FakeJetStream()
     worker_admitted: list[int] = []
     worker_bridge = build_agent_protocol1_work_bridge(
@@ -840,6 +872,9 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         deferred_inbox=lead_inbox,
         stores=AgentStoreRegistry(),
         logger=logging.getLogger("test.4c.lead"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     lead_admitted: list[int] = []
     lead_bridge = build_agent_protocol1_work_bridge(
@@ -924,10 +959,13 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         schedule_workers={},
         task_manager=lead_tm,
         team_comms=SimpleNamespace(send_message=_capture_send),
-        _resume_parent_task_if_ready=_resume_parent,
+        resume_parent_task_if_ready=_resume_parent,
         pending_work=AgentPendingWorkState(owned_tasks=owned),
         should_exit=asyncio.Event(),
         logger=logging.getLogger("test.4c.hb"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     for attempt in range(1, 4):
         outcome = await handle_protocol1_confirmation_timeout_handback(
@@ -1029,6 +1067,9 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
     sys_agent = SimpleNamespace(
         id="lead_1", team_id=SCHED_TEAM, _authority_verifier=world.verifier,
         stores=AgentStoreRegistry(schedule_store=world.store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert await sign_system_run_async(
         sys_agent,
@@ -1057,6 +1098,9 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
         task_manager=world.tasks,
         _authority_verifier=world.verifier,
         stores=AgentStoreRegistry(schedule_store=world.store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     signed_mem = await sign_memory_review_for_protocol1(
         lead_mem_agent,
@@ -1137,15 +1181,17 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
         named_agent_type="TeamArchitect",
         task_manager=world.tasks,
         _authority_verifier=world.verifier,
-        _protocol1_work_bridge=object(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=object()),
         logger=logging.getLogger("test.c30"),
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         _notify_pending_work=lambda: None,
-        _ensure_request_timezone=lambda meta, **_kw: meta,
+        ensure_request_timezone=lambda meta, **_kw: meta,
         stores=AgentStoreRegistry(
             schedule_store=world.store,
             conversation_store=None,
         ),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # (a) System-work regular permit must NOT escalate via lead_owner_escalation;
@@ -1304,7 +1350,7 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
         True,
         "TeamArchitect",
     )
-    monkeypatch.setattr(lead_agent, "_refresh_self_agent_state", AsyncMock())
+    monkeypatch.setattr(type(lead_agent), "refresh_self_agent_state", AsyncMock())
     lead_inbox_msgs: list[MessageEnvelope] = []
 
     async def _admit_with_replay(env: MessageEnvelope, *, replay_admission: ReplayAdmission) -> ReplayStatus:
@@ -1312,7 +1358,7 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
         return ReplayStatus.NEW
 
     lead_agent._deferred_inbox = SimpleNamespace(admit_with_replay=_admit_with_replay)
-    lead_agent._handle_task_request = lambda **kw: _handle_task_request(lead_agent, **kw)
+    object.__setattr__(lead_agent, "handle_task_request", lambda **kw: handle_task_request(lead_agent, **kw))
     lead_agent._dispatch_message = lambda **kw: UniversalAgent._dispatch_message(lead_agent, **kw)
 
     outbound_claims: list[dict[str, Any]] = []
@@ -1320,7 +1366,7 @@ async def test_c31_deferred_report_and_question_drain_zero_legacy_custody_and_ze
         lead_agent, _make_host(lead_id), inbox_ready=lambda: True, on_admitted=lambda: None
     )
     lead_bridge._outbox._clock = lambda: clock.now
-    lead_agent._protocol1_work_bridge = lead_bridge
+    lead_agent.protocol1.work_bridge = lead_bridge
     monkeypatch.setattr(
         lead_bridge, "send_task_claimed", AsyncMock(side_effect=lambda **kw: outbound_claims.append(kw))
     )
@@ -1478,6 +1524,9 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         deferred_inbox=SimpleNamespace(admit_with_replay=_lead_admit),
         logger=logging.getLogger("test.c32.lead"),
         stores=AgentStoreRegistry(schedule_store=None),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     lead_bridge = build_agent_protocol1_work_bridge(
         lead_agent, _make_host(lead_id, js=lead_js), inbox_ready=lambda: True, on_admitted=lambda: None
@@ -1546,15 +1595,21 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         pool_type,
     )
     worker_agent._deferred_inbox = SimpleNamespace(admit_with_replay=_worker_admit)
-    monkeypatch.setattr(worker_agent, "_refresh_self_agent_state", AsyncMock())
+    monkeypatch.setattr(type(worker_agent), "refresh_self_agent_state", AsyncMock())
     monkeypatch.setattr("custom_agents.task_message_runtime.schedule_pending_work", lambda _a: None)
 
     worker_bridge = build_agent_protocol1_work_bridge(
         worker_agent, _make_host(w1_id), inbox_ready=lambda: True, on_admitted=lambda: None
     )
-    worker_agent._protocol1_work_bridge = worker_bridge
+    worker_agent.protocol1.work_bridge = worker_bridge
     worker_agent.known_agents = SimpleNamespace(
-        agent_map={lead_agent_id: SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
+        agent_map={lead_agent_id: SimpleNamespace(
+            is_team_lead=True,
+            named_agent_type="TeamArchitect",
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
+        )}
     )
 
     cred_req = SecureCredentialCollectionRequest(
@@ -1657,7 +1712,7 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         resumed_calls.append((task_info.task.task_id, directive))
 
     monkeypatch.setattr("custom_agents.task_message_runtime.resume_task_with_directive", _capture_resume)
-    await _handle_secure_credential_collection_result(
+    await handle_secure_credential_collection_result(
         worker_agent, translated.msg_content, translated.msg_header, translated.msg_meta
     )
     assert len(resumed_calls) == 1 and resumed_calls[0][0] == "sub_c32"
@@ -1697,8 +1752,8 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
         stub._authority_verifier = verifier
         stub.stores.conversation_store = conv_store
         stub.should_exit = asyncio.Event()
-        monkeypatch.setattr(stub, "_refresh_self_agent_state", AsyncMock())
-        stub._handle_task_request = lambda **kw: _handle_task_request(stub, **kw)
+        monkeypatch.setattr(type(stub), "refresh_self_agent_state", AsyncMock())
+        object.__setattr__(stub, "handle_task_request", lambda **kw: handle_task_request(stub, **kw))
         return stub
 
     worker1 = _make_worker_stub("before")
@@ -1854,9 +1909,9 @@ async def test_live_bug_regressions_delegated_result_parent_task_answer_and_less
     lead_agent.should_exit = asyncio.Event()
     lead_inbox = lead_agent.deferred_inbox
     monkeypatch.setattr(
-        lead_agent,
-        "_handle_after_action_report",
-        lambda *, report, msg_header, msg_meta: recorded_aars.append((report, msg_header, msg_meta)),
+        type(lead_agent),
+        "handle_after_action_report",
+        lambda _self, *, report, msg_header, msg_meta: recorded_aars.append((report, msg_header, msg_meta)),
     )
     lead_bridge = build_agent_protocol1_work_bridge(
         lead_agent, _make_host(lead_id), inbox_ready=lambda: True, on_admitted=lambda: None
@@ -1889,8 +1944,8 @@ async def test_live_bug_regressions_delegated_result_parent_task_answer_and_less
     assert isinstance(admitted_env.msg_content.answer, TaskAnswer)
 
     resumed: list[str] = []
-    lead_agent._resume_parent_task_if_ready = AsyncMock(side_effect=lambda pid: resumed.append(pid))
-    lead_agent._refresh_self_agent_state = AsyncMock()
+    object.__setattr__(lead_agent, "resume_parent_task_if_ready", AsyncMock(side_effect=lambda pid: resumed.append(pid)))
+    object.__setattr__(lead_agent, "refresh_self_agent_state", AsyncMock())
     await _handle_task_response(lead_agent, admitted_env.msg_content, admitted_env.msg_header, admitted_env.msg_meta)
     sub_info = lead_tm.get_task_info("sub_reg_1")
     assert sub_info is not None and sub_info.task.answer == "Structured worker answer." and resumed == ["root_reg_1"]
@@ -2024,9 +2079,13 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         named_agent_type="WebResearchAgent",
         task_manager=tm,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=_fake_send_message)),
-        _protocol1_work_bridge=real_bridge,
-        _lease_loss_wind_down=state,
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=real_bridge,
+            lease_loss_wind_down=state,
+        ),
         logger=logging.getLogger("test.reg.wind_down"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     handed = _handed_back(
         p1_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
@@ -2190,9 +2249,13 @@ async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_m
         team_id=TEAM,
         is_team_lead=True,
         task_manager=lead_tm,
-        _protocol1_work_bridge=bridge,
-        _protocol1_custody_coordinator=None,
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=bridge,
+            custody_coordinator=None,
+        ),
         logger=logging.getLogger("test.f20"),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     empty_resp = Task(
         task_id="q_esc_empty_1",

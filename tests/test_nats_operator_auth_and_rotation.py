@@ -22,7 +22,6 @@ import pytest
 
 from custom_messages.wire.partitions import account_mappings
 from custom_messages.wire.queues import QueueLimits
-from runtime_settings.transport import QueueSettings
 from custom_transport.nats_adapter import (
     NatsJwtCredentialSource,
     NatsTransportAdapter,
@@ -53,6 +52,7 @@ from installation_authority.expected_hosts import ExpectedHost, write_expected_h
 from installation_authority.process import credential_rotation_tick_seconds
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
+from runtime_settings.transport import QueueSettings
 from ua_kernel.instance_layout import InstanceLayout
 
 needs_nats_server = pytest.mark.skipif(
@@ -362,8 +362,8 @@ def test_c17_run_installation_authority_bundled_wires_sys_adapter_and_operator_r
 
     from types import SimpleNamespace
 
-    from runtime_settings.instance_config import GatewayInstanceConfig
     import installation_authority.process as authority_process
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="bundled-auth",
@@ -489,17 +489,17 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 _local_schedule_task = None
                 _self_refresh_task = None
                 _scheduler_task = None
-                _local_team_runtime = None
-                _protocol1_work_bridge = None
-                _worker_ready = False
                 logger = logging.getLogger("test_c02")
 
                 def __init__(self) -> None:
                     from custom_agents.agent_runtime_state import (
                         AgentPendingWorkState,
+                        AgentProtocol1Collaborators,
+                        AgentRuntimeHousekeepingState,
                         AgentStoreRegistry,
                         AgentStrandsRuntimeState,
                         AgentTurnExecutionState,
+                        AgentWorkerPoolState,
                     )
 
                     self.team_comms = SimpleNamespace(
@@ -513,6 +513,9 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                     self.stores = AgentStoreRegistry()
                     self.pending_work = AgentPendingWorkState()
                     self.turn_execution = AgentTurnExecutionState()
+                    self.protocol1 = AgentProtocol1Collaborators()
+                    self.worker_pool_state = AgentWorkerPoolState()
+                    self.runtime_housekeeping = AgentRuntimeHousekeepingState()
                     self.strands_runtime = AgentStrandsRuntimeState()
 
                 def _bind_task_manager_authority_verifier(self) -> None:
@@ -526,7 +529,7 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 def _cancel_scheduler_pass(self) -> None:
                     return
 
-                async def _refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
+                async def refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
                     if is_exiting:
                         worker_seen["refreshed_exit"] = True
 
@@ -944,6 +947,7 @@ async def test_c20_message_host_corrupt_persisted_cred_fallback_and_expiry_margi
     import logging
     import os
     from types import SimpleNamespace
+
     from custom_messages.wire.encoding import format_timestamp
     from custom_transport.protocol1 import host_runtime as hr
     from custom_transport.protocol1.nats_operator import write_host_nats_credential
@@ -1093,6 +1097,7 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
        inbox (_INBOX.<runtime>.*)."""
 
     from types import SimpleNamespace
+
     from custom_transport.protocol1 import host_runtime as hr
     from custom_transport.protocol1.host_keys import load_host_keys
     from custom_transport.protocol1.live import _CURRENT_REPLY_SUBJECT
@@ -1137,9 +1142,9 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     assert load_host_keys(layout, "gateway").nats_public_key == k1_public
 
     # 2. Verify InstallationAuthority.answer_join only revokes bootstrap key for _INBOX.<rt>.join.* replies.
+    from custom_transport.protocol1.joining import sign_join
     from installation_authority.expected_hosts import ExpectedHost, write_expected_hosts
     from installation_authority.service import InstallationAuthority
-    from custom_transport.protocol1.joining import sign_join
 
     auth_host_keys, _ = ensure_host_keys(layout, AUTHORITY_RUNTIME)
     boot_cred = write_host_bootstrap_nats_credential(layout, signing_keys, runtime="gateway", lifetime_seconds=300)
@@ -1265,6 +1270,7 @@ async def test_f6_credential_source_guards_host_start_rollback_and_manager_conne
     3. NatsGatewayManagerRuntime.connect() raises RuntimeError when wait_until_connected() is False."""
 
     import nats.errors
+
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from custom_transport.protocol1.host_keys import KeyFileError
     from custom_transport.protocol1.nats_jwt import NatsSigningKey
@@ -1380,6 +1386,7 @@ async def test_c31_fetch_trust_checks_local_bootstrap_before_network_kv_when_rot
 
     import json
     from types import SimpleNamespace
+
     from custom_messages.wire.queues import QueueLimits
     from custom_transport.protocol1.trust_state import PersistentTrustStore
     from installation_authority.service import CertificateRequest, InstallationAuthority

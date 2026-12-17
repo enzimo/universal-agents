@@ -945,10 +945,11 @@ def resolve_agent_blob_store(agent: Any) -> tuple[Optional[Any], Optional[asynci
 
     from custom_agents.agent_requests import agent_blob_store, process_host
 
+    protocol1 = getattr(agent, "protocol1", None)
     store = (
         getattr(agent, "blob_store", None)
         or getattr(agent, "_blob_store", None)
-        or getattr(getattr(agent, "_protocol1_work_bridge", None), "_blob_store", None)
+        or (getattr(protocol1.work_bridge, "_blob_store", None) if protocol1 is not None else None)
     )
     if store is None:
         store = agent_blob_store(agent)

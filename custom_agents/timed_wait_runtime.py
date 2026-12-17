@@ -1023,7 +1023,7 @@ async def fail_timed_wait_outlasting_deadline(
         task_info, blocker, pending_subtasks = found
         message = message_for_blocker(blocker)
         now_iso = timed_waits_rules.utc_now().isoformat()
-        defer_archive = callable(getattr(agent, "_send_task_error_response", None))
+        defer_archive = callable(getattr(agent, "send_task_error_response", None))
         try:
             failed = bool(
                 await run_ops(

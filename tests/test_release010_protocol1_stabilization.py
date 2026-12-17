@@ -17,7 +17,18 @@ import pytest
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents.agent_requests import configure_process_host
-from custom_agents.protocol1_control_work import Protocol1ControlCoordinator, decode_task_stop
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.protocol1_control_work import (
+    Protocol1ControlCoordinator,
+    decode_task_stop,
+)
 from custom_agents.protocol1_custody_runtime import (
     PerTaskLockRegistry,
     Protocol1CustodyCoordinator,
@@ -36,12 +47,16 @@ from custom_agents.thread_records import (
     DisallowedTopologyError,
     build_thread_record_from_protocol1_request,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.team_agents import TeamAgents
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -53,11 +68,6 @@ from team_services.custody import TeamCustodyService
 from team_services.decisions_ahead import DECISION_FORWARD_RESULT
 from team_services.team_view import TeamViewWriter
 from tests.test_phase4_team_view import _setup_writer_env
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
 
 TEAM_ID = "team_r010_stab"
 INSTALL_ID = "inst_r010_stab"
@@ -317,6 +327,9 @@ async def test_a1_3_worker_allowed_topologies_reads_live_team_view_without_fallb
         task_manager=tm,
         instance_config_path=None,
         logger=logging.getLogger("test.a1_3"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     configure_process_host(host)
@@ -470,8 +483,12 @@ async def test_a1_2_gateway_durable_answer_marker_upgrade_and_single_delivery_ac
     from custom_messages.wire.encoding import format_timestamp
     from custom_messages.wire.frame import Receiver, verify_frame
     from tests.message_contract_support import NOW as CONTRACT_NOW
-    from tests.test_gateway_protocol1_work import _setup_gateway_stack, _sign_task_result
-    from tests.test_protocol1_durable_receiver import TEAM as GW_TEAM, _FakeClock
+    from tests.test_gateway_protocol1_work import (
+        _setup_gateway_stack,
+        _sign_task_result,
+    )
+    from tests.test_protocol1_durable_receiver import TEAM as GW_TEAM
+    from tests.test_protocol1_durable_receiver import _FakeClock
 
     clock = _FakeClock(CONTRACT_NOW)
     env = _setup_gateway_stack(tmp_path, clock)
@@ -917,9 +934,13 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         id="lead_1",
         team_id=TEAM_EX,
         user_queue_postfix="user_queue",
-        _protocol1_work_bridge=fake_bridge,
-        _protocol1_custody_coordinator=fake_bridge.custody_coordinator,
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=fake_bridge,
+            custody_coordinator=fake_bridge.custody_coordinator,
+        ),
         _protocol1_default_edge="web",
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
 
@@ -1088,9 +1109,13 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         id="lead_1",
         team_id=TEAM_EX,
         user_queue_postfix="user_queue",
-        _protocol1_work_bridge=remote_bridge,
-        _protocol1_custody_coordinator=remote_bridge.custody_coordinator,
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=remote_bridge,
+            custody_coordinator=remote_bridge.custody_coordinator,
+        ),
         _protocol1_default_edge="web",
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     handled_remote = await dispatch_gateway_protocol1_outbound(
         remote_agent,
@@ -1278,16 +1303,21 @@ def _build_worker_stop_harness(
         named_agent_type="Researcher",
         task_manager=tm,
         named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            agent_id_by_name={},
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         turn_execution=AgentTurnExecutionState(running_turns={}),
         _active_turn_registry=None,
         finalize_conversation_turn=AsyncMock(),
         _protocol1_control_coordinator=control_coord,
-        _protocol1_custody_coordinator=None,
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(
+            custody_coordinator=None,
+            work_bridge=None,
+        ),
         logger=logging.getLogger("test.a1_4.agent"),
+        worker_pool_state=AgentWorkerPoolState(),
     )
 
     async def _on_late_terminal(
@@ -1300,7 +1330,9 @@ def _build_worker_stop_harness(
     ) -> None:
         if terminal_state == ProgressState.CANCELLED:
             from custom_agents.control_runtime import send_task_cancel_response
-            from custom_agents.task_terminalization_runtime import mark_requester_notified_best_effort
+            from custom_agents.task_terminalization_runtime import (
+                mark_requester_notified_best_effort,
+            )
 
             await send_task_cancel_response(
                 agent, task, header, meta, reason, custody_token=custody_token
@@ -1336,7 +1368,7 @@ def _build_worker_stop_harness(
         clock=lambda: NOW,
         logger=logging.getLogger("test.a1_4.custody"),
     )
-    agent._protocol1_custody_coordinator = custody_coord
+    agent.protocol1.custody_coordinator = custody_coord
     return {
         "settings": settings,
         "tm": tm,
@@ -1596,7 +1628,7 @@ async def test_a1_4_compensating_send_clears_unconfirmed_stop_reply_so_late_conf
         comp_sent.append(kw)
         return SimpleNamespace(published=True)
 
-    h["agent"]._protocol1_work_bridge = SimpleNamespace(send_delegated_task_result=_send_delegated)
+    h["agent"].protocol1.work_bridge = SimpleNamespace(send_delegated_task_result=_send_delegated)
     assert h["tm"].add_task(
         Task(
             task_id=task_id,
@@ -1761,14 +1793,21 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     )
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers
-    from custom_transport.protocol1.contract_files import transport as contract_transport
-    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from custom_transport.protocol1.contract_files import (
+        transport as contract_transport,
+    )
+    from custom_transport.protocol1.host_runtime import (
+        TEAM_SERVICES_RUNTIME,
+        MessageHost,
+    )
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
-    from ua_kernel.instance_layout import InstanceLayout
+    from protocol1_durable.durable_outbox import (
+        Protocol1DurableOutbox,
+        jetstream_for_host,
+    )
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
-    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
     from team_services.process import serve_team
     from team_services.profile import team_services_profile
     from team_services.stream_withdrawal import StreamWithdrawalService
@@ -1776,6 +1815,7 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     from team_services.work_inbox import TeamWorkInbox
     from tests.operator_nats_support import operator_nats_installation
     from tests.test_live_team_services import until_team_services_serve
+    from ua_kernel.instance_layout import InstanceLayout
 
     team_id = new_id("team_a11")[:20]
     layout = InstanceLayout.at(tmp_path / "instance")
@@ -1879,13 +1919,13 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = lead_host.draw_agent_id(prefix="worker")
         lead_host.attach(
-            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
             agent_type="TeamArchitect",
             definition=definition,
             nc=None,
         )
         lead_host.attach(
-            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
             agent_type="Researcher",
             definition=definition,
             nc=None,
@@ -2037,18 +2077,25 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         startup_agent_host_profile,
     )
     from custom_agents.control_runtime import register_protocol1_stop_executor_hook
-    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_agents.worker_handback_runtime import (
+        register_confirmation_timeout_handback_hook,
+    )
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
-    from custom_transport.protocol1.contract_files import transport as contract_transport
-    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from custom_transport.protocol1.contract_files import (
+        transport as contract_transport,
+    )
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
+    from protocol1_durable.durable_outbox import (
+        Protocol1DurableOutbox,
+        jetstream_for_host,
+    )
     from runtime_settings.agents import ScheduleWorkersConfig
-    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from team_services.profile import team_services_profile
     from tests.operator_nats_support import operator_nats_installation
+    from ua_kernel.instance_layout import InstanceLayout
 
     register_protocol1_stop_executor_hook()
     register_confirmation_timeout_handback_hook()
@@ -2093,13 +2140,13 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
         lead_id = lead_host.draw_agent_id(prefix="lead")
         worker_id = worker_host.draw_agent_id(prefix="worker")
         lead_host.attach(
-            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
+            SimpleNamespace(id=lead_id, named_agent_type="TeamArchitect", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
             agent_type="TeamArchitect",
             definition=definition,
             nc=None,
         )
         worker_host.attach(
-            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop)),
+            SimpleNamespace(id=worker_id, named_agent_type="Researcher", turn_execution=AgentTurnExecutionState(runtime_loop=loop), protocol1=AgentProtocol1Collaborators(), worker_pool_state=AgentWorkerPoolState(), runtime_housekeeping=AgentRuntimeHousekeepingState()),
             agent_type="Researcher",
             definition=definition,
             nc=None,
@@ -2201,13 +2248,15 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             ),
             _team_custody_repository=None,
             _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
+            refresh_self_agent_state=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
             finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={f"{team_id}_user": f"{team_id}_user_queue"},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                agent_id_by_name={},
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _active_tasks=set(),
             pending_work=AgentPendingWorkState(owned_tasks=set()),
             logger=logging.getLogger("test.live_a14.worker"),
@@ -2217,6 +2266,8 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
                 conversation_summary_generator=None,
                 conversation_artifact_offloader=None,
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
         )
         worker_bridge = build_agent_protocol1_work_bridge(
             worker_agent_stub,
@@ -2224,8 +2275,8 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
             inbox_ready=lambda: True,
             on_admitted=lambda: None,
         )
-        worker_agent_stub._protocol1_work_bridge = worker_bridge
-        worker_coord = worker_agent_stub._protocol1_custody_coordinator
+        worker_agent_stub.protocol1.work_bridge = worker_bridge
+        worker_coord = worker_agent_stub.protocol1.custody_coordinator
         worker_control = worker_agent_stub._protocol1_control_coordinator
         assert worker_coord is not None and worker_control is not None
 
@@ -2364,7 +2415,9 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     from custom_agents import task_terminalization_runtime
     from custom_agents.control_runtime import register_protocol1_stop_executor_hook
     from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_agents.worker_handback_runtime import (
+        register_confirmation_timeout_handback_hook,
+    )
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2445,13 +2498,15 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             ),
             _team_custody_repository=None,
             _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
+            refresh_self_agent_state=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
             finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                agent_id_by_name={},
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _active_tasks=set(),
             pending_work=AgentPendingWorkState(owned_tasks=set()),
             should_exit=asyncio.Event(),
@@ -2462,6 +2517,8 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
                 conversation_summary_generator=None,
                 conversation_artifact_offloader=None,
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
         )
         bridge = build_agent_protocol1_work_bridge(
             agent_stub,
@@ -2469,8 +2526,8 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             inbox_ready=lambda: True,
             on_admitted=lambda: None,
         )
-        agent_stub._protocol1_work_bridge = bridge
-        return agent_stub, agent_stub._protocol1_control_coordinator, agent_stub._protocol1_custody_coordinator
+        agent_stub.protocol1.work_bridge = bridge
+        return agent_stub, agent_stub._protocol1_control_coordinator, agent_stub.protocol1.custody_coordinator
 
     agent1, ctrl1, coord1 = _make_stub_with_bridge(tm1)
     stop_v = _make_stop_verified(task_id, stop_id="stop_f1_1", reason="Cancelled pre-confirm")
@@ -2602,7 +2659,9 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         register_protocol1_stop_executor_hook,
     )
     from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
-    from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+    from custom_agents.worker_handback_runtime import (
+        register_confirmation_timeout_handback_hook,
+    )
     from custom_messages.wire.authority_bindings import (
         AuthorityTokenAudienceRecord,
         AuthorityTokenBoundToRootTaskRecord,
@@ -2681,13 +2740,15 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         ),
         _team_custody_repository=None,
         _active_turn_registry=None,
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         notify_context_after_turn=AsyncMock(),
         finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            agent_id_by_name={},
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         _active_tasks=set(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),
         should_exit=asyncio.Event(),
@@ -2698,6 +2759,8 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
             conversation_summary_generator=None,
             conversation_artifact_offloader=None,
         ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
     )
     bridge = build_agent_protocol1_work_bridge(
         agent,
@@ -2705,8 +2768,8 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         inbox_ready=lambda: True,
         on_admitted=lambda: None,
     )
-    agent._protocol1_work_bridge = bridge
-    coord = agent._protocol1_custody_coordinator
+    agent.protocol1.work_bridge = bridge
+    coord = agent.protocol1.custody_coordinator
 
     sent_results: list[dict[str, Any]] = []
 
@@ -2760,7 +2823,11 @@ def test_f2_postgres_claim_request_terminal_result_acquires_advisory_xact_lock()
     so multi-row concurrent claims sharing active_task_id cannot race or deadlock."""
 
     from contextlib import contextmanager
-    from storage.gateway_state_repository import POSTGRES, _RelationalGatewayStateRepository
+
+    from storage.gateway_state_repository import (
+        POSTGRES,
+        _RelationalGatewayStateRepository,
+    )
 
     executed: list[tuple[str, Any]] = []
 

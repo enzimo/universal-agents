@@ -21,7 +21,11 @@ from strands.models.model import Model
 from custom_agents.conversation_compaction import RecursiveLargeTextArtifactOffloader
 from custom_agents.execution_lanes import parallel_lane
 from custom_agents.pending_work_runtime import close_pending_work
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.providers.context_memory import get_context_status
@@ -156,7 +160,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
     assert isinstance(agent.strands_runtime.strands_agent, Agent)
     # Run the queue steps explicitly so a release cannot start an unobserved drain.
     agent.turn_execution.execution_lanes.on_release = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
     epochs = {label: _seed_conversation(agent, label) for label in ("A", "B")}
     _add_request(agent, "task-a", label="A", parallel=False)
     _add_request(agent, "task-b", label="B", parallel=True)

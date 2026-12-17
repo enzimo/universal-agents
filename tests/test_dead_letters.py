@@ -11,20 +11,23 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.status_findings import agent_status_findings
 from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests.test_nats_pull_delivery import _JsMessage
-from custom_agents.agent_runtime_state import (
-    AgentStoreRegistry,
-    AgentStrandsRuntimeState,
-    AgentTurnExecutionState,
-)
 
 # -- Ending a message on its last delivery --------------------------------------------
 
@@ -193,6 +196,9 @@ async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_d
         ),
         team_comms=SimpleNamespace(nats_adapter=adapter),
         stores=AgentStoreRegistry(memory_graph_degraded_reason=""),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     findings = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
     assert len(findings) == 1
@@ -229,12 +235,12 @@ async def test_production_gateway_and_agent_builders_wire_stopped_receiver_and_i
     """TST-5 + F2: Production wiring in gateway.py and agent_host.py wires on_stopped, on_started,
     and is_closing into real Protocol1DurableReceivers; a real PullRunner.start() loop crash
     surfaces on Status and clears when restarted."""
-    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.store import GatewayStateStore
     from custom_agents import agent_host as agent_host_mod
     from custom_agents.task_manager import TaskManager
     from protocol1_durable.durable_receiver import Protocol1DurableReceiver
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     # 1. Production gateway builder path (UserGateway -> _attach_gateway_protocol1_work_bridge)
     config = GatewayInstanceConfig.create(
@@ -366,6 +372,9 @@ async def test_production_gateway_and_agent_builders_wire_stopped_receiver_and_i
             set_protocol1_outbound_dispatcher=lambda _fn: None,
         ),
         logger=logging.getLogger("test.agent_wire"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent_host_mod.attach_agent(fake_agent, agent_adapter)
     assert len(captured_bridge) == 1
@@ -481,7 +490,13 @@ async def test_detach_agent_stops_host_when_owning_loop_exits_even_with_lingerin
     host._close = close_mock  # type: ignore[method-assign]
     monkeypatch.setattr(agent_host_mod, "process_host", lambda: host)
 
-    lead = SimpleNamespace(id="lead_1", turn_execution=AgentTurnExecutionState(runtime_loop=loop))
+    lead = SimpleNamespace(
+        id="lead_1",
+        turn_execution=AgentTurnExecutionState(runtime_loop=loop),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     await agent_host_mod.detach_agent(lead)
     stop_mock.assert_awaited_once()
     close_mock.assert_not_awaited()
@@ -500,8 +515,10 @@ async def test_send_agent_outbound_fails_directly_when_bridge_declines_without_d
     agent = SimpleNamespace(
         id="agent_1",
         team_id="team_1",
-        _protocol1_work_bridge=SimpleNamespace(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace()),
         team_comms=SimpleNamespace(send_message=tc_send),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     env = MessageEnvelope(
         msg_content=TaskStatus(task_id="t1", status_type=MessageMetaType.REQUEST),

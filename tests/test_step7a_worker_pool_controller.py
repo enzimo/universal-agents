@@ -12,6 +12,10 @@ from typing import Any, Optional
 import pytest
 from nats.js.errors import BadRequestError, NotFoundError, ServiceUnavailableError
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentWorkerPoolState,
+)
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_agents.worker_pool_controller import (
     MISSING_CONSUMER_PASSES_BEFORE_UNAVAILABLE,
@@ -144,15 +148,17 @@ def _make_agent(
         team_id=TEAM,
         is_team_lead=True,
         task_manager=SimpleNamespace(storage_settings=storage, operations_runtime=TaskOperationRuntime()),
-        _local_team_runtime=local_runtime,
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=local_runtime),
         _protocol1_host=host,
-        _pool_rate_limited_types=set(),
-        _pool_refusals_in_row={},
-        _pool_wait_started_at={},
-        _pool_missing_consumers_in_row={},
-        _worker_pool_snapshot={},
+        worker_pool_state=AgentWorkerPoolState(
+            rate_limited_types=set(),
+            refusals_in_row={},
+            wait_started_at={},
+            missing_consumers_in_row={},
+            snapshot={},
+        ),
         logger=logging.getLogger("test-p1-pool-ctl"),
-        _ensure_nats_transport_adapter=_forbidden_adapter,
+        ensure_nats_transport_adapter=_forbidden_adapter,
     )
 
 
@@ -220,14 +226,14 @@ async def test_observe_reads_protocol1_host_js_and_tracks_wait_age_without_get_m
     assert len(obs1) == 1
     assert (obs1[0].waiting, obs1[0].asking, obs1[0].unacknowledged) == (3, 0, 0)
     assert obs1[0].oldest_wait_seconds == 0.0
-    assert agent._pool_wait_started_at[WORKER_TYPE] == t0
+    assert agent.worker_pool_state.wait_started_at[WORKER_TYPE] == t0
 
     # Pass 2 (+20s): 1 of 3 tasks finished (num_pending drops 3 -> 2). Wait age MUST NOT reset (C05)!
     clock["now"] = t0 + timedelta(seconds=20)
     js.responses[key] = SimpleNamespace(num_pending=2, num_waiting=0, num_ack_pending=0)
     obs2, _, _ = await controller.observe(settings)
     assert obs2[0].oldest_wait_seconds == 20.0
-    assert agent._pool_wait_started_at[WORKER_TYPE] == t0
+    assert agent.worker_pool_state.wait_started_at[WORKER_TYPE] == t0
 
     # Pass 3 (+25s): Add a DelegatedTaskRepository queued pool task published BEFORE t0 (simulating restart)
     # and an even older direct named-agent task (which must be ignored for pool wait age).
@@ -263,14 +269,14 @@ async def test_observe_reads_protocol1_host_js_and_tracks_wait_age_without_get_m
     js.responses[key] = SimpleNamespace(num_pending=0, num_waiting=1, num_ack_pending=0)
     obs4, _, _ = await controller.observe(settings)
     assert obs4[0].oldest_wait_seconds is None
-    assert WORKER_TYPE not in agent._pool_wait_started_at
+    assert WORKER_TYPE not in agent.worker_pool_state.wait_started_at
 
     # Unregistered types have both wait tracking and missing-consumer counts pruned.
-    agent._pool_wait_started_at["RemovedType"] = t0
-    agent._pool_missing_consumers_in_row["RemovedType"] = 2
+    agent.worker_pool_state.wait_started_at["RemovedType"] = t0
+    agent.worker_pool_state.missing_consumers_in_row["RemovedType"] = 2
     controller._forget_unregistered()
-    assert "RemovedType" not in agent._pool_wait_started_at
-    assert "RemovedType" not in agent._pool_missing_consumers_in_row
+    assert "RemovedType" not in agent.worker_pool_state.wait_started_at
+    assert "RemovedType" not in agent.worker_pool_state.missing_consumers_in_row
 
 
 @pytest.mark.asyncio
@@ -291,7 +297,7 @@ async def test_observe_defers_cleanly_while_protocol1_host_has_not_joined(
     assert team_active == 0
     assert controller.registered_types == {WORKER_TYPE}
     assert controller.queue_failures == {}
-    assert agent._pool_missing_consumers_in_row == {}
+    assert agent.worker_pool_state.missing_consumers_in_row == {}
 
 
 @pytest.mark.asyncio
@@ -346,7 +352,7 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
     assert js.calls == []
     assert host_stub.rejoin_calls == []
     assert controller.queue_failures == {}
-    assert agent._pool_missing_consumers_in_row == {}
+    assert agent.worker_pool_state.missing_consumers_in_row == {}
     assert await controller._rejoin_if_uncertified_pool_type(host_stub, WORKER_TYPE) is False
     assert await controller._inspect_pool_queue(host_stub, WORKER_TYPE) is None
     assert js.calls == []
@@ -359,7 +365,7 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
     assert observations2 == []
     assert js.calls == []
     assert controller.queue_failures == {}
-    assert agent._pool_missing_consumers_in_row == {}
+    assert agent.worker_pool_state.missing_consumers_in_row == {}
 
     # Case 3: real AgentProcessHost.ensure_pool_type_granted returns False without triggering MessageHost.identity assertion.
     real_host = AgentProcessHost(
@@ -416,7 +422,7 @@ async def test_observe_triggers_c10_proactive_rejoin_on_missing_uncertified_spec
     assert host.rejoin_calls == [SPECIALIST_TYPE]
     assert [obs.agent_type for obs in observations] == [SPECIALIST_TYPE]
     assert observations[0].waiting == 2
-    assert agent._pool_missing_consumers_in_row == {WORKER_TYPE: 1}
+    assert agent.worker_pool_state.missing_consumers_in_row == {WORKER_TYPE: 1}
 
 
 @pytest.mark.asyncio
@@ -446,12 +452,12 @@ async def test_consecutive_missing_pool_consumer_alerts_and_recovers(
     # Pass 1: transient single miss -> no queue_unavailable, no incident.
     assert MISSING_CONSUMER_PASSES_BEFORE_UNAVAILABLE == 2
     await WorkerPoolController(agent).reconcile()
-    assert WORKER_TYPE not in agent._worker_pool_snapshot["pools"]
+    assert WORKER_TYPE not in agent.worker_pool_state.snapshot["pools"]
     assert reviews_opened == []
 
     # Pass 2: consecutive miss #2 -> shown as queue_unavailable in snapshot, 1 refusal counted, no incident yet.
     await WorkerPoolController(agent).reconcile()
-    pool_view = agent._worker_pool_snapshot["pools"][WORKER_TYPE]
+    pool_view = agent.worker_pool_state.snapshot["pools"][WORKER_TYPE]
     assert POOL_QUEUE_UNAVAILABLE in pool_view
     assert f"pool~{TEAM}~{WORKER_TYPE}" in pool_view[POOL_QUEUE_UNAVAILABLE]
     assert f"UA1_POOL_WORK_{TEAM}" in pool_view[POOL_QUEUE_UNAVAILABLE]
@@ -466,10 +472,10 @@ async def test_consecutive_missing_pool_consumer_alerts_and_recovers(
     # Pass 4: InstallationAuthority provisions the consumer -> counters clear and pool is observed again.
     js.responses[key] = SimpleNamespace(num_pending=0, num_waiting=1, num_ack_pending=0)
     await WorkerPoolController(agent).reconcile()
-    assert WORKER_TYPE not in agent._pool_missing_consumers_in_row
-    assert WORKER_TYPE not in agent._pool_refusals_in_row
-    assert POOL_QUEUE_UNAVAILABLE not in agent._worker_pool_snapshot["pools"][WORKER_TYPE]
-    assert agent._worker_pool_snapshot["pools"][WORKER_TYPE]["idle_workers_asking"] == 1
+    assert WORKER_TYPE not in agent.worker_pool_state.missing_consumers_in_row
+    assert WORKER_TYPE not in agent.worker_pool_state.refusals_in_row
+    assert POOL_QUEUE_UNAVAILABLE not in agent.worker_pool_state.snapshot["pools"][WORKER_TYPE]
+    assert agent.worker_pool_state.snapshot["pools"][WORKER_TYPE]["idle_workers_asking"] == 1
 
 
 @pytest.mark.asyncio
@@ -591,7 +597,7 @@ async def test_reconcile_preserves_scaling_backoff_rate_limit_draining_and_incid
         set_by="test",
     )
     js.responses[key] = SimpleNamespace(num_pending=0, num_waiting=1, num_ack_pending=0)
-    agent._local_team_runtime.workers = [
+    agent.protocol1.local_team_runtime.workers = [
         SimpleNamespace(
             self_id="w_3", named_agent_type=WORKER_TYPE, draining=False, cooling_down=False, launched=True, idle=False
         ),
@@ -600,7 +606,7 @@ async def test_reconcile_preserves_scaling_backoff_rate_limit_draining_and_incid
         ),
     ]
     await WorkerPoolController(agent).reconcile()
-    assert agent._local_team_runtime.drained == ["idle_w"]
+    assert agent.protocol1.local_team_runtime.drained == ["idle_w"]
 
 
 def _saved_p1_pool_agent(
@@ -666,7 +672,10 @@ async def test_start_failure_memory_widens_for_high_backoff_and_keeps_consecutiv
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """High tuned backoff up to 3600s widens start_history lookback so Failure 1 stays counted for start_failed."""
-    from custom_agents.worker_pool_controller import HUNG_START_MARGIN, start_failure_memory
+    from custom_agents.worker_pool_controller import (
+        HUNG_START_MARGIN,
+        start_failure_memory,
+    )
     from custom_agents.worker_pool_reviews import WorkerPoolIncidents
     from custom_agents.worker_pool_settings import current_worker_pool_settings
     from runtime_settings.worker_pools import START_FAILURE_MEMORY
@@ -707,7 +716,7 @@ async def test_start_failure_memory_widens_for_high_backoff_and_keeps_consecutiv
 
     await controller.reconcile()
 
-    pool_view = agent._worker_pool_snapshot["pools"][WORKER_TYPE]
+    pool_view = agent.worker_pool_state.snapshot["pools"][WORKER_TYPE]
     assert pool_view["failed_starts_in_row"] == 2
     assert launches_attempted == []
     incidents = pool_repo.list_open_incidents(TEAM)
@@ -741,7 +750,7 @@ async def test_worker_pool_controller_observe_and_reconcile_apply_custom_backoff
 
     await controller.reconcile()
 
-    pool_view = agent._worker_pool_snapshot["pools"][WORKER_TYPE]
+    pool_view = agent.worker_pool_state.snapshot["pools"][WORKER_TYPE]
     assert pool_view["failed_starts_in_row"] == 1
     assert launches_attempted == []
     assert pool_view["decision"]["starts"] == 0

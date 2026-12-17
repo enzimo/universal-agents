@@ -1,7 +1,7 @@
 """An agent's directory of its team, kept from the team's signed agent records.
 
 Each agent keeps who else is on its team in memory: ``known_agents.agent_map`` (id to an
-``AgentStatus`` summary) and ``_agent_id_by_name`` (the name the model and messages use, to
+``AgentStatus`` summary) and ``runtime_housekeeping.agent_id_by_name`` (the name the model and messages use, to
 the id). Presence messages filled them until step 7b; now this process's host reads the
 team's live agents from their records (``custom_transport.protocol1.team_agents``) and
 hands each new view to every agent it runs (``custom_agents.agent_host``), on the agent's
@@ -126,7 +126,7 @@ def sync_directory(agent: Any, view: Mapping[str, TeamAgent]) -> None:
     holders = _name_holders(others)
     # Built whole, then assigned once: a worker thread reading it (query_agent_state) sees the old map or the
     # new one, never an empty one. Callers read the attribute each time; none keeps the dictionary.
-    agent._agent_id_by_name = {name: ids[0] for name, ids in holders.items() if len(ids) == 1}
+    agent.runtime_housekeeping.agent_id_by_name = {name: ids[0] for name, ids in holders.items() if len(ids) == 1}
     _note_ambiguous_names(agent, {name: ids for name, ids in holders.items() if len(ids) > 1})
 
 
@@ -143,13 +143,11 @@ def _name_holders(view: Mapping[str, TeamAgent]) -> dict[str, tuple[str, ...]]:
 def _note_ambiguous_names(agent: Any, ambiguous: dict[str, tuple[str, ...]]) -> None:
     """Log each name two live agents hold, once while it lasts, and when it names one agent again.
 
-    The agent remembers them (``UniversalAgent._ambiguous_team_names``), written only here, on its own loop.
+    The agent remembers them (``UniversalAgent.runtime_housekeeping.ambiguous_team_names``), written only here, on its own loop.
     """
 
     own = str(agent.id)
-    earlier = getattr(agent, "_ambiguous_team_names", None)
-    if earlier is None:  # a stand-in agent; UniversalAgent declares it
-        earlier = agent._ambiguous_team_names = {}
+    earlier = agent.runtime_housekeeping.ambiguous_team_names
     for name, ids in ambiguous.items():
         if earlier.get(name) != ids:
             agent.logger.warning("[%s] Live agents share a name, so it names none of them until only one is left. "
@@ -339,7 +337,7 @@ async def _failure_step_failed(agent: Any, task_id: str, parent_task_id: Optiona
                         "resumed; it is resumed once more. event=team_agent_left_parent_resume_retry agent_id=%s "
                         "subtask_id=%s parent_task_id=%s departed_agent_id=%s", agent.id, *ids, exc_info=error)
     try:
-        await agent._resume_parent_task_if_ready(parent_task_id)
+        await agent.resume_parent_task_if_ready(parent_task_id)
     except Exception:
         agent.logger.exception("[%s] The parent task still could not be resumed; it waits until a person or the team "
                                 "lead acts on it. event=team_agent_left_parent_resume_failed agent_id=%s subtask_id=%s "

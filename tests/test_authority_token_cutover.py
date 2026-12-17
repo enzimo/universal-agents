@@ -17,12 +17,12 @@ from pydantic import ValidationError
 
 from access_catalog.catalog import CatalogSource
 from access_control.authority_verifier import (
-    AuthorityTokenVerifier,
-    IdentityRejected,
     REFUSAL_EXPIRED,
     REFUSAL_INVALID_PERMIT,
     REFUSAL_PERMIT_NOT_ALLOWED,
     REFUSAL_PERSON_INACTIVE,
+    AuthorityTokenVerifier,
+    IdentityRejected,
     use_process_verifier,
 )
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
@@ -40,7 +40,11 @@ from access_control.task_identity import (
 from custom_agents import access_runtime, change_writers, working_requests
 from custom_agents.agent_host import AgentProcessHost
 from custom_agents.agent_requests import configure_process_host
-from custom_agents.task_message_runtime import _handle_task_request
+from custom_agents.agent_runtime_state import (
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
+from custom_agents.task_message_runtime import handle_task_request
 from custom_messages.contracts.access_v2 import (
     PersonStanding,
     ScheduleRunIdentityV1,
@@ -50,31 +54,37 @@ from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.common_v1 import PrincipalDescriptorV1, PrincipalType
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.mcp_v1 import MCPInvocationRequestV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.runtime_snapshot_v3 import TaskSnapshotRecord
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.runtime_context import task_work
-from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
+from custom_transport.protocol1.authority_tokens import (
+    root_task_token,
+    schedule_permit_token,
+)
 from custom_transport.protocol1.dead_letters import raw_copy_names_person
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.trust_reader import TrustReader
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.service import SecureToolBrokerService
+from storage.change_ledger import (
+    record_task_request_state,
+    require_same_request_identity,
+)
 from storage.change_ledger_schema import ensure_ledger_tables
-from storage.change_ledger import record_task_request_state, require_same_request_identity
 from storage.config import resolve_storage_settings
 from storage.sql_dialect import SQLITE
 from tests import message_contract_support as fixtures
 from tests import test_authority_tokens_and_verifier as tv
 from tests.broker_access_support import BROKER_ROOT, caller_headers
-from custom_agents.agent_runtime_state import (
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
+from ua_kernel.instance_layout import InstanceLayout
 
 
 class _FakeSchedules:
@@ -675,7 +685,7 @@ def _minimal_agent_for_admission(tmp_path: Path, storage: Any, *, is_team_lead: 
         authorization_config={"enabled": False},
         task_manager=_TaskManager(),
         logger=logger,
-        _ensure_request_timezone=lambda meta, **_: meta,
+        ensure_request_timezone=lambda meta, **_: meta,
         _admitted=admitted,
         stores=AgentStoreRegistry(conversation_store=None),
     )
@@ -713,7 +723,7 @@ def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(
         configure_process_host(proc)
         try:
             access_runtime.runtime_access(agent).verifier._clock = lambda: fixtures.NOW
-            await _handle_task_request(
+            await handle_task_request(
                 agent,
                 task,
                 MessageHeader(from_agent_id="gw"),
@@ -763,7 +773,7 @@ def test_bootstrap_only_worker_delegated_admission_warms_trust_for_sync_tool_hoo
         configure_process_host(proc)
         try:
             access_runtime.runtime_access(worker).verifier._clock = lambda: fixtures.NOW
-            await _handle_task_request(
+            await handle_task_request(
                 worker,
                 subtask,
                 MessageHeader(from_agent_id="lead_1"),

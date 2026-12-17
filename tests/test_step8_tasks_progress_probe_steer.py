@@ -41,27 +41,43 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from runtime_settings.instance_config import GatewayInstanceConfig
-from ua_kernel.durable_owner_scope import manager_durable_scope_id
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
-from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
-from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.protocol1_control_work import (
+    DecodedTaskSteer,
+    apply_protocol1_task_steer,
+)
+from custom_agents.requester_waits import (
+    INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_WAITS_ON_REQUESTER_KEY,
+)
 from custom_agents.task_steering_runtime import (
     ANSWER_TAKEN_LIVE,
     ANSWER_TAKEN_RECOVERY,
     INTERRUPT_RESPONSE_RECOVERY_EVENT,
 )
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
-from custom_messages.contracts.task_v1 import TaskHistoryEntry, TaskSteeringInterruptRecord
+from custom_messages.contracts.attachments_v1 import (
+    AttachmentStorageRef,
+    UserTaskAttachment,
+)
+from custom_messages.contracts.task_v1 import (
+    TaskHistoryEntry,
+    TaskSteeringInterruptRecord,
+)
 from custom_messages.enums import PlanStatus, ProgressState, TaskSteeringType
 from custom_messages.records.plans import PlanRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_transport.protocol1.authority_tokens import command_token
 from custom_transport.protocol1.blobs import BlobOwner
-from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
+from protocol1_durable.durable_receiver import DeliveryRefused
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -85,14 +101,12 @@ from team_services.tasks import (
     TaskOperations,
 )
 from team_services.work_inbox import TeamWorkInbox
+from tests.protocol1_custody_support import InMemoryBlobStore as _InMemoryBlobStore
+from tests.protocol1_custody_support import MiniTaskManager as _MiniTaskManager
+from tests.protocol1_custody_support import make_agent as _make_agent
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
-from tests.protocol1_custody_support import (
-    InMemoryBlobStore as _InMemoryBlobStore,
-    MiniTaskManager as _MiniTaskManager,
-    make_agent as _make_agent,
-)
 from tests.test_step8_tasks_inventory_cancel import (
     _access_request,
     _save_held_records,
@@ -100,6 +114,7 @@ from tests.test_step8_tasks_inventory_cancel import (
     _seed_task,
     _setup_env,
 )
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 
 NOW = datetime.fromisoformat("2026-03-01T12:00:00+00:00")
 OWNER_SCOPE = f"team_services:{TEAM}"
@@ -1191,7 +1206,10 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
     """F6 / CON-3: transient DB failure does not poison _processed_task_steering_ids, and live resume persists recovery directive."""
 
     from custom_agents.protocol1_control_work import DecodedTaskSteer
-    from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+    from custom_agents.requester_waits import (
+        INTERRUPT_REQUEST_EVENT,
+        INTERRUPT_WAITS_ON_REQUESTER_KEY,
+    )
     from custom_agents.runtime_recovery import _transition_recovered_tasks
     from custom_agents.task_manager import TaskManager
     from custom_agents.task_steering_runtime import (
@@ -1202,7 +1220,12 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
     )
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task, TaskSteeringInterruptRecord
-    from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.enums import (
+        MessageMetaType,
+        ProgressState,
+        TaskHistoryImportance,
+        TaskHistoryType,
+    )
 
     # Case A: transient DB error during recovery branch leaves _processed_task_steering_ids clean so redelivery succeeds!
     manager = TaskManager(db_path=str(tmp_path / "f6_a.db"))
@@ -1234,6 +1257,9 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         ),
         mid_turn_steering={"enabled": True},
         paused=True,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     decoded = DecodedTaskSteer(
         task_id="task_f6_a",
@@ -1319,6 +1345,9 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         ),
         mid_turn_steering={"enabled": True},
         paused=True,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     decoded_b = DecodedTaskSteer(
         task_id="task_f6_b",
@@ -1356,7 +1385,9 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
             task_manager=manager_restarted,
             turn_execution=AgentTurnExecutionState(),
             logger=logging.getLogger("test.f6b.restart"),
-            _protocol1_work_bridge=None,
+            protocol1=AgentProtocol1Collaborators(work_bridge=None),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         await _transition_recovered_tasks(restarted_agent)
         recovered_info = manager_restarted.get_task_info("task_f6_b")
@@ -1371,7 +1402,10 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
     """F9 / COR-2: send_interrupt_request_for_result refuses upstream interrupt on protocol 1 BEFORE WAITING."""
 
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_steering_runtime import UnroutableTaskInterruptError, send_interrupt_request_for_result
+    from custom_agents.task_steering_runtime import (
+        UnroutableTaskInterruptError,
+        send_interrupt_request_for_result,
+    )
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType, ProgressState
@@ -1391,15 +1425,16 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
         team_id=TEAM,
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _protocol1_work_bridge=object(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=object()),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         logger=logging.getLogger("test.f9"),
         turn_execution=AgentTurnExecutionState(
             interrupted_turn_sessions={},
             pending_interrupt_responses={},
         ),
+        worker_pool_state=AgentWorkerPoolState(),
     )
     bind_turn("task_f9")
     with pytest.raises(UnroutableTaskInterruptError):
@@ -1428,7 +1463,10 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
 def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path: Path) -> None:
     """F15 / CON-7: unknown person_as_is task.steer from team_services raises DeferDelivery instead of buffering/ACKing."""
 
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, Protocol1ControlCoordinator
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskSteer,
+        Protocol1ControlCoordinator,
+    )
     from custom_agents.task_manager import TaskManager
     from protocol1_durable.durable_receiver import DeferDelivery
 
@@ -1438,6 +1476,9 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
         id="lead_1",
         task_manager=manager,
         logger=logging.getLogger("test.f15"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=logging.getLogger("test.f15"))
     decoded = DecodedTaskSteer(
@@ -1486,9 +1527,16 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
     from datetime import timezone
 
     from custom_agents import protocol1_work
-    from custom_agents.protocol1_work import DecodedProtocol1TaskRequest, build_agent_protocol1_work_bridge
+    from custom_agents.protocol1_work import (
+        DecodedProtocol1TaskRequest,
+        build_agent_protocol1_work_bridge,
+    )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from protocol1_durable.durable_receiver import DeferDelivery
@@ -1560,7 +1608,7 @@ def test_item1_admit_request_buffered_steer_replay_handles_defer_delivery_and_pr
             agent.task_manager.add_task(req, kwargs["msg_header"], kwargs["msg_meta"], owner_person_id="alice")
             return ReplayStatus.NEW
 
-        agent._handle_task_request = _fake_handle_task_request
+        object.__setattr__(agent, "handle_task_request", _fake_handle_task_request)
         fake_host = SimpleNamespace(
             team=TEAM,
             profile=SimpleNamespace(runtime="lead-host-item1"),
@@ -1632,7 +1680,7 @@ def test_item2_stop_root_tree_counts_only_own_stopped_by_stop_id(
 ) -> None:
     """Item 2 / C04 / C07: stop_root_tree and barrier rebuilds count only rows stopped by this command_id."""
 
-    from storage.team_custody_repository import NewTaskCustodyRequest, STATE_QUEUED
+    from storage.team_custody_repository import STATE_QUEUED, NewTaskCustodyRequest
     from team_services.tasks import TeamTaskStopper
 
     with backend_storage(backend, tmp_path) as storage:

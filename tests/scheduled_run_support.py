@@ -25,20 +25,39 @@ from uuid import uuid4
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    set_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from custom_agents import access_runtime, agent_requests
 from custom_agents.agent_requests import configure_process_host
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import _fire_claimed_schedule
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
+from custom_messages.enums import (
+    MessageMetaType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+)
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import b64url, canonical_bytes
 from custom_messages.wire.frame import body_model, verify_authority_token
@@ -56,10 +75,6 @@ from tests.broker_access_support import (
     forget_task_context_keys,
 )
 from tests.task_work_support import bind_task
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-)
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -569,7 +584,9 @@ class FakeSchedulerHost:
                         team_id, sender_agent, seed_sched_id, person_ref=seed_person_ref
                     )
                 if needs_seed and seed_task_id:
-                    from custom_messages.wire.authority_bindings import is_schedule_permit_binding
+                    from custom_messages.wire.authority_bindings import (
+                        is_schedule_permit_binding,
+                    )
 
                     if not is_schedule_permit_binding(bound_id):
                         seed_test_task_custody(
@@ -700,6 +717,11 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
         is_team_lead=True,
         task_manager=tasks,
         stores=AgentStoreRegistry(schedule_store=store),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker = worker_agent(tasks, store, WORKER_ID)
     return SimpleNamespace(
@@ -732,8 +754,12 @@ def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> Sim
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(task=None),
+        turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         continue_pending_work=AsyncMock(),
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.worker"),
         stores=AgentStoreRegistry(
             schedule_store=store,

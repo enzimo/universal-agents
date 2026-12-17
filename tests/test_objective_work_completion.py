@@ -7,6 +7,8 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from test_objective_work_sessions import _manager, _objective
+from test_turn_action_outbox import _make_agent
 
 from custom_agents import task_message_runtime
 from custom_agents.schedule_store import ScheduleStore
@@ -20,8 +22,6 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
     use_scheduler_key,
 )
-from test_objective_work_sessions import _manager, _objective
-from test_turn_action_outbox import _make_agent
 
 
 @pytest.fixture(autouse=True)
@@ -91,7 +91,7 @@ async def test_a_schedule_removed_while_the_session_finishes_is_not_recreated(tm
     monkeypatch.setattr(store, "edit_schedule_memory", removed_first)
     agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
     agent.stores.conversation_store = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
     object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
 
     assert await task_message_runtime.check_and_process_next_task(agent)
@@ -295,7 +295,7 @@ async def test_a4_completion_succeeds_past_500_checkpoints_and_rejects_cross_obj
     # Real completion runs cleanly past 500 checkpoints.
     agent.strands_runtime.strands_agent = SimpleNamespace(invoke_async=AsyncMock(), messages=[])
     agent.stores.conversation_store = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
     object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
     assert await task_message_runtime.check_and_process_next_task(agent)
 

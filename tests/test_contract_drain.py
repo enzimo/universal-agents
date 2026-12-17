@@ -18,7 +18,10 @@ from typing import Any
 import pytest
 
 from custom_agents import contract_drain, lease_loss_wind_down, turn_registry
-from custom_agents.agent_runtime_state import AgentPendingWorkState
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+)
 from custom_agents.contract_drain import drain_agent, holds_work
 from custom_agents.contract_drain_state import is_contract_draining
 from custom_agents.lease_loss_wind_down import may_start_next_task
@@ -57,10 +60,10 @@ def _agent(*, worker: bool = False, infos: tuple[SimpleNamespace, ...] = (), del
         is_terminal_state=TaskManager.is_terminal_state, is_executing_state=TaskManager.is_executing_state,
         get_task_info=by_id.get)
     agent = SimpleNamespace(id="agent_1", logger=logging.getLogger("test.contract_drain"), should_exit=asyncio.Event(),
-                            pending_work=AgentPendingWorkState(owned_tasks=set()), task_manager=task_manager, _protocol1_work_bridge=work_bridge,
-                            deferred_inbox=SimpleNamespace(messages=list(inbox)), _worker_ready=True)
+                            pending_work=AgentPendingWorkState(owned_tasks=set()), task_manager=task_manager, protocol1=AgentProtocol1Collaborators(work_bridge=work_bridge, worker_ready=True),
+                            deferred_inbox=SimpleNamespace(messages=list(inbox)))
     if worker:
-        agent._worker_launch = SimpleNamespace(launch_id="launch-1")
+        agent.protocol1.worker_launch = SimpleNamespace(launch_id="launch-1")
     return agent
 
 
@@ -73,7 +76,7 @@ async def test_an_agent_leaves_the_queues_its_type_shares_and_keeps_what_it_hold
         await drain_agent(agent, REASON)
         await drain_agent(agent, REASON)  # also catches pool receivers started during the first drain
     assert is_contract_draining(agent)
-    assert agent._protocol1_work_bridge.pool_stops == 2
+    assert agent.protocol1.work_bridge.pool_stops == 2
     assert caplog.text.count("event=agent_contract_drain_started") == 1 and "pool_worker=False" in caplog.text
     # Its own tasks still start here; nothing hands them back.
     assert await may_start_next_task(agent) is True
@@ -90,7 +93,7 @@ async def test_a_pool_worker_starts_nothing_new_and_winds_down_once_its_running_
                         lambda agent, *, reason, cause: wound_down.append((reason, cause)))
     started = _info("t-waiting", ProgressState.WAITING, (ProgressState.IN_PROGRESS, ProgressState.WAITING))
     agent = _agent(worker=True, infos=(_info("t-new", ProgressState.ACCEPTED), started), queue=("t-new",))
-    agent._worker_ready = False
+    agent.protocol1.worker_ready = False
 
     await drain_agent(agent, REASON)
     assert agent._contract_drain.holds_back_unstarted
@@ -104,7 +107,7 @@ async def test_a_pool_worker_starts_nothing_new_and_winds_down_once_its_running_
     running.clear()
     await asyncio.sleep(0.05)
     assert wound_down == []  # Startup may still load saved work, even with no running turn.
-    agent._worker_ready = True
+    agent.protocol1.worker_ready = True
     await asyncio.wait_for(agent._contract_drain.task, timeout=5)
     # It winds down for its own cause, which no log line, text or interruption count takes for a lost lease.
     assert wound_down == [(REASON, "other_message_contract")]
@@ -119,9 +122,9 @@ async def test_an_agent_holds_work_while_it_has_an_unfinished_task_or_a_waiting_
     assert await holds_work(_agent(infos=(_info("sub-1", ProgressState.IN_PROGRESS),), delegated=("sub-1",))) is False
     assert await holds_work(_agent(inbox=("a request",))) is True
     starting = _agent()
-    starting._worker_ready = False
+    starting.protocol1.worker_ready = False
     assert await holds_work(starting) is True
-    starting._worker_ready = True
+    starting.protocol1.worker_ready = True
     assert await holds_work(starting) is False
 
 
@@ -140,7 +143,7 @@ async def test_a_draining_team_lead_starts_no_worker(monkeypatch) -> None:
 
     monkeypatch.setattr(worker_pool_controller, "WorkerPoolController", _Controller)
     monkeypatch.setattr(schedule_worker_controller, "ScheduleWorkerController", _Controller)
-    lead = SimpleNamespace(is_team_lead=True, _local_team_runtime=object(), team_id="team_one",
+    lead = SimpleNamespace(is_team_lead=True, protocol1=AgentProtocol1Collaborators(local_team_runtime=object()), team_id="team_one",
                            logger=logging.getLogger("test"))
     await worker_pool_controller.reconcile_worker_pools(lead)
     await schedule_worker_controller.reconcile_schedule_workers(lead)
@@ -279,7 +282,7 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
     )
 
     agent = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
-    agent._worker_ready = True
+    agent.protocol1.worker_ready = True
     agent.turn_execution.interrupted_turn_sessions = {}
     agent.turn_execution.pending_interrupt_responses = {}
     agent.deferred_inbox = SimpleNamespace(messages=[], remove_messages=AsyncMock())
@@ -293,10 +296,10 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
         await asyncio.sleep(0.05)
 
         # Running turn has not ended yet: no wind-down deadline exists, so the timed wait has not failed.
-        assert getattr(agent, "_lease_loss_wind_down", None) is None
+        assert agent.protocol1.lease_loss_wind_down is None
         assert manager.get_task_info("waiting_task").state == ProgressState.WAITING
         assert get_human_interaction_blocker(manager, "waiting_task") is not None
-        agent._send_task_error_response.assert_not_awaited()
+        agent.send_task_error_response.assert_not_awaited()
         assert not agent.exited
 
         # Once the running turn completes, real wind-down starts with cause=other_message_contract
@@ -307,8 +310,8 @@ async def test_contract_drain_pool_worker_fails_hopeless_timed_wait_only_once_wi
         await _wait_for_exit(agent, timeout=2.0)
 
     assert agent.exited
-    agent._send_task_error_response.assert_awaited_once()
-    sent_message = agent._send_task_error_response.await_args.args[3]
+    agent.send_task_error_response.assert_awaited_once()
+    sent_message = agent.send_task_error_response.await_args.args[3]
     assert sent_message == (
         "This task paused for 120 minutes, but its worker is shutting down before the wait ends, "
         "so the task was stopped. Ask again to rerun it."
@@ -362,8 +365,8 @@ async def test_contract_drain_team_lead_keeps_long_timed_wait_without_early_fail
     lead = _worker(manager, wait_seconds=1800.0, monkeypatch=monkeypatch)
     lead.id = "lead_1"
     lead.is_team_lead = True
-    lead._worker_launch = None  # TeamLead: not a pool worker and finishes already-admitted person requests
-    lead._worker_ready = True
+    lead.protocol1.worker_launch = None  # TeamLead: not a pool worker and finishes already-admitted person requests
+    lead.protocol1.worker_ready = True
     lead.deferred_inbox = SimpleNamespace(messages=[], remove_messages=AsyncMock())
 
     await drain_agent(lead, REASON)
@@ -371,9 +374,9 @@ async def test_contract_drain_team_lead_keeps_long_timed_wait_without_early_fail
 
     assert is_contract_draining(lead)
     assert lead._contract_drain.task is None
-    assert getattr(lead, "_lease_loss_wind_down", None) is None
+    assert lead.protocol1.lease_loss_wind_down is None
     assert await holds_work(lead) is True
     assert manager.get_task_info("lead_wait").state == ProgressState.WAITING
     assert get_human_interaction_blocker(manager, "lead_wait") is not None
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
     assert not lead.exited

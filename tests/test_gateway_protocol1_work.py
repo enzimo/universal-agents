@@ -46,7 +46,6 @@ from assistant_gateway.application.unsolicited_delivery import (
 )
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
 from assistant_gateway.delivery_receipts import is_receiptable_delivery
-from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.message_host import GatewayMessageHost, prepared_gateway_host
 from assistant_gateway.protocol1_work import (
     GatewayDeliveryReceiptDispatch,
@@ -58,27 +57,36 @@ from assistant_gateway.protocol1_work import (
     build_task_request_body,
     render_task_result_outcome,
 )
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import ProgressState, RequesterType
-from custom_messages.wire.frame import HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
+from custom_messages.wire.frame import (
+    HEADER_KIND,
+    HEADER_MSG_ID,
+    Receiver,
+    verify_frame,
+)
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
+from tests.gateway_test_support import EmptyAttachments as _EmptyAttachments
 from tests.gateway_test_support import (
-    EmptyAttachments as _EmptyAttachments,
     make_edge_receiver,
     seed_gateway_session,
-    setup_gateway_stack as _setup_gateway_stack,
     sign_edge_frame,
-    sign_task_result as _sign_task_result,
     verify_edge_delivery,
 )
+from tests.gateway_test_support import setup_gateway_stack as _setup_gateway_stack
+from tests.gateway_test_support import sign_task_result as _sign_task_result
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
@@ -86,10 +94,11 @@ from tests.test_protocol1_durable_receiver import (
     _FakeClock,
     _FakeJetStreamMsg,
 )
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentTurnExecutionState,
+from ua_kernel.gateway_domain.request_state import (
+    REQUEST_KIND_INTERACTIVE,
+    RUN_STATE_RUNNING,
 )
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _edge_msg(
@@ -1832,9 +1841,9 @@ def test_c43_resolve_admin_targets_refuses_non_admin_config_user_fallback(
 
     from datetime import datetime, timezone
 
-    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from assistant_gateway.gateway import _resolve_admin_targets
     from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
     from storage.access_repository import AccessRepository
     from tests.test_gateway_phase1 import _build_test_config
 
@@ -1934,15 +1943,17 @@ def test_cp12_live_gateway_wires_protocol1_bridge_refuses_legacy_and_handles_end
     from unittest.mock import AsyncMock
 
     from assistant_gateway.application.clarification import WORKER_ENDED_TEXT
-    from assistant_gateway.application.interactive_submission import GatewayInteractiveSubmissionRequest
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+    )
     from assistant_gateway.application.request_context import GatewayRequestRoute
-    from ua_kernel.gateway_domain.request_state import PendingQueryStatus
     from assistant_gateway.gateway import UserGateway
     from assistant_gateway.message_host import GatewayMessageHost
     from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
     from assistant_gateway.store import GatewayStateStore
-    from ua_kernel.instance_layout import InstanceLayout
     from tests.test_gateway_phase1 import _build_test_config
+    from ua_kernel.gateway_domain.request_state import PendingQueryStatus
+    from ua_kernel.instance_layout import InstanceLayout
 
     config = _build_test_config(tmp_path / "live_gw")
     config.gateway.team_id = TEAM
@@ -2071,18 +2082,26 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
     from custom_agents.instance_delivery_context import configured_owner_route
     from custom_agents.protocol1_work import send_agent_outbound
     from custom_agents.stuck_work import ChatRoute, StuckMessage, send_chat_notice
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        TeamPersonV1,
+        new_person_ref,
+    )
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
     from protocol1_durable.durable_receiver import DeliveryRefused
     from tests.task_work_support import set_agent_ref
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
     w = _setup_e2e_gateway_and_agent(
         tmp_path,
@@ -2179,7 +2198,7 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         workspace_dir=str(config.layout.workspaces_dir),
         task_manager=fake_task_manager,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("must use protocol 1 bridge"))),
-        _protocol1_work_bridge=agent_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=agent_bridge),
         _protocol1_default_edge="web",
         turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
@@ -2336,17 +2355,25 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
     from unittest.mock import AsyncMock
 
     from custom_agents.protocol1_work import send_agent_outbound
-    from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        TeamPersonV1,
+        new_person_ref,
+    )
     from custom_messages.contracts.delivery_v1 import UserNotification
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.enums import MessageMetaType
     from custom_tools.providers.communication import notify_user
     from custom_tools.runtime_context import _agent_ctx
     from custom_transport.protocol1.authority_tokens import root_task_token
     from protocol1_durable.durable_receiver import DeliveryRefused
     from tests.task_work_support import set_agent_ref
+    from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER
 
     w = _setup_e2e_gateway_and_agent(
         tmp_path,
@@ -2546,7 +2573,7 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
             append_history_entry=lambda *a, **kw: None,
         ),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("must use protocol 1 bridge"))),
-        _protocol1_work_bridge=agent_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=agent_bridge),
         _protocol1_default_edge="web",
         turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
@@ -3078,7 +3105,9 @@ def test_f13_unowned_legacy_session_refused_for_non_owner_users(tmp_path: Path) 
 def test_f14_gateway_outbox_on_expired_fails_request_notifies_person_and_prunes(tmp_path: Path) -> None:
     """F14 / GEN-2 / FA-5 / DI-8: gateway outbox wires on_expired (failing pending requests and notifying the person) and prune_durable_state() reclaims completed rows."""
     from datetime import timedelta
+
     from nats.js.errors import APIError
+
     from assistant_gateway.protocol1_work import create_gateway_protocol1_work_bridge
     from protocol1_durable.durable_outbox import JS_ERR_STREAM_FULL
     from storage.protocol1_replay_ledger import ReplayAdmission
@@ -3204,7 +3233,9 @@ def test_f15_gateway_bridge_partial_start_cleans_up_retries_bind_and_message_hos
     """F15 / GEN-3 / CON-5: multi-edge partial start stops already-started edge receivers, retries bind, and GatewayMessageHost supervises work_bridge failures."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
+
     from nats.js.errors import NotFoundError
+
     from assistant_gateway.message_host import GatewayMessageHost
     from custom_messages.contracts.delivery_v1 import UserNotification
     from ua_kernel.instance_layout import InstanceLayout
@@ -3353,7 +3384,10 @@ def test_f23_gateway_moved_paths_fail_fast_without_protocol1_work_bridge(tmp_pat
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from tests.broker_access_support import bind_gateway_test_signer
-    from tests.test_gateway_phase1 import _build_test_config, _CaptureGatewayManagerTransport
+    from tests.test_gateway_phase1 import (
+        _build_test_config,
+        _CaptureGatewayManagerTransport,
+    )
 
     async def _run() -> None:
         # 1. _gateway_protocol1_work_bridge propagates ValueError on invalid/missing edge config.
@@ -3594,7 +3628,9 @@ def test_pre_enqueue_blob_upload_disconnect_translates_to_reconnecting_while_inl
 
     import hashlib
     from types import SimpleNamespace
-    from nats.errors import ConnectionClosedError, TimeoutError as NatsTimeoutError
+
+    from nats.errors import ConnectionClosedError
+    from nats.errors import TimeoutError as NatsTimeoutError
     from nats.js.errors import NoStreamResponseError, ServiceUnavailableError
 
     from assistant_gateway.application.ports import GatewayMessageServerReconnecting
@@ -3987,13 +4023,13 @@ def test_send_access_resolved_rolls_over_expired_outbox_entry_after_outage_c09(t
 
     from nats.errors import TimeoutError as NatsTimeoutError
 
+    from custom_transport.protocol1.authority_tokens import AUTHORITY_TOKEN_MAX_SECONDS
+    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PUBLISHED
+    from tests import message_contract_support as fixtures
     from ua_kernel.gateway_domain.protocol1_ports import (
         GatewayAccessResolvedDispatch,
         deterministic_access_decision_id,
     )
-    from custom_transport.protocol1.authority_tokens import AUTHORITY_TOKEN_MAX_SECONDS
-    from storage.protocol1_durable_repository import STATUS_EXPIRED, STATUS_PUBLISHED
-    from tests import message_contract_support as fixtures
 
     clock = _FakeClock()
     stack = _setup_gateway_stack(tmp_path, clock)

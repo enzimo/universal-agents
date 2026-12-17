@@ -672,7 +672,7 @@ def _build_runtime_pressure_material(
     parts: list[tuple[str, str]] = []
 
     team_routing_context = _safe_call_string(
-        getattr(agent, "_build_team_routing_prompt_context", None)
+        getattr(agent, "build_team_routing_prompt_context", None)
     )
     if team_routing_context:
         parts.append(

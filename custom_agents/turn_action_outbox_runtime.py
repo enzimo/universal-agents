@@ -1378,7 +1378,7 @@ async def _complete_escalation_task_for_mediation(agent: Any, task_id: str) -> N
         post_write_event="mediation_escalation_complete_post_write_error",
         custody_moved_event="mediation_escalation_complete_custody_moved",
     )
-    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    schedule_aar = getattr(agent, "schedule_after_action_report_batch_review", None)
     if callable(schedule_aar):
         for batch in outcome.aar_batches:
             await schedule_aar(batch)
@@ -1531,7 +1531,7 @@ async def _execute_turn_action_record(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
         logger=self.logger,
     )
     parsed_comms_snapshot = llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)

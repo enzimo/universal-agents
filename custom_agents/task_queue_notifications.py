@@ -45,7 +45,10 @@ async def check_queue_pressure(agent: Any) -> None:
     """Also called by the scheduler so restored and internally created work is covered."""
     if not getattr(agent, "is_team_lead", False):
         return
-    state = agent._queue_pressure_notifications
+    state = agent.protocol1.queue_pressure_notifications
+    if state is None:
+        state = QueuePressureNotifications()
+        agent.protocol1.queue_pressure_notifications = state
     async with state.lock:
         try:
             await _notify_safety_changes(agent)

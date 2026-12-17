@@ -499,7 +499,7 @@ class AgentProcessHost:
         self._clear_departed_agent_id(str(agent.id))
         # C21: Bind host reference so stand-in watchdogs can consult live TeamAgents.left_for_good.
         try:
-            setattr(agent, "_agent_host", self)
+            agent.protocol1.agent_host = self
         except Exception:  # noqa: BLE001
             pass
         identity_settled: concurrent.futures.Future[None] = concurrent.futures.Future()
@@ -1912,7 +1912,7 @@ class AgentProcessHost:
         """Whether ``hosted.agent`` has not yet built ID-keyed runtime state or loaded tasks (C09)."""
 
         agent = hosted.agent
-        if getattr(agent, "_runtime_identity_frozen", False) or getattr(agent, "_worker_ready", False):
+        if getattr(agent, "_runtime_identity_frozen", False) or agent.protocol1.worker_ready:
             return False
         task_manager = getattr(agent, "task_manager", None)
         task_state = getattr(task_manager, "task_state", None)
@@ -1920,12 +1920,12 @@ class AgentProcessHost:
         return not bool(tasks)
 
     async def _adopt_agent_id_on_loop(self, hosted: _HostedAgent, new_agent_id: str) -> None:
-        """Apply ``_adopt_agent_id`` (or assign ``agent.id``) on the agent's own event loop when distinct (F3)."""
+        """Apply ``adopt_agent_id`` (or assign ``agent.id``) on the agent's own event loop when distinct (F3)."""
 
         def _apply() -> None:
             if not self._can_rename_in_place(hosted):
                 raise RuntimeError("Agent runtime identity froze before in-place adoption could run")
-            adopt = getattr(hosted.agent, "_adopt_agent_id", None)
+            adopt = getattr(hosted.agent, "adopt_agent_id", None)
             if callable(adopt):
                 adopt(new_agent_id)
             else:
@@ -1947,7 +1947,7 @@ class AgentProcessHost:
         if hosted.rebuild_work_bridge is not None:
             rebuilt = hosted.rebuild_work_bridge()
             hosted.work_bridge = rebuilt
-            hosted.agent._protocol1_work_bridge = rebuilt
+            hosted.agent.protocol1.work_bridge = rebuilt
         elif hosted.work_bridge is not None and hasattr(hosted.work_bridge, "agent_id"):
             hosted.work_bridge.agent_id = new_id
 
@@ -2119,7 +2119,7 @@ class AgentProcessHost:
             hosted.session,
             record=session_record,
         )
-        bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+        bridge = hosted.agent.protocol1.work_bridge
         outbox = getattr(bridge, "_outbox", None)
         if outbox is not None and callable(getattr(outbox, "notify_identity_renewed", None)):
             outbox.notify_identity_renewed()
@@ -2831,7 +2831,7 @@ class AgentProcessHost:
             )
             if self._work_outbox is not None and callable(getattr(self._work_outbox, "notify_identity_renewed", None)):
                 self._work_outbox.notify_identity_renewed()
-            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            bridge = hosted.agent.protocol1.work_bridge
             agent_outbox = getattr(bridge, "_outbox", None)
             if (
                 agent_outbox is not None
@@ -2861,7 +2861,7 @@ class AgentProcessHost:
         bridges: list[Any] = []
         seen: set[int] = set()
         for hosted in list(self.agents.values()):
-            for bridge in (hosted.work_bridge, getattr(hosted.agent, "_protocol1_work_bridge", None)):
+            for bridge in (hosted.work_bridge, hosted.agent.protocol1.work_bridge):
                 if bridge is not None and id(bridge) not in seen:
                     seen.add(id(bridge))
                     bridges.append(bridge)
@@ -3388,7 +3388,7 @@ class AgentProcessHost:
             seen.add(id(self._work_outbox))
             outboxes.append(self._work_outbox)
         for hosted in list(self.agents.values()):
-            bridge = getattr(hosted.agent, "_protocol1_work_bridge", None)
+            bridge = hosted.agent.protocol1.work_bridge
             outbox = getattr(bridge, "outbox", None)
             if outbox is not None and id(outbox) not in seen:
                 seen.add(id(outbox))
@@ -3602,7 +3602,7 @@ def agent_record_state(agent: Any) -> tuple[str, bool]:
         state = "busy"
     else:
         state = "idle"
-    if not getattr(agent, "_worker_ready", True):
+    if not agent.protocol1.worker_ready:
         return "starting", False
     return state, state != "paused" and not is_winding_down(agent) and not is_contract_draining(agent)
 
@@ -3678,7 +3678,7 @@ def agent_definition_sha256(agent: Any) -> str:
 
     from custom_agents.schedule_definition_identity import launch_definition_digest
 
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     definition = runtime.resolve_definition(agent.named_agent_type) if runtime is not None else None
     if not isinstance(definition, dict):
         # Every type the team runs has a definition; without one the placement names the type alone.
@@ -3701,7 +3701,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     """Before subscribing or attaching a lead/startup agent, resolve its stable partition-scoped ID.
 
     Explicit operator-pinned IDs (``"id" in agent.model_fields_set``) and dynamically launched
-    workers (``agent._worker_launch is not None``, already drawn at launch time) keep their ID.
+    workers (``agent.protocol1.worker_launch is not None``, already drawn at launch time) keep their ID.
     Configured agents (TeamLead and configured startup workers) read their persisted active ID
     before waiting on partitions so slow partition startup never falls back to a random ID (C12).
     """
@@ -3709,7 +3709,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
     host = process_host()
     if not isinstance(host, AgentProcessHost) or host.team != getattr(agent, "team_id", None):
         return
-    if "id" in getattr(agent, "model_fields_set", set()) or getattr(agent, "_worker_launch", None) is not None:
+    if "id" in getattr(agent, "model_fields_set", set()) or agent.protocol1.worker_launch is not None:
         return
     nc = _bind_adapter_connection(host, adapter)
     if nc is not None:
@@ -3847,7 +3847,7 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         pass
     if new_agent_id == str(getattr(agent, "id", "") or ""):
         return
-    adopt = getattr(agent, "_adopt_agent_id", None)
+    adopt = getattr(agent, "adopt_agent_id", None)
     if callable(adopt):
         adopt(new_agent_id)
     else:
@@ -3953,7 +3953,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
     if not isinstance(host, AgentProcessHost):
         return
     try:
-        work_bridge = getattr(agent, "_protocol1_work_bridge", None)
+        work_bridge = agent.protocol1.work_bridge
         if work_bridge is None and getattr(agent, "task_manager", None) is not None and getattr(agent, "deferred_inbox", None) is not None:
             from custom_agents.access_request_runtime import register_protocol1_access_decision_hook
             from custom_agents.contract_drain_state import is_contract_draining
@@ -4008,7 +4008,7 @@ def attach_agent(agent: Any, adapter: Any) -> None:
                 )
 
             work_bridge = _build_work_bridge()
-            agent._protocol1_work_bridge = work_bridge
+            agent.protocol1.work_bridge = work_bridge
             rebuild_bridge: Optional[Callable[[], Any]] = _build_work_bridge
             if not getattr(agent, "_protocol1_default_edge", None):
                 agent._protocol1_default_edge = default_reply_edge_for_team(

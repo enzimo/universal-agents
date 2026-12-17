@@ -57,9 +57,18 @@ from custom_agents.conversation_attachments import (
     task_files_details,
 )
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.conversation_summary import ConversationSummaryConfig, LLMTurnSummaryGenerator, TurnSummaryRequest
-from custom_agents.protocol1_control_work import verify_and_keep_protocol1_steer_attachments
-from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
+from custom_agents.conversation_summary import (
+    ConversationSummaryConfig,
+    LLMTurnSummaryGenerator,
+    TurnSummaryRequest,
+)
+from custom_agents.protocol1_control_work import (
+    verify_and_keep_protocol1_steer_attachments,
+)
+from custom_agents.requester_waits import (
+    INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_WAITS_ON_REQUESTER_KEY,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     ANSWER_TAKEN_LIVE,
@@ -69,7 +78,11 @@ from custom_agents.task_steering_runtime import (
     consume_pending_proactive_guidance_message,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteering
 from custom_messages.enums import (
     MessageMetaType,
@@ -82,17 +95,24 @@ from custom_messages.enums import (
 from custom_tools.providers.diagnostics import get_recovery_context
 from custom_tools.providers.heartbeat import get_task_history_window
 from custom_transport.protocol1.blob_errors import BlobNotFound
-from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_receiver import DeliveryRefused
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.conversation_attachment_support import (
+    ANN,
+    CONVERSATION,
+    SESSION,
+    TEAM,
+    _admit,
+    _lead,
+)
 from tests.task_work_support import use_agent
-from tests.conversation_attachment_support import ANN, CONVERSATION, SESSION, TEAM, _admit, _lead
 from tests.test_conversation_summary import _RecordingSummaryModel
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -352,7 +372,10 @@ def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: s
     from datetime import datetime, timedelta, timezone
 
     from storage.config import SqliteStorageSettings, StorageSettings
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import (
+        NewTaskCustodyRequest,
+        TeamCustodyRepository,
+    )
 
     now = datetime.now(timezone.utc)
     repo = TeamCustodyRepository(StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=db_path)))
@@ -401,7 +424,7 @@ def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: s
         sent_steers.append(dict(kwargs))
         return SimpleNamespace(published=True, entry_id=f"steer_{len(sent_steers)}")
 
-    lead._protocol1_work_bridge = SimpleNamespace(send_task_steer=_send_task_steer)
+    lead.protocol1.work_bridge = SimpleNamespace(send_task_steer=_send_task_steer)
     return sent_steers
 
 
@@ -548,7 +571,7 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
     )
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             lead, forged, MessageHeader(from_agent_id="worker", response_routing_key="worker_route"), meta
         )
 
@@ -607,7 +630,7 @@ async def test_a_request_with_another_tasks_token_is_refused_at_admission(
     )
 
     with caplog.at_level(logging.WARNING):
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             agent, task, MessageHeader(from_agent_id="gateway", response_routing_key="gateway_route"), meta
         )
 

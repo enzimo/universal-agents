@@ -22,8 +22,11 @@ from strands import Agent
 from strands.models.model import Model
 
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.control_runtime import _interrupt_active_execution
 from custom_agents.sdk.strands.turn_tool_stop import (
@@ -31,14 +34,19 @@ from custom_agents.sdk.strands.turn_tool_stop import (
     invoke_with_tool_stop,
 )
 from custom_agents.strands_agent import UniversalAgent
+from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_tools.runtime_context import task_work
-from tests.task_work_support import TurnHost, register_turn, set_agent_ref, strands_parts
 from custom_tools.tool_stop import TOOL_STOP_STATE_KEY, ToolStop
-from custom_agents.task_operation_runtime import TaskOperationRuntime
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
+from tests.task_work_support import (
+    TurnHost,
+    register_turn,
+    set_agent_ref,
+    strands_parts,
+)
 from tests.turn_tool_stop_support import (
     agents_folder,
     kill_if_alive,
@@ -68,7 +76,7 @@ def make_host(sdk: Agent) -> Host:
         # Every turn here is ordinary work: the main lane.
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime(), lane_of=lambda _task_id: MAIN_LANE),
         logger=LOGGER,
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         strands_runtime=AgentStrandsRuntimeState(strands_agent=sdk),
     )
 
@@ -263,8 +271,14 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
     from unittest.mock import AsyncMock
 
     from custom_agents.task_manager import TaskManager
-    from custom_agents.task_steering_runtime import StrandsInterruptedTurnSession, resume_interrupted_task_turn
-    from custom_messages.contracts.task_v1 import TaskSteering, TaskSteeringInterruptRecord
+    from custom_agents.task_steering_runtime import (
+        StrandsInterruptedTurnSession,
+        resume_interrupted_task_turn,
+    )
+    from custom_messages.contracts.task_v1 import (
+        TaskSteering,
+        TaskSteeringInterruptRecord,
+    )
     from custom_messages.enums import TaskSteeringType
     from custom_tools.tool_stop import TOOL_STOP_STATE_KEY
 
@@ -328,14 +342,17 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         ),
         strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
         _strands_agent_replacement_required=False,
-        _refresh_self_agent_state=AsyncMock(),
-        _apply_task_processing_result=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
+        apply_task_processing_result=AsyncMock(),
         logger=LOGGER,
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,
             yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session
             decode_result=lambda **_: SimpleNamespace(decision=None, structured_output_details=None),
         ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     resumed = asyncio.create_task(resume_interrupted_task_turn(agent, task.task_id))
     try:

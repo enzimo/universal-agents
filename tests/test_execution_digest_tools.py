@@ -9,12 +9,21 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_records import ReportedWorkIdentity
-from custom_agents.schedule_store import ScheduleStore
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
-from custom_messages.enums import AfterActionReportReviewStatus, MessageMetaType, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import (
+    AfterActionReportReviewStatus,
+    MessageMetaType,
+    TaskHistoryImportance,
+    TaskHistoryType,
+)
 from custom_tools.providers.context_memory import (
     list_pending_after_action_reports,
     resolve_after_action_report_review,
@@ -29,10 +38,10 @@ from custom_tools.providers.objectives import (
     update_execution_plan_step,
     update_execution_unknown,
 )
-from tests.task_work_support import bind_task, set_agent_ref
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
+from tests.task_work_support import bind_task, set_agent_ref
 from tests.tool_result_support import tool_json
 
 # These tasks carry no signed context, so the reports describe work for nobody
@@ -62,6 +71,7 @@ class _FakeAgent:
         self.inner_loop_context = {"max_total_tokens": 400}
         self.model_id = "fake-test-model"
         import logging
+
         from custom_agents.agent_runtime_state import (
             AgentPendingWorkState,
             AgentStoreRegistry,
@@ -85,7 +95,7 @@ class _FakeAgent:
         )
         self.turn_execution = AgentTurnExecutionState()
 
-    def _build_team_routing_prompt_context(self):
+    def build_team_routing_prompt_context(self):
         return ""
 
 
@@ -367,9 +377,17 @@ def test_start_isolated_recovery_in_permit_backed_objective_work_session_install
     tmp_path, monkeypatch
 ):
     """C32: a permit-backed objective work session can call start_isolated_recovery and create its checkpoint."""
-    from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        ScheduleRunIdentityV1,
+        TeamPersonV1,
+    )
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
-    from custom_messages.enums import RequesterType, ScheduleManagementClass, SystemScheduleKind
+    from custom_messages.enums import (
+        RequesterType,
+        ScheduleManagementClass,
+        SystemScheduleKind,
+    )
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
     from storage.access_repository import AccessRepository
     from tests.broker_access_support import broker_person_ref, broker_scheduler_identity
@@ -502,9 +520,18 @@ def test_start_isolated_recovery_logs_and_reports_refused_checkpoint_install(
 ):
     """C32: when checkpoint schedule installation is refused, it is logged and clearly reported to the caller."""
     import logging
-    from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
+
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        ScheduleRunIdentityV1,
+        TeamPersonV1,
+    )
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
-    from custom_messages.enums import RequesterType, ScheduleManagementClass, SystemScheduleKind
+    from custom_messages.enums import (
+        RequesterType,
+        ScheduleManagementClass,
+        SystemScheduleKind,
+    )
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
     from storage.access_repository import AccessRepository
     from tests.broker_access_support import broker_person_ref, broker_scheduler_identity

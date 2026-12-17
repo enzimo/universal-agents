@@ -280,7 +280,7 @@ def _sync_check_reply(
     if not cleaned or agent is None:
         return None
     has_team_transport = (
-        getattr(agent, "_protocol1_work_bridge", None) is not None
+        agent.protocol1.work_bridge is not None
         or getattr(agent, "_team_client", None) is not None
     )
     runtime_loop = agent.turn_execution.runtime_loop

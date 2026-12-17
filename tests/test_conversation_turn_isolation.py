@@ -1,8 +1,8 @@
 """Background completion must never archive another task's model transcript."""
 
-from contextlib import nullcontext
 import asyncio
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,13 +10,19 @@ import pytest
 
 from custom_agents import task_message_runtime
 from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
-from custom_agents.conversation_compaction.artifact_offloader import RecursiveLargeTextArtifactOffloader
+from custom_agents.conversation_compaction.artifact_offloader import (
+    RecursiveLargeTextArtifactOffloader,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.strands_parts import task_strands_messages
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionResult
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.runtime_context import task_work
@@ -83,7 +89,7 @@ async def test_credential_completion_does_not_archive_an_ambient_transcript(tmp_
     with handling as work:
         if bound == "task-a":
             work.strands = strands_parts(host.strands_runtime.strands_agent)
-        await task_message_runtime._handle_secure_credential_collection_result(host, result, info.header, info.meta)
+        await task_message_runtime.handle_secure_credential_collection_result(host, result, info.header, info.meta)
 
     turn = store.get_turn_by_task_id("task-b")
     assert turn["final_answer_text"] == "Account saved"
@@ -127,7 +133,7 @@ async def test_delayed_completion_rejects_expired_work_after_main_sdk_reuse(tmp_
     completed = loop.create_future()
 
     def on_timer():
-        completed.set_result(asyncio.create_task(task_message_runtime._handle_secure_credential_collection_result(
+        completed.set_result(asyncio.create_task(task_message_runtime.handle_secure_credential_collection_result(
             host, result, info.header, info.meta,
         )))
 

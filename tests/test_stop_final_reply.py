@@ -8,12 +8,17 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import control_runtime
+from custom_agents.agent_runtime_state import AgentRuntimeHousekeepingState
+from custom_agents.control_runtime import cancel_task_tree_locally
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from tests.task_work_support import TurnHost, register_turn
-from custom_agents.control_runtime import cancel_task_tree_locally
 
 
 @pytest.fixture
@@ -23,10 +28,9 @@ def agent(tmp_path):
     agent = TurnHost(
         id="lead", name="Lead", team_id="team", is_team_lead=True,
         task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        logger=logging.getLogger(__name__), _stop_reasons_by_task_id={},
-        finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={},
+        logger=logging.getLogger(__name__), runtime_housekeeping=AgentRuntimeHousekeepingState(stop_reasons_by_task_id={}, agent_id_by_name={}),
+        finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={},
     )
-    agent._consume_stop_reason = lambda task_id: agent._stop_reasons_by_task_id.pop(task_id, None)
     assert manager.add_task(
         Task(task_id="request", task_type=MessageMetaType.REQUEST, problem_statement="work"),
         MessageHeader(from_agent_id="gateway", response_routing_key="gateway"),

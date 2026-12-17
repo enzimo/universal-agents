@@ -354,14 +354,9 @@ async def _resume_live_change_review_interrupt(
 ) -> str:
     """Durably persist the recovery directive, then stage the live interrupt answer (Step 8 F6)."""
 
-    from custom_agents.access_request_runtime import (
-        _pending_interrupt_responses,
-        _processed_steering_ids,
-    )
-
     request_id = str(response.get(CHANGE_REVIEW_REQUEST_ID_KEY) or "")
     dedupe_key = f"change_review_resume:{interrupt.interrupt_id}"
-    seen = _processed_steering_ids(agent)
+    seen = agent.turn_execution.processed_task_steering_ids
     if dedupe_key in seen or bool(getattr(session, "resuming", False)):
         logger.info(
             "Ignored duplicate change-review access.decision for a live interrupt already resuming. "
@@ -415,7 +410,7 @@ async def _resume_live_change_review_interrupt(
         return "duplicate_live_resume"
 
     current_session.pending_recovery_directive = recovery_directive
-    _pending_interrupt_responses(agent)[task_id] = steering
+    agent.turn_execution.pending_interrupt_responses[task_id] = steering
     seen.add(dedupe_key)
     schedule_pending_work(agent)
     logger.info(

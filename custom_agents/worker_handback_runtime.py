@@ -1433,10 +1433,10 @@ async def _close_overtaken_claimed_custody(agent: Any, task_id: str) -> None:
     token = getattr(info, "custody_token", None)
     if not isinstance(token, int) or isinstance(token, bool) or token < 1:
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         return
-    coordinator = getattr(agent, "_protocol1_custody_coordinator", None) or getattr(
+    coordinator = agent.protocol1.custody_coordinator or getattr(
         bridge, "custody_coordinator", None
     )
     reply_target = ""
@@ -1506,7 +1506,7 @@ async def _close_overtaken_claimed_custody(agent: Any, task_id: str) -> None:
                 reply_target=hb_target,
                 reply_id=hb_id,
                 custody_token=token,
-                launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+                launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
             )
             closed_via = "handback"
     agent.logger.info(
@@ -1568,7 +1568,7 @@ async def _take_over_scheduled_run(
         partial(records.reassign_run, task_id, agent.team_id),
         from_agent_id=notice.prior_worker_agent_id,
         to_agent_id=agent.id,
-        launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+        launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
     )
     log = agent.logger.info if moved else agent.logger.warning
     log(
@@ -1701,7 +1701,7 @@ async def handle_protocol1_confirmation_timeout_handback(
             handback_id=handback_id,
             status="confirmation_timeout_cap_exceeded",
         )
-        resume_parent = getattr(agent, "_resume_parent_task_if_ready", None)
+        resume_parent = getattr(agent, "resume_parent_task_if_ready", None)
         if callable(resume_parent):
             if hasattr(agent, "pending_work") and hasattr(agent, "should_exit"):
                 import inspect

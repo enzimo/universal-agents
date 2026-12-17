@@ -127,7 +127,7 @@ def schedule_ready_for_admission(agent: Any, schedule: Any) -> bool:
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
     try:
-        launch = getattr(agent, "_worker_launch", None)
+        launch = agent.protocol1.worker_launch
         if launch is not None:
             AgentInstantiationService(agent).validate_type(
                 launch.named_agent_type, automatic=False
@@ -302,7 +302,7 @@ class ScheduleWorkerController:
             ):
                 continue
             evidence = await self.runtime.run(
-                self.agent._local_team_runtime.inspect_launch, record
+                self.agent.protocol1.local_team_runtime.inspect_launch, record
             )
             target = None
             stop_reason = None
@@ -321,7 +321,7 @@ class ScheduleWorkerController:
                 stop_reason = self._why_stop_starting(record, now, limits)
                 if stop_reason is not None:
                     stopped = await self.runtime.run(
-                        self.agent._local_team_runtime.stop_launch,
+                        self.agent.protocol1.local_team_runtime.stop_launch,
                         record,
                         reason=stop_reason,
                     )
@@ -594,7 +594,7 @@ class ScheduleWorkerController:
         if int(attempt.get("attempts", 0)) >= rules.max_launch_attempts_per_occurrence:
             raise ValueError(WORKER_LAUNCH_ATTEMPTS_EXHAUSTED)
         workers = [
-            status for status in self.agent._local_team_runtime.local_workers(self.agent.team_id)
+            status for status in self.agent.protocol1.local_team_runtime.local_workers(self.agent.team_id)
             if status.named_agent_type == binding.target_agent_type
         ]
         if workers:
@@ -748,7 +748,7 @@ class ScheduleWorkerController:
 async def reconcile_schedule_workers(agent: Any) -> None:
     from custom_agents.contract_drain_state import is_contract_draining
 
-    if not getattr(agent, "is_team_lead", False) or agent._local_team_runtime is None:
+    if not getattr(agent, "is_team_lead", False) or agent.protocol1.local_team_runtime is None:
         return
     if is_contract_draining(agent):
         return  # the process runs another message contract: it starts no workers (custom_agents.contract_drain)

@@ -32,31 +32,46 @@ import pytest
 from strands.interrupt import InterruptException
 from strands.models.model import Model as _StrandsModel
 
-from custom_agents import access_runtime
+from access_catalog.catalog import CatalogSource
+from access_catalog.instance_tools import write_instance_tool
+from access_control.proposals import ProposalCompiler
+from custom_agents import access_runtime, tool_setup_run_runtime
 from custom_agents.access_workflows import workflow_service_for
-from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker, answer_held
-from custom_agents import tool_setup_run_runtime
-from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentStoreRegistry,
     AgentTurnExecutionState,
 )
+from custom_agents.runtime_recovery import recover_runtime_after_restart
+from custom_agents.task_human_interaction_blockers import (
+    answer_held,
+    get_human_interaction_blocker,
+)
 from custom_agents.task_manager import TaskManager
+from custom_messages.contracts.access_v2 import (
+    AccessProposalV1,
+    AccessRequestStatus,
+    AccessReviewChoice,
+    ProposedHttpToolV1,
+)
+from custom_messages.contracts.tool_setup_spec_v1 import (
+    ExternalSetupStepV1,
+    ToolSetupSpecV1,
+)
+from custom_messages.enums import ProgressState
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
 )
-from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
-from custom_messages.enums import ProgressState
-from access_catalog.catalog import CatalogSource
-from access_catalog.instance_tools import write_instance_tool
-from access_control.proposals import ProposalCompiler
-from custom_messages.contracts.access_v2 import AccessProposalV1, ProposedHttpToolV1
-from custom_messages.contracts.tool_setup_spec_v1 import ExternalSetupStepV1, ToolSetupSpecV1
 from custom_tools.providers import access_workflows as workflow_tools
 from custom_tools.providers.tool_setup import set_up_tools
-from tests.access_workflow_support import TEAM, ToolCall, needs_cedar, run_tool, use_signed_contexts
+from tests.access_workflow_support import (
+    TEAM,
+    ToolCall,
+    needs_cedar,
+    run_tool,
+    use_signed_contexts,
+)
 from tests.tool_setup_run_support import (
     MEMBER,
     broker_states,
@@ -365,8 +380,7 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
             ),
             "same_role_runtime_takeover_enabled": False,
             "stores": AgentStoreRegistry(agent_state_store=None),
-            "_recovery_retry_deadline_seconds": lambda: 900.0,
-            "_parse_iso_timestamp": lambda value: datetime.fromisoformat(value) if value else None,
+            "recovery_retry_deadline_seconds": lambda: 900.0,
         }
     )
 
@@ -591,6 +605,10 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     """A1 + C04: a mismatched retry after crash reuses shared cards, supersedes run A, and leaves no open access steps."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import (
+        CLOSED_STEP_STATES,
+        WorkflowStepState,
+    )
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
@@ -598,7 +616,6 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowStepState
 
     lead = lead_agent(tmp_path)
     lead.task_manager.get_next_task_to_process()
@@ -714,7 +731,10 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
 ) -> None:
     """C06(b): request_access reusing a still-WAITING request from a stopped setup run resumes immediately on notice."""
 
-    from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, clear_human_interaction_blocker
+    from custom_agents.task_human_interaction_blockers import (
+        ACCESS_REQUEST_BLOCKER,
+        clear_human_interaction_blocker,
+    )
     from custom_messages.records.tool_setup_runs import RUN_STOPPED
     from custom_tools.providers.access import request_access
 
@@ -770,6 +790,7 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
     """C10: a crash during _supersede_orphaned_runs leaves the orphan WAITING and a retry finishes cleanly."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
@@ -777,7 +798,6 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_tools.providers import tool_setup as tool_setup_mod
 
     lead = lead_agent(tmp_path)
@@ -860,13 +880,13 @@ async def test_c12_superseded_step_close_retries_conflict_and_defers_orphan_stop
 
     from custom_agents.access_workflows import AccessWorkflowService
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         RUN_STOPPED,
         RUN_WAITING,
         STOP_REASON_SUPERSEDED,
         WORK_STEP_ID,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from storage.access_workflow_repository import WorkflowConflict
 
     # Part 1: transient WorkflowConflict on the first supersede_step attempt is retried and succeeds.
@@ -965,9 +985,12 @@ async def test_f1_crash_after_workflow_submit_before_save_relinks_and_completes_
 ) -> None:
     """F1: reconcile_own_workflow restores own workflow links (base and :retryN keys) for reuse and superseding."""
 
-    from custom_agents.tool_setup_run_runtime import reconcile_own_workflow, run_repository
-    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
+    from custom_agents.tool_setup_run_runtime import (
+        reconcile_own_workflow,
+        run_repository,
+    )
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
 
     # Case 1a: run saved with workflow_id=None and piece.workflow_step_id=None while its workflow exists in DB.
     lead_a = lead_agent(tmp_path / "case1a")
@@ -1069,6 +1092,7 @@ async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_re
     """F4: concurrent access decisions during set_up_tools reuse/supersede retry conflicts and never open duplicate cards."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
+    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_messages.records.tool_setup_runs import (
         DONE,
         PIECE_ACCESS,
@@ -1077,7 +1101,6 @@ async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_re
         STOP_REASON_SUPERSEDED,
         record_access_decision,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from tests.tool_setup_run_support import OWNER
 
     # Case 3a: concurrent decision bumps run version during _reuse_run -> save_setup_run_with_retry merges cleanly.
@@ -1232,7 +1255,11 @@ def test_cp4b_unreadable_historical_run_is_ignored_when_starting_new_setup(
 ) -> None:
     """An unreadable historical setup-run row for the task is logged and ignored when starting a fresh set_up_tools call."""
 
-    from custom_messages.records.tool_setup_runs import RUN_FINISHED, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        RUN_FINISHED,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
@@ -1326,14 +1353,23 @@ async def test_f1_same_agent_superseding_r2_not_equal_r1_on_shared_access_step_c
     withdraws R1 with SETUP_SUPERSEDED_WITHDRAWAL_REASON (OUTCOME_SETUP_SUPERSEDED),
     blocks step completion until R2 is approved, and completes the step once R2 is approved."""
 
-    from access_control.requests import SETUP_SUPERSEDED_WITHDRAWAL_REASON, is_setup_superseded_withdrawal
-    from custom_agents.access_workflows import OUTCOME_SETUP_SUPERSEDED, workflow_service_for
+    from access_control.requests import (
+        SETUP_SUPERSEDED_WITHDRAWAL_REASON,
+        is_setup_superseded_withdrawal,
+    )
+    from custom_agents.access_workflows import (
+        OUTCOME_SETUP_SUPERSEDED,
+        workflow_service_for,
+    )
+    from custom_messages.contracts.access_workflow_v2 import (
+        WorkflowProgressV2,
+        WorkflowStepState,
+    )
     from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
         STOP_REASON_SUPERSEDED,
     )
-    from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
     from storage.access_workflow_repository import WorkflowConflict
     from tests.tool_setup_run_support import OWNER
 

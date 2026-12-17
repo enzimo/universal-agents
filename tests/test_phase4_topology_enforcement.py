@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import ast
 import asyncio
-from dataclasses import replace
-from datetime import datetime, timedelta
 import json
 import logging
+from dataclasses import replace
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,9 +16,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_control.authority_verifier import use_process_verifier
-from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
 from custom_agents.live_controls import _may_probe_task
@@ -76,20 +76,28 @@ from custom_messages.wire.trust import sign_state
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import _agent_ctx, set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
+from custom_transport.protocol1.live import build_frame, request_subject
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
 )
-from custom_transport.protocol1.live import build_frame, request_subject
-from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from tests import message_contract_support as fixtures
-from tests.broker_access_support import broker_authority_verifier, signed_scheduler_token
+from tests.broker_access_support import (
+    broker_authority_verifier,
+    signed_scheduler_token,
+)
 from tests.protocol1_receiver_support import INSTALLATION, TEAM, example_identity
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 
 NOW = fixtures.NOW
 ALICE_PERSON = "p-alice11111111111111111"
@@ -954,7 +962,7 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         instance_config_path=str(cfg_path),
         workspace_dir=str(cfg.layout.workspaces_dir),
         task_manager=fake_tm,
-        _protocol1_work_bridge=worker_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=worker_bridge),
         _protocol1_default_edge="web",
         turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         should_exit=asyncio.Event(),
@@ -1334,7 +1342,7 @@ def test_task_probe_preserves_requester_kinds_fixed_rule_1(tmp_path: Path) -> No
             if tid == "sub_probe_1"
             else None,
         ),
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
     )
     task_info = fake_agent.task_manager.get_task_info("sub_probe_1")
     assert _may_probe_task(fake_agent, lead_probe, "sub_probe_1", task_info) is True
@@ -1389,7 +1397,7 @@ async def test_c20_schedule_and_system_work_worker_report_and_escalation_to_lead
         known_agents=SimpleNamespace(
             agent_map={"lead_1": SimpleNamespace(is_team_lead=True, named_agent_type="TeamArchitect")}
         ),
-        _protocol1_work_bridge=worker_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=worker_bridge),
         team_comms=None,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
     )

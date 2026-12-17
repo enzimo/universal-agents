@@ -19,20 +19,20 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from access_control.authority_verifier import AuthorityTokenVerifier
 from custom_agents import turn_registry, working_requests
+from custom_agents.agent_runtime_state import AgentTurnExecutionState
 from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.runtime_context import task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
+from tests.broker_access_support import TEST_TEAM as TEAM
 from tests.broker_access_support import (
-    TEST_TEAM as TEAM,
     broker_authority_verifier,
     broker_gateway_identity,
     broker_people_store,
     broker_scheduler_identity,
 )
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
 
 NOW = datetime.now(timezone.utc)
 GATEWAY = broker_gateway_identity()
@@ -162,7 +162,7 @@ def test_an_unexpected_failure_is_logged_and_reports_nothing(monkeypatch, caplog
 async def test_a_turn_decides_once_when_it_starts_and_reports_at_start_and_end(monkeypatch) -> None:
     reports: list[tuple[str, ...]] = []
     agent = _agent({"task_1": _meta(task_context=_person_token())})
-    agent._report_record_state = lambda: reports.append(working_requests.working_request_ids(agent))
+    agent.report_record_state = lambda: reports.append(working_requests.working_request_ids(agent))
     monkeypatch.setattr("custom_agents.person_model_runtime.restore_team_model", lambda *args: None)
 
     async def turn() -> None:

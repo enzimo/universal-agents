@@ -271,7 +271,7 @@ async def _resolve_escalation_notify_target(
         return header_route, delivery_ref
 
     if has_person:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         default_edge = str(getattr(bridge, "default_reply_edge", "") or "").strip()
         if default_edge:
             return f"edge:{default_edge}", delivery_ref
@@ -570,7 +570,7 @@ async def _open_investigation(
     )
     # Admitted directly: a lead-authored message on its own route would be
     # dropped as a self-message by the NATS intake.
-    await agent._handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
+    await agent.handle_task_request(task_request=task, msg_header=header, msg_meta=meta)
     return True
 
 

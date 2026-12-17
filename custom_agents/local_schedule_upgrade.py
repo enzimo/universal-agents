@@ -83,14 +83,14 @@ def _upgrade_reason(
         return "exact_agent_assignment_preserved"
     if not owner_canonical_user_id_for_schedule(schedule):
         return "schedule_owner_missing"
-    if not target or agent._local_team_runtime.resolve_definition(target) is None:
+    if not target or agent.protocol1.local_team_runtime.resolve_definition(target) is None:
         return "agent_definition_missing"
     if target in limits.denied_agent_types:
         return "agent_type_disallowed"
     if not limits.default_startup_policy_enabled:
         return "default_startup_policy_disabled"
     if not default_type_allowed(
-        agent, target, agent._local_team_runtime.resolve_definition(target)
+        agent, target, agent.protocol1.local_team_runtime.resolve_definition(target)
     ):
         return "agent_definition_not_in_default_policy"
     if (

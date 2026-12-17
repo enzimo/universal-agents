@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
-from pathlib import Path
 import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
 from pydantic import ValidationError
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
     decode_ledger_fact,
@@ -34,7 +39,9 @@ from custom_agents.structured_llm_messages import (
     StructuredTaskPayload,
 )
 from custom_agents.task_manager import TaskManager
-from custom_agents.task_terminalization_runtime import silent_complete_root_for_decision_ahead
+from custom_agents.task_terminalization_runtime import (
+    silent_complete_root_for_decision_ahead,
+)
 from custom_agents.turn_action_outbox_runtime import (
     _comms_message_from_turn_action,
     _validate_manager_mediated_worker_delegation,
@@ -45,13 +52,17 @@ from custom_agents.work_ledger import (
     WorkLedgerChanges,
     WorkLedgerLabelAllocation,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
 from storage.config import StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
@@ -74,13 +85,13 @@ from team_services.decisions_ahead import (
 )
 from team_services.people import CommandPerson, InstallActorCheck
 from team_services.schedules import ScheduleOperations
+from tests.shared_work_support import DummyTeamView as _DummyTeamView
 from tests.shared_work_support import (
-    DummyTeamView as _DummyTeamView,
     make_custody_request,
     make_durable_delivery,
-    sqlite_settings as _sqlite_settings,
-    uuid7_like as _uuid7_like,
 )
+from tests.shared_work_support import sqlite_settings as _sqlite_settings
+from tests.shared_work_support import uuid7_like as _uuid7_like
 from tests.test_protocol1_trust_kernel import example_identity
 
 INSTALL_EX = "install_example"
@@ -489,13 +500,22 @@ def test_model_and_runtime_delegation_decisions_ahead_gating() -> None:
         id="lead_1",
         named_agent_type="TeamArchitect",
         logger=SimpleNamespace(info=lambda *a, **k: None),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     _validate_manager_mediated_worker_delegation(fake_lead, runtime_action)
     comms = _comms_message_from_turn_action(fake_lead, runtime_action)
     assert comms is not None and comms.msg_meta is not None
     assert comms.msg_meta.decisions_ahead == runtime_action.decisions_ahead
 
-    fake_worker = SimpleNamespace(id="worker_1", named_agent_type="Researcher")
+    fake_worker = SimpleNamespace(
+        id="worker_1",
+        named_agent_type="Researcher",
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     worker_runtime_action = DelegateTaskAction(
         task=StructuredTaskPayload(task_type=MessageMetaType.REQUEST, problem_statement="Help."),
         target_named_agent_type="TeamArchitect",
@@ -536,8 +556,10 @@ async def test_dispatch_agent_protocol1_outbound_forwards_decisions_ahead_for_le
         id="lead_1",
         is_team_lead=True,
         named_agent_type="TeamArchitect",
-        _protocol1_work_bridge=_FakeBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_FakeBridge()),
         task_manager=None,
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     handled = await dispatch_agent_protocol1_outbound(lead_agent, envelope=env, routing_key="pool.Researcher")
     assert handled is True
@@ -548,8 +570,10 @@ async def test_dispatch_agent_protocol1_outbound_forwards_decisions_ahead_for_le
         id="worker_1",
         is_team_lead=False,
         named_agent_type="Researcher",
-        _protocol1_work_bridge=_FakeBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_FakeBridge()),
         task_manager=None,
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     with pytest.raises(RuntimeError, match="Only the team lead"):
         await dispatch_agent_protocol1_outbound(worker_agent, envelope=env, routing_key="pool.Researcher")
@@ -1022,11 +1046,13 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
         team_id=TEAM_EX,
         task_manager=manager,
         logger=logging.getLogger("test.decisions_ahead.lead_1"),
-        _schedule_after_action_report_batch_review=_schedule_aar,
-        _protocol1_work_bridge=SimpleNamespace(
+        schedule_after_action_report_batch_review=_schedule_aar,
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             team_custody_repo=None,
             _custody_coordinator=SimpleNamespace(mark_task_closed=lambda tid: closed_custody.append(tid)),
-        ),
+        )),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     coord = Protocol1ControlCoordinator(agent_id="lead_1", clock=lambda: now)
 
@@ -1138,6 +1164,9 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
         id="lead_1",
         logger=logging.getLogger("test.decisions_ahead.no_ops"),
         task_manager=SimpleNamespace(operations_runtime=None, get_task_info=lambda _tid: SimpleNamespace(state=ProgressState.IN_PROGRESS)),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert await silent_complete_root_for_decision_ahead(
         no_ops_agent,
@@ -1193,6 +1222,9 @@ async def test_c23_result_first_race_defers_until_team_services_verdict_then_clo
             task_manager=manager,
             deferred_inbox=_FakeInbox(),
             logger=logging.getLogger("test.decisions_ahead.c23"),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         bridge = build_agent_protocol1_work_bridge(
             agent,
@@ -1201,7 +1233,7 @@ async def test_c23_result_first_race_defers_until_team_services_verdict_then_clo
             inbox_ready=lambda: True,
             clock=lambda: clock_state[0],
         )
-        agent._protocol1_work_bridge = bridge
+        agent.protocol1.work_bridge = bridge
         return bridge, manager, admitted
 
     def _worker_result_deliveries(sub_tid: str, text: str) -> tuple[DurableDelivery, DurableDelivery]:
@@ -1326,6 +1358,7 @@ def test_c25_decisions_ahead_on_schedules_install_lead_only_and_ends_on_disable_
     """C25: schedules.install validates decisions_ahead as lead-only, persists on schedule, and clears on disable/remove."""
 
     import logging
+
     from custom_agents.schedule_store import ScheduleInstallRefused
 
     now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
@@ -1446,8 +1479,8 @@ async def test_c32_schedule_decisions_ahead_lead_action_non_lead_replace_and_run
     and team_services applies forward_progress_to_person + forward_result_to_person on a schedule_run."""
 
     from custom_agents.structured_llm_messages import (
-        ModelScheduleMessageAction,
         ModelScheduledMessagePayload,
+        ModelScheduleMessageAction,
     )
 
     # 1. Lead schedule action sets decisions_ahead cleanly onto ScheduledMessage.payload_meta.
@@ -1719,6 +1752,9 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
         task_manager=manager,
         deferred_inbox=_FakeInbox(),
         logger=logging.getLogger("test.decisions_ahead.c45"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     bridge = build_agent_protocol1_work_bridge(
         agent,
@@ -1727,7 +1763,7 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
         inbox_ready=lambda: True,
         clock=lambda: now,
     )
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     result_body = _text_result_body(run_id, "Nightly report complete.")
     lead_delivery = _worker_delivery(
@@ -1831,6 +1867,9 @@ async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted
         task_manager=manager,
         deferred_inbox=_FakeInbox(),
         logger=logging.getLogger("test.decisions_ahead.c45"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     bridge = build_agent_protocol1_work_bridge(
         agent,
@@ -1839,7 +1878,7 @@ async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted
         inbox_ready=lambda: True,
         clock=lambda: now,
     )
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     result_body = _text_result_body(run_id, "Fallback report for lead.")
     team_delivery = _worker_delivery(

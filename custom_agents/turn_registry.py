@@ -3,7 +3,7 @@
 Why: an agent may run several model turns at once (threads started with Launch
 parallel thread). Each turn records itself in its task's work record
 (``custom_tools.runtime_context.TaskWork``), which the runner bound around the
-task's handling, and in the agent's ``_running_turns``, keyed by the asyncio
+task's handling, and in the agent's ``turn_execution.running_turns``, keyed by the asyncio
 task that runs the turn. A stop, a custody release or a lease-loss handback
 finds the turns of its task graph there; status reports read the running set.
 A turn's own code (tools, hooks, post-turn steps) never reads an agent-wide
@@ -65,10 +65,10 @@ class TurnEnded(RuntimeError):
 
 
 def _report_state(agent: Any) -> None:
-    """Tell the agent's host its state and the requests its turns run for (``UniversalAgent._report_record_state``,
+    """Tell the agent's host its state and the requests its turns run for (``UniversalAgent.report_record_state``,
     ``custom_agents.agent_host``); called through the agent so this module imports no host code."""
 
-    report = getattr(agent, "_report_record_state", None)
+    report = getattr(agent, "report_record_state", None)
     if report is not None:
         report()
 
@@ -84,7 +84,7 @@ def start_turn(agent: AgentContext, task_id: str | None) -> ToolStop:
 
     Runs in the asyncio task that runs the model call. The runner bound the
     task's work record (``runtime_context.task_work``) for the task's whole
-    handling; the turn records itself there and in ``agent._running_turns``.
+    handling; the turn records itself there and in ``agent.turn_execution.running_turns``.
     """
 
     work = current_task_work()

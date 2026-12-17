@@ -8,9 +8,10 @@ from types import SimpleNamespace
 import pytest
 
 from custom_agents import agent_host, agent_requests
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+from custom_agents.turn_registry import end_turn, start_turn
 from custom_messages.wire.partitions import agent_record_key
 from tests.test_agent_host_sessions import _Answers, _hosted, _process
-from custom_agents.turn_registry import end_turn, start_turn
 
 # Agent a1's record key, which names its partition.
 A1_RECORD = agent_record_key("team_one", "a1")
@@ -140,9 +141,13 @@ async def test_unchanged_records_are_refreshed_with_a_new_signature():
 
 
 def test_agent_availability_follows_startup_pause_and_drain():
-    agent = SimpleNamespace(paused=False, is_executing=False, _worker_ready=False)
+    agent = SimpleNamespace(
+        paused=False,
+        is_executing=False,
+        protocol1=AgentProtocol1Collaborators(worker_ready=False),
+    )
     assert agent_host.agent_record_state(agent) == ("starting", False)
-    agent._worker_ready = True
+    agent.protocol1.worker_ready = True
     assert agent_host.agent_record_state(agent) == ("idle", True)
     agent.paused = True
     assert agent_host.agent_record_state(agent) == ("paused", False)
@@ -214,9 +219,9 @@ async def test_the_real_universal_agent_refresh_reports_its_state(monkeypatch, t
     host = SimpleNamespace(report=lambda *args: reports.append(args))
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
     agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=True)
-    agent._worker_ready = True
+    agent.protocol1.worker_ready = True
     agent.stores.agent_state_store = None
-    await agent._refresh_self_agent_state()
+    await agent.refresh_self_agent_state()
     assert reports == [("a1", "paused", False, ())]
 
 
@@ -335,7 +340,7 @@ async def test_the_real_universal_agent_reports_its_running_turns_request_to_its
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", SimpleNamespace(report=lambda *args: reports.append(args)))
     meta = SimpleNamespace(gateway_context=GatewayContext(task_context=signed))
     agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=False)
-    agent._worker_ready = True
+    agent.protocol1.worker_ready = True
     agent.turn_execution.running_turns = {}
     agent.task_manager = SimpleNamespace(get_task_info=lambda task_id: SimpleNamespace(meta=meta))
 

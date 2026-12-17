@@ -23,20 +23,25 @@ and the context engine's thread renderer.
 
 from __future__ import annotations
 
-from typing import Any
-
 import asyncio
 import logging
-from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
-from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from access_control.ownership import conversation_continuation, request_context_id
+from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from assistant_gateway.gateway import _knowledge_curation_schedules
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.context_engine.thread_renderer import BudgetedThreadContextRenderer
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
@@ -45,25 +50,36 @@ from custom_agents.person_departure_runtime import (
     _move_team_schedule_with_deps,
     _ScheduleMoves,
 )
-from custom_agents.task_context_runtime import people_directory
+from custom_agents.schedule_store import ScheduleStore
+from custom_agents.scheduled_runtime import _enqueue_owner_run, _prepared_heartbeat_run
+from custom_agents.task_context_runtime import people_directory, run_owner
+from custom_agents.task_manager import TaskManager
+from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
+from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.schedule_v1 import ScheduledMessage
+from custom_messages.contracts.task_v1 import Task
+from custom_messages.enums import (
+    MessageMetaType,
+    RequesterType,
+    ScheduleManagementClass,
+    SystemScheduleKind,
+)
+from custom_messages.system_schedules import (
+    COREMEM_AUDIT_SCHEDULE_NAME_PREFIX,
+    MEMORY_REVIEW_DELIVERY_MODE,
+)
+from storage.access_repository import AccessRepository
+from storage.person_departure_repository import PersonDepartureRepository
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from custom_agents.schedule_store import ScheduleStore
-from custom_agents.scheduled_runtime import _enqueue_owner_run, _prepared_heartbeat_run
-from custom_agents.task_context_runtime import run_owner
-from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass, SystemScheduleKind
-from custom_messages.system_schedules import COREMEM_AUDIT_SCHEDULE_NAME_PREFIX, MEMORY_REVIEW_DELIVERY_MODE
-from storage.access_repository import AccessRepository
-from storage.person_departure_repository import PersonDepartureRepository
 from tests import test_person_memory_review_schedules as _gateway_schedules
 from tests.broker_access_support import (
     broker_person_ref,
@@ -74,8 +90,13 @@ from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_conversation_owner_verified_person import ANN, BOB, _admit, _lead
 from tests.test_knowledge_curation_schedules import TEAM_ID as CURATION_TEAM_ID
 from tests.test_knowledge_curation_schedules import _config
-from tests.test_person_memory_review_schedules import OLIVE, TEAM, _deliver, _gateway, _stored
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from tests.test_person_memory_review_schedules import (
+    OLIVE,
+    TEAM,
+    _deliver,
+    _gateway,
+    _stored,
+)
 
 # The gateway schedule tests' fixture: a gateway with people and a manager's schedule store.
 world = _gateway_schedules.world
@@ -123,12 +144,15 @@ def _agent(tmp_path: Path, agent_type: str = "TeamArchitect", monkeypatch: pytes
         paused=False,
         is_executing=True,  # queue the run instead of starting a model turn
         main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.conversation_join"),
         stores=AgentStoreRegistry(
             schedule_store=store,
             conversation_store=ConversationStore(db_path, artifacts_dir=tmp_path / "artifacts"),
         ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 

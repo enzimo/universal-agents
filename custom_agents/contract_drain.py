@@ -96,7 +96,7 @@ def _can_hand_back_on_drain(agent: Any) -> bool:
         return True
     if getattr(agent, "is_team_lead", False):
         return False
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     return bridge is not None and callable(getattr(bridge, "send_task_handback", None))
 
 
@@ -119,21 +119,19 @@ async def drain_agent(
             cause=cause,
         )
         agent._contract_drain = state
-        report = getattr(agent, "_report_record_state", None)
+        report = getattr(agent, "report_record_state", None)
         if callable(report):
             report()
     # A5: Immediately stop protocol 1 pool pulling (inbox_ready also halts protocol 1 inbox pulls
     # while keeping control~<agent> open for stops, steers, and custody updates).
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     stop_pool = getattr(bridge, "stop_pool_receiver", None)
     if callable(stop_pool):
         if await stop_pool():
             state.left_queues += 1
     # C37 / C44 / C46: Cancel unstarted pre-adoption takeovers while letting in-flight custody.decide
     # attempts and already-adopted in-memory task takeovers settle cleanly.
-    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     cancel_takeovers = getattr(custody_coord, "cancel_pending_takeovers", None)
     if callable(cancel_takeovers):
         cancel_takeovers(reason=reason)
@@ -181,15 +179,13 @@ async def _wind_down_after_running_turns(
     from custom_agents.turn_registry import executing_task_ids
 
     def _has_in_flight_takeovers() -> bool:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
-        coord = getattr(bridge, "custody_coordinator", None) or getattr(
-            agent, "_protocol1_custody_coordinator", None
-        )
+        bridge = agent.protocol1.work_bridge
+        coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
         checker = getattr(coord, "has_in_flight_takeovers", None)
         return bool(callable(checker) and checker())
 
     while (
-        not getattr(agent, "_worker_ready", False)
+        not agent.protocol1.worker_ready
         or executing_task_ids(agent)
         or _has_in_flight_takeovers()
     ) and not agent.should_exit.is_set():
@@ -214,18 +210,16 @@ async def _wind_down_after_running_turns(
 async def holds_work(agent: Any) -> bool:
     """Keep startup attached until recovery, running/unfinished work, takeovers, and wind-down finish."""
 
-    if not getattr(agent, "_worker_ready", False):
+    if not agent.protocol1.worker_ready:
         return True
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    custody_coord = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    bridge = agent.protocol1.work_bridge
+    custody_coord = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     has_takeovers = getattr(custody_coord, "has_pending_takeovers", None)
     if callable(has_takeovers) and has_takeovers():
         return True
 
-    wind_down = getattr(agent, "_lease_loss_wind_down", None)
+    wind_down = agent.protocol1.lease_loss_wind_down
     wind_down_task = getattr(wind_down, "task", None)
     if wind_down_task is not None and not wind_down_task.done():
         return True

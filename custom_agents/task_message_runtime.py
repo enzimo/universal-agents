@@ -467,7 +467,7 @@ async def _publish_task_response(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
         logger=self.logger,
     )
     routing_key = await resolve_outgoing_routing(
@@ -694,7 +694,7 @@ async def _record_credential_result_handled(
     )
 
 
-async def _handle_secure_credential_collection_result(
+async def handle_secure_credential_collection_result(
     self,
     credential_result: SecureCredentialCollectionResult,
     incoming_msg_header: MessageHeader,
@@ -1325,7 +1325,7 @@ async def _handle_task_query_for_parent(
                     agent_id=self.id,
                     team_id=self.team_id,
                     named_agent_type_queue_map=self.named_agent_type_queue_map,
-                    agent_id_by_name=self._agent_id_by_name,
+                    agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
                     logger=self.logger,
                 )
                 routing_key = await resolve_outgoing_routing(
@@ -1396,7 +1396,7 @@ async def _handle_task_query_for_parent(
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(
+                    self.runtime_resume_directive(
                         TaskQueryDecision.RETRY.value, trigger_value
                     ),
                 )
@@ -1426,7 +1426,7 @@ async def _handle_task_query_for_parent(
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(decision, trigger_value),
+                    self.runtime_resume_directive(decision, trigger_value),
                 )
             if decision in {
                 TaskQueryDecision.RESUME.value,
@@ -1435,7 +1435,7 @@ async def _handle_task_query_for_parent(
                 await self.task_manager.operations_runtime.run(
                     self.task_manager.append_runtime_resume_directive,
                     parent_task_id,
-                    self._runtime_resume_directive(decision, trigger_value),
+                    self.runtime_resume_directive(decision, trigger_value),
                 )
             if (
                 decision
@@ -1808,7 +1808,7 @@ async def _verify_task_request_context(
     return True, identity.person_id, identity, None
 
 
-async def _handle_task_request(
+async def handle_task_request(
     self,
     task_request: Task,
     msg_header: MessageHeader,
@@ -1904,7 +1904,7 @@ async def _handle_task_request(
     # A maintenance run's escalation works for the maintenance schedule's owner,
     # so its findings reach a person (task_context_runtime).
     msg_meta = sign_system_escalation(self, msg_meta, task_id=task_request.task_id)
-    normalized_meta = self._ensure_request_timezone(
+    normalized_meta = self.ensure_request_timezone(
         msg_meta,
         top_level_request=task_request.parent_task_id is None,
     )
@@ -1940,7 +1940,7 @@ async def _handle_task_request(
             and verified_identity.issuer == GATEWAY_ISSUER_ROLE
             and verified_identity.root_task_id == task_request.task_id
         ):
-            await self._send_task_error_response(
+            await self.send_task_error_response(
                 task_request, msg_header, msg_meta, REQUEST_CONTEXT_REJECTED_MESSAGE
             )
         else:
@@ -1948,7 +1948,7 @@ async def _handle_task_request(
             reply_q_id = getattr(esc, "reply_question_id", None) if esc is not None else None
             reply_worker_id = getattr(esc, "reply_worker_agent_id", None) if esc is not None else None
             reply_worker_task = getattr(esc, "reply_worker_task_id", None) if esc is not None else None
-            bridge = getattr(self, "_protocol1_work_bridge", None)
+            bridge = self.protocol1.work_bridge
             send_answer = getattr(bridge, "send_task_answer", None)
             if reply_q_id and reply_worker_id and reply_worker_task and callable(send_answer):
                 try:
@@ -2078,7 +2078,7 @@ async def _handle_task_request(
         return replay_status_box[-1] if replay_status_box else None
     if not protocol1_custody:
         # Legacy delegated work: tell the requester this worker holds the task.
-        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge._handle_task_request.
+        # Protocol 1 tasks emit signed task.claimed in AgentProtocol1WorkBridge.handle_task_request.
         await send_task_claim(
             self,
             task_id=task_request.task_id,
@@ -2133,7 +2133,7 @@ async def finalize_confirmed_pool_root_task(self: Any, task_id: str) -> bool:
     if not context_ok:
         # This worker is already the confirmed custody holder, so always emit a failed
         # task.result (copy-first to work.team) to close custody and unblock the requester.
-        await self._send_task_error_response(
+        await self.send_task_error_response(
             info.task,
             info.header,
             info.meta,
@@ -2239,7 +2239,7 @@ async def _admit_request_turn(
         meta = await self.task_manager.operations_runtime.run(join_conversation)
     except ValueError as exc:
         self.logger.warning(f"[{self.id}] Rejecting task {task_request.task_id}: {exc}")
-        await self._send_task_error_response(task_request, msg_header, msg_meta, str(exc))
+        await self.send_task_error_response(task_request, msg_header, msg_meta, str(exc))
         return None
     return request_files.task, meta, received_attachments
 
@@ -2298,7 +2298,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
             lanes = self.turn_execution.execution_lanes
             mark_announced = getattr(lanes, "mark_announced", None)
             if not callable(mark_announced) or mark_announced(lane):
-                await self._refresh_self_agent_state()
+                await self.refresh_self_agent_state()
             task_result: Union[
                 Task,
                 TaskQuery,
@@ -2310,7 +2310,7 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
                 msg_header=task_info.header,
                 msg_meta=task_info.meta,
             )
-            await _apply_task_processing_result(self, next_task_id, task_info, task_result)
+            await apply_task_processing_result(self, next_task_id, task_info, task_result)
         except asyncio.CancelledError:
             # Runtime shutdown cancels this owner; a user stop cancels its child turn.
             if (owner := asyncio.current_task()) is not None and owner.cancelling():
@@ -2340,12 +2340,12 @@ async def check_and_process_next_task(self, lane: str = MAIN_LANE) -> bool:
                 from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
                 await maybe_run_post_steering_turn_check(self, next_task_id)
-            await self._refresh_self_agent_state()
+            await self.refresh_self_agent_state()
 
     return True
 
 
-async def _apply_task_processing_result(
+async def apply_task_processing_result(
     self,
     task_id: str,
     task_info: TaskInfo,
@@ -2911,7 +2911,7 @@ async def _handle_task_response(
                     "trigger": paused_trigger.value,
                 },
             )
-            await self._resume_parent_task_if_ready(parent_task_id)
+            await self.resume_parent_task_if_ready(parent_task_id)
         return
     if getattr(sub_task_response, "failure", None) is not None:
         from custom_agents.delegation_wake import wake_for_failed_delegation
@@ -2922,7 +2922,7 @@ async def _handle_task_response(
             self, parent_task_id=parent_task_id, subtask_info=subtask_info
         ):
             return
-    await self._resume_parent_task_if_ready(parent_task_id)
+    await self.resume_parent_task_if_ready(parent_task_id)
 
 
 def register_pool_root_finalizer_hook() -> None:

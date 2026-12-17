@@ -52,7 +52,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from access_catalog.catalog import load_catalog
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import (
@@ -67,12 +70,17 @@ from access_control.grant_entries import lasting_order
 from access_control.inbox import StoredAccessInbox
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests, refused_when_applied_text
-from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+from assistant_gateway.access_inbox import (
+    GatewayAccessInbox,
+    GatewayAccessInboxSettings,
+)
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
 from custom_agents.conversation_store import ConversationStore
@@ -93,14 +101,6 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_messages.records.tool_setup_runs import (
-    PIECE_ACCESS,
-    RUN_WAITING,
-    SETTLED,
-    RunPieceV1,
-    ToolSetupRunV1,
-    WAITING,
-)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -111,19 +111,34 @@ from custom_messages.contracts.access_v2 import (
     TargetKind,
     TargetRefV1,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY, Task
 from custom_messages.enums import MessageMetaType, ProgressState
+from custom_messages.records.tool_setup_runs import (
+    PIECE_ACCESS,
+    RUN_WAITING,
+    SETTLED,
+    WAITING,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_transport.protocol1.authority_tokens import root_task_token
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
@@ -154,6 +169,7 @@ from tests.test_live_message_contract import (
     isolated_broker,  # noqa: F401 - pytest fixture
 )
 from tests.test_live_step7b_stops_handbacks import _provision_step7b_topology
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats, needs_cedar]
 
@@ -253,7 +269,7 @@ def _make_live_agent(
         instance_config_path=None,
         _protocol1_control_coordinator=control,
         _team_custody_repository=custody_repo,
-        _protocol1_work_bridge=None,
+        protocol1=AgentProtocol1Collaborators(work_bridge=None),
         turn_execution=AgentTurnExecutionState(
             interrupted_turn_sessions={},
             pending_interrupt_responses={},
@@ -269,7 +285,7 @@ def _make_live_agent(
         ),
         continue_pending_work=AsyncMock(),
         mid_turn_steering={},
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         logger=logging.getLogger(f"test.live.step9.{agent_id}"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
@@ -676,7 +692,7 @@ async def _step9_live_env(
                 inbox_ready=lambda: True,
                 person_resolver=_resolve_person,
             )
-            agent._protocol1_work_bridge = bridge
+            agent.protocol1.work_bridge = bridge
             await _run_in_stack(
                 stack,
                 lambda stop: bridge.run(SimpleNamespace(live=live, identity=identity, nc=nc), stop),

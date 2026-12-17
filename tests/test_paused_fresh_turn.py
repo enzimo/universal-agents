@@ -48,8 +48,11 @@ from strands import Agent, tool
 from strands.types.tools import ToolContext
 
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
 from custom_agents.strands_parts import mark_paused, turn_strands_agent
@@ -79,7 +82,10 @@ from custom_messages.enums import (
 )
 from custom_tools.runtime_context import current_task_work, task_work
 from custom_tools.tool_stop import ToolStop
+from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import strands_parts
+from tests.test_objective_work_sessions import _manager as _objective_manager
+from tests.test_objective_work_sessions import _objective
 from tests.test_resumed_tool_call_guidance import (
     ANSWER,
     GUIDANCE,
@@ -92,9 +98,6 @@ from tests.test_resumed_tool_call_guidance import (
     _send_guidance,
     _tool_results,
 )
-from tests.change_approval_support import use_signed_contexts
-from tests.test_objective_work_sessions import _manager as _objective_manager
-from tests.test_objective_work_sessions import _objective
 from tests.test_runtime_owner_boundaries import build_turn_owner
 
 ACCESS_REASON = {
@@ -179,7 +182,9 @@ def _host(manager: Any) -> Any:
             interrupted_turn_sessions={},
         ),
         strands_runtime=AgentStrandsRuntimeState(),
-        _agent_id_by_name={}, named_agent_type_queue_map={},
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), named_agent_type_queue_map={},
         logger=logging.getLogger(__name__),
     )
 
@@ -278,7 +283,7 @@ async def test_guidance_accepted_during_a_pausing_call_waits_for_the_resume(tmp_
         return manager.get_task_info(TASK).task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._apply_task_processing_result = AsyncMock()
+    runtime.apply_task_processing_result = AsyncMock()
     manager.update_main_task_state(TASK, ProgressState.IN_PROGRESS, datetime.now(timezone.utc).isoformat())
     answers = [
         {"interruptResponse": {"interruptId": record.interrupt_id, "response": ANSWER}} for record in session.interrupts
@@ -507,7 +512,7 @@ async def _resume_saved_turn(host: Any, task_id: str) -> tuple[Any, list[Any]]:
         release_turn_start_notes=manager.release_turn_start_notes,
     )
     host.turn_executor = executor
-    host._apply_task_processing_result = AsyncMock()
+    host.apply_task_processing_result = AsyncMock()
     saved = host.turn_execution.interrupted_turn_sessions[task_id]
     answers = [{"interruptResponse": {"interruptId": r.interrupt_id, "response": ANSWER}} for r in saved.interrupts]
     from unittest.mock import patch
@@ -578,7 +583,7 @@ async def test_an_objective_turn_that_pauses_at_its_boundary_keeps_the_pause(tmp
     # The person decides and step 1's turn resumes with the access answer.
     content, carried_out = await _resume_saved_turn(host, step_id)
     assert _tool_results(sdk)["step1-call0"] == ("success", f"access to service-a: {ANSWER}")
-    host._apply_task_processing_result.assert_awaited_once()
+    host.apply_task_processing_result.assert_awaited_once()
     if boundary == "over-limit":
         # The limit does not stop the resumed turn: its decision is carried out.
         assert len(carried_out) == 1 and not content.errors
@@ -627,8 +632,8 @@ async def test_a_session_root_turn_resumed_after_a_pause_checks_its_required_ski
 
     content, carried_out = await _resume_saved_turn(host, root.task_id)
 
-    host._apply_task_processing_result.assert_awaited_once()
-    assert host._apply_task_processing_result.await_args.args[2] is content
+    host.apply_task_processing_result.assert_awaited_once()
+    assert host.apply_task_processing_result.await_args.args[2] is content
     assert root.task_id not in host.turn_execution.interrupted_turn_sessions
     assert parts.replace_before_next_turn is False
     final = _saved_session(manager, session)

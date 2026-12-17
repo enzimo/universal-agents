@@ -96,7 +96,7 @@ def prepare_occurrence(
         agent_id=agent.id,
         claim_token=claim_token,
         policy_revision=binding.revision if binding else None,
-        launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
+        launch_id=getattr(agent.protocol1.worker_launch, "launch_id", None),
     )
 
 

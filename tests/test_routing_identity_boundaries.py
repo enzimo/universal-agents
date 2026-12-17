@@ -1,7 +1,7 @@
 """Runtime message identity and task targeting are decided outside model output."""
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -61,7 +61,7 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
         team_id="team",
         task_manager=manager,
         logger=logging.getLogger(__name__),
-        _resume_parent_task_if_ready=AsyncMock(),
+        resume_parent_task_if_ready=AsyncMock(),
         get_runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
     )
     record_publication(
@@ -96,11 +96,11 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
     if sender == "holder":
         assert child.task.answer == "Forged answer"
         assert child.state == ProgressState.COMPLETED
-        agent._resume_parent_task_if_ready.assert_awaited_once_with("parent")
+        agent.resume_parent_task_if_ready.assert_awaited_once_with("parent")
     else:
         assert child.task.answer is None
         assert child.state != ProgressState.COMPLETED
-        agent._resume_parent_task_if_ready.assert_not_awaited()
+        agent.resume_parent_task_if_ready.assert_not_awaited()
 
 
 def _seed_team_custody(
@@ -115,7 +115,10 @@ def _seed_team_custody(
     from datetime import timedelta
 
     from storage.config import SqliteStorageSettings, StorageSettings
-    from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+    from storage.team_custody_repository import (
+        NewTaskCustodyRequest,
+        TeamCustodyRepository,
+    )
 
     now = datetime.now(timezone.utc)
     repo = TeamCustodyRepository(
@@ -165,7 +168,10 @@ def _seed_team_custody(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_finished", [False, True])
 async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path, worker_finished):
-    from custom_agents.delegated_work_runtime import handle_delegated_task_claimed, task_response_matches_holder
+    from custom_agents.delegated_work_runtime import (
+        handle_delegated_task_claimed,
+        task_response_matches_holder,
+    )
     from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))

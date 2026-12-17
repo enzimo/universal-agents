@@ -17,15 +17,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 import custom_agents.stuck_tasks as stuck_tasks_module
+from custom_agents import paused_wait_resume, tool_setup_run_runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
     QUESTION_ANSWER_MESSAGE_TYPE,
     task_files_details,
 )
-from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_tasks import (
@@ -45,24 +51,14 @@ from custom_agents.task_human_interaction_blockers import (
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_agents.task_steering_runtime import (
     GUIDANCE_ACCEPTED_EVENT,
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_RESUMED_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
-from custom_agents import paused_wait_resume, tool_setup_run_runtime
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
-from custom_messages.records.tool_setup_runs import (
-    DONE,
-    RUN_FINISHED,
-    RUN_WAITING,
-    TOOL_SETUP_RUN_KIND,
-    RunPieceV1,
-    ToolSetupRunV1,
-)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -75,8 +71,13 @@ from custom_messages.contracts.access_v2 import (
     TeamPersonV1,
     new_person_ref,
 )
+from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.control_v1 import AgentStatus
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.runtime_snapshot_v3 import (
     BATCH_WAITING_EXTERNAL_RESULT,
     PlanStepTaskLink,
@@ -90,11 +91,16 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
     decode_runtime_snapshot,
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskQuery, TaskSteering
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskHistoryEntry,
+    TaskQuery,
+    TaskSteering,
+)
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
-    WorkerLeaseLossEvidenceV1,
     WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
 )
 from custom_messages.enums import (
     ControlType,
@@ -108,11 +114,24 @@ from custom_messages.enums import (
     TaskSteeringType,
 )
 from custom_messages.records.plans import PlanRecord, PlanStepRecord
-from custom_messages.system_schedules import PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX
+from custom_messages.records.tool_setup_runs import (
+    DONE,
+    RUN_FINISHED,
+    RUN_WAITING,
+    TOOL_SETUP_RUN_KIND,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
+from custom_messages.system_schedules import (
+    PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX,
+)
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
 from storage.tool_setup_run_repository import ToolSetupRunRepository
-from storage.worker_handback_repository import HANDBACK_STATUS_REDISPATCHED, WorkerHandbackRepository
+from storage.worker_handback_repository import (
+    HANDBACK_STATUS_REDISPATCHED,
+    WorkerHandbackRepository,
+)
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_scheduler_task_context,
@@ -120,10 +139,8 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from time_presentation import format_user_timestamp
-from custom_agents.agent_runtime_state import (
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
 GATEWAY_ROUTE = "gateway.instance.responses"
 JORDAN_DELIVERY_REF = "dr_" + "J" * 43
@@ -155,6 +172,9 @@ def lead(tmp_path, monkeypatch):
             agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t")),
         ),
         turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     yield agent
@@ -1325,8 +1345,8 @@ async def test_a2_unreadable_setup_run_and_missing_interrupt_id_timed_wait_repor
 async def test_a3_missing_access_request_row_is_reported_as_waiting_on_nothing(lead):
     """A3: a WAITING task whose access_request blocker points to a deleted row is reported, while a live WAITING row is not."""
 
-    from custom_messages.contracts.access_v2 import AccessRequestStatus
     from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER
+    from custom_messages.contracts.access_v2 import AccessRequestStatus
 
     now = datetime.now(timezone.utc)
     access_repo = AccessRepository(lead.task_manager.storage_settings)

@@ -39,15 +39,25 @@ import pytest
 from nats.js.api import KeyValueConfig, StreamConfig
 from pydantic import MISSING
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_control_work import (
+    STEERING_HOLD_APPLIED_EVENT,
+    STEERING_RELEASE_APPLIED_EVENT,
     DecodedTaskSteer,
     DecodedTaskStop,
     Protocol1ControlCoordinator,
-    STEERING_HOLD_APPLIED_EVENT,
-    STEERING_RELEASE_APPLIED_EVENT,
 )
 from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
 from custom_agents.protocol1_work import (
@@ -74,18 +84,22 @@ from custom_messages.wire.queues import (
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, put_blob
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, Receiver, utc_now
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.custody import (
     CLOCK_SKEW_SECONDS,
@@ -120,11 +134,6 @@ from tests.test_live_message_contract import (
     TEAM,
     connect,
     isolated_broker,  # noqa: F401 - pytest fixture
-)
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
@@ -402,19 +411,23 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             task_manager=worker_tm,
             logger=logging.getLogger("test.live.7b.worker.stop"),
             _protocol1_control_coordinator=worker_control,
-            _protocol1_custody_coordinator=worker_coord,
+            protocol1=AgentProtocol1Collaborators(
+                custody_coordinator=worker_coord,
+                work_bridge=None,
+            ),
             _team_custody_repository=custody_repo,
-            _protocol1_work_bridge=None,
             team_comms=None,
             deferred_inbox=None,
             _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
+            refresh_self_agent_state=AsyncMock(),
             notify_context_after_turn=AsyncMock(),
             finalize_conversation_turn=AsyncMock(),
             named_agent_type_queue_map={},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                agent_id_by_name={},
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             turn_execution=AgentTurnExecutionState(
                 pending_proactive_task_steering={},
                 running_turns={},
@@ -490,7 +503,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
             custody_coordinator=worker_coord,
             person_resolver=_resolve_person,
         )
-        worker_agent_stub._protocol1_work_bridge = worker_bridge
+        worker_agent_stub.protocol1.work_bridge = worker_bridge
         await _run_in_stack(
             stack,
             lambda stop: lead_bridge.run(
@@ -868,7 +881,9 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             ack_wait_seconds=15.0,
             on_confirmed=lambda tid: worker_confirmed.append(tid),
         )
-        from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
+        from custom_agents.task_steering_runtime import (
+            register_protocol1_steering_hooks,
+        )
 
         register_protocol1_steering_hooks()
         worker_control = Protocol1ControlCoordinator(agent_id=WORKER1_AGENT_ID)
@@ -1255,7 +1270,9 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
             _team_custody_repository=custody_repo,
         )
-        from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+        from custom_agents.worker_handback_runtime import (
+            register_confirmation_timeout_handback_hook,
+        )
 
         register_confirmation_timeout_handback_hook()
         lead_bridge = build_agent_protocol1_work_bridge(
@@ -1264,7 +1281,7 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             inbox_ready=lambda: True,
             on_admitted=lambda: None,
         )
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
         await _run_in_stack(stack, lambda stop: lead_bridge.run(lead_host_stub.host, stop))
 
         # Worker 1 & Worker 2 bridges

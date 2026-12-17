@@ -29,7 +29,12 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 from strands import Agent, tool
-from strands.hooks import AfterInvocationEvent, AfterToolCallEvent, BeforeToolCallEvent, HookRegistry
+from strands.hooks import (
+    AfterInvocationEvent,
+    AfterToolCallEvent,
+    BeforeToolCallEvent,
+    HookRegistry,
+)
 from strands.models.model import Model
 from strands.tools.executors import SequentialToolExecutor
 from strands.types.exceptions import EventLoopException
@@ -37,13 +42,24 @@ from strands.types.tools import ToolContext
 
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.sdk.strands.changes_first import ChangesFirstToolExecutor
-from custom_agents.sdk.strands.paused_tool_calls import INTERRUPT_STOP_REASON, PausedToolCalls, call_paused
+from custom_agents.sdk.strands.paused_tool_calls import (
+    INTERRUPT_STOP_REASON,
+    PausedToolCalls,
+    call_paused,
+)
 from custom_agents.sdk.strands.turn_tool_stop import invoke_with_tool_stop
-from custom_agents.structured_llm_messages import StructuredAgentTurnDecision, StructuredTaskPayload, TaskResponseAction
+from custom_agents.structured_llm_messages import (
+    StructuredAgentTurnDecision,
+    StructuredTaskPayload,
+    TaskResponseAction,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import (
     GUIDANCE_APPLIED_EVENT,
@@ -171,7 +187,9 @@ def _runtime_agent(tmp_path) -> SimpleNamespace:
         pending_work=AgentPendingWorkState(),
         turn_execution=AgentTurnExecutionState(pending_proactive_task_steering={}, processed_task_steering_ids=set()),
         strands_runtime=AgentStrandsRuntimeState(),
-        _agent_id_by_name={}, named_agent_type_queue_map={},
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}), named_agent_type_queue_map={},
         logger=LOGGER,
     )
 
@@ -468,7 +486,7 @@ async def test_a_resumed_turn_carries_out_the_decision_made_after_reading_the_gu
         return info.task
 
     runtime.turn_executor = _resume_executor(manager)
-    runtime._apply_task_processing_result = AsyncMock()
+    runtime.apply_task_processing_result = AsyncMock()
     runtime.turn_execution.interrupted_turn_sessions = {TASK: session}
     answer = TaskSteering(steering_type=TaskSteeringType.INTERRUPT_RESPONSE, target_task_id=TASK)
     caplog.set_level(logging.INFO, logger=LOGGER.name)
@@ -495,7 +513,7 @@ async def test_a_resumed_turn_carries_out_the_decision_made_after_reading_the_gu
         assert GUIDANCE in model.forced_inputs[-1]
     # Either way, the decision carried out is the one made after reading the guidance.
     assert carried_out == [ANSWER_WITH_GUIDANCE]
-    runtime._apply_task_processing_result.assert_awaited_once()
+    runtime.apply_task_processing_result.assert_awaited_once()
     assert TASK not in runtime.turn_execution.pending_proactive_task_steering
     assert TASK not in runtime.turn_execution.interrupted_turn_sessions
 

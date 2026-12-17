@@ -17,7 +17,7 @@ already re-reads ``LLM_OVERRIDES.yaml`` every turn):
 - The agent type's own ``agent_types.<type>.llm.litellm_api_base`` wins over
   the team's ``llm.litellm_api_base``, as at start.
 - When the endpoint differs from the one in use, the agent rebuilds its model,
-  compaction and summary components (``_rebuild_runtime_llm_components``) and
+  compaction and summary components (``rebuild_runtime_llm_components``) and
   restores the old ones if that fails, so a bad build never leaves an agent
   without a model. It happens only between turns: a turn that is running
   finishes on the endpoint it started with.

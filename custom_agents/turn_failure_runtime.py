@@ -259,7 +259,7 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             custody_moved_event="turn_ended_after_custody_moved",
         )
         failed_task = task_info.task
-        await agent._send_task_error_response(
+        await agent.send_task_error_response(
             failed_task, task_info.header, task_info.meta, runtime_error, custody_token=resolved_token
         )
         await mark_requester_notified_best_effort(

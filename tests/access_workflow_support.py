@@ -23,7 +23,6 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from tests.tool_result_support import tool_json
 from strands.interrupt import Interrupt, InterruptException, _InterruptState
 
 from access_control.changes import ChangeApproval
@@ -31,22 +30,26 @@ from access_control.entities import PersonPrincipal
 from custom_agents import change_approvals
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStoreRegistry,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import ChangeProposalV1, contract_digest
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from tests.task_work_support import bind_task, set_agent_ref
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.task_work_support import bind_task, set_agent_ref
+from tests.tool_result_support import tool_json
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -109,6 +112,9 @@ def make_agent(
         pending_work=AgentPendingWorkState(),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         continue_pending_work=AsyncMock(),
         # Limits come from the instance configuration in production; the
         # defaults apply here unless a test loads a configuration.

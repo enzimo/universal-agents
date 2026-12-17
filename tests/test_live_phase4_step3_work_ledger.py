@@ -39,23 +39,25 @@ per-role user JWTs come directly from ``contracts/messages/v1/generated/permissi
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, suppress
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+import uuid
+from contextlib import AsyncExitStack, suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Optional
-import uuid
 
 import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
-from runtime_settings.instance_config import GatewayInstanceConfig
-from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
+from assistant_gateway.message_host import (
+    GATEWAY_RUNTIME,
+    GatewayMessageHost,
+    gateway_profile,
+)
 from custom_agents.agent_host import LEAD_HOST_ROLES
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.agent_runtime_state import (
@@ -114,25 +116,33 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.partitions import OWNED
-from custom_messages.wire.permissions import HostPlacement, host_permissions, roles_permissions
+from custom_messages.wire.permissions import (
+    HostPlacement,
+    host_permissions,
+    roles_permissions,
+)
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_partitions import draw_agent_id
-from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.team_agents import TeamAgent
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.custody import TeamCustodyService
@@ -150,8 +160,16 @@ from team_services.work_inbox import TeamWorkInbox
 from tests.nats_operator_support import OperatorAccount
 from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS
-from tests.test_live_message_contract import COUNT, TRANSPORT, Client, nats_server, role_document
+from tests.test_live_message_contract import (
+    COUNT,
+    TRANSPORT,
+    Client,
+    nats_server,
+    role_document,
+)
 from tests.test_live_team_services import DEFINITION, until_team_services_serve
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -436,7 +454,7 @@ def _make_agent_node(
         drain_poll_interval=0.05,
         logger=logging.getLogger(f"test.live_p4s3.bridge.{agent_id}"),
     )
-    agent_stub._protocol1_work_bridge = bridge
+    agent_stub.protocol1.work_bridge = bridge
 
     control_rx, inbox_rx = bridge.build_receivers(
         js=host.nc.jetstream(),

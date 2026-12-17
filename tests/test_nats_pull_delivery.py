@@ -12,7 +12,9 @@ import pytest
 
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.pool_intake import may_take_pool_task
 from custom_transport.base import FetchPolicy
@@ -88,12 +90,14 @@ def _agent(**overrides):
     state = SimpleNamespace(current_in_progress_task_id=None, task_queue=[])
     manager = SimpleNamespace(task_state=state, is_buffer_full=lambda: False)
     agent = SimpleNamespace(
-        _worker_ready=True,
+        protocol1=AgentProtocol1Collaborators(
+            worker_ready=True,
+            lease_loss_wind_down=None,
+        ),
         paused=False,
         is_executing=False,
-        _pool_draining=False,
+        worker_pool_state=AgentWorkerPoolState(draining=False),
         pending_work=AgentPendingWorkState(provider_cooldown_until=None),
-        _lease_loss_wind_down=None,
         turn_execution=AgentTurnExecutionState(pending_interrupt_responses={}),
         deferred_inbox=_Inbox(0, 100),
         task_manager=manager,
@@ -107,11 +111,11 @@ def _agent(**overrides):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"_worker_ready": False},
+        {"protocol1": AgentProtocol1Collaborators(worker_ready=False)},
         {"paused": True},
         {"is_executing": True},
-        {"_pool_draining": True},
-        {"_lease_loss_wind_down": object()},
+        {"worker_pool_state": AgentWorkerPoolState(draining=True)},
+        {"protocol1": AgentProtocol1Collaborators(worker_ready=True, lease_loss_wind_down=object())},
         {"pending_work": lambda: AgentPendingWorkState(provider_cooldown_until=time.monotonic() + 60)},
         {"turn_execution": AgentTurnExecutionState(pending_interrupt_responses={"t": object()})},
         {"deferred_inbox": _Inbox(1, 100)},

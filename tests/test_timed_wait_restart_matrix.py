@@ -28,8 +28,8 @@ from custom_agents import (
     paused_wait_resume,
     runtime_recovery,
     scheduled_runtime,
-    timed_waits as timed_waits_rules,
 )
+from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.task_human_interaction_blockers import (
     TIMED_WAIT_BLOCKER,
     answer_held,
@@ -39,7 +39,10 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
-from custom_agents.timed_wait_runtime import resume_due_timed_waits, seconds_until_next_resume
+from custom_agents.timed_wait_runtime import (
+    resume_due_timed_waits,
+    seconds_until_next_resume,
+)
 from custom_agents.timed_waits import (
     TIMED_WAIT_STARTED_EVENT,
     WAIT_TOOL_NAME,
@@ -49,7 +52,12 @@ from custom_agents.timed_waits import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskHistoryImportance,
+    TaskHistoryType,
+)
 from custom_tools.providers.timed_waits import wait
 from storage.agent_launch_repository import AgentLaunchRepository, LaunchCapacity
 from tests.test_runtime_owner_boundaries import build_turn_owner
@@ -60,10 +68,10 @@ from tests.test_timed_wait_runtime import (
     BASE_TIME,
     TASK_ID,
     TEST_TEAM,
-    _ScriptedWaitModel,
     _invoke_and_pause,
     _make_runtime_agent,
     _run_real_scheduler_pass,
+    _ScriptedWaitModel,
 )
 
 # Expose imported pytest fixture under its expected parameter name.
@@ -99,10 +107,9 @@ def _restarted_agent(
     agent.named_agent_type = agent_type
     agent.task_manager = mgr
     agent.same_role_runtime_takeover_enabled = same_role_takeover
-    agent._recovery_retry_deadline_seconds = lambda: grace_seconds
-    agent._parse_iso_timestamp = lambda v: datetime.fromisoformat(v) if v else None
+    agent.recovery_retry_deadline_seconds = lambda: grace_seconds
     agent.finalize_conversation_turn = AsyncMock()
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     agent.stores.agent_state_store = None
     agent.deferred_inbox.restore_role = AsyncMock(return_value=False)
     return agent

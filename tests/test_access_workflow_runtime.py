@@ -24,9 +24,11 @@ from strands.interrupt import InterruptException
 
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
-from tests.task_work_support import bind_turn
 from custom_agents import access_request_runtime, access_runtime, task_steering_runtime
-from custom_agents.access_workflow_runtime import WorkflowCompletionRefused, defer_workflow_completion
+from custom_agents.access_workflow_runtime import (
+    WorkflowCompletionRefused,
+    defer_workflow_completion,
+)
 from custom_agents.access_workflows import workflow_service_for
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
@@ -54,6 +56,7 @@ from tests.access_workflow_support import (
     use_signed_contexts,
     use_staged_changes,
 )
+from tests.task_work_support import bind_turn
 
 pytestmark = needs_cedar
 
@@ -73,7 +76,7 @@ def lead(tmp_path: Path):
     agent = make_agent(tmp_path)
     # What the steering runtime needs to record an interrupt.
     agent.mid_turn_steering = {}
-    agent._agent_id_by_name = {}
+    agent.runtime_housekeeping.agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
     agent.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock())

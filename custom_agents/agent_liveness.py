@@ -189,7 +189,7 @@ def owner_gone_after(agent: Any) -> timedelta:
 
 def own_process_identity(agent: Any) -> str | None:
     """The process an agent publishes in its status, or None for a worker started inside another process."""
-    if getattr(agent, "_worker_launch", None) is not None:
+    if agent.protocol1.worker_launch is not None:
         return None
     return current_process_identity().text()
 
@@ -222,7 +222,7 @@ def latest_launch(
 def _launch_evidence(agent: Any, launch: AgentLaunchV1) -> OwnerEvidence:
     if launch.state in _ENDED_LAUNCH_STATES:
         return OwnerEvidence.LAUNCH_ENDED
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     if launch.state in ACTIVE_LAUNCH_STATES and runtime is not None:
         if str(runtime.inspect_launch(launch)) == _LAUNCH_ABSENT:
             return OwnerEvidence.LAUNCH_PROCESS_ABSENT
@@ -410,7 +410,7 @@ def prune_departed_agent_rows(agent: Any, now: datetime | None = None) -> int:
     moment = now or datetime.now(timezone.utc)
     gone_after = owner_gone_after(agent)
     store = _state_store(agent)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     active_drains_fn = getattr(bridge, "active_gone_agent_drains", None)
     protected_agent_ids: frozenset[str] = (
         frozenset(active_drains_fn()) if callable(active_drains_fn) else frozenset()
@@ -455,9 +455,9 @@ async def prune_departed_agent_rows_when_due(agent: Any, *, clock: float | None 
     if not getattr(agent, "is_team_lead", False) or not getattr(agent, "team_id", None):
         return 0
     moment = time.monotonic() if clock is None else clock
-    if moment < getattr(agent, "_agent_row_prune_after", 0.0):
+    if moment < agent.runtime_housekeeping.agent_row_prune_after:
         return 0
-    agent._agent_row_prune_after = moment + AGENT_ROW_PRUNE_SECONDS
+    agent.runtime_housekeeping.agent_row_prune_after = moment + AGENT_ROW_PRUNE_SECONDS
     removed: int = await agent.task_manager.operations_runtime.run(partial(prune_departed_agent_rows, agent))
     return removed
 

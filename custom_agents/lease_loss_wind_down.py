@@ -165,7 +165,7 @@ class _Custody:
 
 
 def is_winding_down(agent: Any) -> bool:
-    return getattr(agent, "_lease_loss_wind_down", None) is not None
+    return agent.protocol1.lease_loss_wind_down is not None
 
 
 def start_lease_loss_wind_down(
@@ -183,13 +183,13 @@ def start_lease_loss_wind_down(
     another message contract than its installation.
     """
 
-    existing: Optional[LeaseLossWindDown] = getattr(agent, "_lease_loss_wind_down", None)
+    existing: Optional[LeaseLossWindDown] = agent.protocol1.lease_loss_wind_down
     if existing is not None:
         # Allow a startup worker (exit_on_complete=False) whose earlier wind-down pass finished
         # to start a fresh pass if any late-admitted task is still held (CON-3 / FA-5).
         if existing.exit_on_complete or existing.task is None or not existing.task.done():
             return existing
-    launch = getattr(agent, "_worker_launch", None)
+    launch = agent.protocol1.worker_launch
     now = datetime.now(timezone.utc)
     limits = _worker_limits(agent)
     evidence = WorkerLeaseLossEvidenceV1(
@@ -208,10 +208,10 @@ def start_lease_loss_wind_down(
         exit_on_complete=exit_on_complete,
         retry_attempt=max(0, int(retry_attempt)),
     )
-    agent._lease_loss_wind_down = state
-    # Its record says at once that it takes no more work (UniversalAgent._report_record_state,
+    agent.protocol1.lease_loss_wind_down = state
+    # Its record says at once that it takes no more work (UniversalAgent.report_record_state,
     # custom_agents.agent_host; a hook, so this module does not import the host).
-    report = getattr(agent, "_report_record_state", None)
+    report = getattr(agent, "report_record_state", None)
     if callable(report):
         report()
     agent.logger.warning(
@@ -240,7 +240,7 @@ async def may_start_next_task(agent: Any) -> bool:
     running turns end and it winds down (``custom_agents.contract_drain``).
     """
 
-    state: Optional[LeaseLossWindDown] = getattr(agent, "_lease_loss_wind_down", None)
+    state: Optional[LeaseLossWindDown] = agent.protocol1.lease_loss_wind_down
     draining = getattr(agent, "_contract_drain", None)
     if state is None and not getattr(draining, "holds_back_unstarted", False):
         return True
@@ -266,7 +266,7 @@ async def hand_back_new_request(
     delivery must be redelivered rather than accepted here.
     """
 
-    state: Optional[LeaseLossWindDown] = getattr(agent, "_lease_loss_wind_down", None)
+    state: Optional[LeaseLossWindDown] = agent.protocol1.lease_loss_wind_down
     content = envelope.msg_content
     if (
         state is None
@@ -442,7 +442,7 @@ async def _finish_pending_terminalizations_before_exit(
 
 async def _leave_shared_queue(agent: Any) -> None:
     stopped = 0
-    work_bridge = getattr(agent, "_protocol1_work_bridge", None)
+    work_bridge = agent.protocol1.work_bridge
     stop_pool = getattr(work_bridge, "stop_pool_receiver", None)
     if callable(stop_pool):
         if await stop_pool():
@@ -742,7 +742,7 @@ async def _send_wind_down_error_response(
         else None
     )
     try:
-        await agent._send_task_error_response(
+        await agent.send_task_error_response(
             task_info.task, task_info.header, task_info.meta, message, custody_token=resolved_token
         )
     except Exception:
@@ -1142,7 +1142,7 @@ async def _publish_handback(
 ) -> bool:
     """Publish signed protocol 1 ``task.handback`` until NATS stores it or the wait deadline passes (A3)."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     send_p1_handback = getattr(bridge, "send_task_handback", None)
     ops_runtime = getattr(agent.task_manager, "operations_runtime", None)
     if ops_runtime is not None:
@@ -1298,13 +1298,13 @@ async def _release_task(agent: Any, task_id: str) -> None:
     """Drop a handed-back task from local custody without cancelling it."""
 
     # The marker is consumed by the interrupted turn; clear it if no turn ran.
-    state = getattr(agent, "_lease_loss_wind_down", None)
+    state = agent.protocol1.lease_loss_wind_down
     if state is not None:
         state.interrupting_task_ids.discard(task_id)
     await agent.task_manager.operations_runtime.run(
         partial(agent.task_manager.remove_task, task_id)
     )
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     coordinator = getattr(bridge, "custody_coordinator", None) or getattr(bridge, "_custody_coordinator", None)
     if coordinator is not None:
         coordinator.record_task_closed(task_id)

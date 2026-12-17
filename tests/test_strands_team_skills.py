@@ -1,5 +1,5 @@
-from unittest.mock import AsyncMock
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from strands import AgentSkills, Skill
@@ -18,14 +18,14 @@ from custom_agents.sdk.strands.skills import (
     resolve_skill_sources,
 )
 from custom_agents.strands_team import (
-    XURL_SKILL_DIR,
-    HF_CLI_SKILL_DIR,
     CONVERT_DOCUMENTS_TO_MARKDOWN_SKILL_DIR,
+    HF_CLI_SKILL_DIR,
+    LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
     PUBLISHING_AND_USER_GUIDES_SKILL_DIR,
     RUNTIME_OPERATIONS_WORKFLOWS_SKILL_DIR,
     SECURE_CREDENTIAL_WORKFLOWS_SKILL_DIR,
     SHELL_EXECUTION_WORKFLOWS_SKILL_DIR,
-    LONG_HORIZON_PLAN_EXECUTION_SKILL_DIR,
+    XURL_SKILL_DIR,
     build_agent_skill_directories,
     build_standard_skill_directories,
 )
@@ -297,7 +297,7 @@ async def test_managed_skill_mutation_eagerly_reloads_the_agents_skills(
             skills_fingerprint=None,
         ),
         plugins=[plugin],
-        _refresh_self_agent_state=AsyncMock(
+        refresh_self_agent_state=AsyncMock(
             side_effect=lambda: refreshed_state.append(True)
         ),
         team_id="team_skills",

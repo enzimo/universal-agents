@@ -62,4 +62,4 @@ async def report_failed_admission(
             final_answer_text=message,
             turn_summary_text=message,
         )
-    await agent._send_task_error_response(task, header, meta, message)
+    await agent.send_task_error_response(task, header, meta, message)

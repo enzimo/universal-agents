@@ -847,7 +847,7 @@ def build_verified_sender_line_for_agent(
 
     team_view_reader = getattr(agent, "_team_view_reader", None)
     if team_view_reader is None:
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         getter = getattr(bridge, "_current_team_view_reader", None) if bridge is not None else None
         if callable(getter):
             try:
@@ -950,7 +950,7 @@ def render_agent_self_identity_block(
 def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> str:
     """Idempotently attach or refresh the verified self-identity and contact_text block on a system prompt.
 
-    Safe to call both in ``UniversalAgent._build_system_prompt``, in ``_adopt_agent_id`` after
+    Safe to call both in ``UniversalAgent._build_system_prompt``, in ``adopt_agent_id`` after
     stable ``agent.id`` assignment, and in ``build_strands_parts`` when a custom ``system_prompt``
     was passed directly.
     """
@@ -965,7 +965,7 @@ def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> s
     role = "lead" if bool(getattr(agent, "is_team_lead", False)) else "worker"
 
     allowed_topologies: tuple[str, ...] = (DEFAULT_THREAD_TOPOLOGY,)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is not None and hasattr(bridge, "_current_allowed_topologies"):
         try:
             resolved = tuple(bridge._current_allowed_topologies())

@@ -11,10 +11,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
+from assistant_gateway.message_host import (
+    GATEWAY_RUNTIME,
+    GatewayMessageHost,
+    gateway_profile,
+)
 from custom_agents.agent_host import AgentProcessHost, startup_agent_host_profile
 from custom_agents.agent_requests import configure_process_host
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_agents.relayed_task_controls import RELAYED_HANDLERS
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
@@ -23,17 +30,23 @@ from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
 from custom_messages.wire.trust import kept_for
-from custom_transport.protocol1.host_runtime import MessageHost
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.live import RequestRefused
-from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.relays import Relays
 from team_services.sessions import SessionService
 from tests.test_live_agent_hosts import DEFINITION, PERSON, _agent, _has_session, _until
-from tests.test_live_team_services import TEAM, audience, broker, connect, installation, open_session  # noqa: F401
+from tests.test_live_team_services import (  # noqa: F401
+    TEAM,
+    audience,
+    broker,
+    connect,
+    installation,
+    open_session,
+)
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -127,7 +140,7 @@ async def test_saved_long_waiting_questions_reach_the_gateway(broker, tmp_path, 
     manager.add_task_query("waiting-root", TaskQuery(parent_task_id="waiting-root",
                            query_type=MessageMetaType.REQUEST, message=original))
     agent = SimpleNamespace(id="worker_one", named_agent_type="Researcher", team_id=TEAM, is_team_lead=False,
-                            task_manager=manager, turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), _worker_ready=True)
+                            task_manager=manager, turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()), protocol1=AgentProtocol1Collaborators(worker_ready=True))
     async with _relayed_runtime(broker, tmp_path, dict(RELAYED_HANDLERS)) as (stack, _services, process, gateway):
         process.attach(agent, agent_type="Researcher", definition=DEFINITION,
                        nc=await connect(stack, broker, process.profile.runtime))
@@ -147,7 +160,9 @@ async def test_saved_long_waiting_questions_reach_the_gateway(broker, tmp_path, 
             assert "event=task_blocker_preview_shortened" not in caplog.text
         assert "event=protocol1_reply_failed" not in caplog.text
         from assistant_gateway.application.route_context import GatewayRouteContextV1
-        from assistant_gateway.application.website_application import WebTaskListRequestV1
+        from assistant_gateway.application.website_application import (
+            WebTaskListRequestV1,
+        )
         from assistant_gateway.application.website_tasks import list_tasks
 
         async def request(kind, body, *, person_id):
@@ -268,7 +283,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(t
                     await asyncio.sleep(process.drain_poll_seconds * 3)
                     assert agent.id in process.agents and not process._draining.done()
                     release.set()
-                    await _until(lambda: agent._worker_ready, timeout=20)
+                    await _until(lambda: agent.protocol1.worker_ready, timeout=20)
                     if saved_owner == agent.id:
                         assert agent.task_manager.get_task_info("saved_task") is not None
                         assert _has_session(process, agent.id)

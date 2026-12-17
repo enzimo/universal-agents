@@ -17,7 +17,7 @@ def validate_worker_eligibility_change(
     would turn unrelated repairs into policy edits. Every launch checks it again.
     """
     additions = set(proposed) - set(limits.eligible_agent_types)
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     for agent_type in sorted(additions):
         validate_agent_type_name(agent_type)
         if agent_type == TEAM_ARCHITECT_AGENT_TYPE:

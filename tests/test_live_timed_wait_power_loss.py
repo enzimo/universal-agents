@@ -56,7 +56,9 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from live_nats_client import LiveNatsClient
 from strands.models import Model
+from test_live_multi_agent_state_boundaries import _start_agent, _stop_agents, _wait_for
 
 from custom_agents import timed_waits as timed_waits_rules
 from custom_agents.strands_agent import UniversalAgent
@@ -69,13 +71,16 @@ from custom_agents.task_human_interaction_blockers import get_human_interaction_
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import WaitLedger
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref
 from id_generation import new_id
-from live_nats_client import LiveNatsClient
 from runtime_hosting.process_run import (
     PROCESS_RUN_ID_ENV,
     PROCESS_RUN_PROVEN_ENV,
@@ -84,7 +89,6 @@ from runtime_hosting.process_run import (
 from runtime_settings.projection import _project_transport
 from runtime_settings.transport import TransportSettings
 from storage import resolve_storage_settings
-from test_live_multi_agent_state_boundaries import _start_agent, _stop_agents, _wait_for
 from tests.own_nats_server import own_nats_server_process
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
@@ -221,10 +225,11 @@ async def _assert_restarted_jetstream_loaded_store(
     nats_url: str,
 ) -> None:
     """Verify the restarted nats-server loaded the prior file-backed protocol 1 partition stream and its consumers."""
+    from live_nats_client import nats_transport_config_from_env
+
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.partitions import agent_partition
     from custom_transport.nats_adapter import NatsTransportAdapter
-    from live_nats_client import nats_transport_config_from_env
 
     config = nats_transport_config_from_env(transport=transport_cfg, servers=[nats_url], name="pl-store-check")
     adapter = NatsTransportAdapter(config=config, team_id=team_id, logger=logging.getLogger("test.pl_store"))
@@ -507,21 +512,28 @@ async def _run_power_loss_scenario(
                         same_role_takeover=True,
                     )
                     set_agent_ref(agent2)
-                    from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy, StorageType
-
-                    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
-                    from custom_messages.wire.queues import agent_consumers
-                    from custom_transport.protocol1.contract_files import transport as contract_transport
-                    from tests.live_protocol1_work_support import (
-                        ensure_live_protocol1_streams,
-                        start_live_agent_protocol1_work,
-                    )
-
                     # Register the delegating lead peer (reply_route) in a verified TeamViewReader
                     # snapshot before agent2 connects so Layer 2 hub_and_spoke classifies worker -> lead
                     # frames as 'up' across both same-ID restarts and different-ID takeovers without
                     # weakening any topology guards.
                     from types import SimpleNamespace as _SimpleNamespace
+
+                    from nats.js.api import (
+                        AckPolicy,
+                        ConsumerConfig,
+                        DeliverPolicy,
+                        StorageType,
+                    )
+
+                    from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
+                    from custom_messages.wire.queues import agent_consumers
+                    from custom_transport.protocol1.contract_files import (
+                        transport as contract_transport,
+                    )
+                    from tests.live_protocol1_work_support import (
+                        ensure_live_protocol1_streams,
+                        start_live_agent_protocol1_work,
+                    )
 
                     _lead_roster_entry = _SimpleNamespace(
                         agent=reply_route,
@@ -552,7 +564,7 @@ async def _run_power_loss_scenario(
                     async with LiveNatsClient(team_id, transport=transport_cfg_2, servers=[nats_url_2]):
                         agent2_task = await _start_agent(agent2)
                         second_agent_tasks.append((agent2, agent2_task))
-                        js2 = agent2._ensure_nats_transport_adapter()._js
+                        js2 = agent2.ensure_nats_transport_adapter()._js
                         assert js2 is not None
                         await ensure_live_protocol1_streams(
                             js2,
@@ -568,8 +580,8 @@ async def _run_power_loss_scenario(
                             subscribe_inbox=True,
                             subscribe_control=False,
                         )
-                        if getattr(agent2, "_protocol1_work_bridge", None) is not None:
-                            agent2._protocol1_work_bridge._team_view_reader = lead_team_view_reader
+                        if agent2.protocol1.work_bridge is not None:
+                            agent2.protocol1.work_bridge._team_view_reader = lead_team_view_reader
                         transport_p1 = contract_transport()
                         reply_cons = next(
                             c

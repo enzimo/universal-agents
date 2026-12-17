@@ -98,7 +98,7 @@ def install_schedule_default(
     if records.get_binding(schedule.schedule_id, team_id=agent.team_id) is not None:
         return False
     owner = owner_canonical_user_id_for_schedule(schedule)
-    definition = agent._local_team_runtime.resolve_definition(
+    definition = agent.protocol1.local_team_runtime.resolve_definition(
         schedule.claim_named_agent_type
     )
     if not owner or schedule.claim_team_id != agent.team_id or definition is None:

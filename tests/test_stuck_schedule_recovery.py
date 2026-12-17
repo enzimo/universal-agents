@@ -28,11 +28,11 @@ from custom_agents.schedule_execution_digest_upgrade import (
     _old_execution_digest,
 )
 from custom_agents.schedule_execution_identity import execution_digest
-from custom_agents.schedule_store import schedule_record_digest
 from custom_agents.schedule_repair_guidance import (
     LAUNCH_LIVENESS_UNKNOWN,
     SCHEDULE_EXECUTION_CHANGED,
 )
+from custom_agents.schedule_store import schedule_record_digest
 from custom_agents.schedule_worker_controller import (
     ScheduleWorkerController,
     schedule_ready_for_admission,
@@ -65,7 +65,7 @@ def use_real_host_inspection(lead, monkeypatch, *, proven: bool) -> None:
         lambda: process_run.ProcessIdentity("run-now", current.hostname, current.pid, current.start_ticks),
     )
     monkeypatch.setattr(process_run, "current_run_proven", lambda: proven)
-    lead._local_team_runtime.inspect_launch = inspect_worker_launch
+    lead.protocol1.local_team_runtime.inspect_launch = inspect_worker_launch
 
 
 def later(monkeypatch, minutes: int) -> None:
@@ -151,12 +151,12 @@ def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):
     from custom_agents.schedule_execution_identity import follow_authorized_change
+    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
     from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,
     )
-    from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 
     store = lead.stores.schedule_store
     incoming = store.get_scheduled_message("job").model_copy(deep=True)

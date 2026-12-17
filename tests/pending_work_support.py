@@ -1,6 +1,6 @@
 """An agent stand-in that runs the real queue drain, execution slot and deferred inbox.
 
-The drain pass (``UniversalAgent._continue_pending_work``), the queue check,
+The drain pass (``UniversalAgent.continue_pending_work``), the queue check,
 delivery handling and the deferred inbox are the production code. Only the
 task manager is a small in-memory fake that runs on the real operation lane,
 so tests can hold a storage call open and deliver a message at an exact point.
@@ -20,12 +20,18 @@ from typing import Any
 from custom_agents import task_message_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStoreRegistry,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
-from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
-from custom_agents.execution_lanes_runtime import release_lane
+from custom_agents.deferred_message_runtime import (
+    DeferredInboxOwner,
+    DeferredMessageInbox,
+)
+from custom_agents.execution_lanes_runtime import ParallelLanes, release_lane
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
@@ -33,7 +39,6 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
-from custom_agents.execution_lanes_runtime import ParallelLanes
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 
 
@@ -176,7 +181,9 @@ class DrainAgent:
             parallel_lanes=ParallelLanes(),
         )
         self.strands_runtime = AgentStrandsRuntimeState()
-        self._lease_loss_wind_down = None
+        self.protocol1 = AgentProtocol1Collaborators()
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
         self.logger = logging.getLogger("tests.pending_work_support")
         self.task_manager = FakeTaskManager()
         self.dispatched: list[str] = []
@@ -196,7 +203,7 @@ class DrainAgent:
     def main_lane_busy(self) -> bool:
         return self.turn_execution.execution_lanes.main_busy
 
-    async def _refresh_self_agent_state(self, **_kwargs: Any) -> None:
+    async def refresh_self_agent_state(self, **_kwargs: Any) -> None:
         return None
 
     async def drain_due_turn_action_outbox(self, _lane: str = "main") -> bool:
@@ -209,7 +216,7 @@ class DrainAgent:
             or getattr(msg_content, "schedule_id", "?")
         )
 
-    def _runtime_resume_directive(self, *_args: Any) -> str:
+    def runtime_resume_directive(self, *_args: Any) -> str:
         return "retry"
 
 

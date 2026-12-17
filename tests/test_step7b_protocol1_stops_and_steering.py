@@ -6,14 +6,6 @@
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    make_task_request_body,
-    claim_delegated_task,
-    make_root_token,
-    open_standard_sessions,
-    send_team_work,
-)
-
 import asyncio
 import json
 from datetime import timedelta
@@ -28,9 +20,9 @@ from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.delegated_work_runtime import stop_delegated_task
 from custom_agents.orphaned_subtasks import stop_report_for_ended_parent
 from custom_agents.protocol1_control_work import (
-    Protocol1ControlCoordinator,
     STEERING_HOLD_APPLIED_EVENT,
     STEERING_RELEASE_APPLIED_EVENT,
+    Protocol1ControlCoordinator,
     build_task_steer_body,
     build_task_stop_body,
     decode_task_steer,
@@ -50,9 +42,14 @@ from custom_agents.task_steering_runtime import (
     register_protocol1_steering_hooks,
     send_task_steer,
 )
-from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
 from custom_agents.team_directory import _still_waiting
-from custom_messages.contracts.attachments_v1 import AttachmentStorageRef, UserTaskAttachment
+from custom_agents.worker_handback_runtime import (
+    register_confirmation_timeout_handback_hook,
+)
+from custom_messages.contracts.attachments_v1 import (
+    AttachmentStorageRef,
+    UserTaskAttachment,
+)
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader
 from custom_messages.contracts.task_v1 import Task
@@ -64,20 +61,29 @@ from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from team_services.custody import forwarded_stop_id
 from tests.protocol1_custody_support import (
     NOW,
     PARTITIONS,
-    InMemoryBlobStore as _InMemoryBlobStore,
-    make_agent as _make_agent,
+    claim_delegated_task,
     lead_to_worker_delivery,
-    make_full_trust_env as _make_full_trust_env,
+    make_root_token,
+    make_task_request_body,
+    open_standard_sessions,
+    send_team_work,
 )
+from tests.protocol1_custody_support import InMemoryBlobStore as _InMemoryBlobStore
+from tests.protocol1_custody_support import make_agent as _make_agent
+from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
 register_protocol1_stop_executor_hook()
@@ -227,7 +233,7 @@ def test_c16_holder_duplicate_task_stop_idempotent_single_result_and_custody_tok
             clock=lambda: clock.now,
         )
         worker_bridge._team_lead_id_provider = lambda: "lead_1"
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         # Admit confirmed task with custody_token=2 (e.g. post-reassignment).
         worker.task_manager.add_task(
@@ -322,7 +328,7 @@ def test_protocol1_early_task_stop_drops_subsequent_request_without_claim(tmp_pa
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         stop_delivery = lead_to_worker_delivery(
             env,
@@ -341,7 +347,7 @@ def test_protocol1_early_task_stop_drops_subsequent_request_without_claim(tmp_pa
         )
         env["js"].published.clear()
         await worker_bridge.handle_inbox_delivery(req_delivery)
-        worker._handle_task_request.assert_not_awaited()
+        worker.handle_task_request.assert_not_awaited()
         assert not [
             data
             for _subj, data, _hdrs in env["js"].published
@@ -415,7 +421,7 @@ def test_c16_requester_accepts_late_cancelled_result_and_drops_handback_for_stop
             on_admitted=lambda: None,
             emit_claim_on_admit=False,
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
         lead.task_manager.record_execution_graph_cancelled(task_ids=["sub_done_cancel", "sub_stopped_hb"])
 
         cancelled_result_delivery = lead_to_worker_delivery(
@@ -596,7 +602,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             return worker_bridge._replay_ledger.record_standalone(admission)
 
         worker_bridge._on_task_steer = _steer_handler
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
         worker.task_manager.add_task(
             "sub_steer",
             parent_task_id="root_steer",
@@ -890,7 +896,10 @@ def test_task_steer_and_task_stop_authorization_refusals(
         # with DeliveryRefused("not_holder"). Wire task.stop from worker_host is still refused
         # with FrameRefused("wrong_sender"), and direct handle_task_stop from an unauthorized
         # agent to the real holder (worker_2) is refused with DeliveryRefused("not_holder").
-        from custom_agents.protocol1_control_work import DecodedTaskSteer, DecodedTaskStop
+        from custom_agents.protocol1_control_work import (
+            DecodedTaskSteer,
+            DecodedTaskStop,
+        )
         from custom_messages.wire.refusals import FrameRefused
 
         worker_2 = _make_agent(agent_id="worker_2", is_lead=False, storage_settings=storage_settings)
@@ -1022,7 +1031,7 @@ def test_task_steer_and_task_stop_authorization_refusals(
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker_2._protocol1_work_bridge = w2_bridge
+        worker_2.protocol1.work_bridge = w2_bridge
         guidance_body = build_task_steer_body(
             task_id="sub_owned_by_w2",
             steer_id="steer_dup_guid_1",
@@ -1129,7 +1138,7 @@ def test_protocol1_early_task_steer_buffered_and_applied_on_admission(tmp_path: 
             )
             return ReplayStatus.NEW
 
-        worker._handle_task_request = AsyncMock(side_effect=_admit_into_tm)
+        worker.handle_task_request = AsyncMock(side_effect=_admit_into_tm)
         worker_host = SimpleNamespace(
             team=TEAM,
             host=SimpleNamespace(identity=w1_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),
@@ -1143,7 +1152,7 @@ def test_protocol1_early_task_steer_buffered_and_applied_on_admission(tmp_path: 
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         # Deliver task.steer(guidance) BEFORE task.request arrives!
         early_steer = lead_to_worker_delivery(
@@ -1205,7 +1214,7 @@ def test_c17_stop_while_awaiting_custody_then_confirmation_and_forwarded_stop_cl
             clock=lambda: clock.now,
         )
         bridge._team_lead_id_provider = lambda: "lead_1"
-        worker._protocol1_work_bridge = bridge
+        worker.protocol1.work_bridge = bridge
 
         auth = make_root_token(env, "root_c17", clock=clock, request_id="req_c17")
         # 1. task.request copy reaches team_services (named worker).
@@ -1338,7 +1347,7 @@ def test_c17_redelivered_stop_after_archive_and_early_stop_after_reassignment(tm
             clock=lambda: clock.now,
         )
         bridge._team_lead_id_provider = lambda: "lead_1"
-        worker._protocol1_work_bridge = bridge
+        worker.protocol1.work_bridge = bridge
 
         async def _claim_in_ts(tid: str) -> None:
             auth = make_root_token(env, f"root_{tid}", clock=clock, request_id=f"req_{tid}")
@@ -1454,7 +1463,7 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
         lead_bridge = build_agent_protocol1_work_bridge(
             lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         # C20(1) + C24(1): task.stop and task.steer never carry an authority token so
         # outbox-queued stops/steers never expire early at token end.
@@ -1490,7 +1499,7 @@ def test_c19_and_c20_no_team_comms_delete_omitted_authority_and_steering_disable
         worker_bridge = build_agent_protocol1_work_bridge(
             worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
         worker.task_manager.add_task("sub_c20", parent_task_id="root_c20", root_task_id="root_c20")
 
         guid_delivery = lead_to_worker_delivery(
@@ -1647,8 +1656,8 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
         ),
     ]
     from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import RepliedMessage as WireRepliedMessage
     from custom_messages.wire.models import (
-        RepliedMessage as WireRepliedMessage,
         TaskSteerBody,
         TaskSteerBodyActionGuidance,
     )

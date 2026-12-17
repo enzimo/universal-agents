@@ -17,6 +17,7 @@ from functools import partial
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence
 
 from custom_agents.agent_liveness import LivenessPurpose, gone_owner_ids, parse_utc
+from custom_agents.agent_runtime_state import parse_iso_timestamp
 from custom_agents.orphaned_subtasks import stop_left_out_delegations
 from custom_agents.stable_agent_identity import is_restarting_active_stable_agent
 from custom_agents.task_human_interaction_blockers import (
@@ -61,11 +62,11 @@ def should_fail_stale_executing_recovery(
     task_info: TaskInfo,
     now_ts: str,
 ) -> tuple[bool, Optional[float]]:
-    grace_seconds = agent._recovery_retry_deadline_seconds()
+    grace_seconds = agent.recovery_retry_deadline_seconds()
     if grace_seconds is None:
         return False, None
-    snapshot_ts = agent._parse_iso_timestamp(task_info.restored_runtime_updated_at)
-    now_dt = agent._parse_iso_timestamp(now_ts)
+    snapshot_ts = parse_iso_timestamp(task_info.restored_runtime_updated_at)
+    now_dt = parse_iso_timestamp(now_ts)
     if snapshot_ts is None or now_dt is None:
         return False, None
     age_seconds = max(0.0, (now_dt - snapshot_ts).total_seconds())
@@ -83,7 +84,7 @@ async def fail_recovered_executing_task(
     task_id = task_info.task.task_id
     details = {
         "reason": reason,
-        "restart_executing_task_grace_seconds": agent._recovery_retry_deadline_seconds(),
+        "restart_executing_task_grace_seconds": agent.recovery_retry_deadline_seconds(),
         "runtime_snapshot_updated_at": task_info.restored_runtime_updated_at,
     }
     if snapshot_age_seconds is not None:
@@ -117,7 +118,7 @@ async def fail_recovered_executing_task(
             error_kwargs: dict[str, Any] = {}
             if resolved_token is not None:
                 error_kwargs["custody_token"] = resolved_token
-            await agent._send_task_error_response(
+            await agent.send_task_error_response(
                 task_info.task,
                 task_info.header,
                 task_info.meta,
@@ -288,7 +289,7 @@ async def discard_runtime_state_for_team_change(
             if outcome.custody_lost or not outcome.terminalized:
                 continue
             try:
-                await agent._send_task_error_response(
+                await agent.send_task_error_response(
                     task_info.task,
                     task_info.header,
                     task_info.meta,
@@ -520,19 +521,17 @@ def _trigger_gone_lead_protocol1_drains(
     gone_ids = tuple(oid for oid in candidates if oid not in blocked)
     if not gone_ids:
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     request_drains = getattr(bridge, "request_gone_agent_drains", None)
     if callable(request_drains):
         request_drains(gone_ids)
 
 
 def _recovery_now(agent: Any) -> datetime:
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     clock = getattr(bridge, "clock", None)
     if not callable(clock):
-        coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-            agent, "_protocol1_custody_coordinator", None
-        )
+        coordinator = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
         clock = getattr(coordinator, "_clock", None)
     now = clock() if callable(clock) else datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -592,7 +591,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
 
     if not owner_ids:
         return []
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     team_id = str(getattr(agent, "team_id", "") or "")
     if bridge is None or not team_id:
         return list(owner_ids)
@@ -602,9 +601,7 @@ async def _queue_protocol1_pre_adoption_takeovers(
     if custody_repo is None:
         return list(owner_ids)
 
-    coordinator = getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    coordinator = getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
     by_owner = {row.owner_agent_id: row for row in candidates}
     own_id = str(getattr(agent, "id", "") or "")
     immediate_owner_ids: list[str] = []
@@ -827,7 +824,7 @@ async def _adopt_remaining_untracked_owner_tasks(
                     partial(_clear_needs_takeover_transition, agent.task_manager), tid
                 )
             await _finish_unarchived_terminal_tasks(agent, _recovery_now(agent).isoformat())
-        bridge = getattr(agent, "_protocol1_work_bridge", None)
+        bridge = agent.protocol1.work_bridge
         rearm = getattr(bridge, "rearm_awaiting_tasks_if_ready", None)
         if callable(rearm):
             try:
@@ -845,7 +842,7 @@ async def _adopt_remaining_untracked_owner_tasks(
 async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
     """Replay any early protocol 1 ``task.steer`` frames buffered before ``task_id`` was adopted (C41, C43)."""
 
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     control_coord = getattr(bridge, "control_coordinator", None)
     if control_coord is not None and callable(getattr(control_coord, "consume_early_steers", None)):
         early_steers = control_coord.consume_early_steers(task_id)
@@ -960,7 +957,7 @@ async def handle_adopted_task_gone(agent: Any, takeover: Any, new_custody_token:
 
     task_id = str(getattr(takeover, "task_id", "") or "")
     team_id = str(getattr(agent, "team_id", "") or "")
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if not task_id or not team_id or bridge is None or not callable(getattr(bridge, "send_task_handback", None)):
         return
     from custom_agents.protocol1_control_work import get_team_custody_repository
@@ -1111,7 +1108,7 @@ async def handle_adopted_task_draining(agent: Any, takeover: Any, new_custody_to
 
     task_id = str(getattr(takeover, "task_id", "") or "")
     team_id = str(getattr(agent, "team_id", "") or "")
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if not task_id or not team_id or bridge is None or not callable(getattr(bridge, "send_task_handback", None)):
         return "handed_back"
     from custom_agents.protocol1_control_work import get_team_custody_repository
@@ -1513,7 +1510,7 @@ async def prepare_protocol1_takeover_tasks(
 
     if not taken_over_from_owner:
         return
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is None:
         return
     coordinator = _custody_coordinator(agent)

@@ -300,7 +300,7 @@ def query_agent_state(
                         live_targets.append(roster_agent_id)
             if live_targets:
                 level = "full" if info_level == "full" else "basic"
-                name_map = getattr(agent, "_agent_id_by_name", None) or {}
+                name_map = agent.runtime_housekeeping.agent_id_by_name
                 targets = {raw: name_map.get(raw, raw) for raw in live_targets}
                 # All at once, within LIVE_STATUS_SECONDS, however many there are (A21).
                 live_answers = _run_agent_coroutine(

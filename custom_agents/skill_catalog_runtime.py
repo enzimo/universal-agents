@@ -225,7 +225,7 @@ async def refresh_agent_skill_catalog(
     if not changed:
         return result
 
-    refresh_state = getattr(agent, "_refresh_self_agent_state", None)
+    refresh_state = getattr(agent, "refresh_self_agent_state", None)
     if callable(refresh_state):
         await refresh_state()
     (agent.logger or logger).info(

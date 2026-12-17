@@ -13,32 +13,38 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from functools import partial
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from tests.task_work_support import TurnHost, register_turn
-from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
-from custom_agents.control_runtime import _interrupt_active_execution, consume_handback_interrupt
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStrandsRuntimeState,
+)
+from custom_agents.control_runtime import (
+    _interrupt_active_execution,
+    consume_handback_interrupt,
+)
 from custom_agents.custody_loss import install_custody_listeners
-from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
-from custom_tools.tool_stop import ToolStop
 from custom_agents.deferred_message_runtime import (
     _CURRENT_HANDOFF,
     DeferredHandoff,
     DeferredInboxOwner,
     DeferredMessageInbox,
 )
+from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
 from custom_agents.task_manager import TaskManager
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapshot
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
+from custom_tools.tool_stop import ToolStop
 from storage.runtime_custody import RuntimeCustodyLost, RuntimeRecoveryConflict
+from tests.task_work_support import TurnHost, register_turn
 from tests.test_deferred_message_inbox import _envelope
 
 OLD, NEW = "startup_old", "replacement"
@@ -108,11 +114,13 @@ def agent_for(task_manager: TaskManager, inbox: DeferredMessageInbox) -> TurnHos
         task_manager=task_manager,
         deferred_inbox=inbox,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(),
+        send_task_error_response=AsyncMock(),
         logger=logging.getLogger("test.custody_loss"),
         strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
-        _custody_release=None,
-        _lease_loss_wind_down=None,
+        protocol1=AgentProtocol1Collaborators(
+            custody_release=None,
+            lease_loss_wind_down=None,
+        ),
     )
 
 
@@ -140,7 +148,7 @@ async def test_custody_loss_stops_the_running_turn_without_a_handback_or_a_failu
     with pytest.raises(RuntimeCustodyLost):
         await old.operations_runtime.run(old.update_main_task_state, "work", ProgressState.IN_PROGRESS, now())
     await asyncio.sleep(0)
-    await asyncio.gather(*agent._custody_release.interrupts.values())
+    await asyncio.gather(*agent.protocol1.custody_release.interrupts.values())
     assert turn.cancelled()
     # The turn's running commands were asked to stop, with the custody reason.
     assert turn_stop.is_requested()
@@ -151,7 +159,7 @@ async def test_custody_loss_stops_the_running_turn_without_a_handback_or_a_failu
 
     # A turn of the released task that fails afterwards is not failed or answered here.
     await fail_task_after_turn_error(agent, "work", task_info, RuntimeError("provider timed out"))
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
     agent.team_comms.send_message.assert_not_awaited()
     assert holders(old) == {NEW: ["work"]}
 

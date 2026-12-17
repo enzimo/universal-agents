@@ -72,7 +72,7 @@ class CustodyRelease:
 def install_custody_listeners(agent: Any, *, interrupt_turn: InterruptTurn) -> None:
     """Hear about refused saves from the task snapshot and the deferred inbox (call on the agent's loop)."""
     loop = asyncio.get_running_loop()
-    agent._custody_release = CustodyRelease(interrupt_turn=interrupt_turn)
+    agent.protocol1.custody_release = CustodyRelease(interrupt_turn=interrupt_turn)
 
     def tasks_lost(task_ids: tuple[str, ...]) -> None:
         loop.call_soon_threadsafe(release_tasks, agent, task_ids)
@@ -87,7 +87,7 @@ def install_custody_listeners(agent: Any, *, interrupt_turn: InterruptTurn) -> N
 def release_tasks(agent: Any, task_ids: tuple[str, ...]) -> None:
     """Stop any active turn for released confirmed tasks and suppress late failure replies (C29)."""
 
-    state: CustodyRelease = agent._custody_release
+    state: CustodyRelease = agent.protocol1.custody_release
     state.released_task_ids.update(task_ids)
     # The running turns of released tasks; several turns may run at once.
     running = sorted((set(running_turn_task_ids(agent)) & set(task_ids)) - state.interrupts.keys())
@@ -144,7 +144,7 @@ def custody_moved(agent: Any, task_id: str, error: BaseException) -> bool:
     Only a refused save of the task snapshot counts; a refused deferred-message
     save says nothing about this task.
     """
-    state = getattr(agent, "_custody_release", None)
+    state = agent.protocol1.custody_release
     manager = getattr(agent, "task_manager", None)
     if manager is not None and manager.get_task_info(task_id) is not None:
         if state is not None:

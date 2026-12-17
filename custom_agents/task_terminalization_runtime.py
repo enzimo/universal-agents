@@ -52,10 +52,8 @@ def valid_custody_token(task_info: Any) -> int | None:
 
 def custody_coordinator_for_agent(agent: Any) -> Any:
     """Return the active Protocol 1 custody coordinator attached to ``agent``, if any (C18)."""
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
-    return getattr(bridge, "custody_coordinator", None) or getattr(
-        agent, "_protocol1_custody_coordinator", None
-    )
+    bridge = agent.protocol1.work_bridge
+    return getattr(bridge, "custody_coordinator", None) or agent.protocol1.custody_coordinator
 
 
 async def _drain_awaiting_custody_archives(agent: Any, manager: Any) -> None:
@@ -745,11 +743,11 @@ async def silent_complete_root_for_decision_ahead(
         post_write_event="decision_ahead_root_complete_post_write_error",
         custody_moved_event="decision_ahead_root_complete_custody_moved",
     )
-    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    schedule_aar = getattr(agent, "schedule_after_action_report_batch_review", None)
     if callable(schedule_aar):
         for batch in outcome.aar_batches:
             await schedule_aar(batch)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     custody_coord = getattr(bridge, "_custody_coordinator", None) if bridge is not None else None
     mark_closed = getattr(custody_coord, "mark_task_closed", None) if custody_coord is not None else None
     if callable(mark_closed):
@@ -1274,7 +1272,7 @@ async def _notify_pending_cancelled_requesters(
 
 
 async def _schedule_terminal_aar_batches(agent: Any, results: list[Any]) -> None:
-    schedule_aar = getattr(agent, "_schedule_after_action_report_batch_review", None)
+    schedule_aar = getattr(agent, "schedule_after_action_report_batch_review", None)
     if not callable(schedule_aar):
         return
     for result in results:
@@ -1322,7 +1320,7 @@ async def finish_unarchived_terminal_tasks(
     if manager is None or not callable(getattr(manager, "finish_pending_terminalizations", None)):
         return []
     run_ops = manager.operations_runtime.run
-    send_error = getattr(agent, "_send_task_error_response", None)
+    send_error = getattr(agent, "send_task_error_response", None)
 
     if notify_failed_requesters:
         await _notify_pending_failed_requesters(
@@ -1485,7 +1483,7 @@ async def finish_terminal_task_after_custody_confirmed(agent: Any, task_id: str)
     ):
         return False
 
-    send_error = getattr(agent, "_send_task_error_response", None)
+    send_error = getattr(agent, "send_task_error_response", None)
     notified_ok = await _notify_confirmed_terminal_task_if_pending(
         agent, manager, task_id, send_error=send_error
     )

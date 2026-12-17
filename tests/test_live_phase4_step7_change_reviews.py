@@ -55,36 +55,50 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Mapping, Optional
 
-from nats.js.api import StreamConfig
 import pytest
+from nats.js.api import StreamConfig
 from strands.interrupt import InterruptException
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.decisions import HandDownRefused
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+from assistant_gateway.access_inbox import (
+    GatewayAccessInbox,
+    GatewayAccessInboxSettings,
+)
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_reviews import CHANGE_REVIEW_CHOICES
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
-from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
-from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
 from custom_agents.change_review_runtime import resume_decided_change_reviews
 from custom_agents.conversation_store import ConversationStore
-from custom_agents.protocol1_control_work import DecodedAccessDecision, Protocol1ControlCoordinator
-from custom_agents.protocol1_work import AgentProtocol1WorkBridge, create_agent_protocol1_work_bridge
+from custom_agents.protocol1_control_work import (
+    DecodedAccessDecision,
+    Protocol1ControlCoordinator,
+)
+from custom_agents.protocol1_work import (
+    AgentProtocol1WorkBridge,
+    create_agent_protocol1_work_bridge,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_human_interaction_blockers import (
     get_human_interaction_blocker,
     record_human_interaction_blocker,
 )
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import (
     CHANGE_REVIEW_CASE_ID_KEY,
@@ -106,10 +120,9 @@ from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import get_blob, sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
@@ -131,9 +144,16 @@ from storage.change_ledger import (
 from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
-from storage.pinned_memory_repository import create_pinned_memory_repository, pinned_memory_record_digest
+from storage.pinned_memory_repository import (
+    create_pinned_memory_repository,
+    pinned_memory_record_digest,
+)
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.schedule_changes import ScheduleWriter
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
@@ -165,6 +185,10 @@ from tests.test_live_message_contract import (
     isolated_broker,  # noqa: F401 - pytest fixture
 )
 from tests.test_live_step7b_stops_handbacks import _provision_step7b_topology
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -683,7 +707,7 @@ async def _invoke_ask_about_change_tool(
         team_id=TEAM,
         named_agent_type=LEAD_TYPE,
         storage_settings=env.storage,
-        _protocol1_work_bridge=env.lead_bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=env.lead_bridge),
         turn_execution=AgentTurnExecutionState(runtime_loop=loop),
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(owned_tasks=set()),

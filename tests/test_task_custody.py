@@ -37,7 +37,10 @@ import pytest
 from custom_agents import task_custody
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    RuntimeSnapshotV3,
+    TaskSnapshotRecord,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from storage.config import resolve_storage_settings
@@ -248,7 +251,7 @@ def _starting_agent(manager: TaskManager) -> SimpleNamespace:
             stored_team_id=AsyncMock(return_value=None), restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
         ),
-        _recovery_retry_deadline_seconds=lambda: None,
+        recovery_retry_deadline_seconds=lambda: None,
     )
 
 

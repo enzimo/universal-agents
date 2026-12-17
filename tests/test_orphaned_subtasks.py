@@ -17,6 +17,7 @@ import pytest
 
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
@@ -26,7 +27,11 @@ from custom_agents.orphaned_subtasks import (
 )
 from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 
@@ -59,7 +64,7 @@ def lead(tmp_path):
         team_id="team",
         task_manager=manager,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_task_stop=AsyncMock())),
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
         logger=logging.getLogger("orphaned-subtasks-test"),
         should_exit=asyncio.Event(),
@@ -101,7 +106,7 @@ async def settle() -> None:
 
 
 def stops(agent):
-    return [call.kwargs for call in agent._protocol1_work_bridge.send_task_stop.await_args_list]
+    return [call.kwargs for call in agent.protocol1.work_bridge.send_task_stop.await_args_list]
 
 
 @pytest.mark.asyncio
@@ -126,7 +131,7 @@ async def test_stop_sends_are_owned_and_stopped_at_shutdown(lead):
         sending.set()
         await asyncio.Event().wait()
 
-    lead._protocol1_work_bridge.send_task_stop = AsyncMock(side_effect=slow_send)
+    lead.protocol1.work_bridge.send_task_stop = AsyncMock(side_effect=slow_send)
     lead.task_manager.fail_task("root", "The model call failed.", now())
     await asyncio.wait_for(sending.wait(), 5)
     assert len(lead.pending_work.owned_tasks) == 1

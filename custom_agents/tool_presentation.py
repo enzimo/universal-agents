@@ -107,7 +107,7 @@ def _lookup_thread_record(agent: Any, effective_tid: str) -> Any:
     """Resolve the active task's ``TaskThreadRecord`` via bridge ``_thread_record_store()`` or runtime store."""
 
     agent_id = getattr(agent, "id", None)
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     thread_store = None
     if bridge is not None:
         getter = getattr(bridge, "_thread_record_store", None)

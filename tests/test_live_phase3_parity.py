@@ -78,7 +78,10 @@ import nats
 import pytest
 
 from access_catalog.catalog import load_catalog
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import (
@@ -94,9 +97,14 @@ from access_control.ownership import request_context_id
 from access_control.people_directory import PeopleDirectory
 from access_control.requests import AccessRequests
 from access_control.task_identity import resolve_task_identity
-from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+from assistant_gateway.access_inbox import (
+    GatewayAccessInbox,
+    GatewayAccessInboxSettings,
+)
 from assistant_gateway.access_setup import MembershipRoles
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -114,18 +122,6 @@ from assistant_gateway.application.request_context import (
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.attachments import stage_verified_blob_attachment
-from runtime_settings.instance_config import GatewayInstanceConfig
-from ua_kernel.gateway_domain.protocol1_ports import (
-    GatewayCredentialFormResultDispatch,
-    GatewayDeliveryReceiptDispatch,
-    GatewayTaskAnswerDispatch,
-    GatewayTaskRequestDispatch,
-    GatewayToolSetupResultDispatch,
-)
-from ua_kernel.gateway_domain.request_state import (
-    REQUEST_KIND_INTERACTIVE,
-    RUN_STATE_RUNNING,
-)
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
@@ -157,7 +153,10 @@ from custom_messages.contracts.access_v2 import (
     TeamPersonV1,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.control_v1 import KnowledgeCommandAction, KnowledgeCommandPayload
+from custom_messages.contracts.control_v1 import (
+    KnowledgeCommandAction,
+    KnowledgeCommandPayload,
+)
 from custom_messages.contracts.credentials_v1 import (
     CredentialTemplateVariant,
     SecureCredentialCollectionRequest,
@@ -178,14 +177,28 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_authority_token
 from custom_messages.wire.kinds import MAX_PARTITION_COUNT, PROTOCOL
 from custom_messages.wire.models import AuthorityToken, AuthorityTokenBoundToRootTask
-from custom_messages.wire.partitions import account_mappings, agent_partition, every_partition
+from custom_messages.wire.partitions import (
+    account_mappings,
+    agent_partition,
+    every_partition,
+)
 from custom_messages.wire.permissions import HostPlacement, host_permissions
 from custom_messages.wire.queues import QueueLimits
-from custom_transport.nats_adapter import NatsJwtCredentialSource, NatsTransportAdapter, NatsTransportConfig
-from custom_transport.protocol1.authority_tokens import command_binding_id, command_token, root_task_token
+from custom_transport.nats_adapter import (
+    NatsJwtCredentialSource,
+    NatsTransportAdapter,
+    NatsTransportConfig,
+)
+from custom_transport.protocol1.authority_tokens import (
+    command_binding_id,
+    command_token,
+    root_task_token,
+)
 from custom_transport.protocol1.blobs import BlobOwner
-from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from custom_transport.protocol1.delivery_refs import (
+    DeliveryRefs,
+    ensure_delivery_ref_key,
+)
 from custom_transport.protocol1.host_keys import ensure_authority_keys, load_host_keys
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.identity import HostIdentity
@@ -221,7 +234,8 @@ from instance_upgrades.gateway_work import (
     upgrade_gateway_work,
 )
 from instance_upgrades.protocol1_ids import check_ids_before_upgrade
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.security import reject_removed_signing_key_env_vars
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 from storage.access_repository import AccessRepository
@@ -230,13 +244,21 @@ from storage.change_ledger_schema import RequestState
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.blobs import BlobOperations, BlobService
-from team_services.custody import CLOCK_SKEW_SECONDS, CONNECTED_CUSTODY_WINDOW_SECONDS, TeamCustodyService
+from team_services.custody import (
+    CLOCK_SKEW_SECONDS,
+    CONNECTED_CUSTODY_WINDOW_SECONDS,
+    TeamCustodyService,
+)
 from team_services.custody_operations import CustodyOperations
 from team_services.person_steering import PersonSteeringService
 from team_services.process import serve_team, team_operations
@@ -249,16 +271,16 @@ from team_services.work_inbox import TeamWorkInbox
 from tests import message_contract_support as fixtures
 from tests.access_workflow_support import BINARY, needs_cedar
 from tests.broker_access_support import forget_task_context_keys
+from tests.gateway_test_support import SimpleIdGen
 from tests.own_nats_server import own_nats_server
 from tests.queue_limits_support import TEST_QUEUE_LIMITS, queue_limits
 from tests.test_authority_token_upgrade import (
-    _Legacy09Signer,
     _init_09_sqlite,
+    _Legacy09Signer,
     _legacy_person_row,
     _schedule_dict,
     _task_record_dict,
 )
-from tests.gateway_test_support import SimpleIdGen
 from tests.test_live_delegation_custody import (
     ADMIN_ID,
     ADMIN_REF,
@@ -300,6 +322,18 @@ from tests.test_live_step7b_stops_handbacks import (
 )
 from tests.test_live_step9_access_decisions import _IdentityStore
 from tests.test_live_team_services import until_team_services_serve
+from ua_kernel.gateway_domain.protocol1_ports import (
+    GatewayCredentialFormResultDispatch,
+    GatewayDeliveryReceiptDispatch,
+    GatewayTaskAnswerDispatch,
+    GatewayTaskRequestDispatch,
+    GatewayToolSetupResultDispatch,
+)
+from ua_kernel.gateway_domain.request_state import (
+    REQUEST_KIND_INTERACTIVE,
+    RUN_STATE_RUNNING,
+)
+from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
@@ -3284,7 +3318,10 @@ async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
     3. Refused request with mismatched digest: real copy-first outbox -> lead DeliveryRefused('edge_not_allowed') ->
        real delivery.refused over NATS -> team_services closes custody to rejected -> failed task.result reaches gateway.
     """
-    from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        set_process_verifier,
+    )
     from custom_agents import access_runtime, task_message_runtime
     from custom_messages.contracts.replied_message_v1 import RepliedMessage
     from storage.team_custody_repository import STATE_REJECTED
@@ -3315,7 +3352,7 @@ async def test_live_gateway_to_lead_real_admission_and_refusal_end_to_end(
             decoded: DecodedProtocol1TaskRequest, adm: ReplayAdmission
         ) -> ReplayStatus:
             env = decoded.envelope
-            status = await task_message_runtime._handle_task_request(
+            status = await task_message_runtime.handle_task_request(
                 lead_agent,
                 env.msg_content,
                 env.msg_header,

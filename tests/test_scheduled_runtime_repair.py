@@ -1,4 +1,3 @@
-from custom_agents.task_operation_runtime import TaskOperationRuntime
 import logging
 from types import SimpleNamespace
 
@@ -6,6 +5,7 @@ import pytest
 
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.schedule_store import ScheduleStore
+from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     MessageHeader,
@@ -23,6 +23,7 @@ from custom_messages.enums import (
 @pytest.mark.asyncio
 async def test_provider_retry_cannot_be_claimed_by_sibling_worker(tmp_path):
     from datetime import datetime, timedelta, timezone
+
     from custom_agents.strands_agent import UniversalAgent
 
     agent = _FakeAgent()
@@ -35,7 +36,7 @@ async def test_provider_retry_cannot_be_claimed_by_sibling_worker(tmp_path):
         header=MessageHeader(from_agent_id="requester"),
         meta=MessageMeta(),
     )
-    schedule = await UniversalAgent._schedule_provider_cooldown_retry(
+    schedule = await UniversalAgent.schedule_provider_cooldown_retry(
         agent, task_info=info, retry_at=datetime.now(timezone.utc) - timedelta(seconds=1)
     )
     assert agent.stores.schedule_store.claim_next_due(
@@ -92,7 +93,10 @@ class _FakeAgent:
     named_agent_type = "TeamArchitect"
 
     def __init__(self, tmp_path=None):
-        from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
+        from custom_agents.agent_runtime_state import (
+            AgentPendingWorkState,
+            AgentStoreRegistry,
+        )
 
         self.task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
         self.logger = logging.getLogger("test_scheduled_runtime_repair")

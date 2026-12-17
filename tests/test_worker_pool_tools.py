@@ -10,14 +10,22 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentWorkerPoolState,
+)
 from custom_agents.delegated_work_runtime import record_publication
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers import worker_pools as tools
-from tests.task_work_support import bind_task, set_agent_ref
 from runtime_settings.worker_pools import WorkerPoolsConfig
+from tests.task_work_support import bind_task, set_agent_ref
 
 
 def _iso() -> str:
@@ -35,10 +43,12 @@ def lead(tmp_path, monkeypatch):
         team_id="team",
         task_manager=manager,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+        protocol1=AgentProtocol1Collaborators(
+            work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+            local_team_runtime=SimpleNamespace(agent_types=lambda: ("TeamArchitect", "WebResearchAgent")),
+        ),
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
-        _local_team_runtime=SimpleNamespace(agent_types=lambda: ("TeamArchitect", "WebResearchAgent")),
-        _worker_pool_snapshot=None,
+        worker_pool_state=AgentWorkerPoolState(snapshot=None),
         logger=logging.getLogger("worker-pool-tools-test"),
     )
     for root in ("root", "other_root"):
@@ -127,8 +137,8 @@ async def test_pool_size_changes_outside_the_rules_are_refused(lead, agent_type,
 async def test_cancelling_a_waiting_task_withdraws_it_from_its_queue(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="root_child", reason="no longer needed"))
     assert result == {"task_id": "root_child", "status": "cancelled", "worker_told": True}
-    lead._protocol1_work_bridge.send_task_stop.assert_awaited_once()
-    stop_kwargs = lead._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    lead.protocol1.work_bridge.send_task_stop.assert_awaited_once()
+    stop_kwargs = lead.protocol1.work_bridge.send_task_stop.await_args.kwargs
     assert stop_kwargs["task_id"] == "root_child"
     assert stop_kwargs["holder_agent_id"] is None
     assert lead.task_manager.is_execution_cancelled("root_child")
@@ -138,4 +148,4 @@ async def test_cancelling_a_waiting_task_withdraws_it_from_its_queue(lead):
 async def test_a_task_of_another_request_cannot_be_cancelled(lead):
     result = json.loads(await tools.cancel_delegated_task(task_id="other_root_child", reason="x"))
     assert "not a delegated task of the current request" in result["error"]
-    lead._protocol1_work_bridge.send_task_stop.assert_not_awaited()
+    lead.protocol1.work_bridge.send_task_stop.assert_not_awaited()

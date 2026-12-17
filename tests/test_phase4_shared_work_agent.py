@@ -33,8 +33,11 @@ from access_control.folders import DataFolder
 from custom_agents import task_steering_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.protocol1_control_work import (
     Protocol1ControlCoordinator,
@@ -91,8 +94,15 @@ from custom_agents.task_steering_runtime import (
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.tool_index import script_inputs
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.runtime_snapshot_v3 import RuntimeSnapshotV3, TaskSnapshotRecord
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.runtime_snapshot_v3 import (
+    RuntimeSnapshotV3,
+    TaskSnapshotRecord,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
@@ -103,7 +113,6 @@ from custom_tools.providers.shared_work import (
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
 from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
-from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -111,6 +120,7 @@ from storage.protocol1_replay_ledger import (
     ReplayStatus,
 )
 from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 
 
 @pytest.fixture(autouse=True)
@@ -270,11 +280,14 @@ def _make_agent(
         ),
         pending_work=AgentPendingWorkState(scheduler_wake=asyncio.Event()),
         strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         paused=True,
         is_executing=False,
         schedule_workers={},
         should_exit=asyncio.Event(),
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.shared_work_agent"),
     )
 
@@ -1814,7 +1827,10 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
 
     from custom_agents.agent_instructions import shared_agent_base_prompt
     from custom_agents.context_engine.base import ContextAssemblyRequest
-    from custom_agents.context_engine.default import ContextEngineAdapters, DefaultContextEngine
+    from custom_agents.context_engine.default import (
+        ContextEngineAdapters,
+        DefaultContextEngine,
+    )
     from custom_agents.shared_work_context import (
         build_shared_work_context_for_agent,
         clear_shared_work_count_cache,
@@ -1940,7 +1956,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
     monkeypatch.setattr("custom_agents.shared_work_context.ask_team", _stub_count_rpc)
     remote_worker = _make_agent(tmp_path / "remote")
     remote_worker.is_team_lead = False
-    remote_worker._protocol1_work_bridge = SimpleNamespace()
+    remote_worker.protocol1.work_bridge = SimpleNamespace()
     _add_real_task(remote_worker.task_manager, task_id="req_alice_1", root_task_id="req_alice_1")
     r_info = remote_worker.task_manager.get_task_info("req_alice_1")
     assert r_info is not None
@@ -2104,7 +2120,9 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
     """§7.9: Ordinary claims omit task.result.coordination; all 6 exception kinds validate against
     frozen TaskResultBody, cap at 8 with accurate total, survive wire decode, and render for lead."""
 
-    from custom_agents.prompt_context_sanitization import render_incoming_message_summary
+    from custom_agents.prompt_context_sanitization import (
+        render_incoming_message_summary,
+    )
     from custom_agents.protocol1_delegation import decode_task_result_body_to_envelope
     from custom_agents.protocol1_work import build_task_result_body
     from custom_agents.shared_work_context import (
@@ -2820,7 +2838,7 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     from custom_agents.task_message_runtime import _handle_task_response
 
     agent = _make_agent(tmp_path)
-    agent._agent_id_by_name = {"worker_c54": "worker_c54"}
+    agent.runtime_housekeeping.agent_id_by_name = {"worker_c54": "worker_c54"}
     agent.get_runtime_coordinator = lambda: SimpleNamespace(
         replay_event_id=None,
         defer_envelope_if_blocked=lambda **_k: False,
@@ -2829,7 +2847,7 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     agent._runtime_budget_trigger_enabled = lambda _t: False
     async def _noop_resume(_parent_id: str) -> None:
         return None
-    agent._resume_parent_task_if_ready = _noop_resume
+    agent.resume_parent_task_if_ready = _noop_resume
     agent.get_task_info = agent.task_manager.get_task_info
     tm = agent.task_manager
     assert tm is not None
@@ -3116,7 +3134,10 @@ def test_c57_shared_work_tool_check_reply_quotes_same_person_note_title() -> Non
     """C57: sanitize_shared_work_reply quotes same_person note titles (collapsing newlines) and
     keeps another_member notes minimal via the single shared quoter."""
 
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE, sanitize_shared_work_reply
+    from custom_agents.shared_work_text import (
+        EXTERNAL_TEXT_NOTICE,
+        sanitize_shared_work_reply,
+    )
     from custom_messages.wire.frame import body_model
 
     adapter = body_model("shared_work.check.reply")[0]
@@ -3173,7 +3194,7 @@ def test_c58_remote_phase_d_chunks_over_eight_writable_folders_and_holds(
 
     agent = _make_agent(tmp_path)
     agent.authorization_config = {"enabled": False}
-    agent._protocol1_work_bridge = SimpleNamespace()
+    agent.protocol1.work_bridge = SimpleNamespace()
     agent.pending_work.owned_tasks = set()
     tm = agent.task_manager
     assert tm is not None
@@ -3297,10 +3318,14 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     F13 (unconfined Phase D per-resource fallback on not_allowed)."""
 
     from collections.abc import Mapping
-    from custom_agents.shared_work_keys import resolve_resource_key
-    from custom_agents.shared_work_runtime import format_wait_ended_resume_note, format_wait_ended_tool_result
-    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
+
     from custom_agents.shared_work_context import build_task_result_coordination
+    from custom_agents.shared_work_keys import resolve_resource_key
+    from custom_agents.shared_work_runtime import (
+        format_wait_ended_resume_note,
+        format_wait_ended_tool_result,
+    )
+    from custom_agents.shared_work_text import EXTERNAL_TEXT_NOTICE
 
     # F4: resolve_resource_key on canonical file:... keys MUST NOT probe disk for users/<other>/...
     ws = tmp_path / "ws"
@@ -3393,9 +3418,9 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     assert {r["reason"] for r in refused_events[0]["refusals"]} == {"loop", "holds_claim"}
 
     # F13: remote _sync_check_reply retries per-resource when a multi-key chunk returns not_allowed!
-    from custom_agents.record_busy_enrichment import _sync_check_reply
-
     import threading
+
+    from custom_agents.record_busy_enrichment import _sync_check_reply
 
     bg_loop = asyncio.new_event_loop()
     ready = threading.Event()
@@ -3427,7 +3452,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     f13_agent = _make_agent(tmp_path / "f13_inst")
     _add_real_task(f13_agent.task_manager, task_id="req_f13", root_task_id="req_f13", person_id="person_alice")
     f13_agent.turn_execution.runtime_loop = bg_loop
-    f13_agent._protocol1_work_bridge = object()
+    f13_agent.protocol1.work_bridge = object()
     f13_agent.should_exit = asyncio.Event()
     f13_agent.pending_work.owned_tasks = set()
     f13_agent.logger = logging.getLogger("test_f13")

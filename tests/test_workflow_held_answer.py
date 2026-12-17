@@ -23,18 +23,24 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents import task_message_runtime, task_steering_runtime
-from custom_agents.access_workflows import AccessWorkflowService
+from custom_agents import (
+    task_message_runtime,
+    task_steering_runtime,
+    turn_action_outbox_runtime,
+)
 from custom_agents.access_workflow_runtime import (
     LAST_REPLY_LABEL,
     WORKFLOW_CONTINUATION_NOTE,
 )
+from custom_agents.access_workflows import AccessWorkflowService
 from custom_agents.pending_work_runtime import close_pending_work
 from custom_agents.structured_llm_messages import (
     StructuredAgentTurnDecision,
     StructuredTaskPayload,
     TaskResponseAction,
 )
+from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
+from custom_agents.turn_work_notes import ENDED_BY_ANSWER_HELD, turn_work_notes
 from custom_messages.contracts.access_workflow_v2 import (
     AccessWorkflowV2,
     WorkflowEventV2,
@@ -45,10 +51,13 @@ from custom_messages.contracts.access_workflow_v2 import (
 )
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, RequesterType, TaskSteeringType
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    RequesterType,
+    TaskSteeringType,
+)
 from custom_tools.tool_stop import ToolStop
-from custom_agents.turn_action_outbox_runtime import TurnActionRecoveryScheduled
-from custom_agents.turn_work_notes import ENDED_BY_ANSWER_HELD, turn_work_notes
 from storage.access_workflow_repository import AccessWorkflowRepository
 from tests.task_work_support import strands_parts
 from tests.test_turn_action_outbox import (
@@ -57,7 +66,6 @@ from tests.test_turn_action_outbox import (
     _make_task_manager,
     _now,
 )
-from custom_agents import turn_action_outbox_runtime
 
 OWNER = "person-1"
 
@@ -159,7 +167,7 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
     assert isinstance(result, Task)
     assert (result.task_type, result.task_id) == (MessageMetaType.REQUEST, parent.task_id)
 
-    asyncio.run(task_message_runtime._apply_task_processing_result(agent, parent.task_id, info, result))
+    asyncio.run(task_message_runtime.apply_task_processing_result(agent, parent.task_id, info, result))
 
     _assert_held_to_run_again(manager, agent, parent.task_id, workflow.workflow_id)
     held = [record for record in caplog.records if "event=turn_output_held" in record.getMessage()]
@@ -265,7 +273,7 @@ def _queue_agent(tmp_path, manager, turns, **agent_settings):
 
     agent = _make_agent(tmp_path, task_manager=manager, **agent_settings)
     agent.stores.conversation_store = None
-    object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
+    object.__setattr__(agent, "refresh_self_agent_state", AsyncMock())
     object.__setattr__(agent, "notify_context_after_turn", AsyncMock())
     pending = list(turns)
 

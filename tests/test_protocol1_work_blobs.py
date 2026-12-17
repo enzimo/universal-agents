@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager
 import hashlib
 import importlib
 import json
 import logging
 import threading
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -19,7 +19,9 @@ import pytest
 
 from access_control.ownership import answer_context_id, request_context_id
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -35,14 +37,12 @@ from assistant_gateway.attachments import (
     read_outgoing_attachment_bytes,
     stage_verified_blob_attachment,
 )
-from runtime_settings.instance_config import GatewayInstanceConfig
-from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
-from ua_kernel.gateway_domain.protocol1_ports import (
-    GatewayTaskAnswerDispatch,
-    GatewayTaskRequestDispatch,
+from assistant_gateway.config_delivery_attachments import (
+    ConfigGatewayDeliveryAttachmentResolver,
 )
 from assistant_gateway.inbound_attachments import store_inbound_attachment_bytes
 from assistant_gateway.protocol1_work import create_gateway_protocol1_work_bridge
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.protocol1_work import (
     DecodedProtocol1TaskAnswer,
@@ -51,7 +51,10 @@ from custom_agents.protocol1_work import (
 )
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
-from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
+from custom_messages.contracts.delivery_v1 import (
+    UserNotification,
+    UserNotificationAttachment,
+)
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.task_v1 import Task, TaskAnswer, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -67,13 +70,18 @@ from custom_transport.protocol1.blobs import (
     stat_blob,
 )
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.knowledge_blobs import TeamServicesBlobStore
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from team_services.blobs import BlobService
 from team_services.work_inbox import TeamWorkInbox
 from tests.test_protocol1_blobs import FakeJetStream
@@ -82,6 +90,10 @@ from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _build_trust_and_hosts,
+)
+from ua_kernel.gateway_domain.protocol1_ports import (
+    GatewayTaskAnswerDispatch,
+    GatewayTaskRequestDispatch,
 )
 
 EDGE_ID = "web"
@@ -927,9 +939,16 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
 ) -> None:
     """C57: scheduled runs without task_context tag outbound blobs with schedule_run person+request and delete on departure."""
     from custom_agents.protocol1_work import dispatch_gateway_protocol1_outbound
-    from custom_messages.contracts.access_v2 import AuthorityTokenRecord, ScheduleRunIdentityV1
+    from custom_messages.contracts.access_v2 import (
+        AuthorityTokenRecord,
+        ScheduleRunIdentityV1,
+    )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
     from tests.test_protocol1_durable_receiver import example_identity
 
@@ -963,7 +982,7 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
     agent_stub = SimpleNamespace(
         id=LEAD_ID,
         team_id=TEAM,
-        _protocol1_work_bridge=h["agent_bridge"],
+        protocol1=AgentProtocol1Collaborators(work_bridge=h["agent_bridge"]),
         _protocol1_default_edge=EDGE_ID,
         task_manager=None,
     )
@@ -1392,8 +1411,8 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
     from custom_messages.contracts.attachments_v1 import AttachmentStorageRef
     from custom_tools.user_attachment_tools import inspect_user_attachment
     from runtime_settings.interactive_apps import WebChatAttachmentSettings
-    from tests.task_work_support import use_agent
     from tests.conversation_attachment_support import _lead
+    from tests.task_work_support import use_agent
 
     # 1. Retired contracts and modules are gone.
     assert not hasattr(UserTaskAttachment, "local_path")
@@ -1466,7 +1485,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
     )
-    from assistant_gateway.runtime_ports import SystemGatewayClock
     from assistant_gateway.application.request_context import (
         GatewayRequestContextService,
         GatewayRequestContextSettings,
@@ -1477,9 +1495,12 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayThreadGuidance,
         GatewayThreadGuidanceSettings,
     )
-    from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
+    from assistant_gateway.runtime_ports import SystemGatewayClock
     from custom_agents import task_steering_runtime
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskSteer,
+        apply_protocol1_task_steer,
+    )
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import (
         PERSON_GUIDANCE_SOURCE,
@@ -1489,8 +1510,9 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     )
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_tools.user_attachment_tools import inspect_user_attachment
-    from tests.task_work_support import use_agent
     from tests.conversation_attachment_support import _lead
+    from tests.task_work_support import use_agent
+    from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 
     h = _make_harness(tmp_path)
     gw_requests = h["gw_requests"]
@@ -1732,8 +1754,8 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
 
     from custom_agents.agent_requests import AgentUnreachable
     from custom_agents.conversation_attachments import (
-        LocatedUpload,
         UPLOAD_UNREADABLE,
+        LocatedUpload,
         _run_blob_coro_sync,
     )
     from custom_agents.sdk.strands.turn import _direct_image_input
@@ -1748,8 +1770,8 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
         BlobNotFound,
         BlobTooLarge,
     )
-    from tests.task_work_support import use_agent
     from tests.conversation_attachment_support import _lead
+    from tests.task_work_support import use_agent
 
     h = _make_harness(tmp_path)
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"0" * 64

@@ -37,7 +37,11 @@ from custom_agents import task_message_runtime
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from storage.config import resolve_storage_settings
@@ -84,7 +88,7 @@ def _admitted_task(task_id: str) -> Task:
 
 
 async def _admit(agent, gateway_context: GatewayContext, *, task_id: str, conversation_id: str) -> None:
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         agent,
         _admitted_task(task_id),
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),

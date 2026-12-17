@@ -12,9 +12,16 @@ from types import SimpleNamespace
 import pytest
 
 from config_loader import Config
-from tests.task_work_support import bind_task
 from custom_agents.agent_instantiation_service import (
     AgentInstantiationService,
+)
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.schedule_changes import WorkerConfigurationRequestV1
 from custom_agents.schedule_store import ScheduleStore
@@ -42,11 +49,7 @@ from custom_messages.enums import (
 )
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import CEDAR_BINARY, needs_cedar, use_signed_contexts
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
+from tests.task_work_support import bind_task
 
 
 def owner_context(person_id: str = "owner", team_id: str = "team") -> GatewayContext:
@@ -165,15 +168,17 @@ def lead(tmp_path, monkeypatch):
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(scheduler_wake=asyncio.Event()),
         turn_execution=AgentTurnExecutionState(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         schedule_workers={},
-        _local_team_runtime=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=SimpleNamespace(
             agent_types=lambda: tuple(definitions),
             local_workers=lambda team_id: (),
             resolve_definition=definitions.get,
             spawn_agent=spawn,
             inspect_launch=lambda record: "starting",
             stop_launch=lambda record, *, reason: False,
-        ),
+        )),
         starts=starts,
         definitions=definitions,
         stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)),

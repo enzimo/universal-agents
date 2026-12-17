@@ -22,7 +22,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from custom_agents.agent_runtime_state import (
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+)
 from custom_agents.live_controls import EVENT_HANDLERS
 from custom_agents.sdk.strands.skills import list_agent_skill_names
 from custom_messages.contracts.control_v1 import AgentStatusMap
@@ -131,7 +134,7 @@ async def test_an_agent_attached_after_the_view_was_read_gets_the_current_direct
 
     with _own_loop() as worker_loop:
         late = SimpleNamespace(id="worker_2", named_agent_type="Researcher", team_id="team", turn_execution=AgentTurnExecutionState(runtime_loop=worker_loop),
-                               known_agents=AgentStatusMap(), _agent_id_by_name={},
+                               known_agents=AgentStatusMap(), runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
                                logger=logging.getLogger("test.late_worker"))
         hosted = _hosted("worker_2")
         hosted.agent = late
@@ -139,6 +142,6 @@ async def test_an_agent_attached_after_the_view_was_read_gets_the_current_direct
         await process._open(hosted)
 
         await _until(lambda: set(late.known_agents.agent_map) == {"lead_1", "worker_1"})
-        assert late._agent_id_by_name == {"TeamLead": "lead_1", "Researcher-1": "worker_1"}
+        assert late.runtime_housekeeping.agent_id_by_name == {"TeamLead": "lead_1", "Researcher-1": "worker_1"}
         assert late.known_agents.agent_map["lead_1"].is_team_lead is True
         process._hold_session.assert_awaited_once_with(hosted)

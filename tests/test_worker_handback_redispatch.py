@@ -9,18 +9,28 @@ from types import SimpleNamespace
 import pytest
 
 import custom_agents.worker_handback_runtime as runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.delegated_work_runtime import delegated_tasks, record_publication
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.redispatch_v1 import (
     DispatchedActionNoteV1,
     TaskRedispatchNoticeV1,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
     HandedBackTaskV1,
-    WorkerLeaseLossEvidenceV1,
     WorkerHandbackRecord,
+    WorkerLeaseLossEvidenceV1,
     handback_identity,
 )
 from custom_messages.enums import MessageMetaType, ProgressState
@@ -30,7 +40,6 @@ from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     WorkerHandbackRepository,
 )
-from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 WORKER_TYPE = "WebResearchAgent"
 NOW = lambda: datetime.now(timezone.utc).isoformat()  # noqa: E731
@@ -77,6 +86,9 @@ def lead(tmp_path, monkeypatch):
                 for_task=lambda task_id, team_id: occurrences.get(task_id)
             )
         )),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     return agent
 

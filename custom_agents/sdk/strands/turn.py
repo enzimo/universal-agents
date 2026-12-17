@@ -2568,7 +2568,7 @@ class LLMTurnExecutor:
         self.effects.refresh_skills_plugins()
         self._take_optional_strands_snapshot()
         self.logger.debug(
-            f"[{self.settings.id}] self._strands_agent ID = {id(self.model())}"
+            f"[{self.settings.id}] self.strands_runtime.strands_agent ID = {id(self.model())}"
         )
         turn.invoke_kwargs = {
             "structured_output_model": turn.turn_decision_model,
@@ -3017,7 +3017,7 @@ class LLMTurnExecutor:
                     )
                     if hold_outcome == "stopped":
                         # C29: Treat registry 'stopped' as authoritative even if
-                        # stop_task_execution has not yet written _stop_reasons_by_task_id.
+                        # stop_task_execution has not yet written runtime_housekeeping.stop_reasons_by_task_id.
                         self.effects.raise_if_stop_requested(turn.active_task_id)
                         raise asyncio.CancelledError(
                             f"Task {turn.active_task_id or '-'} stopped while held for steering."

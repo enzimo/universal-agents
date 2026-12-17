@@ -7,7 +7,7 @@ When the wait ends, the task resumes in one of two ways:
 
 - **Live paused turn** (``hand_answer_to_paused_turn``): mark the wait record
   as holding an answer first, place the ``TaskSteering`` answer in
-  ``_pending_interrupt_responses``, and wake the pending-work drain. The
+  ``turn_execution.pending_interrupt_responses``, and wake the pending-work drain. The
   resumed turn removes the record just before it runs
   (``task_steering_runtime``).
 - **No live turn** (``resume_from_note``): after a restart, a dropped turn, or
@@ -227,14 +227,10 @@ async def resume_from_note(
 
 
 def _drop_any_paused_turn(agent: Any, task_id: str) -> None:
-    sessions = agent.turn_execution.interrupted_turn_sessions
-    if isinstance(sessions, dict):
-        session = sessions.pop(task_id, None)
-        if session is not None and getattr(session, "strands", None) is not None:
-            session.strands.replace_before_next_turn = True
-    pending = agent.turn_execution.pending_interrupt_responses
-    if isinstance(pending, dict):
-        pending.pop(task_id, None)
+    session = agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
+    if session is not None and getattr(session, "strands", None) is not None:
+        session.strands.replace_before_next_turn = True
+    agent.turn_execution.pending_interrupt_responses.pop(task_id, None)
 
 
 async def _withdraw_requests_and_end_grants(agent: Any, task_info: Any, *, task_id: str, message: str) -> None:
@@ -386,7 +382,7 @@ async def _cleanup_failed_unreadable_wait(
             custody_moved_event="unreadable_wait_custody_moved",
         )
 
-    send_error = getattr(agent, "_send_task_error_response", None)
+    send_error = getattr(agent, "send_task_error_response", None)
     if callable(send_error) and not already_notified:
         try:
             await _send_recovered_error_response(send_error, task_info, message)
@@ -442,7 +438,7 @@ async def fail_unreadable_wait_task(
             await _clear_unreadable_wait_blocker(agent, manager, task_id, context="orphaned")
         return False
 
-    defer_archive = callable(getattr(agent, "_send_task_error_response", None))
+    defer_archive = callable(getattr(agent, "send_task_error_response", None))
     if await run_ops(manager.is_terminal_state, task_info.state):
         if not blocker_matches:
             return False

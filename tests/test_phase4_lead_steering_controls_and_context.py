@@ -14,6 +14,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.lead_steering_context import build_lead_steering_context
 from custom_agents.lead_steering_controls import (
     decide_steering_session,
@@ -35,7 +42,11 @@ from custom_agents.work_ledger import (
     WorkLedgerLabelAllocation,
     WorkLedgerTaskUpsert,
 )
-from custom_messages.contracts.routing_v1 import INTENT_TEXT_MAX_CHARS, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    INTENT_TEXT_MAX_CHARS,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import (
     MessageMetaType,
@@ -61,10 +72,6 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.test_protocol1_durable_receiver import TEAM
-from custom_agents.agent_runtime_state import (
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
 
 
 class _LeadMiniTaskManager:
@@ -449,6 +456,9 @@ async def test_build_lead_steering_context_renders_all_open_sessions_fenced_acco
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     rendered = build_lead_steering_context(lead, root_task_id="root_1", custody_repo=custody)
@@ -520,6 +530,9 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         logger=logging.getLogger("test.steering.lead_1"),
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker = SimpleNamespace(
         id="worker_1",
@@ -528,6 +541,9 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         logger=logging.getLogger("test.steering.worker_1"),
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: str(tok_root_1.person))
@@ -712,6 +728,9 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         _team_custody_repository=custody,
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     # 1. Priority turn promotes WAITING root_1 to ACCEPTED at the FRONT of the queue ahead of root_other_1!
@@ -753,6 +772,9 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         _team_custody_repository=custody,
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.cp8.lead_restarted"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     await _transition_recovered_tasks(lead_restarted)
     # root_1 was promoted to the front of the queue ahead of root_other_3!
@@ -775,7 +797,11 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
 
     from custom_agents.task_steering_runtime import _discard_task_steering_memory
     from custom_agents.worker_steering_hold import attach_hold_registry_to_task_manager
-    from storage.team_steering_sql import SteeringSessionRecord, SteeringTargetRecord, TARGET_MODE_HELD
+    from storage.team_steering_sql import (
+        TARGET_MODE_HELD,
+        SteeringSessionRecord,
+        SteeringTargetRecord,
+    )
 
     monkeypatch.setattr("custom_agents.pending_work_runtime.schedule_pending_work", lambda _a: None)
 
@@ -799,6 +825,9 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
         logger=logging.getLogger("test.c34"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     assert await request_priority_steering_turn(lead, "root_lane", reason="c34_lane_test") is True
     assert inside_flags == [True], "update_main_task_state must run inside TaskOperationRuntime"
@@ -858,12 +887,15 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         task_manager=real_tm,
         turn_execution=AgentTurnExecutionState(),
         process_llm_interaction=_fake_process_llm_interaction,
-        _refresh_self_agent_state=AsyncMock(return_value=None),
+        refresh_self_agent_state=AsyncMock(return_value=None),
         finalize_conversation_turn=AsyncMock(return_value=None),
         notify_context_after_turn=AsyncMock(return_value=None),
         _send_task_response=AsyncMock(return_value=None),
         _complete_task_and_schedule_aar_review=AsyncMock(return_value=None),
         logger=logging.getLogger("test.c35.live"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr("custom_agents.task_message_runtime.release_orphaned_execution_slot", AsyncMock(return_value=None))
     monkeypatch.setattr("custom_agents.task_message_runtime.may_start_next_task", AsyncMock(return_value=True))
@@ -1065,6 +1097,9 @@ async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_qu
         ),
         _complete_task_and_schedule_aar_review=_boom_complete,
         logger=logging.getLogger("test.c40"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     with pytest.raises(RuntimeError, match="aar scheduling exploded"):
@@ -1196,8 +1231,11 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
             interrupted_turn_sessions={"root_f7": _make_session()},
             pending_interrupt_responses={"root_f7": _make_steering()},
         ),
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.f7"),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     monkeypatch.setattr(
         "custom_agents.turn_registry.start_turn",
@@ -1287,6 +1325,9 @@ async def test_f11_extend_hold_acknowledges_current_turn_only_and_preserves_c10_
         is_team_lead=True,
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     coord = get_lead_steering_coordinator(lead)
 

@@ -364,7 +364,7 @@ async def _notify_user_of_coalesced_scheduled_fire(
     )
     from custom_agents.protocol1_work import send_agent_outbound
 
-    if getattr(agent, "_protocol1_work_bridge", None) is None and not callable(
+    if agent.protocol1.work_bridge is None and not callable(
         getattr(getattr(agent, "team_comms", None), "send_message", None)
     ):
         return
@@ -1015,7 +1015,7 @@ async def enqueue_provider_overload_retry(
         (
             PROVIDER_COOLDOWN_RETRY_DIRECTIVE
             if str(scheduled_message.schedule_name or "").endswith(f":{PROVIDER_COOLDOWN_RETRY_MARKER}")
-            else agent._runtime_resume_directive(
+            else agent.runtime_resume_directive(
                 TaskQueryDecision.RETRY.value,
                 RecoverablePauseTrigger.PROVIDER_OVERLOADED.value,
             )
@@ -1400,7 +1400,7 @@ def _fired_header_and_meta(
     )
     if task.parent_task_id is None:
         internal_meta.followup_to_task_id = None
-    internal_meta = agent._ensure_request_timezone(
+    internal_meta = agent.ensure_request_timezone(
         internal_meta,
         top_level_request=task.parent_task_id is None,
     )
@@ -1585,7 +1585,7 @@ async def _enqueue_owner_run(
     # A kind whose runs work for no person (system schedule table, ``system_work``)
     # is signed as system work instead.
     prefer_wire_token = bool(
-        getattr(agent, "_protocol1_work_bridge", None) is not None
+        agent.protocol1.work_bridge is not None
         and claim_token
         and not from_runtime_mailbox
     )
@@ -2033,7 +2033,7 @@ async def _scheduler_pass(
     observe_liveness(agent)
     retry_internal_improvement_schedule_ensure_if_pending(agent)
     await agent.task_manager.operations_runtime.run(partial(renew_runtime_launch, agent))
-    await agent._refresh_self_agent_state()
+    await agent.refresh_self_agent_state()
     await check_queue_pressure(agent)
     # A failing watchdog step must not skip the steps below on every pass while its cause lasts.
     try:
@@ -2380,7 +2380,7 @@ async def _idle_sleep_seconds(agent: Any, can_claim_scheduled_work: bool, *, par
     else:
         sleep_seconds = _SCHEDULER_MAX_SLEEP_SECONDS
     sleep_seconds = min(sleep_seconds, watchdog_sleep)
-    if getattr(agent, "_worker_launch", None) is not None:
+    if agent.protocol1.worker_launch is not None:
         from custom_agents.agent_instantiation_service import current_worker_limits
 
         sleep_seconds = min(sleep_seconds, current_worker_limits(agent).lease_seconds / 3)

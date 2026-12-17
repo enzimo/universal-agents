@@ -38,12 +38,26 @@ import nats
 import pytest
 
 from assistant_cli import _nats_external_account_setup, build_parser
-from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
-from custom_agents.agent_host import AgentProcessHost, LEAD_HOST_RUNTIME, lead_host_profile, startup_agent_host_profile
+from custom_agents.agent_host import (
+    LEAD_HOST_RUNTIME,
+    AgentProcessHost,
+    lead_host_profile,
+    startup_agent_host_profile,
+)
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS, PROTOCOL
-from custom_messages.wire.partitions import OWNED, RELEASED, account_mappings, agent_partition, partition_owner_key
+from custom_messages.wire.partitions import (
+    OWNED,
+    RELEASED,
+    account_mappings,
+    agent_partition,
+    partition_owner_key,
+)
 from custom_messages.wire.queues import QueueLimits, agent_consumers
 from custom_messages.wire.trust import sign_state
 from custom_transport.base import FetchPolicy
@@ -53,20 +67,12 @@ from custom_transport.nats_adapter import (
     NatsTransportConfig,
 )
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from protocol1_durable.durable_outbox import (
-    Protocol1DurableOutbox,
-    Protocol1DurableOutboxRepository,
-)
-from protocol1_durable.durable_receiver import (
-    DurableConsumerSpec,
-    Protocol1DurableReceiver,
-)
 from custom_transport.protocol1.host_keys import (
     load_authority_keys,
     load_host_keys,
 )
 from custom_transport.protocol1.host_partitions import draw_agent_id
-from custom_transport.protocol1.host_runtime import MessageHost
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
 from custom_transport.protocol1.joining import AUTHORITY_RUNTIME
 from custom_transport.protocol1.live import Receiver
 from custom_transport.protocol1.nats_jwt import (
@@ -89,25 +95,42 @@ from custom_transport.protocol1.nats_operator import (
     sign_cli_inspector_jwt,
     sign_system_user_jwt,
 )
-from custom_transport.protocol1.nats_revocations_signal import NatsRevocationsSignalReader
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from custom_transport.protocol1.nats_revocations_signal import (
+    NatsRevocationsSignalReader,
+)
 from custom_transport.protocol1.trust_reader import TrustReader
 from docker import message_hosts
 from docker.nats_service import contract_server_settings
-from installation_authority.revocation import AccountBaseClaims, LifetimeWaitRevoker, OperatorModeRevoker
+from installation_authority.revocation import (
+    AccountBaseClaims,
+    LifetimeWaitRevoker,
+    OperatorModeRevoker,
+)
 from installation_authority.service import InstallationAuthority
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import (
+    Protocol1DurableOutbox,
+    Protocol1DurableOutboxRepository,
+)
+from protocol1_durable.durable_receiver import (
+    DurableConsumerSpec,
+    Protocol1DurableReceiver,
+)
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.transport import QueueSettings
 from storage.config import SqliteStorageSettings, StorageSettings
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from team_services.lock import SingleInstanceLock
 from team_services.partitions import PartitionService
 from team_services.process import serve_team
 from team_services.profile import team_services_profile
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
-from tests.test_nats_operator_auth_and_rotation import _start_operator_nats, _stop_proc, needs_nats_server
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from tests.test_nats_operator_auth_and_rotation import (
+    _start_operator_nats,
+    _stop_proc,
+    needs_nats_server,
+)
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -1578,6 +1601,7 @@ async def test_live_f1_unowned_partition_claim_renews_scoped_jwt_before_serve_an
 
     import logging
     from types import SimpleNamespace
+
     from custom_agents.agent_host import definition_sha256
     from custom_transport.protocol1.host_partitions import draw_agent_id
 
@@ -1830,8 +1854,8 @@ async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_perm
 
     from custom_agents.agent_host import definition_sha256, lead_host_profile
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from custom_transport.protocol1.host_partitions import draw_agent_id
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
 
@@ -1957,7 +1981,7 @@ async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_perm
                 team_id=TEAM,
                 is_team_lead=True,
                 known_agents=SimpleNamespace(agent_map={}),
-                _protocol1_work_bridge=bridge,
+                protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
                 logger=logging.getLogger("test.live.gone_drain.agent"),
                 turn_execution=AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
             )

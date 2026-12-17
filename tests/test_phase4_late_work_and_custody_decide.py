@@ -2,18 +2,6 @@
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    make_task_request_body,
-    call_custody_decide,
-)
-
-from tests.protocol1_custody_support import (
-    claim_delegated_task,
-    make_root_token,
-    open_standard_sessions,
-    send_team_work,
-)
-
 import asyncio
 import json
 import logging
@@ -26,7 +14,12 @@ from typing import Any, Mapping, Optional
 import pytest
 
 from access_catalog.catalog import load_catalog
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.protocol1_late_work import (
     decide_late_work_control,
     handle_requester_late_work_arrival,
@@ -42,8 +35,8 @@ from custom_messages.wire.frame import Receiver, sign_frame, verify_frame
 from custom_tools.providers.custody import decide_late_work, reassign_subtask_custody
 from custom_tools.runtime_context import set_agent_ref
 from custom_transport.protocol1.authority_tokens import command_token, root_task_token
-from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission
 from storage.runtime_state_repository import create_runtime_state_repository
@@ -60,7 +53,16 @@ from storage.team_late_work_sql import (
     purge_expired_late_work_in_tx,
     select_late_work_in_tx,
 )
-from tests.protocol1_custody_support import NOW, make_full_trust_env as _make_full_trust_env
+from tests.protocol1_custody_support import (
+    NOW,
+    call_custody_decide,
+    claim_delegated_task,
+    make_root_token,
+    make_task_request_body,
+    open_standard_sessions,
+    send_team_work,
+)
+from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
 
@@ -775,6 +777,9 @@ def test_requester_late_work_dedupe_report_non_adoptable_local_block_and_7d_aban
                     metadata={"protocol1_authority": lead_auth},
                 ),
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
 
         # C05: Adopting the non-adoptable task.report is refused locally without calling svc.team.
@@ -1001,6 +1006,9 @@ def test_fn_custody_catalog_and_tools_with_short_labels(tmp_path: Path, monkeypa
                     metadata={"protocol1_authority": lead_auth},
                 ),
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         # Ensure lead_request_controls helpers recognize our test lead_agent.
         monkeypatch.setattr("custom_agents.protocol1_late_work._require_lead_agent", lambda _a, _k: None)
@@ -1161,7 +1169,10 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
     answer + assumptions + intent_version + steering_seen, firing on_admitted once, deduplicating
     redelivery, closing relays, and ignoring W2's later cancelled task.result."""
 
-    from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
+    from custom_agents.deferred_message_runtime import (
+        DeferredInboxOwner,
+        DeferredMessageInbox,
+    )
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import ProgressState
@@ -1330,8 +1341,10 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
                 interrupted_turn_sessions={},
                 pending_interrupt_responses={},
             ),
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
+            runtime_housekeeping=AgentRuntimeHousekeepingState(
+                stop_reasons_by_task_id={},
+                stop_reply_owner_counts={},
+            ),
             _guidance_pass_on_failures={},
             paused=False,
             should_exit=asyncio.Event(),
@@ -1352,6 +1365,8 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
                 in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED, ProgressState.PARTIAL},
                 is_locally_executable_task=lambda tid: tid in {"root_c34", "sub_c34"},
             ),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
         )
         lead_bridge = build_agent_protocol1_work_bridge(
             lead_agent,
@@ -1361,7 +1376,7 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
             emit_claim_on_admit=False,
             clock=lambda: clock.now,
         )
-        lead_agent._protocol1_work_bridge = lead_bridge
+        lead_agent.protocol1.work_bridge = lead_bridge
 
         # First, W1's primary late result arrives on lead's real inbox bridge -> recorded as late work (not admitted).
         primary_w1 = _sign_agent_primary(
@@ -1830,7 +1845,10 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
 
     register_protocol1_steering_hooks()
     from custom_agents.pending_report_runtime import PendingReportRuntime
-    from custom_agents.protocol1_control_work import apply_protocol1_task_steer, decode_task_steer
+    from custom_agents.protocol1_control_work import (
+        apply_protocol1_task_steer,
+        decode_task_steer,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_agents.work_ledger import LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
@@ -1962,6 +1980,9 @@ def test_r2_6_reassign_from_checkpoint_delivered_and_loaded_by_taking_over_worke
             turn_execution=AgentTurnExecutionState(),
             mid_turn_task_steering_enabled=False,  # Even with mid-turn steering off, reassignment checkpoint still applies!
             paused=True,
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
 
         outcome = await apply_protocol1_task_steer(

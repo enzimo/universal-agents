@@ -1,24 +1,28 @@
 from __future__ import annotations
-from unittest.mock import AsyncMock
 
 import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from strands.sandbox.not_a_sandbox_local_environment import (
     NotASandboxLocalEnvironment,
 )
 
-from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import agent_requests
 from custom_agents.agent_runtime_state import (
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
 )
 from custom_agents.live_controls import skills_changed
+from custom_agents.sdk.strands.skills import (
+    build_skills_plugin,
+    list_agent_skill_names,
+    refresh_skills_plugin,
+)
 from custom_agents.skill_catalog_runtime import (
     apply_managed_skill_catalog_change,
     publish_managed_skill_catalog_notification,
@@ -26,14 +30,9 @@ from custom_agents.skill_catalog_runtime import (
 )
 from custom_agents.skill_installation import resolve_skill_installation_paths
 from custom_agents.skill_repository import build_skill_tree_manifest
-from custom_agents.sdk.strands.skills import (
-    build_skills_plugin,
-    list_agent_skill_names,
-    refresh_skills_plugin,
-)
 from custom_messages.skill_catalog import ManagedSkillCatalogChangedV1
 from custom_messages.wire.frame import body_model
-
+from runtime_settings.instance_config import GatewayInstanceConfig
 
 TEAM_ID = "team_skill_catalog"
 INSTALL_CHANGE_ID = "skill_install_0123456789ab"
@@ -112,7 +111,7 @@ async def _specialist_runtime(
         ),
         turn_execution=AgentTurnExecutionState(runtime_loop=object()),
         logger=logging.getLogger("test_managed_skill_catalog_runtime"),
-        _refresh_self_agent_state=AsyncMock(
+        refresh_self_agent_state=AsyncMock(
             side_effect=lambda: refreshed_state.append(True)
         ),
         _refreshed_state=refreshed_state,

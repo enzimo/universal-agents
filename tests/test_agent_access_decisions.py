@@ -39,6 +39,7 @@ from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
 from custom_agents.protocol1_control_work import (
@@ -58,23 +59,49 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
 from custom_agents.tool_setup_run_runtime import run_repository
+from custom_messages.contracts.access_v2 import (
+    AccessLevel,
+    AccessReviewChoice,
+    TargetKind,
+    TargetRefV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
+from custom_messages.contracts.task_v1 import (
+    ACCESS_REQUEST_ID_KEY,
+    ACCESS_REQUEST_IDS_KEY,
+    Task,
+)
+from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_WAITING,
+    WAITING,
     RunPieceV1,
     ToolSetupRunV1,
-    WAITING,
 )
-from custom_messages.contracts.access_v2 import AccessLevel, AccessReviewChoice, TargetKind, TargetRefV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import ACCESS_REQUEST_ID_KEY, ACCESS_REQUEST_IDS_KEY, Task
-from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import FrameRefused, Receiver, VerifiedFrame, verify_frame
+from custom_messages.wire.frame import (
+    FrameRefused,
+    Receiver,
+    VerifiedFrame,
+    verify_frame,
+)
 from custom_messages.wire.trust import sign_state
 from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
-from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
+from protocol1_durable.durable_receiver import (
+    DeferDelivery,
+    DeliveryRefused,
+    DurableDelivery,
+)
+from storage.config import (
+    SqliteStorageSettings,
+    StorageSettings,
+    resolve_storage_settings,
+)
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from tests import message_contract_support as fixtures
@@ -167,7 +194,7 @@ def _make_agent(
         pending_work=AgentPendingWorkState(task=None),
         continue_pending_work=AsyncMock(),
         mid_turn_steering={},
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         logger=logging.getLogger(f"test.{agent_id}"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
@@ -702,7 +729,7 @@ async def test_c02_set_up_tools_run_deferred_during_pending_custody_takeover(acc
     assert new_lead.task_manager.get_task_info("task_setup_1") is None
 
     takeover_in_flight = {"task_setup_1": "lead-old"}
-    new_lead._protocol1_custody_coordinator = SimpleNamespace(
+    new_lead.protocol1.custody_coordinator = SimpleNamespace(
         pending_takeover_from_holder=lambda tid: takeover_in_flight.get(tid)
     )
 
@@ -1057,7 +1084,7 @@ async def test_end_to_end_bridge_control_delivery_and_replay_ledger(access_env, 
         on_admitted=lambda: None,
         clock=lambda: clock.now,
     )
-    agent._protocol1_work_bridge = bridge
+    agent.protocol1.work_bridge = bridge
 
     verified_ok, raw_ok = _sign_and_verify_access_decision(
         clock=clock,
@@ -1486,7 +1513,7 @@ async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recove
     # Pre-adoption lookup returns None because source_owner_agent_id is None, while any_pending returns lead-old-f2!
     assert real_custody_coord.pending_takeover_from_holder("task_f2_pa") is None
     assert real_custody_coord.any_pending_takeover_from_holder("task_f2_pa") == "lead-old-f2"
-    new_lead._protocol1_custody_coordinator = real_custody_coord
+    new_lead.protocol1.custody_coordinator = real_custody_coord
 
     verified, _ = _sign_and_verify_access_decision(
         clock=clock,

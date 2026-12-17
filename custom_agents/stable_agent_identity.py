@@ -21,7 +21,7 @@ Remaining takeover paths and why they stay (C10):
   ``released``) never trigger reassignment: the host waits boundedly and keeps
   the persisted ID so ``sessions.open`` retries cleanly.
 - **Ephemeral workers and retired configured slots:** dynamically launched pool,
-  scheduled, and replacement workers (``_worker_launch is not None``) keep
+  scheduled, and replacement workers (``protocol1.worker_launch is not None``) keep
   launch-time IDs, and configured slots removed from config are retired at
   startup so ``orphaned_work_takeover`` replaces permanently retired/gone agents.
 """
@@ -96,7 +96,7 @@ def stable_identity_slot(
 
     if "id" in getattr(agent, "model_fields_set", set()):
         return None
-    if getattr(agent, "_worker_launch", None) is not None:
+    if agent.protocol1.worker_launch is not None:
         return None
     team_id = str(getattr(agent, "team_id", "") or "").strip()
     agent_type = str(getattr(agent, "named_agent_type", "") or "").strip()
@@ -381,7 +381,7 @@ def _is_takeover_replacement_for_owner(
     the lead's own grace check) bypasses the own-start grace.
     """
 
-    launch = getattr(agent, "_worker_launch", None)
+    launch = agent.protocol1.worker_launch
     if launch is None or getattr(launch, "source", None) != "delegation":
         return False
     launch_id = getattr(launch, "launch_id", None)

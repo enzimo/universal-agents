@@ -568,7 +568,7 @@ async def enqueue_internal_improvement_job(
     meta.gateway_context.schedule_owner_agent_id = getattr(agent, "id", None)
     # System work for no person, naming this schedule: cross-process protocol 1 dispatches
     # require a real per-run root_task token bound to task.task_id (C04). Never dispatch unsigned.
-    require_wire_token = getattr(agent, "_protocol1_work_bridge", None) is not None
+    require_wire_token = agent.protocol1.work_bridge is not None
     if not await sign_system_run_async(
         agent,
         meta,

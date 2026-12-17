@@ -171,7 +171,7 @@ def _delegation_type_is_registered(self, named_agent_type: str) -> bool:
 
     if named_agent_type in (self.named_agent_type_queue_map or {}):
         return True
-    runtime = getattr(self, "_local_team_runtime", None)
+    runtime = self.protocol1.local_team_runtime
     if runtime is None or named_agent_type not in runtime.agent_types():
         return False
     self.named_agent_type_queue_map[named_agent_type] = f"{self.team_id}_{named_agent_type}"
@@ -437,7 +437,7 @@ async def _create_subtask_request(
         agent_id=self.id,
         team_id=self.team_id,
         named_agent_type_queue_map=self.named_agent_type_queue_map,
-        agent_id_by_name=self._agent_id_by_name,
+        agent_id_by_name=self.runtime_housekeeping.agent_id_by_name,
         logger=self.logger,
     )
     try:

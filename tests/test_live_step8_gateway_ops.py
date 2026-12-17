@@ -43,10 +43,21 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+from access_control.authority_verifier import (
+    AuthorityTokenVerifier,
+    use_process_verifier,
+)
 from access_control.people_directory import PeopleDirectory
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.control_runtime import register_protocol1_stop_executor_hook
 from custom_agents.conversation_store import ConversationStore
+from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.protocol1_control_work import (
     DecodedTaskSteer,
     DecodedTaskStop,
@@ -61,11 +72,20 @@ from custom_agents.requester_waits import (
     INTERRUPT_REQUEST_EVENT,
     INTERRUPT_WAITS_ON_REQUESTER_KEY,
 )
+from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
-from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry, TaskSteeringInterruptRecord
+from custom_messages.contracts.task_v1 import (
+    Task,
+    TaskHistoryEntry,
+    TaskSteeringInterruptRecord,
+)
 from custom_messages.enums import (
     MessageMetaType,
     ObjectiveStatus,
@@ -84,40 +104,41 @@ from custom_transport.protocol1.authority_tokens import (
 )
 from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.knowledge_blobs import ClientBlobStore
 from custom_transport.protocol1.live import LiveHost, Receiver, Unsupported, utc_now
 from custom_transport.protocol1.state_records import StateRecords
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from ua_kernel.instance_layout import InstanceLayout
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
-from custom_agents.heartbeat_store import HeartbeatStore
-from custom_agents.schedule_store import ScheduleStore
 from storage.objective_repository import create_objective_repository
 from storage.objective_work_repository import create_objective_work_repository
 from storage.person_departure_repository import PersonDepartureRepository
 from storage.plan_repository import create_plan_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import (
+    Protocol1ReplayLedger,
+    ReplayAdmission,
+    ReplayStatus,
+)
 from storage.runtime_state_repository import create_runtime_state_repository
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.blobs import BlobOperations, BlobService
 from team_services.custody import TeamCustodyService
 from team_services.custody_operations import CustodyOperations
-from team_services.objectives import ObjectiveOperations
 from team_services.dead_letters import (
     DeadLetterService,
     TeamPersonDataOperations,
     TeamPersonDepartureService,
 )
+from team_services.objectives import ObjectiveOperations
 from team_services.person_standing import PersonStandingOperations
-from team_services.service import OperationFamily
 from team_services.person_steering import PersonSteeringService
+from team_services.service import OperationFamily
 from team_services.stream_withdrawal import StreamWithdrawalService
 from team_services.task_activity import TaskActivityReader
 from team_services.tasks import TaskOperations, TeamTaskStopper
@@ -151,11 +172,7 @@ from tests.test_live_step7b_stops_handbacks import (
 )
 from tests.test_step8_objectives_operations import _seed_objective
 from tests.test_step8_people_set_standing import _seed_schedule
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -587,19 +604,23 @@ def _make_worker_stub(
         task_manager=tm,
         logger=logging.getLogger(logger_name),
         _protocol1_control_coordinator=control,
-        _protocol1_custody_coordinator=coord,
+        protocol1=AgentProtocol1Collaborators(
+            custody_coordinator=coord,
+            work_bridge=None,
+        ),
         _team_custody_repository=custody_repo,
-        _protocol1_work_bridge=None,
         team_comms=None,
         deferred_inbox=None,
         _active_turn_registry=None,
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         notify_context_after_turn=AsyncMock(),
         finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            agent_id_by_name={},
+            stop_reasons_by_task_id={},
+            stop_reply_owner_counts={},
+        ),
         turn_execution=AgentTurnExecutionState(
             pending_proactive_task_steering={},
             pending_interrupt_responses={},
@@ -743,7 +764,7 @@ async def _start_agent_bridge(
         team_lead_id_provider=lambda: LEAD_AGENT_ID,
     )
     if agent_stub is not None:
-        agent_stub._protocol1_work_bridge = bridge
+        agent_stub.protocol1.work_bridge = bridge
     await _run_in_stack(
         stack,
         lambda stop: bridge.run(SimpleNamespace(live=live, identity=identity, nc=nc), stop),
@@ -1944,9 +1965,9 @@ async def test_live_step8_people_set_standing_stops_work_transfers_schedules_and
         # personal memory, conversation turn, and owned UA1_BLOBS object while Alice is ACTIVE!
         from access_control.held_person_folders import restore_folder
         from custom_transport.protocol1.blobs import BlobDeleted
-        from ua_kernel.instance_layout import person_folder_name
         from storage.pinned_memory_repository import create_pinned_memory_repository
         from tests.memory_support import SYSTEM_MEMORY_WRITER
+        from ua_kernel.instance_layout import person_folder_name
 
         alice_ws = ts["layout"].person_dir(ALICE_ID)
         alice_ws.mkdir(parents=True, exist_ok=True)

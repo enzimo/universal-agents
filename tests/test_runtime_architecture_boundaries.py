@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import ast
 import collections
-from functools import cache
-from pathlib import Path
 import re
 import subprocess
 import sys
+from functools import cache
+from pathlib import Path
 
 import pytest
 import yaml
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1596,71 +1595,19 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
     ),
 }
 FROZEN_R1_PRIVATE_FIELD_SITES_BY_MODULE: dict[str, int] = {
-    "custom_agents.access_request_runtime": 2,
-    "custom_agents.agent_host": 5,
-    "custom_agents.agent_instantiation_service": 10,
-    "custom_agents.agent_liveness": 5,
-    "custom_agents.agent_team_runtime": 4,
-    "custom_agents.contract_drain": 4,
-    "custom_agents.contract_drain_state": 1,
-    "custom_agents.control_runtime": 9,
-    "custom_agents.custody_loss": 3,
-    "custom_agents.delegated_work_runtime": 1,
-    "custom_agents.delegation_wake": 1,
-    "custom_agents.execution_lanes_runtime": 1,
-    "custom_agents.lease_loss_wind_down": 9,
-    "custom_agents.liveness_observation": 3,
-    "custom_agents.local_schedule_policy": 1,
-    "custom_agents.local_schedule_upgrade": 2,
+    "custom_agents.agent_liveness": 1,
     "custom_agents.manager_bootstrap_runtime": 1,
-    "custom_agents.memory_review_cleanup_runtime": 1,
-    "custom_agents.orphaned_work_takeover": 7,
-    "custom_agents.paused_wait_resume": 2,
-    "custom_agents.pending_report_runtime": 1,
-    "custom_agents.pool_intake": 2,
-    "custom_agents.protocol1_control_work": 1,
-    "custom_agents.protocol1_work": 14,
-    "custom_agents.provider_limits": 1,
-    "custom_agents.runtime_recovery": 6,
-    "custom_agents.schedule_definition_identity": 1,
-    "custom_agents.schedule_occurrences": 1,
-    "custom_agents.schedule_worker_controller": 5,
-    "custom_agents.schedule_worker_inspection": 2,
-    "custom_agents.schedule_worker_settings": 1,
-    "custom_agents.scheduled_run_contexts": 1,
-    "custom_agents.scheduled_runtime": 5,
-    "custom_agents.skill_catalog_runtime": 1,
-    "custom_agents.stable_agent_identity": 2,
-    "custom_agents.stale_schedules": 1,
+    "custom_agents.scheduled_runtime": 1,
     "custom_agents.strands_agent": 6,
-    "custom_agents.strands_team": 4,
-    "custom_agents.subtask_watchdog_runtime": 6,
-    "custom_agents.task_admission_runtime": 1,
     "custom_agents.task_manager_ports": 6,
     "custom_agents.task_manager_terminalization": 1,
-    "custom_agents.task_queue_notifications": 1,
     "custom_agents.task_queue_safety": 4,
     "custom_agents.task_state_transitions": 4,
-    "custom_agents.task_steering_runtime": 2,
-    "custom_agents.task_terminalization_runtime": 4,
-    "custom_agents.team_directory": 4,
-    "custom_agents.timed_wait_runtime": 1,
-    "custom_agents.turn_action_outbox_runtime": 1,
-    "custom_agents.turn_failure_runtime": 1,
-    "custom_agents.turn_registry": 1,
-    "custom_agents.worker_handback_runtime": 3,
-    "custom_agents.worker_interruption_escalation": 1,
-    "custom_agents.worker_pool_controller": 18,
-    "custom_agents.worker_pool_reviews": 1,
-    "custom_tools.providers._runtime": 1,
-    "custom_tools.providers.agent_management": 1,
     "custom_tools.providers.context_memory": 2,
-    "custom_tools.providers.diagnostics": 1,
     "custom_tools.providers.heartbeat": 1,
-    "custom_tools.providers.worker_pools": 3,
 }
-MAX_R1_PRIVATE_FIELD_CHANNELS = 64
-MAX_R1_PRIVATE_FIELD_SITES = 196
+MAX_R1_PRIVATE_FIELD_CHANNELS = 10
+MAX_R1_PRIVATE_FIELD_SITES = 27
 
 
 def _collect_owner_private_fields(trees_by_module: dict[str, ast.AST]) -> dict[str, set[str]]:
@@ -3668,6 +3615,51 @@ _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = _PHASE3A_ALL_PRIVATE_N
         "_resolved_max_tool_calls_per_task",
         "_finalize_conversation_turn",
         "_notify_context_after_turn",
+        # Checkpoint 4 migrated: Protocol1Collaborators (9) + AgentWorkerPoolState (6) +
+        # AgentRuntimeHousekeepingState (11) + _parse_iso_timestamp + 16 promoted methods.
+        "_agent_host",
+        "_protocol1_work_bridge",
+        "_protocol1_custody_coordinator",
+        "_custody_release",
+        "_local_team_runtime",
+        "_worker_launch",
+        "_worker_ready",
+        "_queue_pressure_notifications",
+        "_lease_loss_wind_down",
+        "_pool_draining",
+        "_pool_wait_started_at",
+        "_pool_missing_consumers_in_row",
+        "_pool_rate_limited_types",
+        "_pool_refusals_in_row",
+        "_worker_pool_snapshot",
+        "_liveness_observation",
+        "_agent_id_by_name",
+        "_ambiguous_team_names",
+        "_agent_row_prune_after",
+        "_decided_access_check_after",
+        "_orphaned_work_check_after",
+        "_orphaned_work_takeovers",
+        "_stop_reasons_by_task_id",
+        "_stop_reply_owner_counts",
+        "_untracked_subtask_warnings",
+        "_consume_stop_reason",
+        "_parse_iso_timestamp",
+        "_adopt_agent_id",
+        "_apply_task_processing_result",
+        "_build_team_routing_prompt_context",
+        "_ensure_nats_transport_adapter",
+        "_ensure_request_timezone",
+        "_handle_after_action_report",
+        "_handle_secure_credential_collection_result",
+        "_handle_task_request",
+        "_recovery_retry_deadline_seconds",
+        "_refresh_self_agent_state",
+        "_report_record_state",
+        "_resume_parent_task_if_ready",
+        "_runtime_resume_directive",
+        "_schedule_after_action_report_batch_review",
+        "_schedule_provider_cooldown_retry",
+        "_send_task_error_response",
     }
 )
 

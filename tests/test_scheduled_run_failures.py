@@ -14,6 +14,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents.access_workflow_runtime import WorkflowCompletionRefused
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.scheduled_run_failures import report_failing_scheduled_runs
 from custom_agents.stuck_work import RECOVERED_NOTICE_REASON
 from custom_agents.turn_failure_runtime import fail_task_after_turn_error
@@ -27,10 +32,6 @@ from tests.broker_access_support import (
 )
 from tests.scheduled_run_support import ANN, SCHEDULE_ID, TEAM, build_world
 from tests.test_schedule_final_runs import start_final_run
-from custom_agents.agent_runtime_state import (
-    AgentStoreRegistry,
-    AgentStrandsRuntimeState,
-)
 
 DAILY = 86_400_000
 NAME = "Starship launch check"
@@ -129,9 +130,9 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
     worker = SimpleNamespace(
         id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
         task_manager=world.tasks, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(), notify_context_after_turn=AsyncMock(),
+        send_task_error_response=AsyncMock(), notify_context_after_turn=AsyncMock(),
         logger=logging.getLogger("workflow-refusal"), strands_runtime=AgentStrandsRuntimeState(strands_agent=None),
-        _custody_release=None,
+        protocol1=AgentProtocol1Collaborators(custody_release=None),
         stores=AgentStoreRegistry(
             conversation_store=None,
             conversation_compactor=None,
@@ -147,7 +148,7 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
         worker, task_id, world.tasks.get_task_info(task_id), refusal,
     ))
 
-    assert reply in worker._send_task_error_response.await_args.args[3]  # the run's own requester
+    assert reply in worker.send_task_error_response.await_args.args[3]  # the run's own requester
     messages = report(world)
     sent_notices = notices(world, "usr_admin", roles=("admin",)) if work == "team" else notices(world)
     assert len(messages) == (1 if work == "person" else 0) and len(sent_notices) == 1

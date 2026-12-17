@@ -26,14 +26,25 @@ from custom_agents.agent_host import (
 )
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
 )
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_agents.stable_agent_identity import ROLE_LEAD, ROLE_WORKER, lead_identity_slot, worker_identity_slot
+from custom_agents.stable_agent_identity import (
+    ROLE_LEAD,
+    ROLE_WORKER,
+    lead_identity_slot,
+    worker_identity_slot,
+)
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import PROTOCOL
-from custom_messages.wire.partitions import OWNED, RELEASED, agent_partition, partition_owner_key
+from custom_messages.wire.partitions import (
+    OWNED,
+    RELEASED,
+    agent_partition,
+    partition_owner_key,
+)
 from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
 from custom_transport.protocol1.host_keys import ensure_authority_keys, ensure_host_keys
 from custom_transport.protocol1.host_partitions import (
@@ -51,7 +62,10 @@ from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import RequestRefused
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.runtime_state_repository import STABLE_IDENTITY_ACTIVE, STABLE_IDENTITY_RETIRED
+from storage.runtime_state_repository import (
+    STABLE_IDENTITY_ACTIVE,
+    STABLE_IDENTITY_RETIRED,
+)
 from ua_kernel.instance_layout import InstanceLayout
 
 INSTALLATION = "inst_host_part"
@@ -399,7 +413,7 @@ def _make_fake_agent(
         "named_agent_type": agent_type,
         "is_team_lead": is_team_lead,
         "model_fields_set": set(),
-        "_worker_launch": None,
+        "protocol1": AgentProtocol1Collaborators(),
         "turn_execution": AgentTurnExecutionState(runtime_loop=asyncio.get_running_loop()),
         "should_exit": asyncio.Event(),
         "logger": logging.getLogger(f"test.{agent_id}"),
@@ -426,6 +440,8 @@ def _attach_hosted(
         agent.should_exit = asyncio.Event()
     if not hasattr(agent, "turn_execution"):
         agent.turn_execution = AgentTurnExecutionState()
+    if not hasattr(agent, "protocol1"):
+        agent.protocol1 = AgentProtocol1Collaborators(worker_ready=True)
     hosted = _HostedAgent(
         agent,
         agent_type,
@@ -658,8 +674,8 @@ async def test_launch_and_startup_agent_ids_draw_in_owned_partitions_and_spread_
             id=outside_id,
             team_id=TEAM,
             model_fields_set=set(),
-            _worker_launch=None,
-            _adopt_agent_id=lambda new_id: adopted.append(new_id),
+            protocol1=AgentProtocol1Collaborators(worker_launch=None),
+            adopt_agent_id=lambda new_id: adopted.append(new_id),
         )
         await assign_partition_agent_id(fake_agent, SimpleNamespace(nats_connection=None))
         assert len(adopted) == 1
@@ -672,8 +688,8 @@ async def test_launch_and_startup_agent_ids_draw_in_owned_partitions_and_spread_
             id=outside_id,
             team_id=TEAM,
             model_fields_set={"id"},
-            _worker_launch=None,
-            _adopt_agent_id=lambda new_id: adopted_pinned.append(new_id),
+            protocol1=AgentProtocol1Collaborators(worker_launch=None),
+            adopt_agent_id=lambda new_id: adopted_pinned.append(new_id),
         )
         await assign_partition_agent_id(pinned_agent, SimpleNamespace(nats_connection=None))
         assert adopted_pinned == []
@@ -764,14 +780,14 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
         team_id=TEAM,
         named_agent_type="Researcher",
         model_fields_set=set(),
-        _worker_launch=None,
+        protocol1=AgentProtocol1Collaborators(worker_launch=None),
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(context_engine=ctx),
         logger=None,
     )
 
-    UniversalAgent._adopt_agent_id(fake, "agent_998877665544")  # type: ignore[arg-type]
+    UniversalAgent.adopt_agent_id(fake, "agent_998877665544")  # type: ignore[arg-type]
 
     assert fake.id == "agent_998877665544"
     assert fake.name == "clever-fox-5544"
@@ -828,7 +844,7 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         is_team_lead=False,
         authorization_config={"enabled": False},
         model_fields_set=set(),
-        _worker_launch=None,
+        protocol1=AgentProtocol1Collaborators(worker_launch=None),
         task_manager=tm,
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(
@@ -864,7 +880,7 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
     assert initial_offloader.storage.agent_id == "agent_old00001"
     assert fake.strands_runtime.strands_agent.conversation_manager.storage.agent_id == "agent_old00001"
 
-    UniversalAgent._adopt_agent_id(fake, "agent_new99999")  # type: ignore[arg-type]
+    UniversalAgent.adopt_agent_id(fake, "agent_new99999")  # type: ignore[arg-type]
 
     rebuilt_offloader = next(h for h in fake.strands_runtime.strands_agent.hooks if isinstance(h, TaskAwareToolResultOffloader))
     assert rebuilt_offloader is not initial_offloader
@@ -939,7 +955,11 @@ async def test_rejoin_resets_usable_partitions_and_wakes_coordinator_to_reacquir
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
         from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+        from custom_messages.wire.models import (
+            CertificateDocument,
+            ConnectionCredential,
+            HostRenewReplyOk,
+        )
 
         renew_requests.append(body)
         conn_doc = {"jwt": "renew-jwt", "expires_at": _ts(cluster.now + timedelta(seconds=600))}
@@ -986,7 +1006,11 @@ async def test_routine_renew_if_due_updates_usable_partitions_and_sync_refreshes
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
         from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+        from custom_messages.wire.models import (
+            CertificateDocument,
+            ConnectionCredential,
+            HostRenewReplyOk,
+        )
 
         assert body["partitions"] == [1, 3]
         assert "new_nats_public_key" not in body
@@ -1063,7 +1087,11 @@ async def test_renewal_paused_covers_pending_release_and_step3_retry_backoff_and
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
         from custom_messages.wire.frame import ReplayKey, VerifiedFrame
-        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+        from custom_messages.wire.models import (
+            CertificateDocument,
+            ConnectionCredential,
+            HostRenewReplyOk,
+        )
 
         seen_bodies.append(body)
         conn_doc = {"jwt": "j-shrink", "expires_at": _ts(cluster.now + timedelta(seconds=600))}
@@ -1447,7 +1475,7 @@ async def test_f14_agent_instantiation_service_and_universal_agent_partition_id_
         # Ensure early_agent starts in a non-owned partition so assign_partition_agent_id must adopt a new ID.
         if agent_partition(TEAM, early_agent.id, PARTITIONS) in owned:
             other_p = next(p for p in range(PARTITIONS) if p not in owned)
-            early_agent._adopt_agent_id(draw_agent_id(TEAM, [other_p], PARTITIONS, prefix="agent"))
+            early_agent.adopt_agent_id(draw_agent_id(TEAM, [other_p], PARTITIONS, prefix="agent"))
             early_agent.model_fields_set.discard("id")
         fake_adapter = SimpleNamespace(nats_connection=SimpleNamespace())
         monkeypatch.setattr(process, "ensure_started", lambda nc: None)
@@ -1583,14 +1611,14 @@ async def test_c07_open_session_recovers_when_kept_unowned_partition_is_claimed_
         kept_id,
         name=f"Researcher-{kept_id[-4:]}",
         task_manager=SimpleNamespace(runtime_state_store=store),
-        _protocol1_work_bridge=SimpleNamespace(agent_id=kept_id),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(agent_id=kept_id)),
     )
 
     def _adopt(new_id: str) -> None:
         adopted_ids.append(new_id)
         agent.id = new_id
 
-    agent._adopt_agent_id = _adopt
+    agent.adopt_agent_id = _adopt
     rebuilt_bridges: list[str] = []
 
     def _rebuild_bridge() -> Any:
@@ -1598,7 +1626,7 @@ async def test_c07_open_session_recovers_when_kept_unowned_partition_is_claimed_
         return SimpleNamespace(agent_id=str(agent.id))
 
     hosted = _attach_hosted(
-        process, agent, work_bridge=agent._protocol1_work_bridge, rebuild_work_bridge=_rebuild_bridge, with_left=True
+        process, agent, work_bridge=agent.protocol1.work_bridge, rebuild_work_bridge=_rebuild_bridge, with_left=True
     )
 
     open_requests: list[str] = []
@@ -1629,7 +1657,7 @@ async def test_c07_open_session_recovers_when_kept_unowned_partition_is_claimed_
     new_id = open_requests[1]
     assert new_id != kept_id and agent_partition(TEAM, new_id, PARTITIONS) == 0
     assert adopted_ids == [new_id] and rebuilt_bridges == [new_id]
-    assert hosted.work_bridge.agent_id == new_id and agent._protocol1_work_bridge.agent_id == new_id
+    assert hosted.work_bridge.agent_id == new_id and agent.protocol1.work_bridge.agent_id == new_id
     assert kept_id not in process.agents and process.agents[new_id] is hosted
     assert kept_id in agent._recovered_previous_agent_ids
     old_row = store.get_stable_agent_identity_by_agent_id(team_id=TEAM, agent_id=kept_id)
@@ -1726,7 +1754,7 @@ async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rena
         agent_type="TeamLead",
         is_team_lead=True,
         store=store,
-        _adopt_agent_id=lambda _nid: (_ for _ in ()).throw(ValueError("simulated adopt failure")),
+        adopt_agent_id=lambda _nid: (_ for _ in ()).throw(ValueError("simulated adopt failure")),
     )
     hosted_fail = _attach_hosted(process, failing_agent, "TeamLead", with_left=True)
     with caplog.at_level(logging.WARNING, logger="test.c09.guard"):
@@ -2096,7 +2124,7 @@ async def test_handover_and_shrinking_renewals_stop_gone_lead_drains_before_key_
     bridge = _RecordingBridge()
     _attach_hosted(
         process,
-        SimpleNamespace(id=lead_p3, _protocol1_work_bridge=bridge),
+        SimpleNamespace(id=lead_p3, protocol1=AgentProtocol1Collaborators(work_bridge=bridge)),
         "TeamArchitect",
         session="s-lead",
         work_bridge=bridge,

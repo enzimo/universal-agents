@@ -158,7 +158,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
         },
     )
     await run(agent.task_manager.update_main_task_state, task_id, ProgressState.PAUSED, now_ts)
-    await agent._schedule_provider_cooldown_retry(task_info=task_info, retry_at=retry_at)
+    await agent.schedule_provider_cooldown_retry(task_info=task_info, retry_at=retry_at)
     agent.logger.warning(
         "The model provider refused calls; the worker waits before retrying its task and "
         "takes no new work. event=provider_limit_cooldown agent_id=%s agent_type=%s task_id=%s "

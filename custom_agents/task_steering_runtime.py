@@ -12,7 +12,7 @@ waits for the resumed turn. The decision is not always a tool call
 decision as JSON text), so this check is what keeps a final answer from going
 out before the guidance is read. Guidance that arrives after it is found when
 the task's result is applied
-(``task_message_runtime._apply_task_processing_result``), after the decision's
+(``task_message_runtime.apply_task_processing_result``), after the decision's
 actions were carried out, and the task runs again with it. A tool call
 resuming after its pause (``set_up_tools``, ``request_access``,
 ``apply_change``, any local Strands interrupt) is not a new call: it runs with
@@ -197,7 +197,7 @@ class StrandsInterruptedTurnSession:
     # the notes are still saved and the task's fresh turn reads them again.
     start_notes: Optional[TurnStartNotes] = None
     # True once ``_resume_interrupted_task_turn`` has popped the answer and is running
-    # the resumed turn. Keeps follow-up messages out of ``_pending_interrupt_responses``
+    # the resumed turn. Keeps follow-up messages out of ``turn_execution.pending_interrupt_responses``
     # while the session still holds ``strands`` for rotation tracking (C13).
     resuming: bool = False
     # Durable recovery directive written when an interrupt answer is taken for live resume (CON-3),
@@ -215,7 +215,7 @@ def _session_holders(agent: Any, parts: Any) -> list[str]:
     return sorted(
         session_task_id
         for session_task_id, session in dict(
-            agent.turn_execution.interrupted_turn_sessions or {}
+            agent.turn_execution.interrupted_turn_sessions
         ).items()
         if session.strands is parts
     )
@@ -989,7 +989,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         raise
     finally:
         end_turn(agent)
-        await agent._refresh_self_agent_state()
+        await agent.refresh_self_agent_state()
         if not shutdown_cancelled:
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
@@ -1155,7 +1155,7 @@ async def _finish_resumed_turn(
     """Apply a resumed turn's result to its task and free its Strands agent for later turns."""
 
     task_id = session.task_id
-    await agent._apply_task_processing_result(task_id, task_info, content)
+    await agent.apply_task_processing_result(task_id, task_info, content)
     agent.turn_execution.interrupted_turn_sessions.pop(task_id, None)
     _mark_strands_resumable(agent, resumed=session.strands)
     await agent.task_manager.operations_runtime.run(
@@ -1566,7 +1566,7 @@ class RuntimeSteeringPlugin:
             # C02: Even when mid-turn steering is disabled on a worker, session steering
             # (from team_services hold/decision or timeout fallback) must still be delivered.
             pending_items = (
-                (agent.turn_execution.pending_proactive_task_steering or {}).get(task_id, ())
+                agent.turn_execution.pending_proactive_task_steering.get(task_id, ())
                 if task_id
                 else ()
             )
@@ -1673,30 +1673,22 @@ def answers_waiting_question(agent: Any, task_info: Any) -> bool:
     """Whether a person's guidance for this task answers the question its turn paused on (C02, C13).
 
     True only while the task still awaits a requester's answer: never while an answer is
-    already queued in ``_pending_interrupt_responses``, while the resumed turn is running
+    already queued in ``turn_execution.pending_interrupt_responses``, while the resumed turn is running
     (``session.resuming`` or ``task_info.state in RUNNING_STATES``), or while the live
     session is paused solely on local waits (access decision, tool setup run, timed wait).
     """
 
     task_id = task_info.task.task_id
-    if (agent.turn_execution.pending_interrupt_responses or {}).get(task_id) is not None:
+    if agent.turn_execution.pending_interrupt_responses.get(task_id) is not None:
         return False
     if getattr(task_info, "state", None) in RUNNING_STATES:
         return False
-    session = (agent.turn_execution.interrupted_turn_sessions or {}).get(task_id)
+    session = agent.turn_execution.interrupted_turn_sessions.get(task_id)
     if session is not None:
         if getattr(session, "resuming", False):
             return False
         return any(not _is_local_wait(record) for record in session.interrupts)
     return waits_on_requester(task_info.task)
-
-
-def _processed_steering_ids(agent: Any) -> set[str]:
-    seen = agent.turn_execution.processed_task_steering_ids
-    if not isinstance(seen, set):
-        seen = set()
-        agent.turn_execution.processed_task_steering_ids = seen
-    return seen
 
 
 def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_attachments: Sequence[Mapping[str, Any]]) -> AnswerChannel:
@@ -1782,7 +1774,7 @@ async def apply_person_task_steer(
         raise DeliveryRefused("task_unknown", task_id=task_id)
     channel = _task_steer_answer_channel(agent, keep_files, decoded.attachments)
     conversation_id = getattr(getattr(task_info, "meta", None), "conversation_id", None)
-    seen = _processed_steering_ids(agent)
+    seen = agent.turn_execution.processed_task_steering_ids
     _saved, saved_keys = _saved_proactive_guidance(task_info)
     # Deduplicate already-taken answers before branching on answers_waiting_question /
     # mid_turn_steering_enabled so redeliveries after resume or restart do not trigger a
@@ -1847,11 +1839,7 @@ async def apply_person_task_steer(
         )
     assert accepted is not None
     seen.add(decoded.steer_id)
-    pending = agent.turn_execution.pending_proactive_task_steering
-    if not isinstance(pending, dict):
-        pending = {}
-        agent.turn_execution.pending_proactive_task_steering = pending
-    pending.setdefault(task_id, []).append(accepted)
+    agent.turn_execution.pending_proactive_task_steering.setdefault(task_id, []).append(accepted)
     schedule_pending_work(agent)
     return "guidance_applied"
 

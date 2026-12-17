@@ -27,7 +27,6 @@ import contextlib
 import functools
 import logging
 import threading
-import weakref
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -50,10 +49,7 @@ _LOGGER = logging.getLogger(__name__)
 _OPEN_LEAD_DECISION_STATES = ACTIVE_HOLD_SESSION_STATES
 _RECOVERY_WAKE_STATES = frozenset({STEERING_STATE_WITH_LEAD})
 
-_FALLBACK_COORDINATORS: weakref.WeakKeyDictionary[Any, LeadSteeringTurnCoordinator] = (
-    weakref.WeakKeyDictionary()
-)
-_FALLBACK_LOCK = threading.Lock()
+_COORDINATOR_INIT_LOCK = threading.Lock()
 
 
 async def _run_tm_op(manager: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -144,28 +140,15 @@ def get_lead_steering_coordinator(agent: Any) -> LeadSteeringTurnCoordinator:
     """Return the per-agent ``LeadSteeringTurnCoordinator``, creating it on first use."""
 
     existing = agent.turn_execution.lead_steering_coordinator
-    if isinstance(existing, LeadSteeringTurnCoordinator):
+    if existing is not None:
         return existing
-    with _FALLBACK_LOCK:
+    with _COORDINATOR_INIT_LOCK:
         existing = agent.turn_execution.lead_steering_coordinator
-        if isinstance(existing, LeadSteeringTurnCoordinator):
+        if existing is not None:
             return existing
-        try:
-            cached = _FALLBACK_COORDINATORS.get(agent)
-        except TypeError:
-            cached = None
-        if cached is not None:
-            return cached
         coord = LeadSteeringTurnCoordinator()
-        try:
-            agent.turn_execution.lead_steering_coordinator = coord
-            return coord
-        except Exception:  # noqa: BLE001
-            try:
-                _FALLBACK_COORDINATORS[agent] = coord
-            except TypeError:
-                pass
-            return coord
+        agent.turn_execution.lead_steering_coordinator = coord
+        return coord
 
 
 def record_lead_steering_decision(

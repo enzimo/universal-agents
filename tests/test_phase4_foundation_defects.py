@@ -17,9 +17,9 @@ Covers:
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,7 +31,9 @@ from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
     GatewayDeferredDeliverySettings,
 )
-from assistant_gateway.application.delivery_presentation import GatewayDeliveryPresentation
+from assistant_gateway.application.delivery_presentation import (
+    GatewayDeliveryPresentation,
+)
 from assistant_gateway.application.delivery_projection import (
     GatewayDeliveryProjection,
     GatewayDeliveryProjectionSettings,
@@ -42,11 +44,20 @@ from assistant_gateway.application.manager_client import (
     GatewayManagerClientSettings,
 )
 from assistant_gateway.application.request_service import GatewayRequestService
-from assistant_gateway.delivery_receipts import build_protocol1_delivery_receipt_dispatch
+from assistant_gateway.delivery_receipts import (
+    build_protocol1_delivery_receipt_dispatch,
+)
 from assistant_gateway.message_host import GatewayHostUnavailable
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents import task_message_runtime
 from custom_agents.agent_host import agent_record_state
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentTurnExecutionState,
+)
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.execution_lanes import parallel_lane
 from custom_agents.execution_lanes_runtime import ParallelLanes, run_parallel_lane
@@ -56,7 +67,11 @@ from custom_agents.team_view_reader import TeamViewReader
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import Receiver, verify_frame
@@ -72,21 +87,16 @@ from storage.protocol1_durable_repository import (
     Protocol1DurableOutboxRepository,
 )
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger
-from tests.task_work_support import TurnHost
-from tests.test_phase4_team_view import NOW, _make_agent, _setup_writer_env
 from tests.gateway_test_support import EmptyAttachments, SimpleIdGen
 from tests.protocol1_receiver_support import (
     INSTALLATION,
     TEAM,
     _BindOnlyFakeJetStream,
-    _FakeClock,
     _build_trust_and_hosts,
+    _FakeClock,
 )
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentTurnExecutionState,
-)
+from tests.task_work_support import TurnHost
+from tests.test_phase4_team_view import NOW, _make_agent, _setup_writer_env
 
 
 class _MemoryEventOutput:
@@ -307,8 +317,8 @@ def test_b2_c11_gateway_identity_provider_handles_disconnect_and_pre_join(tmp_pa
     """C11: Gateway's real _build_protocol1_work_bridge identity provider returns HostIdentity
     while disconnected after join, and raises GatewayHostUnavailable (not AssertionError) pre-join."""
 
-    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import _gateway_protocol1_work_bridge
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     clock = _FakeClock()
     _trust, gw_id, _lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(
@@ -797,7 +807,7 @@ def _make_b5_host(
             datetime.now(timezone.utc).isoformat(),
         )
 
-    monkeypatch.setattr(task_message_runtime, "_apply_task_processing_result", _apply_result)
+    monkeypatch.setattr(task_message_runtime, "apply_task_processing_result", _apply_result)
     monkeypatch.setattr(task_message_runtime, "finalize_conversation_turn", AsyncMock())
 
     host_ref: dict[str, _B5AgentHost] = {}
@@ -831,7 +841,7 @@ def _make_b5_host(
         named_agent_type="TeamLead",
         task_manager=manager,
         paused=False,
-        _worker_ready=True,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
         should_exit=asyncio.Event(),
         turn_execution=AgentTurnExecutionState(
             execution_lanes=lanes,
@@ -845,7 +855,7 @@ def _make_b5_host(
             owned_tasks=set(),
         ),
         logger=logging.getLogger("test.b5"),
-        _refresh_self_agent_state=_refresh_self_agent_state,
+        refresh_self_agent_state=_refresh_self_agent_state,
         drain_due_turn_action_outbox=_no_due_outbox,
         get_runtime_coordinator=lambda: empty_coordinator,
         turn_executor=SimpleNamespace(process_llm_interaction=_invoke_model),
@@ -1164,7 +1174,7 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
             id="lead_1",
             team_id=env["writer"].team_id,
             stores=AgentStoreRegistry(agent_state_store=state_store),
-            _agent_id_by_name={},
+            runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         )
         monkeypatch.setattr(agent_management, "get_agent_ref", lambda: caller)
 

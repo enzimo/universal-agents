@@ -193,13 +193,22 @@ def _process(agent_types: Iterable[str] = ("Researcher",), *, catalog: Optional[
 
 
 def _hosted(agent_id: str, agent_type: str = "Researcher") -> _HostedAgent:
-    from custom_agents.agent_runtime_state import AgentTurnExecutionState
+    from custom_agents.agent_runtime_state import (
+        AgentProtocol1Collaborators,
+        AgentRuntimeHousekeepingState,
+        AgentTurnExecutionState,
+        AgentWorkerPoolState,
+    )
 
     return _HostedAgent(
         SimpleNamespace(
             id=agent_id,
             named_agent_type=agent_type,
+            should_exit=asyncio.Event(),
             turn_execution=AgentTurnExecutionState(),
+            protocol1=AgentProtocol1Collaborators(worker_ready=True),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         ),
         agent_type,
         DEFINITION,
@@ -552,11 +561,11 @@ def test_startup_host_ids_are_bounded_and_distinguish_replica_labels():
 
 
 def test_production_host_factory_uses_the_launchers_limit_and_the_current_catalog(tmp_path, monkeypatch):
-    from custom_agents.agent_host import process_host_for, startup_agent_host_profile
     from custom_agents import agent_catalog
-    from ua_kernel.instance_layout import InstanceLayout
+    from custom_agents.agent_host import process_host_for, startup_agent_host_profile
     from docker.message_hosts import expected_host
     from installation_authority.expected_hosts import write_expected_hosts
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     catalog = {"TeamArchitect", "Researcher"}
@@ -618,10 +627,10 @@ def _make_pending_sign_host_env(tmp_path: Any) -> SimpleNamespace:
 
     from custom_transport.protocol1.host_keys import HostKeys
     from custom_transport.protocol1.identity import HostIdentity
-    from ua_kernel.instance_layout import InstanceLayout
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.runtime_state_repository import create_runtime_state_repository
     from tests import message_contract_support as fixtures
+    from ua_kernel.instance_layout import InstanceLayout
 
     installation = "install_example"
     team = "team_example"

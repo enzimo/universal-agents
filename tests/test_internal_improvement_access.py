@@ -33,6 +33,10 @@ import pytest
 from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
 from custom_agents import folder_access
 from custom_agents.access_runtime import decide_call, verified_person_id
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentStoreRegistry,
+)
 from custom_agents.code_access import CODE_SHELL_TOOL_ID, code_access
 from custom_agents.internal_improvement_runtime import (
     build_internal_improvement_schedule,
@@ -43,6 +47,7 @@ from custom_agents.memory_review_store import MemoryReviewStore
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_context_runtime import sign_system_escalation
 from custom_agents.task_manager import TaskManager
+from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
     ManagerEscalationContext,
@@ -51,20 +56,24 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, RequesterType, ScheduleManagementClass
+from custom_messages.enums import (
+    MessageMetaType,
+    RequesterType,
+    ScheduleManagementClass,
+)
 from custom_tools.non_interactive_file_tools import file_write
 from custom_tools.providers.memory import resolve_memory_review_job
-from custom_tools.providers.memory_review_inspection import get_memory_review_job, list_pending_memory_review_jobs
+from custom_tools.providers.memory_review_inspection import (
+    get_memory_review_job,
+    list_pending_memory_review_jobs,
+)
 from custom_tools.providers.schedules import (
     get_schedule_telemetry,
     list_scheduled_jobs,
     record_scheduled_run,
     update_scheduled_job,
 )
-from tests.task_work_support import acting_as, set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
-from ua_kernel.instance_layout import InstanceLayout
-from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import (
     broker_person_ref,
@@ -73,12 +82,10 @@ from tests.broker_access_support import (
     signed_task_token,
 )
 from tests.scheduled_run_support import bind_test_scheduler
+from tests.task_work_support import acting_as, set_agent_ref
 from tests.test_internal_improvement_runtime import _Manager, _Worker
 from tests.tool_result_support import tool_json
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-)
+from ua_kernel.instance_layout import InstanceLayout
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -479,7 +486,7 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
     escalation.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
 
     try:
-        await task_message_runtime._handle_task_request(
+        await task_message_runtime.handle_task_request(
             lead,
             Task(task_id="escalation_1", parent_task_id=parent_task_id, task_type=MessageMetaType.REQUEST),
             MessageHeader(from_agent_id="worker_1", response_routing_key="worker_1"),

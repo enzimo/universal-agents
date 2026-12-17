@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
 from pydantic import ValidationError
 
 from access_catalog.catalog import load_catalog
-from custom_agents.agent_runtime_state import AgentStrandsRuntimeState
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentStrandsRuntimeState,
+)
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.structured_llm_messages import (
@@ -31,7 +33,11 @@ from custom_agents.thread_records import (
 from custom_agents.tool_calling import CallToolHook
 from custom_agents.tool_index import ToolIndexHook, callable_functions
 from custom_agents.tool_loading import LoadedTools, shown_names
-from custom_agents.tool_presentation import NOTIFY_USER_NAME, topology_withheld_functions, withheld_functions
+from custom_agents.tool_presentation import (
+    NOTIFY_USER_NAME,
+    topology_withheld_functions,
+    withheld_functions,
+)
 from custom_agents.tool_sync import GrantToolSync, MCPServerSync, startup_tools
 from custom_agents.work_ledger import (
     LABEL_KIND_SUBTASK,
@@ -59,7 +65,11 @@ from custom_agents.worker_mediation import (
     try_forward_relayed_task_answer,
     try_propagate_relayed_question_closed,
 )
-from custom_messages.contracts.routing_v1 import ManagerEscalationContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    ManagerEscalationContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType
 from custom_tools.providers.communication import notify_user
@@ -163,7 +173,7 @@ def _fake_agent(
         default_tools=(),
         tool_filter={"tool_presentation": presentation},
         authorization_config={"enabled": auth_enabled},
-        _protocol1_work_bridge=SimpleNamespace(thread_store=_FakeThreadStore(thread_records)),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(thread_store=_FakeThreadStore(thread_records))),
         task_manager=SimpleNamespace(
             get_task_info=lambda _tid: None,
             storage_settings=storage,
@@ -338,7 +348,9 @@ def _verified_worker_frame(kind: str, body: dict[str, Any]) -> Any:
 
 def test_decode_and_render_all_typed_worker_question_purposes_fenced(tmp_path: Path) -> None:
     """A2: every typed worker task.question purpose decodes and renders all fields inside strict content fences."""
-    from custom_agents.prompt_context_sanitization import render_incoming_message_summary
+    from custom_agents.prompt_context_sanitization import (
+        render_incoming_message_summary,
+    )
     from custom_agents.protocol1_delegation import decode_agent_task_question
     from custom_agents.work_ledger import WorkLedger
     from custom_agents.worker_mediation import (
@@ -557,7 +569,7 @@ def _fake_lead_for_mediation(ledger: Any, bridge: Any) -> SimpleNamespace:
         team_id="team-main",
         is_team_lead=True,
         logger=logging.getLogger("test.mediation.lead"),
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         task_manager=SimpleNamespace(runtime_state_store=ledger._repository),
     )
 
@@ -1378,7 +1390,11 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
     """C14: Escalation task completes cleanly through complete_task and leaves_task_open is False."""
 
     from custom_agents.turn_action_outbox_runtime import _execute_turn_action_record
-    from custom_agents.turn_work_notes import action_starts_wait, decision_finishes_task, leaves_task_open
+    from custom_agents.turn_work_notes import (
+        action_starts_wait,
+        decision_finishes_task,
+        leaves_task_open,
+    )
 
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
     fake_batch = SimpleNamespace(batch_id="aar-batch-c20")
@@ -1412,16 +1428,21 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
             source_task_id=source_task_id,
             side_effects=None,
         )
+        from custom_agents.agent_runtime_state import (
+            AgentProtocol1Collaborators,
+            AgentRuntimeHousekeepingState,
+        )
+
         lead_kwargs: dict[str, Any] = {
             "id": "lead-1",
             "name": "Lead",
             "team_id": "team-main",
             "named_agent_type": "TeamLead",
             "is_team_lead": True,
-            "_protocol1_work_bridge": bridge,
+            "protocol1": AgentProtocol1Collaborators(work_bridge=bridge),
             "instance_config_path": None,
             "named_agent_type_queue_map": {},
-            "_agent_id_by_name": {},
+            "runtime_housekeeping": AgentRuntimeHousekeepingState(),
             "task_manager": SimpleNamespace(
                 runtime_state_store=ledger._repository,
                 operations_runtime=_DirectOps(),
@@ -1439,7 +1460,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
             "_suppress_post_activation_plan_bypass": _none_async,
         }
         if schedule_aar is not None:
-            lead_kwargs["_schedule_after_action_report_batch_review"] = schedule_aar
+            lead_kwargs["schedule_after_action_report_batch_review"] = schedule_aar
         return SimpleNamespace(**lead_kwargs), completed, marked
 
     def _esc_meta(root_tid: str, worker_tid: str, qid: str, worker_id: str) -> MessageMeta:
@@ -1701,7 +1722,7 @@ def test_c17_notify_user_predicate_logs_warning_when_thread_record_missing(caplo
     """C17: Missing TaskThreadRecord on a non-lead turn logs a structured warning rather than silently returning."""
 
     agent = SimpleNamespace(
-        id="worker-c17", team_id="team-main", is_team_lead=False, _protocol1_work_bridge=None, task_manager=None
+        id="worker-c17", team_id="team-main", is_team_lead=False, protocol1=AgentProtocol1Collaborators(work_bridge=None), task_manager=None
     )
     with caplog.at_level("WARNING", logger="custom_agents.tool_presentation"):
         withheld = topology_withheld_functions(agent, task_id="task-missing-record")
@@ -1906,12 +1927,12 @@ async def test_f7_outbound_escalation_encodes_typed_fields_and_routes_for_person
         id="worker-f7",
         team_id="team-main",
         is_team_lead=False,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             agent_id="worker-f7",
             team_id="team-main",
             send_task_report=_send_report,
             send_agent_task_question=_send_question,
-        ),
+        )),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
     )
     env = SimpleNamespace(

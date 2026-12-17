@@ -30,9 +30,12 @@ from access_control.starter_profiles import apply_starter_profile
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStoreRegistry,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
@@ -57,7 +60,6 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND, Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers import access as tools
-from tests.task_work_support import acting_as, bind_turn, set_agent_ref
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
@@ -65,6 +67,7 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
+from tests.task_work_support import acting_as, bind_turn, set_agent_ref
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -165,6 +168,9 @@ def make_agent(
         pending_work=AgentPendingWorkState(),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         continue_pending_work=AsyncMock(),
     )
     return agent
@@ -242,7 +248,7 @@ def test_a_workers_task_gets_what_the_team_lead_may_hand_on_and_restrictions_win
 async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(storage, tmp_path) -> None:
     worker = make_agent(storage, tmp_path)
     worker.mid_turn_steering = {}
-    worker._agent_id_by_name = {}
+    worker.runtime_housekeeping.agent_id_by_name = {}
     worker.named_agent_type_queue_map = {}
     worker.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -362,7 +368,7 @@ async def _waiting_on_request(storage, tmp_path):
     """A worker whose task waits on its access request, as request_access leaves it."""
     worker = make_agent(storage, tmp_path)
     worker.mid_turn_steering = {}
-    worker._agent_id_by_name = {}
+    worker.runtime_housekeeping.agent_id_by_name = {}
     worker.named_agent_type_queue_map = {}
     worker.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
@@ -534,7 +540,9 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
     reason of the one refused when applied, so the agent does not ask again for the same target."""
 
     from access_control.decisions import FolderTargetRefused
-    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.task_human_interaction_blockers import (
+        record_human_interaction_blocker,
+    )
     from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY
 
     reason = "Folder grants only open folders: 'data/reports/q1.csv' is a file."
@@ -577,7 +585,11 @@ async def test_a_batch_resumed_after_a_restart_learns_each_decision_and_the_refu
 def test_advance_approval_for_knowledge_pages_is_never_asked_for_one_use() -> None:
     """fn:knowledge_publish counts no one-time grant (access_control.knowledge_publish), so asking for one is refused."""
 
-    from custom_messages.contracts.access_v2 import GrantLifetime, TargetKind, TargetRefV1
+    from custom_messages.contracts.access_v2 import (
+        GrantLifetime,
+        TargetKind,
+        TargetRefV1,
+    )
     from custom_tools.providers.access import _refuse_one_time_only_tool
 
     publish = TargetRefV1(kind=TargetKind.TOOL, id="fn:knowledge_publish")
@@ -596,7 +608,9 @@ async def test_a3_missing_access_request_row_resumes_with_note_and_respects_cust
 
     import logging
 
-    from custom_agents.task_human_interaction_blockers import record_human_interaction_blocker
+    from custom_agents.task_human_interaction_blockers import (
+        record_human_interaction_blocker,
+    )
     from custom_messages.contracts.task_v1 import ACCESS_REQUEST_IDS_KEY
 
     # 1. Single missing row: lost custody does NOT treat the row as missing; held custody resumes with note.
@@ -608,13 +622,13 @@ async def test_a3_missing_access_request_row_resumes_with_note_and_respects_cust
 
     real_rebind = access_runtime.rebind_waiting_task_requests
     monkeypatch.setattr(access_runtime, "rebind_waiting_task_requests", lambda *_a, **_k: (None, []))
-    worker._decided_access_check_after = 0.0
+    worker.runtime_housekeeping.decided_access_check_after = 0.0
     assert await access_request_runtime.resume_decided_access_waits(worker, now=100.0) == 0
     assert worker.task_manager.get_task_info(task_id).state == ProgressState.WAITING
     assert get_human_interaction_blocker(worker.task_manager, task_id) is not None
 
     monkeypatch.setattr(access_runtime, "rebind_waiting_task_requests", real_rebind)
-    worker._decided_access_check_after = 0.0
+    worker.runtime_housekeeping.decided_access_check_after = 0.0
     with caplog.at_level(logging.WARNING):
         assert await access_request_runtime.resume_decided_access_waits(worker, now=200.0) == 1
     assert get_human_interaction_blocker(worker.task_manager, task_id) is None
@@ -644,13 +658,13 @@ async def test_a3_missing_access_request_row_resumes_with_note_and_respects_cust
         conn.commit()
 
     # Sibling second_id is still WAITING -> stays paused.
-    worker_b._decided_access_check_after = 0.0
+    worker_b.runtime_housekeeping.decided_access_check_after = 0.0
     assert await access_request_runtime.resume_decided_access_waits(worker_b, now=300.0) == 0
     assert mgr_b.get_task_info(task_b).state == ProgressState.WAITING
 
     # Decide sibling second_id -> now resumes with both the missing summary and the granted decision.
     assert reqs_b.decide(second_id, OWNER, AccessReviewChoice.APPROVE).status is AccessRequestStatus.GRANTED
-    worker_b._decided_access_check_after = 0.0
+    worker_b.runtime_housekeeping.decided_access_check_after = 0.0
     assert await access_request_runtime.resume_decided_access_waits(worker_b, now=400.0) == 1
     assert get_human_interaction_blocker(mgr_b, task_b) is None
     assert mgr_b.get_task_info(task_b).state == ProgressState.ACCEPTED

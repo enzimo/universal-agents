@@ -25,9 +25,14 @@ import pytest
 from custom_agents import control_runtime, task_terminalization_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentRuntimeHousekeepingState,
     AgentTurnExecutionState,
 )
-from custom_agents.execution_lanes import MAX_PARALLEL_LANES, lane_for_task, parallel_lane
+from custom_agents.execution_lanes import (
+    MAX_PARALLEL_LANES,
+    lane_for_task,
+    parallel_lane,
+)
 from custom_agents.execution_lanes_runtime import (
     ParallelLanes,
     parallel_lanes_with_work,
@@ -37,7 +42,10 @@ from custom_agents.lead_steering_runtime import (
     get_lead_steering_coordinator,
     request_priority_steering_turn,
 )
-from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
+from custom_agents.protocol1_control_work import (
+    DecodedTaskStop,
+    Protocol1ControlCoordinator,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_queue_safety import next_ready_task
 from custom_messages.contracts.routing_v1 import (
@@ -136,13 +144,14 @@ def _make_confirmed_p1_agent(
         task_manager=tm,
         team_comms=SimpleNamespace(send_message=send_mock or AsyncMock()),
         logger=logging.getLogger(__name__),
-        _stop_reasons_by_task_id={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            agent_id_by_name={},
+        ),
         finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
         _protocol1_team_custody_repo=custody_repo,
     )
-    agent._consume_stop_reason = lambda tid: agent._stop_reasons_by_task_id.pop(tid, None)
     return agent, tm, custody_repo, db_path
 
 
@@ -202,10 +211,12 @@ async def test_c31_confirmed_stop_keeps_unarchived_on_send_error_and_recovers_af
         task_manager=tm2,
         team_comms=SimpleNamespace(send_message=_send_reply),
         logger=logging.getLogger(__name__),
-        _stop_reasons_by_task_id={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(
+            stop_reasons_by_task_id={},
+            agent_id_by_name={},
+        ),
         finalize_conversation_turn=AsyncMock(),
         named_agent_type_queue_map={},
-        _agent_id_by_name={},
         _protocol1_team_custody_repo=custody_repo,
     )
 
@@ -461,7 +472,7 @@ async def test_f3_duplicate_task_stop_compensating_send_clears_awaiting_custody_
         custody_token=0,
     )
     assert task_id in real_coord._dropped_terminal_reply_meta
-    agent._protocol1_custody_coordinator = real_coord
+    agent.protocol1.custody_coordinator = real_coord
 
     comp_calls = {"count": 0}
 

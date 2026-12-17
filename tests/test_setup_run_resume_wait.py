@@ -20,21 +20,37 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents import paused_wait_resume, runtime_recovery, task_steering_runtime, tool_setup_run_runtime
+from custom_agents import (
+    paused_wait_resume,
+    runtime_recovery,
+    task_steering_runtime,
+    tool_setup_run_runtime,
+)
 from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
+    answer_held,
     clear_answered_blocker,
     get_human_interaction_blocker,
     record_human_interaction_blocker,
-    answer_held,
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.tool_setup_run_runtime import run_repository
+from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+from custom_messages.contracts.task_v1 import Task, TaskSteering
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskSteeringStatus,
+    TaskSteeringType,
+)
 from custom_messages.records.tool_setup_runs import (
     DONE,
     RUN_FINISHED,
@@ -43,9 +59,6 @@ from custom_messages.records.tool_setup_runs import (
     RunPieceV1,
     ToolSetupRunV1,
 )
-from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-from custom_messages.contracts.task_v1 import Task, TaskSteering
-from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
 
 TASK = "task-lead"
 AGENT_ID = "agent-lead"
@@ -87,9 +100,12 @@ def lead(tmp_path: Path) -> SimpleNamespace:
             running_turns={},
         ),
         strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
         is_executing=False,
         schedule_workers={},
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.setup_run_resume_wait"),
     )
 
@@ -770,7 +786,12 @@ def _starting_lead(tmp_path: Path, *, draining: bool) -> SimpleNamespace:
         deferred_inbox=SimpleNamespace(stored_team_id=AsyncMock(return_value=None),
                                        restore_role=AsyncMock(return_value=False),
                                        restore=AsyncMock(return_value=False)),
-        _recovery_retry_deadline_seconds=lambda: None, turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}, pending_interrupt_responses={}),     )
+        recovery_retry_deadline_seconds=lambda: None,
+        turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}, pending_interrupt_responses={}),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
+    )
     if draining:
         # The stricter drain of a pool worker, which holds back tasks it never started (critique C04); a lead's own
         # drain holds back nothing.
@@ -917,9 +938,9 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
         strands_runtime=AgentStrandsRuntimeState(),
         is_executing=False,
         schedule_workers={},
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.setup_run_c09"),
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         mid_turn_steering_config={},
     )
@@ -1020,6 +1041,7 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
     """F7: a setup run settled between stage_run's blocker write and interrupt_id save resumes immediately in start_run."""
 
     import threading
+
     from custom_tools.runtime_context import task_work
 
     woken: list = []
@@ -1046,9 +1068,9 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         strands_runtime=AgentStrandsRuntimeState(),
         is_executing=False,
         schedule_workers={},
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.f7"),
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         mid_turn_steering_config={},
     )
@@ -1161,7 +1183,7 @@ async def test_a2_unreadable_setup_run_recovery_fails_task_once_and_stops_retryi
 ) -> None:
     """A2: a schema-unreadable ToolSetupRunV1 row fails the task once cleanly and stops retrying."""
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-1"})
     _insert_unreadable_setup_run(lead, "run-old-1")
 
@@ -1174,8 +1196,8 @@ async def test_a2_unreadable_setup_run_recovery_fails_task_once_and_stops_retryi
     archived = lead.task_manager.get_task_from_db(TASK)
     assert archived is not None and archived["status"] == ProgressState.FAILED
     assert any(tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE in err for err in archived["main_task"].errors)
-    lead._send_task_error_response.assert_awaited_once()
-    assert lead._send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    lead.send_task_error_response.assert_awaited_once()
+    assert lead.send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
 
     warnings = [r for r in caplog.records if "event=tool_setup_run_unreadable_failed" in r.getMessage()]
     assert len(warnings) == 1
@@ -1185,7 +1207,7 @@ async def test_a2_unreadable_setup_run_recovery_fails_task_once_and_stops_retryi
     with caplog.at_level(logging.WARNING):
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 0
     assert caplog.records == []
-    assert lead._send_task_error_response.await_count == 1
+    assert lead.send_task_error_response.await_count == 1
 
 
 @pytest.mark.asyncio
@@ -1196,7 +1218,7 @@ async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
 
     import sqlite3
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     pause_on_setup(lead, "run-db-err", page=DONE)
     lead.turn_execution.interrupted_turn_sessions.clear()  # restart-style recovery resumes via note
     repo = run_repository(lead)
@@ -1218,7 +1240,7 @@ async def test_a2_unreadable_setup_run_ordinary_db_error_still_retries(
     assert "event=tool_setup_run_recovery_failed" in caplog.text
     assert get_human_interaction_blocker(lead.task_manager, TASK) is not None
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
 
     assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 1
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.ACCEPTED
@@ -1233,7 +1255,7 @@ async def test_f11_unreadable_setup_run_db_error_while_failing_keeps_blocker_and
 
     import sqlite3
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-db-f11"})
     _insert_unreadable_setup_run(lead, "run-old-db-f11")
     mgr = lead.task_manager
@@ -1252,7 +1274,7 @@ async def test_f11_unreadable_setup_run_db_error_while_failing_keeps_blocker_and
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS) == 0
     assert get_human_interaction_blocker(mgr, TASK) is not None
     assert mgr.get_task_info(TASK).state == ProgressState.WAITING
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
     assert "event=tool_setup_run_recovery_failed" in caplog.text
     assert "stage=fail_unreadable" in caplog.text
 
@@ -1261,7 +1283,7 @@ async def test_f11_unreadable_setup_run_db_error_while_failing_keeps_blocker_and
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=PASS + 120.0) == 0
     assert get_human_interaction_blocker(mgr, TASK) is None
     assert mgr.get_task_from_db(TASK)["status"] == ProgressState.FAILED
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -1303,7 +1325,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
             task_manager=manager,
             turn_execution=AgentTurnExecutionState(),
             strands_runtime=AgentStrandsRuntimeState(),
-            _send_task_error_response=AsyncMock(),
+            send_task_error_response=AsyncMock(),
             logger=logging.getLogger(f"test.{name}"),
         )
 
@@ -1330,7 +1352,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     assert await tool_setup_run_runtime.on_access_decided(lead_setup, decided) is True
     assert lead_setup.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
     assert get_human_interaction_blocker(lead_setup.task_manager, TASK) is None
-    lead_setup._send_task_error_response.assert_awaited_once()
+    lead_setup.send_task_error_response.assert_awaited_once()
 
     # 2. on_access_decided when an old unreadable row exists alongside an active access_request blocker returns False.
     lead_req = _make_lead("access-req")
@@ -1342,7 +1364,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
         assert await tool_setup_run_runtime.on_access_decided(lead_req, decided) is False
     assert "event=tool_setup_run_unreadable_skipped_for_access_decision" in caplog.text
     assert lead_req.task_manager.get_task_info(TASK).state == ProgressState.WAITING
-    lead_req._send_task_error_response.assert_not_awaited()
+    lead_req.send_task_error_response.assert_not_awaited()
 
     # 3. handle_tool_setup_result on an unreadable active setup run fails the task cleanly without raising.
     lead_page = _make_lead("page-result")
@@ -1361,7 +1383,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     await handle_tool_setup_result(lead_page, page_result, info_p.header, info_p.meta)
     assert lead_page.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
     assert get_human_interaction_blocker(lead_page.task_manager, TASK) is None
-    lead_page._send_task_error_response.assert_awaited_once()
+    lead_page.send_task_error_response.assert_awaited_once()
 
     # 4. advance on an unreadable setup run fails the task cleanly without raising.
     lead_adv = _make_lead("advance-old")
@@ -1370,7 +1392,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     assert await tool_setup_run_runtime.advance(lead_adv, "run-old-adv") is False
     assert lead_adv.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
     assert get_human_interaction_blocker(lead_adv.task_manager, TASK) is None
-    lead_adv._send_task_error_response.assert_awaited_once()
+    lead_adv.send_task_error_response.assert_awaited_once()
 
     # 5. An older unreadable row on the same task must NOT kill a newer valid setup run; terminal task returns NO_RUN.
     lead_mixed = _make_lead("mixed-runs")
@@ -1403,7 +1425,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
     applied_mixed = await tool_setup_run_runtime.apply_page_result(lead_mixed, page_result)
     assert applied_mixed.outcome is tool_setup_run_runtime.PageResultOutcome.NO_RUN
     assert lead_mixed.task_manager.get_task_info(TASK).state == ProgressState.WAITING
-    lead_mixed._send_task_error_response.assert_not_awaited()
+    lead_mixed.send_task_error_response.assert_not_awaited()
 
     lead_term = _make_lead("terminal-page")
     _insert_unreadable_setup_run(lead_term, "run-old-term")
@@ -1430,7 +1452,7 @@ async def test_c01_unreadable_historical_row_does_not_block_matching_decision_or
     )
     from custom_messages.contracts.credentials_v1 import ToolSetupResultV1
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     _insert_unreadable_setup_run(lead, "run-old-finished", status="finished")
     run_repository(lead).create(
         ToolSetupRunV1(
@@ -1485,7 +1507,7 @@ async def test_c01_unreadable_historical_row_does_not_block_matching_decision_or
     assert after_decision is not None
     assert after_decision.pieces[0].status == DONE
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
 
     matching_page = ToolSetupResultV1(
         setup_request_id="setup-req-new-readable",
@@ -1502,7 +1524,7 @@ async def test_c01_unreadable_historical_row_does_not_block_matching_decision_or
     assert after_page is not None
     assert after_page.pieces[1].status == DONE
     assert lead.task_manager.get_task_info(TASK).state == ProgressState.WAITING
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1519,7 +1541,7 @@ async def test_c02_c14_unreadable_setup_run_fail_post_write_error_still_notifies
 
     from custom_agents.task_manager_terminalization import saved_as_terminal
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-post"})
     _insert_unreadable_setup_run(lead, "run-old-post")
 
@@ -1546,8 +1568,8 @@ async def test_c02_c14_unreadable_setup_run_fail_post_write_error_still_notifies
     assert raised[0] is True
     assert get_human_interaction_blocker(lead.task_manager, TASK) is None
     assert saved_as_terminal(lead.task_manager, TASK, ProgressState.FAILED) is True
-    lead._send_task_error_response.assert_awaited_once()
-    assert lead._send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
+    lead.send_task_error_response.assert_awaited_once()
+    assert lead.send_task_error_response.await_args.args[3] == tool_setup_run_runtime.UNREADABLE_SETUP_RUN_MESSAGE
     assert "event=unreadable_wait_fail_post_write_error" in caplog.text
     assert "event=tool_setup_run_recovery_failed" not in caplog.text
     unreadable_warnings = [r for r in caplog.records if "event=tool_setup_run_unreadable_failed" in r.getMessage()]
@@ -1579,7 +1601,7 @@ async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_and_isola
     )
     from storage.access_repository import AccessRepository
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     lead.named_agent_type = "TeamArchitect"
     register_task_access_cleanup(lead)
     store = AccessRepository(lead.task_manager.storage_settings)
@@ -1615,7 +1637,7 @@ async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_and_isola
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=100.0) == 0
 
     assert lead.task_manager.get_task_from_db(TASK)["status"] == ProgressState.FAILED
-    lead._send_task_error_response.assert_awaited_once()
+    lead.send_task_error_response.assert_awaited_once()
     assert store.get_request("req-own-agent-id").status is AccessRequestStatus.WITHDRAWN
     old_after = store.get_request("req-old-agent-id")
     assert old_after is not None and old_after.status is AccessRequestStatus.WITHDRAWN
@@ -1654,7 +1676,7 @@ async def test_c02_c14_unreadable_setup_run_withdraws_waiting_requests_and_isola
     with caplog.at_level(logging.WARNING):
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead, now=200.0) == 0
     assert lead.task_manager.get_task_from_db(task2)["status"] == ProgressState.FAILED
-    assert lead._send_task_error_response.await_count == 2
+    assert lead.send_task_error_response.await_count == 2
     assert "event=access_request_withdraw_failed" in caplog.text
 
 
@@ -1678,7 +1700,7 @@ async def test_c02_c14_unreadable_setup_run_custody_lost_sends_no_message_and_ke
     )
     from storage.access_repository import AccessRepository
 
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
     store = AccessRepository(lead.task_manager.storage_settings)
     waiting_req = AccessRequestV1(
         request_id="req-custody-kept",
@@ -1707,7 +1729,7 @@ async def test_c02_c14_unreadable_setup_run_custody_lost_sends_no_message_and_ke
     with caplog.at_level(logging.WARNING):
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead) == 0
 
-    lead._send_task_error_response.assert_not_awaited()
+    lead.send_task_error_response.assert_not_awaited()
     assert "event=unreadable_wait_custody_moved" in caplog.text
     assert "event=tool_setup_run_unreadable_failed" not in caplog.text
     assert new_owner.get_task_info(TASK) is not None
@@ -1750,7 +1772,7 @@ async def test_f8_restart_after_failed_state_persisted_on_unreadable_setup_run_f
         task_manager=mgr2,
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(),
-        _send_task_error_response=send_err,
+        send_task_error_response=send_err,
     )
     await tool_setup_run_runtime.resume_ended_setup_runs(lead2, now=PASS, at_start=True)
     assert mgr2.get_task_info(TASK) is None
@@ -1769,16 +1791,27 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     from strands.interrupt import InterruptException
 
     from custom_agents import access_runtime
+    from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_messages.records.tool_setup_runs import (
         FAILED,
         PIECE_ACCESS,
         RUN_STOPPED,
         still_waits,
     )
-    from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_tools.providers.tool_setup import set_up_tools
-    from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import (
+        TEAM,
+        ToolCall,
+        run_tool,
+        use_signed_contexts,
+    )
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
@@ -1868,13 +1901,24 @@ async def test_c24_reconcile_recovered_run_records_denial_seen_on_save_conflict_
 
     from custom_agents import access_runtime
     from custom_agents.access_workflows import workflow_service_for
-    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_tools.providers.tool_setup import set_up_tools
     from storage.tool_setup_run_repository import ToolSetupRunRepository
-    from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import OWNER, broker_states, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import (
+        TEAM,
+        ToolCall,
+        run_tool,
+        use_signed_contexts,
+    )
+    from tests.tool_setup_run_support import (
+        OWNER,
+        broker_states,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
@@ -1954,8 +1998,18 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
     from custom_agents import access_runtime
     from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_tools.providers.tool_setup import set_up_tools
-    from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
-    from tests.tool_setup_run_support import broker_states, lead_agent, pause_turn, the_run
+    from tests.access_workflow_support import (
+        TEAM,
+        ToolCall,
+        run_tool,
+        use_signed_contexts,
+    )
+    from tests.tool_setup_run_support import (
+        broker_states,
+        lead_agent,
+        pause_turn,
+        the_run,
+    )
 
     use_signed_contexts(monkeypatch)
     monkeypatch.setattr(tool_setup_run_runtime, "RECENT_RUN_SECONDS", 0.0)
@@ -2011,7 +2065,6 @@ async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_re
 ) -> None:
     """CP4b: if an access_request blocker reused a request id from a stopped setup run, on_access_decided returns False."""
 
-    from custom_messages.records.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestStatus,
@@ -2020,6 +2073,10 @@ async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_re
         SubjectRefV1,
         TargetKind,
         TargetRefV1,
+    )
+    from custom_messages.records.tool_setup_runs import (
+        RUN_STOPPED,
+        STOP_REASON_SUPERSEDED,
     )
 
     run_repository(lead).create(
@@ -2077,7 +2134,10 @@ async def test_c26_unreadable_wait_withdrawal_uses_task_scoped_query_logs_skippe
     and _withdraw_requests_and_end_grants reads request_id_of(task_info.meta) even after archive."""
 
     from access_control.requests import HandDownRefused
-    from custom_agents.access_runtime import runtime_requests, withdraw_waiting_requests_for_agent_type
+    from custom_agents.access_runtime import (
+        runtime_requests,
+        withdraw_waiting_requests_for_agent_type,
+    )
     from custom_agents.paused_wait_resume import _withdraw_requests_and_end_grants
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
@@ -2170,7 +2230,6 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
     cleanup logs event=unreadable_wait_custody_moved and aborts withdrawal, finalization, and error reply."""
 
     from custom_agents import paused_wait_resume
-    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestKind,
@@ -2182,6 +2241,7 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
         TargetRefV1,
     )
     from storage.access_repository import AccessRepository
+    from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 
     # Case 1: terminal non-FAILED (COMPLETED) task where clear_human_interaction_blocker loses custody.
     task_done = "task-f2-completed"
@@ -2227,7 +2287,7 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
     )
     lead.named_agent_type = "TeamArchitect"
     lead.finalize_conversation_turn = AsyncMock()
-    lead._send_task_error_response = AsyncMock()
+    lead.send_task_error_response = AsyncMock()
 
     store = AccessRepository(lead.task_manager.storage_settings)
     req_id = "req-f2-must-stay-waiting"
@@ -2260,6 +2320,6 @@ async def test_f2_fail_unreadable_wait_handles_custody_lost_during_terminal_non_
     assert result_failed is False
     assert "event=unreadable_wait_custody_moved" in caplog.text
     assert lead.finalize_conversation_turn.await_count == 0
-    assert lead._send_task_error_response.await_count == 0
+    assert lead.send_task_error_response.await_count == 0
     kept = store.get_request(req_id)
     assert kept is not None and kept.status is AccessRequestStatus.WAITING

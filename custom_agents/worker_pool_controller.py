@@ -693,7 +693,7 @@ class WorkerPoolController:
         self.team_id = str(agent.team_id)
 
     def _adapter(self) -> Any:
-        return self.agent._ensure_nats_transport_adapter()
+        return self.agent.ensure_nats_transport_adapter()
 
     def _protocol1_host(self) -> Any:
         from custom_agents.agent_requests import process_host
@@ -706,21 +706,13 @@ class WorkerPoolController:
         return host
 
     def _wait_started_at(self) -> dict[str, datetime]:
-        tracked = getattr(self.agent, "_pool_wait_started_at", None)
-        if tracked is None:
-            tracked = {}
-            setattr(self.agent, "_pool_wait_started_at", tracked)
-        return tracked
+        return self.agent.worker_pool_state.wait_started_at
 
     def _missing_consumers_in_row(self) -> dict[str, int]:
-        counts = getattr(self.agent, "_pool_missing_consumers_in_row", None)
-        if counts is None:
-            counts = {}
-            setattr(self.agent, "_pool_missing_consumers_in_row", counts)
-        return counts
+        return self.agent.worker_pool_state.missing_consumers_in_row
 
     def _worker_types(self, limits: Any) -> list[str]:
-        local_runtime = self.agent._local_team_runtime
+        local_runtime = self.agent.protocol1.local_team_runtime
         denied = set(limits.denied_agent_types)
         return sorted(
             agent_type
@@ -884,7 +876,7 @@ class WorkerPoolController:
             DelegatedTaskRepository(storage_settings).list_open_for_team, self.team_id
         )
         oldest_queued_by_type = _oldest_queued_delegated_by_type(open_delegated)
-        local = self.agent._local_team_runtime.local_workers(self.team_id)
+        local = self.agent.protocol1.local_team_runtime.local_workers(self.team_id)
         workers = _workers_by_type(launches, local)
         team_active = sum(
             len(bucket.running | bucket.starting | bucket.unknown) for bucket in workers.values()
@@ -960,7 +952,7 @@ class WorkerPoolController:
             return
         observations, team_active, team = await self.observe(settings)
         incidents = WorkerPoolIncidents(self.agent, settings)
-        self.agent._worker_pool_snapshot = {
+        self.agent.worker_pool_state.snapshot = {
             "observed_at": datetime.now(timezone.utc).isoformat(),
             "team": {"workers_active": team_active, "limit": team.as_dict()},
             "pools": pool_views(observations, self.queue_failures),
@@ -972,7 +964,7 @@ class WorkerPoolController:
                 team_limit_value=team.effective,
                 settings=settings,
             )
-            self.agent._worker_pool_snapshot["pools"][observation.agent_type]["decision"] = asdict(decision)
+            self.agent.worker_pool_state.snapshot["pools"][observation.agent_type]["decision"] = asdict(decision)
             _report_start_history(observation, incidents)
             started = await self._start(observation, decision, incidents)
             team_active += started
@@ -1068,7 +1060,7 @@ class WorkerPoolController:
         """Count a type's refusals before a start record in a row; from the second on, report the problem.
 
         Nothing is recorded for such a refusal, so the count lives in memory
-        (``_pool_refusals_in_row``). Any pass of the type without one (an
+        (``worker_pool_state.refusals_in_row``). Any pass of the type without one (an
         accepted start, another refusal, or no start tried) ends the row. One
         refusal alone only logs: until 2026-11-20 it opened the review and an
         administrators' notice at once (review finding GEN-3, the lead's
@@ -1076,7 +1068,7 @@ class WorkerPoolController:
         lasting refusal keeps its problem open.
         """
 
-        counts: dict[str, int] = self.agent._pool_refusals_in_row
+        counts: dict[str, int] = self.agent.worker_pool_state.refusals_in_row
         if reason is None:
             counts.pop(observation.agent_type, None)
             return
@@ -1094,7 +1086,7 @@ class WorkerPoolController:
         again or is no longer registered.
         """
 
-        counts: dict[str, int] = self.agent._pool_refusals_in_row
+        counts: dict[str, int] = self.agent.worker_pool_state.refusals_in_row
         for agent_type, reason in sorted(self.queue_failures.items()):
             counts[agent_type] = counts.get(agent_type, 0) + 1
             if counts[agent_type] >= START_FAILURES_BEFORE_REVIEW:
@@ -1110,10 +1102,10 @@ class WorkerPoolController:
         """
 
         registered = self.registered_types
-        for agent_type in sorted(self.agent._pool_rate_limited_types - registered):
+        for agent_type in sorted(self.agent.worker_pool_state.rate_limited_types - registered):
             self._rate_limit_ended(agent_type, because="no longer a worker type")
-        for agent_type in set(self.agent._pool_refusals_in_row) - registered:
-            del self.agent._pool_refusals_in_row[agent_type]
+        for agent_type in set(self.agent.worker_pool_state.refusals_in_row) - registered:
+            del self.agent.worker_pool_state.refusals_in_row[agent_type]
         wait_started = self._wait_started_at()
         for agent_type in set(wait_started) - registered:
             del wait_started[agent_type]
@@ -1124,7 +1116,7 @@ class WorkerPoolController:
     def _rate_limited(self, observation: PoolObservation, incidents: Any) -> None:
         """The hourly start limit refused a start: logged when it begins, reviewed at once with what ended the starts."""
 
-        refused: set[str] = self.agent._pool_rate_limited_types
+        refused: set[str] = self.agent.worker_pool_state.rate_limited_types
         if observation.agent_type not in refused:
             refused.add(observation.agent_type)
             logger.warning(
@@ -1144,7 +1136,7 @@ class WorkerPoolController:
         incidents.start_failed(observation, _rate_limit_reason(observation), hourly_start_limit=True)
 
     def _rate_limit_ended(self, agent_type: str, *, because: str) -> None:
-        refused: set[str] = self.agent._pool_rate_limited_types
+        refused: set[str] = self.agent.worker_pool_state.rate_limited_types
         if agent_type in refused:
             refused.discard(agent_type)
             logger.info(
@@ -1169,7 +1161,7 @@ class WorkerPoolController:
         )
 
     async def _drain(self, agent_type: str, surplus: int) -> None:
-        runtime = self.agent._local_team_runtime
+        runtime = self.agent.protocol1.local_team_runtime
         candidates = [
             status
             for status in runtime.local_workers(self.team_id)
@@ -1192,7 +1184,7 @@ class WorkerPoolController:
 async def reconcile_worker_pools(agent: Any) -> None:
     """One controller pass; failures are logged and never stop the host loop."""
 
-    if not getattr(agent, "is_team_lead", False) or agent._local_team_runtime is None:
+    if not getattr(agent, "is_team_lead", False) or agent.protocol1.local_team_runtime is None:
         return
     if is_contract_draining(agent):
         return  # the process runs another message contract: it starts no workers (custom_agents.contract_drain)

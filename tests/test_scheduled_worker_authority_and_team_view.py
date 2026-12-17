@@ -11,22 +11,33 @@ from typing import Any
 import pytest
 
 from access_control.people_directory import PeopleDirectory
-from custom_agents.protocol1_routing import DeliveryRefused, enforce_inbound_topology_on_gateway
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+from custom_agents.protocol1_routing import (
+    DeliveryRefused,
+    enforce_inbound_topology_on_gateway,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import _enqueue_owner_run
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_messages.wire.frame import Receiver, verify_frame
-from protocol1_durable.durable_outbox import sign_durable_frame
 from custom_transport.protocol1.trust_state import PersistentTrustStore
+from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.schedule_worker_repository import ScheduleWorkerRepository
-from storage.team_custody_repository import EDGE_TERMINAL_VIEW_TTL_SECONDS, TeamCustodyRepository
+from storage.team_custody_repository import (
+    EDGE_TERMINAL_VIEW_TTL_SECONDS,
+    TeamCustodyRepository,
+)
 from team_services.scheduler import SchedulerOperations
 from team_services.team_view import (
     TEAM_VIEW_RECORD,
@@ -39,9 +50,9 @@ from tests.test_phase4_team_view import (
     NOW,
     TEAM,
     _FakeClock,
+    _team_view_schema_validator,
     _WatchableJetStream,
     _WatchableStateRecords,
-    _team_view_schema_validator,
 )
 from tests.test_phase4_topology_enforcement import _build_trust_identities
 
@@ -181,8 +192,8 @@ async def test_worker_scheduled_run_prefers_wire_root_task_token_on_protocol1(
         id="agent_worker_1",
         team_id=TEAM,
         is_team_lead=False,
-        _protocol1_work_bridge=object(),
-        _ensure_request_timezone=lambda m, **_kw: m,
+        protocol1=AgentProtocol1Collaborators(work_bridge=object()),
+        ensure_request_timezone=lambda m, **_kw: m,
         logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
     )
     task = Task(

@@ -62,11 +62,13 @@ def test_a_new_per_person_kind_runs_on_its_own_on_demand_worker(lead, tmp_path, 
     review does, with no code change."""
 
 
-    from custom_agents.person_schedule_controls import schedule_worker_assignment as _schedule_worker_assignment
+    from custom_agents.person_schedule_controls import (
+        schedule_worker_assignment as _schedule_worker_assignment,
+    )
     from custom_agents.system_schedule_changes import SystemScheduleChangeService
     from custom_tools.providers.schedule_workers import configure_scheduled_worker
-    from tests.task_work_support import set_agent_ref
     from tests.change_approval_support import agreement
+    from tests.task_work_support import set_agent_ref
 
     use_kind(monkeypatch, PERSON_KIND)
     lead.instance_root = str(tmp_path)
@@ -124,8 +126,17 @@ async def test_default_revoked_during_start_cannot_become_ready(lead):
     install_schedule_default(lead, lead.stores.schedule_store.get_scheduled_message("job"))
     await ScheduleWorkerController(lead).reconcile()
     launch = lead.starts[0]
+    from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
     worker = SimpleNamespace(
-        **{**vars(lead), "id": launch.agent_id, "_worker_launch": launch}
+        **{
+            **vars(lead),
+            "id": launch.agent_id,
+            "protocol1": AgentProtocol1Collaborators(
+                local_team_runtime=lead.protocol1.local_team_runtime,
+                worker_launch=launch,
+            ),
+        }
     )
     get_config().get("agent.schedule_workers")["default_startup_policy_enabled"] = False
     with pytest.raises(LaunchConflict, match="revoked_before_readiness"):

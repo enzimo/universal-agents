@@ -91,7 +91,7 @@ def recommend_host_join(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     live = getattr(bridge, "live_host", None) if bridge is not None else None
     if live is None:
         live = getattr(agent, "_protocol1_live_host", None)
@@ -152,7 +152,7 @@ def recommend_federation_link(
     agent = get_agent_ref()
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     live = getattr(bridge, "live_host", None) if bridge is not None else None
     if live is None:
         live = getattr(agent, "_protocol1_live_host", None)

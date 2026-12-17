@@ -9,14 +9,15 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from custom_agents.strands_agent import UniversalAgent
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from storage.config import resolve_storage_settings
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentStoreRegistry,
     AgentTurnExecutionState,
 )
+from custom_agents.strands_agent import UniversalAgent
+from custom_agents.task_operation_runtime import TaskOperationRuntime
+from storage.config import resolve_storage_settings
 
 
 class SubscriptionProbeComplete(Exception):
@@ -32,12 +33,12 @@ def startup_probe(tmp_path):
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={"TeamArchitect": "team_startup_TeamArchitect"},
         logger=logging.getLogger("test.startup_probe"),
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(scheduler_wake=None),
         turn_execution=AgentTurnExecutionState(),
         _activity_client=None,
-        _local_team_runtime=None,
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=None),
         _self_refresh_task=None,
         _local_schedule_task=None,
         _scheduler_task=None,
@@ -64,7 +65,7 @@ def startup_probe(tmp_path):
         setattr(agent, method, MethodType(getattr(UniversalAgent, method), agent))
 
     async def _acquire_host_adapter():
-        adapter = agent._ensure_nats_transport_adapter()
+        adapter = agent.ensure_nats_transport_adapter()
         if hasattr(adapter, "connect"):
             await adapter.connect()
         return adapter, False
@@ -78,8 +79,14 @@ def startup_probe(tmp_path):
 async def test_startup_finishes_manager_data_cleanups_after_recovery_before_ready(
     tmp_path, monkeypatch, is_team_lead
 ):
-    from custom_agents import agent_instantiation_service, delegated_work_runtime, history_cleanup
-    from custom_agents import orphaned_subtasks, person_departure_runtime, strands_agent
+    from custom_agents import (
+        agent_instantiation_service,
+        delegated_work_runtime,
+        history_cleanup,
+        orphaned_subtasks,
+        person_departure_runtime,
+        strands_agent,
+    )
     from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 
     agent = startup_probe(tmp_path)
@@ -87,7 +94,7 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
     agent.named_agent_type = "TeamArchitect" if is_team_lead else "Worker"
     agent.user_name_postfix = "user"
     agent.user_queue_postfix = "user"
-    agent._worker_ready = False
+    agent.protocol1.worker_ready = False
     agent._self_refresh_loop = AsyncMock()
     events = []
 
@@ -96,14 +103,14 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
         events.append("recovered")
 
     async def settle(_agent, *, when):
-        assert _agent is agent and when == "manager_start" and not agent._worker_ready
+        assert _agent is agent and when == "manager_start" and not agent.protocol1.worker_ready
         assert events == ["bootstrap", "recovered"]
         events.append("departure_started")
         await asyncio.sleep(0)
         events.append("departures_settled")
 
     async def resume(_agent):
-        assert _agent is agent and not agent._worker_ready
+        assert _agent is agent and not agent.protocol1.worker_ready
         assert events[-1] == "departures_settled"
         events.append("history_resumed")
 
@@ -117,7 +124,7 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
         raise SubscriptionProbeComplete()
 
     agent._recover_runtime_after_restart = recover
-    agent._ensure_nats_transport_adapter = lambda: SimpleNamespace(connect=AsyncMock())
+    agent.ensure_nats_transport_adapter = lambda: SimpleNamespace(connect=AsyncMock())
     monkeypatch.setattr(strands_agent, "run_manager_bootstrap", lambda _agent: events.append("bootstrap"))
     monkeypatch.setattr(strands_agent, "install_custody_listeners", Mock())
     monkeypatch.setattr(orphaned_subtasks, "register_parent_end_stops", Mock())
@@ -136,15 +143,20 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
 async def test_startup_checks_work_delegated_by_name_only_after_restoring_it(tmp_path, monkeypatch):
     """F2: the check against agents that left while this one was down starts after its saved work is restored."""
 
-    from custom_agents import agent_instantiation_service, agent_team_runtime, delegated_work_runtime
-    from custom_agents import orphaned_subtasks, strands_agent
+    from custom_agents import (
+        agent_instantiation_service,
+        agent_team_runtime,
+        delegated_work_runtime,
+        orphaned_subtasks,
+        strands_agent,
+    )
 
     agent = startup_probe(tmp_path)
     agent.is_team_lead = False
     agent.named_agent_type = "Worker"
     agent.user_name_postfix = "user"
     agent.user_queue_postfix = "user"
-    agent._worker_ready = False
+    agent.protocol1.worker_ready = False
     agent._self_refresh_loop = AsyncMock()
     monkeypatch.setattr(strands_agent, "scheduler_loop", AsyncMock())
     events = []
@@ -153,11 +165,11 @@ async def test_startup_checks_work_delegated_by_name_only_after_restoring_it(tmp
         events.append("recovered")
 
     def restored(_agent):
-        assert _agent is agent and agent._worker_ready and events == ["recovered", "held_reported"]
+        assert _agent is agent and agent.protocol1.worker_ready and events == ["recovered", "held_reported"]
         raise SubscriptionProbeComplete()
 
     agent._recover_runtime_after_restart = recover
-    agent._ensure_nats_transport_adapter = lambda: SimpleNamespace(connect=AsyncMock())
+    agent.ensure_nats_transport_adapter = lambda: SimpleNamespace(connect=AsyncMock())
     monkeypatch.setattr(strands_agent, "install_custody_listeners", Mock())
     monkeypatch.setattr(strands_agent, "schedule_pending_work", Mock())
     monkeypatch.setattr(strands_agent, "report_agent_state", Mock())

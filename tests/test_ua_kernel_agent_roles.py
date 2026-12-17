@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 
@@ -25,6 +25,7 @@ from custom_agents.task_runtime_state import (
     TaskLifecycleCallbackRegistry,
 )
 from ua_kernel.agent_roles import (
+    AgentContext,
     AgentIdentity,
     AgentPendingWorkHost,
     AgentSettingsView,
@@ -57,6 +58,7 @@ def _static_protocol_conformance_checks() -> None:
     _schedule_settings: ScheduleSettingsView = cast(UniversalAgent, None)
     _stores_host: AgentStoresHost = cast(UniversalAgent, None)
     _pending_work_host: AgentPendingWorkHost = cast(UniversalAgent, None)
+    _agent_context: AgentContext = cast(UniversalAgent, None)
     _host: HostRuntime = cast(AgentProcessHost, None)
     del (
         _stores,
@@ -70,6 +72,7 @@ def _static_protocol_conformance_checks() -> None:
         _schedule_settings,
         _stores_host,
         _pending_work_host,
+        _agent_context,
         _host,
     )
 
@@ -78,11 +81,11 @@ def test_state_holder_repr_does_not_dump_internal_fields() -> None:
     """State holders use repr=False so logs/tracebacks never leak clients or stores (C05)."""
     secret_sentinel = "SECRET_MODEL_CLIENT_TOKEN_XYZ"
     holders = (
-        AgentStoreRegistry(conversation_store=secret_sentinel),
-        AgentPendingWorkState(provider_cooldown=secret_sentinel),
-        AgentTurnExecutionState(lead_steering_coordinator=secret_sentinel),
+        AgentStoreRegistry(conversation_store=cast(Any, secret_sentinel)),
+        AgentPendingWorkState(provider_cooldown={"token": secret_sentinel}),
+        AgentTurnExecutionState(lead_steering_coordinator=cast(Any, secret_sentinel)),
         AgentStrandsRuntimeState(strands_model=secret_sentinel),
-        AgentProtocol1Collaborators(work_bridge=secret_sentinel),
+        AgentProtocol1Collaborators(work_bridge=cast(Any, secret_sentinel)),
         AgentWorkerPoolState(snapshot={"secret": secret_sentinel}),
         AgentRuntimeHousekeepingState(stop_reasons_by_task_id={"t1": secret_sentinel}),
         TaskLifecycleCallbackRegistry(),
@@ -171,11 +174,34 @@ def test_universal_agent_repr_and_model_dump_exclude_runtime_holders(tmp_path: P
         id="agent_repr_check",
         name="repr-check",
         task_manager=TaskManager(db_path=str(tmp_path / "tasks.db")),
-        stores=AgentStoreRegistry(conversation_store=secret_sentinel),
+        stores=AgentStoreRegistry(conversation_store=cast(Any, secret_sentinel)),
     )
     rendered = repr(agent)
-    for forbidden in (secret_sentinel, "stores=", "logger=", "started_at=", "should_exit="):
+    for forbidden in (
+        secret_sentinel,
+        "stores=",
+        "pending_work=",
+        "turn_execution=",
+        "strands_runtime=",
+        "protocol1=",
+        "worker_pool_state=",
+        "runtime_housekeeping=",
+        "logger=",
+        "started_at=",
+        "should_exit=",
+    ):
         assert forbidden not in rendered
     dumped = agent.model_dump()
-    for field_name in ("stores", "logger", "started_at", "should_exit"):
+    for field_name in (
+        "stores",
+        "pending_work",
+        "turn_execution",
+        "strands_runtime",
+        "protocol1",
+        "worker_pool_state",
+        "runtime_housekeeping",
+        "logger",
+        "started_at",
+        "should_exit",
+    ):
         assert field_name not in dumped

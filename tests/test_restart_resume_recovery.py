@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections import deque
 import logging
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,28 +21,42 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.access_request_runtime import _resume_without_live_turn
-from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, record_human_interaction_blocker
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
+from custom_agents.requester_waits import (
+    INTERRUPT_REQUEST_EVENT,
+    INTERRUPT_WAITS_ON_REQUESTER_KEY,
+)
+from custom_agents.runtime_recovery import recover_runtime_after_restart
+from custom_agents.task_human_interaction_blockers import (
+    ACCESS_REQUEST_BLOCKER,
+    record_human_interaction_blocker,
+)
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes
-from custom_agents.requester_waits import INTERRUPT_REQUEST_EVENT, INTERRUPT_WAITS_ON_REQUESTER_KEY
 from custom_agents.task_steering_runtime import (
     ANSWER_TAKEN_RECOVERY,
     apply_person_task_steer,
     consume_pending_proactive_guidance_message,
 )
+from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
-from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
-from storage.config import resolve_storage_settings
-from custom_messages.contracts.access_v2 import AccessRequestStatus
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentStrandsRuntimeState,
-    AgentTurnExecutionState,
+from custom_messages.enums import (
+    MessageMetaType,
+    ProgressState,
+    TaskHistoryImportance,
+    TaskHistoryType,
 )
+from storage.config import resolve_storage_settings
 
 TASK_ID = "task_approve_restart"
 
@@ -104,12 +118,14 @@ def _restarted_agent(root: Path, agent_type: str = "TeamArchitect") -> SimpleNam
         task_manager=_manager(root, agent_type),
         instance_root=str(root),
         logger=logging.getLogger("test.restart_resume"),
-        _recovery_retry_deadline_seconds=lambda: 900.0,
-        _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None,
+        recovery_retry_deadline_seconds=lambda: 900.0,
         stores=AgentStoreRegistry(agent_state_store=None),
         pending_work=AgentPendingWorkState(),
         turn_execution=AgentTurnExecutionState(),
         strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 
@@ -229,7 +245,7 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
     agent.turn_execution.interrupted_turn_sessions = {}
     agent.turn_execution.pending_proactive_task_steering = {}
     agent.turn_execution.processed_task_steering_ids = set()
-    agent._agent_id_by_name = {}
+    agent.runtime_housekeeping.agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
     agent.name = "Manager"
     await recover_runtime_after_restart(agent)
@@ -355,7 +371,7 @@ async def test_a_turn_cancelled_at_shutdown_keeps_its_note_through_a_restart(tmp
 
     agent = _restarted_agent(tmp_path, "WebResearchAgent")  # restarted within the grace period
     agent.finalize_conversation_turn = AsyncMock()
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     await recover_runtime_after_restart(agent)
 
     restarted = agent.task_manager
@@ -364,7 +380,7 @@ async def test_a_turn_cancelled_at_shutdown_keeps_its_note_through_a_restart(tmp
     note = restarted.read_runtime_resume_directive(TASK_ID)
     assert note is not None and DECISION_NOTE in note
     assert restarted.read_partial_tool_call_limit(TASK_ID) == 3
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
 
 
 @pytest.mark.asyncio

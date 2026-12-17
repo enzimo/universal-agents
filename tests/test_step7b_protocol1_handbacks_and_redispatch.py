@@ -11,14 +11,6 @@
 
 from __future__ import annotations
 
-from tests.protocol1_custody_support import (
-    make_task_request_body,
-    claim_delegated_task,
-    make_root_token,
-    open_standard_sessions,
-    send_team_work,
-)
-
 import asyncio
 import json
 import sqlite3
@@ -44,10 +36,16 @@ from custom_agents.protocol1_work import (
 from custom_agents.runtime_recovery import register_protocol1_recovery_hooks
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
-from custom_agents.worker_handback_runtime import register_confirmation_timeout_handback_hook
+from custom_agents.worker_handback_runtime import (
+    register_confirmation_timeout_handback_hook,
+)
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.redispatch_v1 import DispatchedActionNoteV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.contracts.worker_handback_v1 import (
@@ -67,25 +65,40 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
+from instance_upgrades.gateway_work import (
+    _convert_worker_task_handbacks,
+    _UpgradeContext,
+)
 from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
-from instance_upgrades.gateway_work import _UpgradeContext, _convert_worker_task_handbacks
 from storage.delegated_task_repository import DelegatedTaskRepository
 from storage.protocol1_replay_ledger import ReplayStatus
-from storage.schedule_occurrences import ensure_occurrence_schema, occurrence_index_columns
+from storage.schedule_occurrences import (
+    ensure_occurrence_schema,
+    occurrence_index_columns,
+)
 from storage.sql_dialect import SQLITE
-from storage.team_custody_repository import STATE_CLAIMED, STATE_HANDED_BACK, STATE_QUEUED
+from storage.team_custody_repository import (
+    STATE_CLAIMED,
+    STATE_HANDED_BACK,
+    STATE_QUEUED,
+)
 from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     HANDBACK_STATUS_SUPERSEDED,
     WorkerHandbackRepository,
 )
-from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 from tests.protocol1_custody_support import (
     NOW,
-    delivery_from_raw as _delivery_from_raw,
-    make_agent as _make_agent,
-    make_full_trust_env as _make_full_trust_env,
+    claim_delegated_task,
+    make_root_token,
+    make_task_request_body,
+    open_standard_sessions,
+    send_team_work,
 )
+from tests.protocol1_custody_support import delivery_from_raw as _delivery_from_raw
+from tests.protocol1_custody_support import make_agent as _make_agent
+from tests.protocol1_custody_support import make_full_trust_env as _make_full_trust_env
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 
 register_protocol1_stop_executor_hook()
 register_protocol1_steering_hooks()
@@ -164,7 +177,7 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
             emit_claim_on_admit=False,
             clock=lambda: clock.now,
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
         worker.named_agent_type = "Researcher"
@@ -184,7 +197,7 @@ def test_e2e_lease_loss_handback_to_redispatch_with_body_reassignment_and_prior_
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         # 1. Seed original delegated subtask in team_services, lead's TaskManager, delegated_repo, and worker_1.
         auth = make_root_token(env, "root_hb1", clock=clock, request_id="req_hb1")
@@ -440,7 +453,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
             emit_claim_on_admit=False,
             clock=lambda: clock.now,
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
         worker.named_agent_type = "Researcher"
@@ -460,7 +473,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker._protocol1_work_bridge = worker_bridge
+        worker.protocol1.work_bridge = worker_bridge
 
         # Seed the schedule row + scheduled occurrence for task_sched_1, plus a newer occurrence so ran_again_since() is True!
         from custom_messages.contracts.schedule_v1 import ScheduledMessage
@@ -689,6 +702,7 @@ def test_decision_105_settled_handback_over_32_char_agent_id_loads_and_migrates_
     # decode_worker_handback_record before Stage-4 upgrade (C23), while repo readers skip
     # unreadable historical rows defensively with a warning rather than poisoning maintenance (F6/DI-4).
     from pydantic import ValidationError
+
     from storage.worker_handback_repository import decode_worker_handback_record
 
     with pytest.raises(ValidationError):
@@ -751,6 +765,7 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
     person's signed authority token."""
 
     import logging
+
     from access_control.authority_verifier import AuthorityTokenVerifier
     from access_control.people_directory import PersonNow, PersonStanding
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
@@ -879,7 +894,7 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
             emit_claim_on_admit=False,
             clock=lambda: clock.now,
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         sign_calls: list[dict[str, Any]] = []
 
@@ -924,7 +939,7 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
             on_admitted=lambda: None,
             clock=lambda: clock.now,
         )
-        worker_1._protocol1_work_bridge = worker_1_bridge
+        worker_1.protocol1.work_bridge = worker_1_bridge
 
         # Realistic scheduler-admitted task on worker_1: custody_token=None, NO team_services row!
         sched_task = Task(
@@ -1077,6 +1092,7 @@ def test_c21_lead_handback_redispatch_refusals_and_unsigned_fail_closed(
        and closes custody via task.stop on work.team."""
 
     import logging
+
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
     from storage.worker_handback_repository import (
         HANDBACK_STATUS_CLOSED_UNRECONSTRUCTABLE,
@@ -1218,7 +1234,7 @@ def test_c21_lead_handback_redispatch_refusals_and_unsigned_fail_closed(
         lead_bridge = build_agent_protocol1_work_bridge(
             lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now,
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         occ2 = ScheduleOccurrenceV1(
             occurrence_id="occ_neg_2",
@@ -1393,7 +1409,7 @@ def test_c22_and_c24_missing_target_retries_and_wire_reasons_distinguished(tmp_p
             profile=SimpleNamespace(runtime=env["w1_id"].runtime),
             js=env["js"],
         )
-        worker._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        worker.protocol1.work_bridge = build_agent_protocol1_work_bridge(
             worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now,
         )
         worker.task_manager.add_task(
@@ -1441,6 +1457,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
     redispatches to the pool, and worker_2's claim receives custody.confirmed from team_services."""
 
     import logging
+
     from access_control.authority_verifier import AuthorityTokenVerifier
     from access_control.people_directory import PersonNow, PersonStanding
     from custom_messages.contracts.schedule_v1 import ScheduledMessage
@@ -1507,7 +1524,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
         lead_bridge = build_agent_protocol1_work_bridge(
             lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         sign_calls: list[dict[str, Any]] = []
 
@@ -1539,7 +1556,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
             profile=SimpleNamespace(runtime=env["w1_id"].runtime),
             js=env["js"],
         )
-        worker_1._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        worker_1.protocol1.work_bridge = build_agent_protocol1_work_bridge(
             worker_1, w1_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
 
@@ -1791,7 +1808,7 @@ def test_c25_permanent_vs_transient_scheduler_refusals_on_top_level_scheduled_ha
             profile=SimpleNamespace(runtime=env["lead_id"].runtime),
             js=env["js"],
         )
-        lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        lead.protocol1.work_bridge = build_agent_protocol1_work_bridge(
             lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
         )
 
@@ -1876,7 +1893,7 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
         lead_bridge = build_agent_protocol1_work_bridge(
             lead, lead_host, inbox_ready=lambda: True, on_admitted=lambda: None, emit_claim_on_admit=False, clock=lambda: clock.now
         )
-        lead._protocol1_work_bridge = lead_bridge
+        lead.protocol1.work_bridge = lead_bridge
 
         worker = _make_agent(agent_id="worker_1", is_lead=False, storage_settings=storage_settings)
         worker.named_agent_type = "Researcher"
@@ -1889,7 +1906,7 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
             profile=SimpleNamespace(runtime=env["w1_id"].runtime),
             js=env["js"],
         )
-        worker._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        worker.protocol1.work_bridge = build_agent_protocol1_work_bridge(
             worker, worker_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
 
@@ -1994,8 +2011,12 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
     logs a WARNING naming task_id and handback_id when the agent may not send task.stop."""
 
     import logging
+
     from custom_agents.protocol1_delegation import DecodedTaskHandback
-    from custom_agents.worker_handback_runtime import _close_handback_custody, handle_protocol1_task_handback
+    from custom_agents.worker_handback_runtime import (
+        _close_handback_custody,
+        handle_protocol1_task_handback,
+    )
     from protocol1_durable.durable_receiver import DeliveryRefused
 
     clock = _FakeClock(NOW)
@@ -2015,7 +2036,7 @@ def test_c27_misrouted_handback_on_worker_refuses_delivery_and_unauthorized_clos
             profile=SimpleNamespace(runtime=env["w2_id"].runtime),
             js=env["js"],
         )
-        worker_2._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+        worker_2.protocol1.work_bridge = build_agent_protocol1_work_bridge(
             worker_2, w2_host, inbox_ready=lambda: True, on_admitted=lambda: None, clock=lambda: clock.now
         )
 

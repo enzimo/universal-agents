@@ -52,16 +52,20 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_context,
     use_broker_authority_verifier,
 )
 from tests.task_work_support import use_agent
+from ua_kernel.instance_layout import InstanceLayout
 
 pytestmark = pytest.mark.integration
 
@@ -100,7 +104,11 @@ class _TestUploadDirBlobStore:
         self._uploads_dir = uploads_dir
 
     async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
-        from custom_transport.protocol1.blobs import BlobNotFound, BlobTooLarge, sha256_unpadded
+        from custom_transport.protocol1.blobs import (
+            BlobNotFound,
+            BlobTooLarge,
+            sha256_unpadded,
+        )
 
         wanted = ref.get("sha256") if isinstance(ref, dict) else getattr(ref, "sha256", None)
         if not wanted or not self._uploads_dir.exists():
@@ -148,7 +156,7 @@ async def _admit(
         root_task_id=task_id,
         request_id=request_context_id(task, conversation_id=conversation_id),
     )
-    await task_message_runtime._handle_task_request(
+    await task_message_runtime.handle_task_request(
         agent,
         task,
         MessageHeader(from_agent_id="gateway", response_routing_key="test_team_gateway_response"),

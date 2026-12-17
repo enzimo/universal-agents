@@ -204,8 +204,7 @@ def _retry_after_failure(agent: AgentPendingWorkHost) -> float:
 
 def _first_waiting_message(agent: AgentPendingWorkHost) -> tuple[str | None, str | None]:
     """Message and task id of the first waiting message: the one a failed pass kept."""
-    inbox = getattr(agent, "deferred_inbox", None)
-    waiting = inbox.messages if inbox is not None else ()
+    waiting = agent.deferred_inbox.messages
     if not waiting:
         return None, None
     envelope = waiting[0]

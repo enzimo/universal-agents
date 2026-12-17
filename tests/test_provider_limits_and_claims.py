@@ -10,14 +10,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from custom_agents.agent_runtime_state import AgentPendingWorkState
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+)
 from custom_agents.provider_limits import (
     PROVIDER_LIMIT_COOLDOWN_EVENT,
     ProviderCooldownScheduled,
     ProviderLimitExhausted,
     handle_delegated_provider_limit,
 )
-from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1, TaskFailureCategory
+from custom_messages.contracts.delegated_work_v1 import (
+    DelegatedTaskClaimedV1,
+    TaskFailureCategory,
+)
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.runtime_snapshot_v3 import TurnActionOutboxRecord
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
@@ -63,7 +69,7 @@ def _worker(tmp_path, history_events: int = 0):
             provider_cooldown_until=None,
             provider_cooldown=None,
         ),
-        _schedule_provider_cooldown_retry=AsyncMock(),
+        schedule_provider_cooldown_retry=AsyncMock(),
     )
     return agent, SimpleNamespace(task=task), states, entries, storage
 
@@ -84,7 +90,7 @@ async def test_a_provider_limit_pauses_the_task_and_holds_new_work(tmp_path):
     assert states == [ProgressState.PAUSED]
     assert entries[0]["event"] == PROVIDER_LIMIT_COOLDOWN_EVENT and entries[0]["delay_seconds"] == 10
     assert agent.pending_work.provider_cooldown_until > time.monotonic()
-    agent._schedule_provider_cooldown_retry.assert_awaited_once()
+    agent.schedule_provider_cooldown_retry.assert_awaited_once()
     events = WorkerPoolRepository(storage).provider_limit_events("team_t", since=datetime(2000, 1, 1, tzinfo=timezone.utc))
     assert [(e.agent_type, e.status_code) for e in events] == [("WebResearchAgent", 429)]
 
@@ -136,7 +142,7 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
         task_manager=manager,
         logger=logging.getLogger("claim-test"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(send_task_stop=AsyncMock())),
         fail_subtask_spy=fail_subtask_spy,
     )
     monkeypatch.setattr(
@@ -149,7 +155,10 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
 
 @pytest.mark.asyncio
 async def test_claims_record_the_holder_and_moves_until_the_retry_limit(tmp_path, monkeypatch):
-    from custom_agents.delegated_work_runtime import delegated_tasks, handle_delegated_task_claimed
+    from custom_agents.delegated_work_runtime import (
+        delegated_tasks,
+        handle_delegated_task_claimed,
+    )
 
     agent = _requester(tmp_path, monkeypatch, retries=1)
     for worker in ("w1", "w2"):
@@ -160,7 +169,7 @@ async def test_claims_record_the_holder_and_moves_until_the_retry_limit(tmp_path
     # A second move exceeds one automatic retry: stop the holder and fail the task.
     await handle_delegated_task_claimed(agent, claim=_claim("w3"), msg_header=MessageHeader(from_agent_id="w3"), msg_meta=None)
     agent.fail_subtask_spy.assert_awaited_once()
-    stop = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    stop = agent.protocol1.work_bridge.send_task_stop.await_args.kwargs
     assert stop["holder_agent_id"] == "w3"
     assert stop["task_id"] == "sub_1"
 
@@ -173,12 +182,15 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
     recorded, but does not count toward the retries after a lost worker, and the task's history says
     why it moved."""
 
-    from custom_agents.delegated_work_runtime import delegated_tasks, handle_delegated_task_claimed
+    from custom_agents.delegated_work_runtime import (
+        delegated_tasks,
+        handle_delegated_task_claimed,
+    )
     from custom_messages.contracts.worker_handback_v1 import (
         WIND_DOWN_OTHER_CONTRACT,
         HandedBackTaskV1,
-        WorkerLeaseLossEvidenceV1,
         WorkerHandbackRecord,
+        WorkerLeaseLossEvidenceV1,
         handback_identity,
     )
     from storage.worker_handback_repository import WorkerHandbackRepository
@@ -210,7 +222,10 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
 
 @pytest.mark.asyncio
 async def test_a_claim_not_sent_by_its_worker_is_ignored(tmp_path, monkeypatch):
-    from custom_agents.delegated_work_runtime import delegated_tasks, handle_delegated_task_claimed
+    from custom_agents.delegated_work_runtime import (
+        delegated_tasks,
+        handle_delegated_task_claimed,
+    )
 
     agent = _requester(tmp_path, monkeypatch)
     await handle_delegated_task_claimed(agent, claim=_claim("w1"), msg_header=MessageHeader(from_agent_id="someone_else"), msg_meta=None)
@@ -265,7 +280,7 @@ async def test_a_stop_for_a_shared_queue_task_is_never_published_into_the_queue(
     # Unclaimed pool task stop goes directly to team_services (work.team), never to a shared queue.
     assert reached
     agent.team_comms.send_message.assert_not_awaited()
-    sent = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
+    sent = agent.protocol1.work_bridge.send_task_stop.await_args.kwargs
     assert sent["holder_agent_id"] is None
     assert sent["task_id"] == "sub_1"
 
@@ -273,11 +288,18 @@ async def test_a_stop_for_a_shared_queue_task_is_never_published_into_the_queue(
 def test_bubbled_subtask_provider_cooldowns_do_not_inflate_parent_count(tmp_path) -> None:
     """PR #256: bubbled worker provider_limit_cooldown entries never count against the parent's retry budget."""
 
-    from custom_agents.provider_limits import PROVIDER_LIMIT_COOLDOWN_EVENT, _cooldowns_so_far
+    from custom_agents.provider_limits import (
+        PROVIDER_LIMIT_COOLDOWN_EVENT,
+        _cooldowns_so_far,
+    )
     from custom_agents.task_manager import TaskManager
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
     from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
-    from custom_messages.enums import MessageMetaType, TaskHistoryImportance, TaskHistoryType
+    from custom_messages.enums import (
+        MessageMetaType,
+        TaskHistoryImportance,
+        TaskHistoryType,
+    )
     from custom_messages.records.task_results import TaskResultUpdate
 
     manager = TaskManager(db_path=str(tmp_path / "limits_bubble.db"))

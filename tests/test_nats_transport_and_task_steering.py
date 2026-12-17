@@ -1,14 +1,5 @@
 from __future__ import annotations
 
-from custom_tools.runtime_context import task_work
-from tests.task_work_support import bind_turn, strands_parts
-from custom_agents.agent_runtime_state import (
-    AgentStrandsRuntimeState,
-    AgentTurnExecutionState,
-)
-from custom_agents.task_operation_runtime import TaskOperationRuntime
-from custom_agents.task_runtime_state import TaskRuntimeState
-
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -16,7 +7,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from custom_agents import control_runtime, task_message_runtime
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.task_manager import TaskInfo
+from custom_agents.task_operation_runtime import TaskOperationRuntime
+from custom_agents.task_runtime_state import TaskRuntimeState
 from custom_agents.task_steering_runtime import (
     StrandsInterruptedTurnSession,
     _build_interrupt_response_blocks,
@@ -39,6 +39,8 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
+from custom_tools.runtime_context import task_work
+from tests.task_work_support import bind_turn, strands_parts
 
 
 @pytest.mark.asyncio
@@ -61,10 +63,12 @@ async def test_upstream_input_interrupt_is_refused_without_mutating_state(reply_
         team_id="team_1",
         task_manager=task_manager,
         turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={}),
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         logger=MagicMock(),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
     )
     result = SimpleNamespace(
         interrupts=[
@@ -124,6 +128,9 @@ def test_new_turn_rotates_away_from_live_interrupted_strands_agent() -> None:
         ),
         turn_execution=AgentTurnExecutionState(interrupted_turn_sessions={"task_waiting": session}),
         logger=MagicMock(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
     def create_replacement() -> None:
@@ -183,6 +190,9 @@ async def test_stop_cancellation_discards_live_interrupt_session(monkeypatch) ->
         ),
         finalize_conversation_turn=AsyncMock(),
         logger=MagicMock(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     send_cancel = AsyncMock()
     monkeypatch.setattr(control_runtime, "send_task_cancel_response", send_cancel)
@@ -265,12 +275,15 @@ async def test_terminal_task_response_is_deferred_when_pending_guidance_exists()
         },
         ),
         task_manager=task_manager,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     task_result = Task(
         task_type=MessageMetaType.RESPONSE, problem_statement="draft answer"
     )
 
-    await task_message_runtime._apply_task_processing_result(
+    await task_message_runtime.apply_task_processing_result(
         agent,
         task_id,
         SimpleNamespace(

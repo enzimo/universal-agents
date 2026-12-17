@@ -22,17 +22,18 @@ from typing import Callable, Iterator, Optional
 from unittest.mock import MagicMock, patch
 
 import pytest
-from live_nats_client import nats_transport_config_from_env, resolve_live_transport_settings
+from live_nats_client import (
+    nats_transport_config_from_env,
+    resolve_live_transport_settings,
+)
 
 try:
     from dotenv import load_dotenv
 except ImportError:  # pragma: no cover - fallback for minimal live-test envs.
     load_dotenv = None
 
-from runtime_settings.runtime_config import load_runtime_config_file
 from config_loader import load_config
-from runtime_settings.projection import _project_transport
-from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
+from custom_agents import delegation_runtime
 from custom_agents.delegated_work_runtime import record_publication
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.structured_llm_messages import (
@@ -50,6 +51,7 @@ from custom_messages.contracts.routing_v1 import (
     MessageHeader,
     MessageMeta,
 )
+from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.task_v1 import (
     AfterActionReport,
     Task,
@@ -65,13 +67,17 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from storage import resolve_storage_settings
 from custom_transport.nats_adapter import NatsTransportAdapter
 from id_generation import new_id, new_id_suffix
-from tests.broker_access_support import forget_task_context_keys, signed_task_token, use_scheduler_key
+from runtime_settings.projection import _project_transport
+from runtime_settings.runtime_config import load_runtime_config_file
+from storage import resolve_storage_settings
+from tests.broker_access_support import (
+    forget_task_context_keys,
+    signed_task_token,
+    use_scheduler_key,
+)
 from tests.test_live_team_services import broker  # noqa: F401 - isolated NATS fixture
-from custom_agents import delegation_runtime
-
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -590,7 +596,10 @@ class LiveNatsChannel:
                     get_process_verifier,
                     set_process_verifier,
                 )
-                from tests.broker_access_support import broker_people_store, broker_trust_store
+                from tests.broker_access_support import (
+                    broker_people_store,
+                    broker_trust_store,
+                )
                 from tests.protocol1_work_support import InMemoryProtocol1BlobStore
 
                 if self._p1_blob_store is None:
@@ -664,7 +673,9 @@ class LiveNatsChannel:
         from nats.js.api import AckPolicy, ConsumerConfig, DeliverPolicy
 
         from custom_messages.wire.queues import edge_consumer, edge_stream_name
-        from custom_transport.protocol1.contract_files import transport as contract_transport
+        from custom_transport.protocol1.contract_files import (
+            transport as contract_transport,
+        )
         from tests.live_protocol1_work_support import ensure_live_protocol1_streams
 
         js = self.adapter._js
@@ -694,7 +705,9 @@ class LiveNatsChannel:
 
         from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
         from custom_messages.wire.queues import agent_consumers
-        from custom_transport.protocol1.contract_files import transport as contract_transport
+        from custom_transport.protocol1.contract_files import (
+            transport as contract_transport,
+        )
         from tests.live_protocol1_work_support import ensure_live_protocol1_streams
 
         js = self.adapter._js
@@ -749,7 +762,7 @@ class LiveNatsChannel:
                 self._p1_lead_storage_settings = storage
             elif self._p1_storage_settings is None:
                 self._p1_storage_settings = storage
-        if getattr(agent, "_protocol1_work_bridge", None) is not None:
+        if agent.protocol1.work_bridge is not None:
             # Already attached (for example by protocol1_team / AgentProcessHost).
             return
         from tests.live_protocol1_work_support import (
@@ -757,7 +770,7 @@ class LiveNatsChannel:
             start_live_agent_protocol1_work,
         )
 
-        js = agent._ensure_nats_transport_adapter()._js
+        js = agent.ensure_nats_transport_adapter()._js
         assert js is not None
         is_lead = bool(getattr(agent, "is_team_lead", False))
         pool_types: tuple[str, ...] = ()
@@ -1013,7 +1026,9 @@ class LiveNatsChannel:
             return
 
         if self._p1_enabled() and isinstance(content, TaskQuery) and content.query_type == MessageMetaType.RESPONSE:
-            from tests.live_protocol1_work_support import publish_live_protocol1_task_answer
+            from tests.live_protocol1_work_support import (
+                publish_live_protocol1_task_answer,
+            )
 
             js = self.adapter._js
             assert js is not None
@@ -1049,8 +1064,8 @@ class LiveNatsChannel:
 
         if self._p1_enabled() and isinstance(content, Task) and content.task_type == MessageMetaType.RESPONSE:
             from custom_agents.protocol1_work import build_task_result_body
-            from protocol1_durable.durable_outbox import sign_durable_frame
             from custom_transport.protocol1.live import utc_now
+            from protocol1_durable.durable_outbox import sign_durable_frame
             from tests.broker_access_support import TEST_INSTALLATION
             from tests.live_protocol1_work_support import (
                 ensure_live_protocol1_streams,
@@ -1088,8 +1103,8 @@ class LiveNatsChannel:
 
         if self._p1_enabled() and isinstance(content, AfterActionReport):
             from custom_agents.protocol1_delegation import build_lessons_report_body
-            from protocol1_durable.durable_outbox import sign_durable_frame
             from custom_transport.protocol1.live import utc_now
+            from protocol1_durable.durable_outbox import sign_durable_frame
             from tests.broker_access_support import TEST_INSTALLATION
             from tests.live_protocol1_work_support import (
                 ensure_live_protocol1_streams,
@@ -1109,7 +1124,10 @@ class LiveNatsChannel:
             src_tid = str(content.source_task_id or content.parent_task_id or "")
             if src_tid and self._p1_team_services is not None:
                 from custom_transport.protocol1.authority_tokens import root_task_token
-                from tests.broker_access_support import broker_gateway_identity, broker_person_ref
+                from tests.broker_access_support import (
+                    broker_gateway_identity,
+                    broker_person_ref,
+                )
                 from tests.scheduled_run_support import seed_test_task_custody
 
                 repo = self._p1_team_services.custody_service._repository  # type: ignore[attr-defined]
@@ -1310,7 +1328,10 @@ async def test_live_worker_manager_escalation_round_trips_through_team_architect
             ),
         )
 
-        from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
+        from access_control.authority_verifier import (
+            AuthorityTokenVerifier,
+            use_process_verifier,
+        )
         from tests.broker_access_support import broker_people_store, broker_trust_store
 
         with (
@@ -1619,8 +1640,8 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
     lose_claim,
 ) -> None:
     if lose_claim:
-        from custom_tools.comms_tools import TeamComms
         from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
+        from custom_tools.comms_tools import TeamComms
 
         publish = TeamComms.send_message
 

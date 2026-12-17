@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
 from custom_agents.prompt_context_sanitization import render_current_request_context
-from custom_agents.protocol1_delegation import LONG_TEXT_MAX, build_delegated_task_request_body
+from custom_agents.protocol1_delegation import (
+    LONG_TEXT_MAX,
+    build_delegated_task_request_body,
+)
 from custom_agents.protocol1_work import decode_task_request_envelope
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -220,6 +224,9 @@ def test_selective_attachment_labels_allocate_on_answer_and_result_and_filter_de
 ) -> None:
     """A2.2: A<n> labels allocate for request/answer/subtask artifacts; selective delegation passes only chosen refs."""
 
+    import base64
+    import hashlib
+
     from custom_agents.delegation_runtime import _named_files
     from custom_agents.label_intent import LabelIntentError, resolve_target_reference
     from custom_agents.work_ledger import (
@@ -235,9 +242,6 @@ def test_selective_attachment_labels_allocate_on_answer_and_result_and_filter_de
     from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.runtime_state_repository import create_runtime_state_repository
-
-    import base64
-    import hashlib
 
     def _b64sha(data: bytes) -> str:
         return base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
@@ -773,7 +777,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-short-1" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-short-1")),
         named_agent_type_queue_map={"researcher": "team-1_researcher"},
     )
@@ -923,7 +927,11 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
     from custom_agents.protocol1_work import dispatch_agent_protocol1_outbound
     from custom_agents.runtime_state_store import RuntimeStateStore
     from custom_agents.thread_records import ThreadRecordStore
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.routing_v1 import (
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from storage.config import SqliteStorageSettings, StorageSettings
@@ -939,6 +947,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
         owner_agent_id="lead-1",
     )
     from datetime import timedelta
+
     from storage.protocol1_replay_ledger import ReplayAdmission
 
     now_dt = datetime.now(timezone.utc)
@@ -1037,7 +1046,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             id="lead-1",
             team_id="team-1",
             is_team_lead=True,
-            _protocol1_work_bridge=bridge,
+            protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
             task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-c26" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-c26")),
             named_agent_type_queue_map={"researcher": "team-1_researcher"},
         )
@@ -1066,7 +1075,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
         routing_key="team-1_researcher",
     )
     assert put_calls == 1
-    assert not hasattr(lead1._protocol1_work_bridge, "_root_request_blob_cache")
+    assert not hasattr(lead1.protocol1.work_bridge, "_root_request_blob_cache")
     ref1 = sent[0]["root_request_blob_ref"]
     assert ref1 is not None
 
@@ -1098,13 +1107,13 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             agent_id="lead-1",
             team_id="team-1",
             thread_store=None,
             _blob_store=_FailingBlobStore(),
             send_delegated_task_request=_send_del,
-        ),
+        )),
         task_manager=SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(
                 task=Task(task_id="root-outage", task_type=MessageMetaType.REQUEST, problem_statement="Short ask"),
                 meta=MessageMeta(),

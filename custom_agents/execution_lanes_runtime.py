@@ -167,7 +167,7 @@ async def drain_lane_mailbox(agent: Any, lane: str) -> Optional[bool]:
 
 
 async def continue_main_lane(agent: Any) -> bool:
-    """One pass of the main drain (``UniversalAgent._continue_pending_work``).
+    """One pass of the main drain (``UniversalAgent.continue_pending_work``).
 
     Returns False when a waiting message failed and was kept, so the drain
     stops instead of retrying it at once. Work of parallel requests is left to
@@ -297,7 +297,7 @@ def forget_lane_worker(agent: Any, lane: str, task: asyncio.Task[Any]) -> None:
     or when another lane waited for the limit.
 
     A worker ends a little after it releases its lane: it still reports the
-    agent's state (``UniversalAgent._execution_scope``). Work arriving in that
+    agent's state (``UniversalAgent.execution_scope``). Work arriving in that
     time, and the pass its release started, still count it as running: that
     pass leaves its lane to it, or stops at the limit. Only its end can start
     them (found in the PR #57 review: a request waiting for the limit
@@ -316,9 +316,9 @@ def forget_lane_worker(agent: Any, lane: str, task: asyncio.Task[Any]) -> None:
 async def run_parallel_lane(agent: Any, lane: str) -> None:
     """Run one parallel request's waiting work, one turn at a time, beside the main lane.
 
-    Holds ``lane`` directly via ``_execution_lanes.hold(lane)`` instead of announcing ``busy``
+    Holds ``lane`` directly via ``turn_execution.execution_lanes.hold(lane)`` instead of announcing ``busy``
     up front so an idle start (zero work found) never emits spurious ``busy``/``idle`` flips;
-    each real work turn announces ``busy`` once through ``_execution_scope`` / ``mark_announced``
+    each real work turn announces ``busy`` once through ``execution_scope`` / ``mark_announced``
     before model invocation starts (B5, C25), and ``idle`` is announced once after releasing
     ``lane`` whenever ``busy`` was announced during the run.
     """
@@ -356,12 +356,12 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
                 was_announced = bool(is_ann(lane)) if callable(is_ann) else (steps > 0)
     finally:
         if was_announced:
-            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            refresh = getattr(agent, "refresh_self_agent_state", None)
             if callable(refresh):
                 await refresh()
             else:
                 _LOGGER.warning(
-                    "Agent is missing _refresh_self_agent_state while finishing execution lane. "
+                    "Agent is missing refresh_self_agent_state while finishing execution lane. "
                     "event=execution_lane_missing_refresh_hook lane=%s",
                     lane,
                 )

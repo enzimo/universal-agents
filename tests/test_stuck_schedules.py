@@ -16,14 +16,18 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.schedule_repair_guidance import (
     SCHEDULE_EXECUTION_CHANGED,
 )
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_schedules import report_stuck_schedules
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleWorkerBindingV1,
@@ -33,7 +37,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.access_repository import AccessRepository
 from storage.stuck_work_repository import StuckWorkRepository
-from custom_agents.agent_runtime_state import AgentStoreRegistry
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 
 NOW = datetime(2026, 10, 3, 9, 0, tzinfo=timezone.utc)
 HOUR = timedelta(hours=1)
@@ -170,7 +174,7 @@ async def test_a_block_the_owner_can_fix_goes_to_the_owner_only(tmp_path):
 async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_path, caplog):
     lead = make_lead(tmp_path)
     add_schedule(lead)
-    real_send = lead._protocol1_work_bridge.send_person_notify
+    real_send = lead.protocol1.work_bridge.send_person_notify
     attempts = 0
 
     async def fail_once(**kwargs):
@@ -180,7 +184,7 @@ async def test_a_failed_chat_send_is_retried_without_a_second_inbox_notice(tmp_p
             raise ConnectionError("NATS down")
         return await real_send(**kwargs)
 
-    lead._protocol1_work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
+    lead.protocol1.work_bridge.send_person_notify = AsyncMock(side_effect=fail_once)
     with caplog.at_level(logging.ERROR):
         await report_stuck_schedules(lead, now=NOW + HOUR)
     assert "event=stuck_work_report_failed" in caplog.text
@@ -287,10 +291,10 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     ValueError inside build_person_notify_body, so the incident is still marked notified
     and closed cleanly on recovery.
     """
-    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.instance_delivery_context import owner_route_from_config
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_agents.stuck_schedules import StuckSchedules
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="c56-instance",
@@ -307,7 +311,7 @@ async def test_c56_stuck_schedule_without_delivery_ref_and_missing_default_ref_s
     lead = make_lead(tmp_path)
     lead.instance_config_path = str(config_path)
     lead._protocol1_default_edge = "web"
-    lead._protocol1_work_bridge = build_agent_protocol1_work_bridge(
+    lead.protocol1.work_bridge = build_agent_protocol1_work_bridge(
         lead,
         SimpleNamespace(team="team", profile=SimpleNamespace(runtime="host-c56"), host=None),
         inbox_ready=lambda: True,
@@ -352,7 +356,11 @@ async def test_claimed_overdue_blocked_schedule_does_not_flap_and_recovers_on_re
     tmp_path, caplog, monkeypatch
 ):
     """A live claim on an overdue blocked schedule emits undetermined=True so open incidents do not flap."""
-    from custom_agents.stuck_schedules import StuckSchedules, not_running, overdue_unclaimed
+    from custom_agents.stuck_schedules import (
+        StuckSchedules,
+        not_running,
+        overdue_unclaimed,
+    )
 
     now = datetime.now(timezone.utc)
     lead = make_lead(tmp_path)

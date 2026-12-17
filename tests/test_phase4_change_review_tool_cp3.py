@@ -38,6 +38,7 @@ from access_control.entities import PersonPrincipal
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentTurnExecutionState,
 )
 from custom_agents.change_review_runtime import (
@@ -47,8 +48,8 @@ from custom_agents.change_review_runtime import (
 )
 from custom_agents.lead_steering_runtime import request_priority_steering_turn
 from custom_agents.protocol1_control_work import (
-    DecodedTaskSteer,
     PERSON_GUIDANCE_SOURCE,
+    DecodedTaskSteer,
     Protocol1ControlCoordinator,
     apply_protocol1_task_steer,
     decode_access_decision,
@@ -67,7 +68,11 @@ from custom_agents.task_steering_runtime import (
     send_interrupt_request_for_result,
 )
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
@@ -79,6 +84,7 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import ChangeRecordKind, MessageMetaType, ProgressState
 from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, verify_frame
 from custom_tools.providers.change_review import ask_about_change
+from custom_tools.runtime_context import task_work
 from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.change_cases import ChangeCaseStore
 from storage.change_ledger import (
@@ -96,7 +102,6 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
-from custom_tools.runtime_context import task_work
 from tests.task_work_support import set_agent_ref
 from tests.test_access_request_tools import Context
 from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
@@ -226,7 +231,7 @@ def _make_agent(
             processed_task_steering_ids=set(),
             runtime_loop=None,
         ),
-        _protocol1_work_bridge=bridge,
+        protocol1=AgentProtocol1Collaborators(work_bridge=bridge),
         pending_work=AgentPendingWorkState(
             owned_tasks=set(),
             task=None,
@@ -960,11 +965,16 @@ async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_a
     """C22: Real Strands Agent + ChangesFirstToolExecutor runs pauses_task tools sequentially and resumes ask_about_change."""
 
     from collections.abc import AsyncGenerator
-    from strands import Agent, tool as strands_tool
+
+    from strands import Agent
+    from strands import tool as strands_tool
     from strands.models.model import Model
 
     from access_catalog.catalog import load_catalog
-    from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
+    from custom_agents.sdk.strands.changes_first import (
+        NOT_RUN_TEXT,
+        ChangesFirstToolExecutor,
+    )
 
     catalog = load_catalog()
     assert catalog.pauses_task("request_access") is True
@@ -1194,12 +1204,16 @@ async def test_c22_real_strands_agent_serializes_pausing_tools_and_resumes_ask_a
 async def test_c28_reads_listed_with_pausing_tools_complete_while_second_pause_skipped() -> None:
     """C28: ChangesFirstToolExecutor runs record changes -> parallel other calls -> pausing calls one at a time."""
 
-    from strands import Agent, tool as strands_tool
+    from strands import Agent
+    from strands import tool as strands_tool
     from strands.models.model import Model
     from strands.types.streaming import StreamEvent
 
     from access_catalog.catalog import load_catalog
-    from custom_agents.sdk.strands.changes_first import NOT_RUN_TEXT, ChangesFirstToolExecutor
+    from custom_agents.sdk.strands.changes_first import (
+        NOT_RUN_TEXT,
+        ChangesFirstToolExecutor,
+    )
 
     catalog = load_catalog(None)
     calls_order: list[str] = []

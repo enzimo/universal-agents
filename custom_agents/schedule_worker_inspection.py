@@ -31,7 +31,7 @@ from runtime_settings.schedule_workers import SCHEDULE_WORKER_ELIGIBILITY_PATH
 def _eligibility_diagnostics(agent: Any, agent_type: str | None) -> dict[str, Any]:
     """Expose the exact repair even when no binding could be installed yet."""
     limits = current_worker_limits(agent)
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     registered = bool(runtime and agent_type and runtime.resolve_definition(agent_type))
     denied = agent_type in limits.denied_agent_types
     manager = agent_type == TEAM_ARCHITECT_AGENT_TYPE
@@ -110,7 +110,7 @@ def _bounded_prompt(text: str | None) -> str | None:
 
 def _definition_inspection(agent: Any, binding: Any) -> dict[str, Any]:
     """Compare the saved target definition with the current one for review."""
-    runtime = getattr(agent, "_local_team_runtime", None)
+    runtime = agent.protocol1.local_team_runtime
     definition = runtime.resolve_definition(binding.target_agent_type) if runtime else None
     if definition is None:
         return {"status": "unavailable"}

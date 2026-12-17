@@ -22,8 +22,17 @@ from custom_agents import (
     scheduled_runtime,
     task_steering_runtime,
     timed_wait_runtime,
-    timed_waits as timed_waits_rules,
     tool_setup_run_runtime,
+)
+from custom_agents import timed_waits as timed_waits_rules
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.pool_intake import may_take_pool_task
 from custom_agents.schedule_store import ScheduleStore
@@ -59,14 +68,11 @@ from custom_agents.timed_waits import (
     WaitLedger,
     timed_wait_record,
 )
-from custom_messages.records.tool_setup_runs import (
-    TOOL_SETUP_RUN_KIND,
-    TOOL_SETUP_RUN_RESPONSE_KIND,
-    WAITING,
-    RunPieceV1,
-    ToolSetupRunV1,
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
 )
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
@@ -81,6 +87,13 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
+from custom_messages.records.tool_setup_runs import (
+    TOOL_SETUP_RUN_KIND,
+    TOOL_SETUP_RUN_RESPONSE_KIND,
+    WAITING,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref, task_work
 from runtime_settings.timed_waits import TimedWaitLimits
@@ -88,12 +101,6 @@ from tests.broker_access_support import (
     TEST_TEAM,
     forget_task_context_keys,
     use_scheduler_key,
-)
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-    AgentStrandsRuntimeState,
-    AgentTurnExecutionState,
 )
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
@@ -219,19 +226,19 @@ def _make_runtime_agent(
             scheduler_wake=wake,
             provider_cooldown_until=None,
         ),
-        _worker_ready=True,
-        _pool_draining=False,
+        protocol1=AgentProtocol1Collaborators(worker_ready=True),
+        worker_pool_state=AgentWorkerPoolState(draining=False),
         paused=False,
         is_executing=False,
         same_role_runtime_takeover_enabled=False,
         deferred_inbox=_EmptyInbox(),
         get_exit_event=lambda: exit_event,
         subtask_watchdog_interval_seconds=60.0,
-        _agent_id_by_name={},
+        runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),
         named_agent_type_queue_map={},
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         schedule_workers={},
-        _refresh_self_agent_state=AsyncMock(),
+        refresh_self_agent_state=AsyncMock(),
         logger=logging.getLogger("test.timed_wait_runtime"),
         stores=AgentStoreRegistry(schedule_store=fake_store),
         strands_runtime=AgentStrandsRuntimeState(),
@@ -264,8 +271,8 @@ async def _run_real_scheduler_pass(agent: Any, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(scheduled_runtime, "_emit_scheduled_telemetry_if_due", AsyncMock(), raising=False)
     monkeypatch.setattr(scheduled_runtime, "check_stuck_work", AsyncMock(), raising=False)
     # Ensure agent has _scheduler_last_prune_at / _worker_launch None so _scheduler_pass runs cleanly.
-    if not hasattr(agent, "_worker_launch"):
-        agent._worker_launch = None
+    if not (agent.protocol1.worker_launch is not None):
+        agent.protocol1.worker_launch = None
     if not hasattr(agent, "is_heartbeat_enabled"):
         agent.is_heartbeat_enabled = False
     return await scheduled_runtime._scheduler_pass(agent, {}, AsyncMock())
@@ -986,8 +993,8 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     """Charge and blocker persist before WAITING; a crash in that window recovers to WAITING,
     waits until due, resumes from a durable note, and delivers that note to the next model turn."""
 
-    from collections import deque
     import dataclasses
+    from collections import deque
 
     from tests.test_runtime_owner_boundaries import build_turn_owner
 
@@ -1027,7 +1034,7 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     now_box[0] = BASE_TIME + timedelta(minutes=2)
     restarted = _make_runtime_agent(db_path, add_initial_task=False)
     restarted.task_manager = restarted_mgr
-    restarted._recovery_retry_deadline_seconds = lambda: 1.0
+    restarted.recovery_retry_deadline_seconds = lambda: 1.0
     await runtime_recovery.recover_runtime_after_restart(restarted)
 
     assert restarted_mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
@@ -1223,7 +1230,7 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
 
     agent = _make_runtime_agent(db_path, add_initial_task=False)
     agent.same_role_runtime_takeover_enabled = True
-    agent._recovery_retry_deadline_seconds = lambda: None
+    agent.recovery_retry_deadline_seconds = lambda: None
     agent.deferred_inbox = SimpleNamespace(
         stored_team_id=AsyncMock(return_value=None),
         restore_role=AsyncMock(return_value=False),
@@ -1255,7 +1262,7 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
             "agent-fresh-worker-tw", "WorkerFresh", TEST_TEAM, "Worker"
         )
         replacement.same_role_runtime_takeover_enabled = True
-        replacement._recovery_retry_deadline_seconds = lambda: None
+        replacement.recovery_retry_deadline_seconds = lambda: None
         replacement.deferred_inbox = SimpleNamespace(
             stored_team_id=AsyncMock(return_value=None),
             restore_role=AsyncMock(return_value=False),
@@ -1289,7 +1296,7 @@ async def test_draining_agent_start_recovery_resumes_own_due_timed_wait_and_adop
         "agent-fresh-draining-worker-tw", "WorkerFreshDraining", TEST_TEAM, "Worker"
     )
     draining_replacement.same_role_runtime_takeover_enabled = True
-    draining_replacement._recovery_retry_deadline_seconds = lambda: None
+    draining_replacement.recovery_retry_deadline_seconds = lambda: None
     draining_replacement.deferred_inbox = SimpleNamespace(
         stored_team_id=AsyncMock(return_value=None),
         restore_role=AsyncMock(return_value=False),
@@ -1455,7 +1462,10 @@ async def test_f3_resumed_live_turn_releases_live_wait_note_when_decision_keeps_
     from unittest.mock import patch
 
     from custom_agents.strands_agent import UniversalAgent
-    from custom_agents.structured_llm_messages import ModelAgentTurnDecision, ModelNoOpAction
+    from custom_agents.structured_llm_messages import (
+        ModelAgentTurnDecision,
+        ModelNoOpAction,
+    )
     from custom_agents.task_steering_runtime import resume_interrupted_task_turn
     from storage.config import resolve_storage_settings
 
@@ -1636,14 +1646,14 @@ async def test_scheduler_pass_leaves_due_timed_waits_to_a_winding_down_agent(
     now_box[0] = BASE_TIME + timedelta(minutes=10, seconds=6)
 
     # Winding down (lease_loss_wind_down.is_winding_down): the due wait stays for the wind-down loop.
-    agent._lease_loss_wind_down = SimpleNamespace()
+    agent.protocol1.lease_loss_wind_down = SimpleNamespace()
     await _run_real_scheduler_pass(agent, monkeypatch)
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.WAITING
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID)["kind"] == TIMED_WAIT_KIND
     assert woken == []
 
     # Not winding down: the same pass resumes it from its note.
-    agent._lease_loss_wind_down = None
+    agent.protocol1.lease_loss_wind_down = None
     await _run_real_scheduler_pass(agent, monkeypatch)
     assert agent.task_manager.get_task_info(TASK_ID).state == ProgressState.ACCEPTED
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is None
@@ -1660,7 +1670,7 @@ async def test_a2_timed_wait_missing_interrupt_id_fails_cleanly_and_skips_delay(
 
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
     agent = _make_runtime_agent(tmp_path / "missing_interrupt.db")
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     mgr = agent.task_manager
     mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
     record_human_interaction_blocker(
@@ -1683,8 +1693,8 @@ async def test_a2_timed_wait_missing_interrupt_id_fails_cleanly_and_skips_delay(
     assert get_human_interaction_blocker(mgr, TASK_ID) is None
     archived = mgr.get_task_from_db(TASK_ID)
     assert archived is not None and archived["status"] == ProgressState.FAILED
-    agent._send_task_error_response.assert_awaited_once()
-    assert agent._send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
+    agent.send_task_error_response.assert_awaited_once()
+    assert agent.send_task_error_response.await_args.args[3] == timed_wait_runtime.UNREADABLE_TIMED_WAIT_MESSAGE
     assert "event=timed_wait_unreadable_failed" in caplog.text
 
 
@@ -1701,7 +1711,7 @@ async def test_a2_timed_wait_missing_interrupt_id_custody_loss_is_noop(
 
     monkeypatch.setattr(timed_waits_rules, "utc_now", lambda: BASE_TIME)
     agent = _make_runtime_agent(tmp_path / "missing_interrupt_custody.db")
-    agent._send_task_error_response = AsyncMock()
+    agent.send_task_error_response = AsyncMock()
     mgr = agent.task_manager
     mgr.update_main_task_state(TASK_ID, ProgressState.WAITING, BASE_TIME.isoformat())
     unreadable_blocker = {
@@ -1722,7 +1732,7 @@ async def test_a2_timed_wait_missing_interrupt_id_custody_loss_is_noop(
     with caplog.at_level(logging.WARNING):
         assert await resume_due_timed_waits(agent, now=BASE_TIME) == 0
 
-    agent._send_task_error_response.assert_not_awaited()
+    agent.send_task_error_response.assert_not_awaited()
     assert get_human_interaction_blocker(mgr, TASK_ID) == unreadable_blocker
     assert mgr.get_task_info(TASK_ID).state == ProgressState.WAITING
     assert "event=unreadable_wait_custody_moved" in caplog.text

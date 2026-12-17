@@ -9,21 +9,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import pytest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from tests.tool_result_support import tool_json
 
+import pytest
 
+from custom_agents.conversation_store import ConversationStore
+from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore
 from custom_agents.scheduled_runtime import (
     _idle_sleep_seconds,
     _schedule_claim_scope,
     scheduler_loop,
 )
-from custom_agents.conversation_store import ConversationStore
-from custom_agents.schedule_store import AdvanceOutcome, ScheduleStore
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.routing_v1 import (
     GatewayContext,
@@ -37,21 +36,22 @@ from custom_messages.enums import (
     RequesterType,
     ScheduleManagementClass,
 )
-from storage.config import resolve_storage_settings
 from custom_tools.providers import communication as communication_provider
 from custom_tools.providers.schedules import (
     create_scheduled_job,
     disable_scheduled_job,
     list_scheduled_jobs,
     pause_scheduled_job,
-    remove_scheduled_job,
     record_scheduled_run,
+    remove_scheduled_job,
     resume_scheduled_job,
     update_scheduled_job,
 )
-from tests.task_work_support import set_agent_ref
-from tests.pending_work_support import call_tool_on_agent_loop
+from storage.config import resolve_storage_settings
 from tests.change_approval_support import use_signed_contexts
+from tests.pending_work_support import call_tool_on_agent_loop
+from tests.task_work_support import set_agent_ref
+from tests.tool_result_support import tool_json
 
 
 @pytest.fixture(autouse=True)
@@ -158,8 +158,11 @@ class _FakeAgent:
             )
         from custom_agents.agent_runtime_state import (
             AgentPendingWorkState,
+            AgentProtocol1Collaborators,
+            AgentRuntimeHousekeepingState,
             AgentStoreRegistry,
             AgentTurnExecutionState,
+            AgentWorkerPoolState,
         )
 
         # The tool calls below are the person's request's own turn.
@@ -172,6 +175,9 @@ class _FakeAgent:
         )
         self.pending_work = AgentPendingWorkState(scheduler_wake=_FakeWake())
         self.turn_execution = AgentTurnExecutionState()
+        self.protocol1 = AgentProtocol1Collaborators()
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
         self.id = "manager_id"
         self.name = "manager"
         self.team_id = "team_1"
@@ -259,7 +265,6 @@ class _LoopAgent:
         self.team_id = "team_1"
         self.named_agent_type = "SchedulerAgent"
         self.is_team_lead = True
-        self._local_team_runtime = None
         self.schedule_workers = {}
         self.is_executing = not can_start
         self.main_lane_busy = not can_start
@@ -267,8 +272,11 @@ class _LoopAgent:
         self.subtask_watchdog_interval_seconds = 1
         from custom_agents.agent_runtime_state import (
             AgentPendingWorkState,
+            AgentProtocol1Collaborators,
+            AgentRuntimeHousekeepingState,
             AgentStoreRegistry,
             AgentTurnExecutionState,
+            AgentWorkerPoolState,
         )
 
         self.logger = logging.getLogger("test_scheduler_loop")
@@ -279,16 +287,20 @@ class _LoopAgent:
         self.stores = AgentStoreRegistry(schedule_store=_LoopScheduleStore(scheduled_message))
         # Mirrors UniversalAgent's private state; scheduler_loop runs the
         # lead's queue-pressure check on every pass before claiming work.
-        self._queue_pressure_notifications = QueuePressureNotifications()
+        self.protocol1 = AgentProtocol1Collaborators(
+            queue_pressure_notifications=QueuePressureNotifications(),
+        )
+        self.worker_pool_state = AgentWorkerPoolState()
+        self.runtime_housekeeping = AgentRuntimeHousekeepingState()
         self.enqueued = []
 
     def ensure_schedule_store(self):
         return self.stores.schedule_store
 
-    def _ensure_nats_transport_adapter(self):
+    def ensure_nats_transport_adapter(self):
         return SimpleNamespace(connected=False)
 
-    async def _refresh_self_agent_state(self):
+    async def refresh_self_agent_state(self):
         return None
 
 
@@ -612,7 +624,9 @@ def _setup_permitted_schedule(
 
 def test_notify_user_records_run_notes_only_on_a_schedule_the_task_may_record(tmp_path: Path):
     """notify_user wrote notes on whatever schedule the task's metadata named, unlike record_scheduled_run."""
-    from custom_tools.providers.communication import _record_schedule_notification_if_active
+    from custom_tools.providers.communication import (
+        _record_schedule_notification_if_active,
+    )
 
     db_path = str(tmp_path / "task_history.db")
     owner = _FakeAgent(db_path)
@@ -640,7 +654,11 @@ def test_notify_user_records_run_notes_only_on_a_schedule_the_task_may_record(tm
 
 def test_permit_backed_scheduled_run_creates_unvouched_schedule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """C28 + C29: a permit-backed scheduled run can call create_scheduled_job and installs an unvouched schedule."""
-    from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
+    from custom_messages.contracts.access_v2 import (
+        PersonStanding,
+        ScheduleRunIdentityV1,
+        TeamPersonV1,
+    )
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
     from storage.access_repository import AccessRepository
     from tests.broker_access_support import broker_person_ref, broker_scheduler_identity

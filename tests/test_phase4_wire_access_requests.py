@@ -13,15 +13,6 @@ from typing import Any
 
 import pytest
 
-from tests.protocol1_custody_support import claim_custody_record
-from tests.shared_work_support import (
-    FakePeopleDirectory,
-    StubJetStream as _StubJetStream,
-    make_custody_request,
-    make_durable_delivery,
-    uuid7_like as _uuid7_like,
-)
-
 from access_catalog.catalog import load_catalog
 from access_control.action_binding import (
     ACTION_DIGEST_RE,
@@ -35,6 +26,11 @@ from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, PersonPri
 from access_control.inbox import StoredAccessInbox
 from access_control.requests import AccessRequests
 from custom_agents.access_runtime import decide_call
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_messages.contracts.access_v2 import (
     AccessRequestStatus,
     AccessReviewChoice,
@@ -49,11 +45,15 @@ from tests.broker_access_support import (
     signed_task_token,
     use_broker_authority_verifier,
 )
-from tests.task_work_support import bind_task
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentTurnExecutionState,
+from tests.protocol1_custody_support import claim_custody_record
+from tests.shared_work_support import (
+    FakePeopleDirectory,
+    make_custody_request,
+    make_durable_delivery,
 )
+from tests.shared_work_support import StubJetStream as _StubJetStream
+from tests.shared_work_support import uuid7_like as _uuid7_like
+from tests.task_work_support import bind_task
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _CANDIDATE_CEDAR_BINARIES = (
@@ -188,6 +188,7 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
 
         # Wire a real TeamCustodyRepository on the bridge (C27: real API, no fake coordinator methods).
         from datetime import timedelta
+
         from storage.team_custody_repository import TeamCustodyRepository
 
         custody_repo = TeamCustodyRepository(storage)
@@ -252,20 +253,21 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _protocol1_work_bridge=SimpleNamespace(
+            protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
                 _custody_coordinator=None,
                 team_custody_repo=custody_repo,
-            ),
+            )),
         )
         from tests.task_work_support import attach_fake_access_bridge
 
         attach_fake_access_bridge(agent)
 
         # 0. Pre-tool hook refuses the ungranted call and records trusted-code action_digest + safe summary (C27).
+        import inspect
+
         from custom_agents.access_runtime import latest_refused_action
         from custom_tools.providers.access import request_access
         from custom_tools.runtime_context import set_agent_ref
-        import inspect
 
         assert "action_digest" not in inspect.signature(request_access).parameters
         d_initial = decide_call(agent, target_fn, approved_args, operation_id="op-init")
@@ -283,7 +285,7 @@ def test_c02_one_time_grant_binding_enforced_before_consume_all_with_real_cedar(
             captured_wire.append(kwargs)
             return {"state": "waiting", "decider": "person"}
 
-        agent._protocol1_work_bridge.send_access_request = _capture_send
+        agent.protocol1.work_bridge.send_access_request = _capture_send
         set_agent_ref(agent)
         try:
             class _WaitSig(Exception):
@@ -783,7 +785,10 @@ async def test_team_access_request_service_waiting_hand_down_already_held_refuse
 
 @pytest.mark.asyncio
 async def test_gateway_access_review_wire_and_poll_c04_dedup(tmp_path: Path) -> None:
-    from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
+    from assistant_gateway.access_inbox import (
+        GatewayAccessInbox,
+        GatewayAccessInboxSettings,
+    )
     from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
     from custom_messages.contracts.access_v2 import AccessLevel
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
@@ -1085,8 +1090,8 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
         request_access,
         withdraw_access_request,
     )
-    from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
     from custom_tools.runtime_context import set_agent_ref
+    from ua_kernel.access_tool_names import ACCESS_TOOL_NAMES
 
     cedar_bin = _require_cedar()
     forget_task_context_keys()
@@ -1152,7 +1157,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _protocol1_work_bridge=_MockBridge(),
+            protocol1=AgentProtocol1Collaborators(work_bridge=_MockBridge()),
         )
         from tests.task_work_support import attach_fake_access_bridge
 
@@ -1231,7 +1236,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             authorization_config={"enabled": True, "cedar_binary_path": str(cedar_bin)},
             task_manager=task_manager,
             instance_root=None,
-            _protocol1_work_bridge=_MockBridge(),
+            protocol1=AgentProtocol1Collaborators(work_bridge=_MockBridge()),
         )
         attach_fake_access_bridge(lead_agent)
         set_agent_ref(lead_agent)
@@ -1254,7 +1259,7 @@ def test_request_access_wire_only_c03_and_withdraw_access_request_tool(
             task_manager=task_manager,
             instance_root=None,
             turn_execution=AgentTurnExecutionState(runtime_loop=None),
-            _protocol1_work_bridge=None,
+            protocol1=AgentProtocol1Collaborators(work_bridge=None),
         )
         set_agent_ref(no_bridge_lead)
         res_nb_req = json.loads(
@@ -1778,10 +1783,10 @@ async def test_f1_broker_and_mcp_enforce_one_time_action_digest_and_custody_toke
 
     from access_catalog.catalog import CatalogSource
     from access_control.action_binding import compute_action_digest
+    from access_control.authority_verifier import AuthorityTokenVerifier
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
     from access_control.entities import agent_role_resolver
-    from access_control.authority_verifier import AuthorityTokenVerifier
     from custom_agents.access_runtime import (
         AccessDecisionHook,
         RuntimeAccess,
@@ -1996,12 +2001,16 @@ async def test_c47_broker_403_clients_record_exact_digest_for_http_cli_and_mcp_o
     from collections.abc import Mapping
     from urllib.error import HTTPError
 
+    from access_catalog.catalog import load_catalog
     from access_control.action_binding import compute_action_digest
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
     from access_control.entities import agent_role_resolver
-    from access_catalog.catalog import load_catalog
-    from custom_agents.access_runtime import AccessDecisionHook, RuntimeAccess, latest_refused_action
+    from custom_agents.access_runtime import (
+        AccessDecisionHook,
+        RuntimeAccess,
+        latest_refused_action,
+    )
     from custom_agents.sdk.strands.mcp import BrokeredMCPClient, BrokerRefusal
     from custom_tools import broker_web_requests, secure_cli_tool
     from custom_tools.providers import access as access_tools
@@ -2046,7 +2055,7 @@ async def test_c47_broker_403_clients_record_exact_digest_for_http_cli_and_mcp_o
             test_task_id="sub_c47",
             current_task_id="sub_c47",
             _runtime_access=rt_access,
-            _protocol1_work_bridge=_CapturingAccessBridge(),
+            protocol1=AgentProtocol1Collaborators(work_bridge=_CapturingAccessBridge()),
             authorization_config={"enabled": True},
             task_manager=SimpleNamespace(
                 get_task_info=lambda _tid: SimpleNamespace(
@@ -2298,10 +2307,10 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     fake_w1 = SimpleNamespace(
         id="worker-1",
         team_id=TEAM,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             team_custody_repo=custody_repo,
             _custody_coordinator=SimpleNamespace(last_custody_token=lambda _tid: 1),
-        ),
+        )),
     )
     assert live_custody_token_for_task(fake_w1, "sub_f4") is None
 
@@ -2320,10 +2329,10 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
     fake_w2 = SimpleNamespace(
         id="worker-2",
         team_id=TEAM,
-        _protocol1_work_bridge=SimpleNamespace(
+        protocol1=AgentProtocol1Collaborators(work_bridge=SimpleNamespace(
             team_custody_repo=custody_repo,
             _custody_coordinator=SimpleNamespace(last_custody_token=lambda _tid: 1),
-        ),
+        )),
     )
     assert live_custody_token_for_task(fake_w2, "sub_f4") is None
 
@@ -2418,6 +2427,7 @@ async def test_f4_live_custody_token_no_stale_fallback_and_stale_one_time_decisi
         clock=lambda: now,
     )
     from dataclasses import replace as dc_replace
+
     from pydantic import MISSING
 
     resolved_d = _fake_delivery(
@@ -2544,11 +2554,11 @@ async def test_f5_atomic_waiter_pop_delivers_fast_terminal_decision_to_on_access
 
 def test_f11_action_digest_one_time_omits_approve_read_and_drops_digest_on_downgrade(tmp_path: Path) -> None:
     """F11: GatewayAccessInbox omits approve_read for action-digest ONE_TIME asks, and approval_specs drops digest on downgrade."""
+    from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
     from access_control.entities import agent_role_resolver
     from access_control.requests import AccessRequests
-    from access_catalog.catalog import load_catalog
     from assistant_gateway.access_inbox import GatewayAccessInbox
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
@@ -2626,12 +2636,18 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
 
     import asyncio
     from types import SimpleNamespace
+
     from strands.interrupt import InterruptException
 
     from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal
     from custom_agents.protocol1_control_work import DecodedAccessDecision
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        TargetKind,
+        TargetRefV1,
+    )
     from custom_tools.providers.access import _request_access_over_wire
 
     loop = asyncio.get_running_loop()
@@ -2754,11 +2770,15 @@ async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_den
     from strands.interrupt import InterruptException, _InterruptState
     from strands.types.tools import ToolContext
 
+    from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
-    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, agent_role_resolver
+    from access_control.entities import (
+        AGENT_ROLE_WORKER,
+        AgentPrincipal,
+        agent_role_resolver,
+    )
     from access_control.requests import AccessRequests
-    from access_catalog.catalog import load_catalog
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessReviewChoice,
@@ -2903,12 +2923,21 @@ async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_wa
     from strands.interrupt import InterruptException, _InterruptState
     from strands.types.tools import ToolContext
 
+    from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
-    from access_control.entities import AGENT_ROLE_WORKER, AgentPrincipal, agent_role_resolver
+    from access_control.entities import (
+        AGENT_ROLE_WORKER,
+        AgentPrincipal,
+        agent_role_resolver,
+    )
     from access_control.requests import AccessRequests
-    from access_catalog.catalog import load_catalog
-    from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime, TargetKind, TargetRefV1
+    from custom_messages.contracts.access_v2 import (
+        AccessLevel,
+        GrantLifetime,
+        TargetKind,
+        TargetRefV1,
+    )
     from custom_tools.providers.access import _request_access_over_wire
     from storage.access_repository import AccessRepository
 
@@ -3011,10 +3040,10 @@ async def test_team_access_request_service_reuses_waiting_card_and_rewrites_term
     import json
     from datetime import timedelta
 
+    from access_catalog.catalog import load_catalog
     from access_control.cedar import CedarAccessClient
     from access_control.decisions import AccessService
     from access_control.requests import AccessRequests
-    from access_catalog.catalog import load_catalog
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.access_repository import AccessRepository

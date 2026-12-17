@@ -244,7 +244,7 @@ def task_response_matches_holder(
         expected_sender = claimed_sender
     if not persisted and record is None:
         recipient_name = getattr(task_info.meta, "to_agent_name", None)
-        expected_sender = (getattr(agent, "_agent_id_by_name", {}) or {}).get(
+        expected_sender = agent.runtime_housekeeping.agent_id_by_name.get(
             recipient_name
         )
     if (
@@ -816,7 +816,7 @@ async def fail_after_worker_losses(
         resume_parent=True,
         synthetic_context=message,
     )
-    bridge = getattr(agent, "_protocol1_work_bridge", None)
+    bridge = agent.protocol1.work_bridge
     if bridge is not None:
         from custom_agents.worker_mediation import cleanup_mediation_for_terminal_subtask
 

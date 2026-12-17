@@ -1,13 +1,10 @@
 import logging
 from types import SimpleNamespace
-from custom_agents.task_operation_runtime import TaskOperationRuntime
 
 import pytest
 
-from custom_messages.contracts.runtime_v1 import (
-    INTERNAL_IMPROVEMENT_AGENT_TYPE,
-    TEAM_ARCHITECT_AGENT_TYPE,
-)
+from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
+from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
 from custom_agents.internal_improvement_runtime import (
     INTERNAL_IMPROVEMENT_DELIVERY_MODE,
     build_internal_improvement_schedule,
@@ -17,18 +14,21 @@ from custom_agents.internal_improvement_runtime import (
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
-from custom_agents.agent_runtime_state import AgentPendingWorkState, AgentStoreRegistry
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
 )
+from custom_agents.task_operation_runtime import TaskOperationRuntime
+from custom_messages.contracts.runtime_v1 import (
+    INTERNAL_IMPROVEMENT_AGENT_TYPE,
+    TEAM_ARCHITECT_AGENT_TYPE,
+)
+from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
 )
-from access_control.task_identity import ScheduleRunLookup, resolve_task_identity
-from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from tests.broker_access_support import forget_task_context_keys
 from tests.scheduled_run_support import bind_test_scheduler
 
@@ -92,7 +92,10 @@ class _Manager:
             schedule_store=ScheduleStore(db_path=str(db_path)) if db_path else None,
             conversation_store=None,
         )
+        from custom_agents.agent_runtime_state import AgentProtocol1Collaborators
+
         self.pending_work = AgentPendingWorkState(scheduler_wake=_Wake())
+        self.protocol1 = AgentProtocol1Collaborators()
         self.team_comms = _Comms()
         self.named_agent_type_queue_map = {
             INTERNAL_IMPROVEMENT_AGENT_TYPE: f"{self.team_id}_{INTERNAL_IMPROVEMENT_AGENT_TYPE}"

@@ -31,8 +31,18 @@ from custom_agents.agent_liveness import (
     owner_liveness,
     prune_departed_agent_rows,
 )
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.agent_state_store import AgentStateStore
-from custom_agents.orphaned_work_takeover import _orphaned_owners, take_over_orphaned_work
+from custom_agents.orphaned_work_takeover import (
+    _orphaned_owners,
+    take_over_orphaned_work,
+)
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.stuck_tasks import OwnerWork, StuckTasks, stuck_task_settings
@@ -42,15 +52,15 @@ from custom_messages.contracts.runtime_snapshot_v3 import decode_runtime_snapsho
 from custom_messages.contracts.schedule_worker_v1 import AgentLaunchState
 from custom_messages.enums import ControlType, MessageMetaType
 from runtime_hosting.blocking_io import BlockingIOLane
-from runtime_hosting.process_run import ProcessIdentity, current_process_identity, process_start_ticks
+from runtime_hosting.process_run import (
+    ProcessIdentity,
+    current_process_identity,
+    process_start_ticks,
+)
 from storage.agent_state_repository import create_agent_state_repository
 from storage.config import resolve_storage_settings
 from tests.test_orphaned_work_takeover import held_work, launch_record
 from tests.test_schedule_worker_service import lead  # noqa: F401
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-)
 
 STARTUP = "agent_startup_worker"
 TEST = LivenessPurpose.STARTUP_TAKEOVER
@@ -180,9 +190,12 @@ def exiting_agent(team, agent_id, *, is_lead):
         _self_refresh_task=None,
         _scheduler_task=None,
         stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent.get_self_status = lambda is_exiting=False, **_: status(agent_id, exiting=is_exiting, agent_type="TeamArchitect")
-    agent._refresh_self_agent_state = partial(UniversalAgent._refresh_self_agent_state, agent)
+    agent.refresh_self_agent_state = partial(UniversalAgent.refresh_self_agent_state, agent)
     agent._cancel_scheduler_pass = partial(UniversalAgent._cancel_scheduler_pass, agent)
     agent.set_exit_flag = agent.should_exit.set
     return agent
@@ -291,12 +304,17 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
     agent = SimpleNamespace(
         id="starting", team_id="team", named_agent_type="Worker", same_role_runtime_takeover_enabled=True,
         task_manager=starting, schedule_maintenance={},
-        _local_team_runtime=None, logger=logging.getLogger("test.liveness.race"),
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=None), logger=logging.getLogger("test.liveness.race"),
         stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     agent.deferred_inbox = UniversalAgent.deferred_inbox.fget(SimpleNamespace(
         _deferred_inbox=None, id="starting", name="starting", team_id="team", named_agent_type="Worker",
         task_manager=starting, logger=agent.logger, deferred_message_warning_threshold=0, max_deferred_messages=10,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     ))
     with caplog.at_level(logging.WARNING):
         await recover_runtime_after_restart(agent)

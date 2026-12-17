@@ -14,7 +14,10 @@ from typing import Any, Optional
 import pytest
 
 import custom_agents.task_steering_runtime as task_steering_runtime
-from custom_agents.agent_runtime_state import AgentTurnExecutionState
+from custom_agents.agent_runtime_state import (
+    AgentProtocol1Collaborators,
+    AgentTurnExecutionState,
+)
 from custom_agents.lead_steering_context import build_worker_intent_context
 from custom_agents.lead_steering_runtime import (
     build_turn_steering_instruction,
@@ -22,7 +25,10 @@ from custom_agents.lead_steering_runtime import (
     maybe_run_post_steering_turn_check,
     request_priority_steering_turn,
 )
-from custom_agents.protocol1_control_work import DecodedLedgerFact, Protocol1ControlCoordinator
+from custom_agents.protocol1_control_work import (
+    DecodedLedgerFact,
+    Protocol1ControlCoordinator,
+)
 from custom_agents.protocol1_work import (
     decode_task_request_envelope,
     dispatch_agent_protocol1_outbound,
@@ -50,12 +56,16 @@ from custom_messages.enums import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.kinds import KINDS
 from custom_transport.protocol1.host_runtime import TEAM_SERVICES_ROLE
+from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import create_runtime_state_repository
-from storage.config import SqliteStorageSettings, StorageSettings
 from storage.team_custody_repository import TeamCustodyRepository
 from storage.team_steering_sql import STEERING_STATE_WITH_LEAD
-from storage.work_ledger_sql import WorkLedgerChanges, WorkLedgerLabelAllocation, WorkLedgerTaskUpsert
+from storage.work_ledger_sql import (
+    WorkLedgerChanges,
+    WorkLedgerLabelAllocation,
+    WorkLedgerTaskUpsert,
+)
 from tests import test_phase4_steering_decide_and_intent as _decide_helpers
 from tests import test_phase4_steering_hold_service as _hold_helpers
 
@@ -322,7 +332,7 @@ async def test_a4_c32_c06_delegation_intent_propagation_durable_admission_prompt
         is_team_lead=True,
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
-        _protocol1_work_bridge=_RecordingBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_RecordingBridge()),
         _team_custody_repository=custody,
     )
     subtask_env = MessageEnvelope(
@@ -563,7 +573,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
         turn_execution=AgentTurnExecutionState(),
-        _protocol1_work_bridge=_ResultBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_ResultBridge()),
     )
     get_worker_hold_registry(worker_agent).record_steering_seen("sub_1", "steer_lead_42")
 
@@ -590,7 +600,10 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
     # while ignoring synthetic refusal clears (reason='guidance_cleared_hold_before_refusal').
     from unittest.mock import AsyncMock
 
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
+    from custom_agents.protocol1_control_work import (
+        DecodedTaskSteer,
+        apply_protocol1_task_steer,
+    )
     from custom_agents.task_steering_runtime import register_protocol1_steering_hooks
     from custom_agents.worker_steering_hold import (
         STEERING_RELEASE_APPLIED_EVENT,
@@ -645,7 +658,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
             append_history_entry=_append_hist,
             get_task_info=lambda tid: sub_hist_info if tid == "sub_1" else None,
         ),
-        _protocol1_work_bridge=_ResultBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_ResultBridge()),
     )
     await apply_protocol1_task_steer(
         worker_pre_restart,
@@ -692,7 +705,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
         turn_execution=AgentTurnExecutionState(),
-        _protocol1_work_bridge=_ResultBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_ResultBridge()),
     )
     # Rebuild holds from persisted history ALSO restores last_steering_seen accurately.
     rebuilt_reg = get_worker_hold_registry(worker_restarted)
@@ -706,7 +719,7 @@ async def test_a4_worker_task_result_tagging_and_lead_stale_intent_flagging_in_l
         is_team_lead=False,
         task_manager=SimpleNamespace(get_task_info=lambda _tid: None),
         turn_execution=AgentTurnExecutionState(),
-        _protocol1_work_bridge=_ResultBridge(),
+        protocol1=AgentProtocol1Collaborators(work_bridge=_ResultBridge()),
     )
     res_with_history = MessageEnvelope(
         msg_content=Task(

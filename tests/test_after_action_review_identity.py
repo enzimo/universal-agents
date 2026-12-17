@@ -36,12 +36,27 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentWorkerPoolState,
+)
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.scheduled_runtime import enqueue_fired_scheduled_task
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_manager import TaskManager
-from custom_messages.contracts.access_v2 import PersonStanding, ScheduleRunIdentityV1, TeamPersonV1
-from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+from custom_messages.contracts.access_v2 import (
+    PersonStanding,
+    ScheduleRunIdentityV1,
+    TeamPersonV1,
+)
+from custom_messages.contracts.routing_v1 import (
+    GatewayContext,
+    MessageHeader,
+    MessageMeta,
+)
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import AfterActionReport, Task
 from custom_messages.enums import (
@@ -51,14 +66,19 @@ from custom_messages.enums import (
     ScheduleManagementClass,
     SystemScheduleKind,
 )
-from custom_messages.records.reviews import AfterActionReportReviewBatchRecord, AfterActionReportReviewRecord
+from custom_messages.records.reviews import (
+    AfterActionReportReviewBatchRecord,
+    AfterActionReportReviewRecord,
+)
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.providers.context_memory import (
     list_pending_after_action_reports,
     resolve_after_action_report_review,
 )
-from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
-from tests.task_work_support import bind_task, set_agent_ref
+from custom_transport.protocol1.authority_tokens import (
+    root_task_token,
+    schedule_permit_token,
+)
 from storage.access_repository import AccessRepository
 from storage.knowledge_repository import create_knowledge_repository
 from tests.broker_access_support import (
@@ -69,10 +89,7 @@ from tests.broker_access_support import (
 )
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.scheduled_run_support import NOW, bind_test_scheduler
-from custom_agents.agent_runtime_state import (
-    AgentPendingWorkState,
-    AgentStoreRegistry,
-)
+from tests.task_work_support import bind_task, set_agent_ref
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -112,14 +129,17 @@ def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) ->
         # The review's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the review stays queued.
         should_exit=asyncio.Event(),
         continue_pending_work=AsyncMock(),
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        ensure_request_timezone=lambda meta, top_level_request: meta,
         logger=logging.getLogger("test.lead"),
         stores=AgentStoreRegistry(
             schedule_store=store,
             conversation_store=None,
         ),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
-    manager._schedule_after_action_report_batch_review = lambda batch: UniversalAgent._schedule_after_action_report_batch_review(
+    manager.schedule_after_action_report_batch_review = lambda batch: UniversalAgent.schedule_after_action_report_batch_review(
         manager, batch
     )
     _record_people(tasks, {ANN: PersonStanding.ACTIVE, BOB: PersonStanding.ACTIVE})
@@ -229,7 +249,7 @@ def _receive(world, report: AfterActionReport, meta: MessageMeta) -> None:
     """The report arrives at the delegating agent, carrying the specialist task's meta."""
 
     asyncio.run(
-        UniversalAgent._handle_after_action_report(
+        UniversalAgent.handle_after_action_report(
             world.manager,
             report=report,
             msg_header=MessageHeader(from_agent_id="worker_1", agent_signature=""),
@@ -295,6 +315,9 @@ def _access_agent(world, task_id: str) -> SimpleNamespace:
         instance_root=None,
         stores=AgentStoreRegistry(),
         test_task_id=task_id,
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 

@@ -28,15 +28,17 @@ from typing import Any, TypeVar
 
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
     AgentStoreRegistry,
     AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.execution_lanes_runtime import ParallelLanes
-from runtime_hosting.agent_execution import AgentExecutionLanes
-
 from custom_tools.runtime_context import TaskWork, _task_work, task_work
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
+from runtime_hosting.agent_execution import AgentExecutionLanes
 
 
 class FakeProtocol1AccessBridge:
@@ -181,9 +183,9 @@ def attach_fake_access_bridge(agent: Any) -> Any:
     import threading
 
     if agent is not None:
-        if not hasattr(agent, "_protocol1_work_bridge"):
+        if not (agent.protocol1.work_bridge is not None):
             try:
-                setattr(agent, "_protocol1_work_bridge", FakeProtocol1AccessBridge(agent))
+                agent.protocol1.work_bridge = FakeProtocol1AccessBridge(agent)
             except (AttributeError, TypeError):
                 pass
         if not hasattr(agent, "turn_execution"):
@@ -305,12 +307,11 @@ def bind_turn(task_id: str | None, strands_agent: Any = None) -> TaskWork:
 class TurnHost(SimpleNamespace):
     """A test agent with the real turn bookkeeping of ``UniversalAgent`` and no model or transport.
 
-    It keeps its running turns in ``_running_turns`` (by the asyncio task that
+    It keeps its running turns in ``turn_execution.running_turns`` (by the asyncio task that
     runs each one), as the agent does.
     """
 
     def __init__(self, **attributes: Any) -> None:
-        attributes.setdefault("_stop_reply_owner_counts", {})
         attributes.setdefault("logger", logging.getLogger("tests.turn_host"))
         attributes.setdefault("should_exit", asyncio.Event())
         attributes.setdefault("started_at", datetime.now(timezone.utc))
@@ -324,6 +325,9 @@ class TurnHost(SimpleNamespace):
             ),
         )
         attributes.setdefault("strands_runtime", AgentStrandsRuntimeState())
+        attributes.setdefault("protocol1", AgentProtocol1Collaborators())
+        attributes.setdefault("worker_pool_state", AgentWorkerPoolState())
+        attributes.setdefault("runtime_housekeeping", AgentRuntimeHousekeepingState())
         super().__init__(**attributes)
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
