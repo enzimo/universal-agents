@@ -4056,3 +4056,316 @@ def test_removed_agent_context_private_names_are_not_referenced() -> None:
     )
     stale = sorted(_FROZEN_UNRELATED_PRIVATE_NAME_USES - seen_allowed)
     assert not stale, f"Stale _FROZEN_UNRELATED_PRIVATE_NAME_USES entries — remove: {stale}"
+
+
+# ---------------------------------------------------------------------------
+# Phase 3B: Cross-layer port Protocol AST guard, layer-order ratchet,
+# TYPE_CHECKING guard, dynamic-import guard, and runtime_wiring isolation
+# ---------------------------------------------------------------------------
+
+_MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
+_ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
+    {
+        "assistant_cli",
+        "docker.distrust_compromised_roots",
+        "docker.launch_headless",
+        "docker.message_hosts",
+        "docker.run_bundle",
+        "strands_main",
+    }
+)
+_ALLOWED_DYNAMIC_IMPORT_PREFIXES: tuple[str, ...] = (
+    "assistant_cli",
+    "docker.",
+    "runtime_wiring",
+    "strands_main",
+)
+_FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("assistant_gateway/interactive_apps/__init__.py", "import_module"),
+        ("assistant_gateway/interactive_apps/builtin_registry.py", "import_module"),
+        ("custom_agents/agent_result_transformers.py", "import_module"),
+        ("custom_agents/litellm_runtime.py", "importlib.import_module"),
+        ("custom_messages/schema.py", "importlib.import_module"),
+        ("storage/__init__.py", "import_module"),
+    }
+)
+
+
+def _collect_type_checking_imports(tree: ast.AST, *, pkg: str) -> list[str]:
+    """Collect project imports inside ``if TYPE_CHECKING:`` blocks."""
+    imported: list[str] = []
+
+    def visit(node: ast.AST, *, in_tc: bool = False) -> None:
+        if isinstance(node, ast.If) and (
+            (isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING")
+            or (isinstance(node.test, ast.Attribute) and node.test.attr == "TYPE_CHECKING")
+        ):
+            for child in node.body:
+                visit(child, in_tc=True)
+            for child in node.orelse:
+                visit(child, in_tc=in_tc)
+            return
+        if in_tc:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    imported.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base = node.module or ""
+                if node.level:
+                    parts = pkg.split(".") if pkg else []
+                    up = node.level - 1
+                    if up:
+                        parts = parts[:-up] if up <= len(parts) else []
+                    base = ".".join([*parts, *([base] if base else [])])
+                if base:
+                    imported.append(base)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported.append(f"{base}.{alias.name}")
+        for child in ast.iter_child_nodes(node):
+            visit(child, in_tc=in_tc)
+
+    visit(tree)
+    return imported
+
+
+def _find_module_level_mutable_state_violations(
+    tree: ast.Module,
+    rel_path: str,
+) -> list[str]:
+    """Reject module-level ContextVars, Locks, PortSlot instances, and mutable containers in ua_kernel/ports."""
+    violations: list[str] = []
+    forbidden_ctors = frozenset(
+        {"ContextVar", "Lock", "RLock", "Event", "Semaphore", "PortSlot", "dict", "list", "set"}
+    )
+    for stmt in tree.body:
+        value: ast.expr | None = None
+        target_name: str | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            target_name = stmt.targets[0].id
+            value = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+            value = stmt.value
+        if target_name is None or value is None or target_name == "__all__":
+            continue
+        if isinstance(value, (ast.Dict, ast.List, ast.Set)):
+            violations.append(
+                f"{rel_path}:{stmt.lineno} module-level mutable container {target_name}"
+            )
+        elif isinstance(value, ast.Call):
+            fn = ast.unparse(value.func).rsplit(".", 1)[-1]
+            if fn in forbidden_ctors:
+                violations.append(
+                    f"{rel_path}:{stmt.lineno} module-level mutable object {target_name} = {fn}(...)"
+                )
+    return violations
+
+
+def test_ua_kernel_ports_protocols_stay_narrow_and_public() -> None:
+    """Every Protocol in ua_kernel/ports/ has <=10 members, zero private names, zero upward imports, and zero state."""
+    ports_dir = REPO_ROOT / "ua_kernel" / "ports"
+    assert ports_dir.is_dir(), "ua_kernel/ports/ package missing"
+    trees_by_rel = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted(ports_dir.rglob("*.py"))
+    }
+    violations = _find_ua_kernel_agent_role_protocol_violations(trees_by_rel)
+    assert violations == [], "ua_kernel/ports Protocol violation(s):\n" + "\n".join(violations)
+
+    state_violations: list[str] = []
+    for rel, tree in sorted(trees_by_rel.items()):
+        state_violations.extend(_find_module_level_mutable_state_violations(tree, rel))
+    port_slot_path = REPO_ROOT / "ua_kernel" / "port_slot.py"
+    assert port_slot_path.is_file(), "ua_kernel/port_slot.py missing"
+    state_violations.extend(
+        _find_module_level_mutable_state_violations(_parsed_ast(port_slot_path), "ua_kernel/port_slot.py")
+    )
+    assert state_violations == [], "Mutable module state in ua_kernel ports/slot:\n" + "\n".join(
+        state_violations
+    )
+
+
+def test_cross_layer_edges_respect_layer_order() -> None:
+    """Enforce exhaustive explicit DP mapping, 19-DP order, 45-package order, and TYPE_CHECKING order (C05)."""
+    from tests.layer_order_map import (
+        DP_LAYER_INDEX,
+        EXPLICIT_MODULE_DP,
+        FROZEN_UPWARD_DP_EDGES,
+        FROZEN_UPWARD_PACKAGE_EDGES,
+        FROZEN_UPWARD_TYPE_CHECKING_EDGES,
+        MULTI_DP_PACKAGES,
+        PACKAGE_LAYER_INDEX,
+        SINGLE_DP_PACKAGE_MAP,
+    )
+
+    modules = _production_module_map()
+
+    # 1. Exhaustive mapping: no unlisted production module, no stale explicit entry, no unknown DP/package.
+    stale_explicit = sorted(set(EXPLICIT_MODULE_DP) - set(modules))
+    assert not stale_explicit, f"Stale EXPLICIT_MODULE_DP entries — remove: {stale_explicit}"
+
+    unmapped_modules: list[str] = []
+    unmapped_packages: set[str] = set()
+    module_dp: dict[str, str] = {}
+    for mod in sorted(modules):
+        top = mod.split(".", 1)[0]
+        if top not in PACKAGE_LAYER_INDEX:
+            unmapped_packages.add(top)
+        if mod in EXPLICIT_MODULE_DP:
+            dp = EXPLICIT_MODULE_DP[mod]
+        elif top in MULTI_DP_PACKAGES:
+            unmapped_modules.append(mod)
+            continue
+        elif top in SINGLE_DP_PACKAGE_MAP:
+            dp = SINGLE_DP_PACKAGE_MAP[top]
+        else:
+            unmapped_modules.append(mod)
+            continue
+        assert dp in DP_LAYER_INDEX, f"Unknown DP {dp!r} for module {mod!r}"
+        module_dp[mod] = dp
+
+    assert not unmapped_packages, f"Top-level package(s) missing from PACKAGE_LAYER_ORDER: {sorted(unmapped_packages)}"
+    assert not unmapped_modules, (
+        "Production module(s) missing from EXPLICIT_MODULE_DP / SINGLE_DP_PACKAGE_MAP "
+        f"(no silent prefix fallback allowed): {unmapped_modules}"
+    )
+
+    # 2. Runtime cross-DP and cross-package upward edges (exact shrink-only toward 0).
+    graph = _runtime_module_graph()
+    actual_up_dp: set[tuple[str, str]] = set()
+    actual_up_pkg: set[tuple[str, str]] = set()
+    for src, targets in graph.items():
+        src_dp = module_dp[src]
+        src_pkg = src.split(".", 1)[0]
+        for dst in targets:
+            dst_dp = module_dp[dst]
+            dst_pkg = dst.split(".", 1)[0]
+            if src_dp != dst_dp and DP_LAYER_INDEX[dst_dp] > DP_LAYER_INDEX[src_dp]:
+                actual_up_dp.add((src, dst))
+            if src_pkg != dst_pkg and PACKAGE_LAYER_INDEX[dst_pkg] > PACKAGE_LAYER_INDEX[src_pkg]:
+                actual_up_pkg.add((src, dst))
+
+    new_up_dp = sorted(actual_up_dp - FROZEN_UPWARD_DP_EDGES)
+    assert not new_up_dp, f"New upward cross-DP edge(s) introduced: {new_up_dp[:25]}"
+    resolved_up_dp = sorted(FROZEN_UPWARD_DP_EDGES - actual_up_dp)
+    assert not resolved_up_dp, (
+        f"Resolved upward cross-DP edge(s) — shrink FROZEN_UPWARD_DP_EDGES ({len(resolved_up_dp)}): "
+        f"{resolved_up_dp[:25]}"
+    )
+
+    new_up_pkg = sorted(actual_up_pkg - FROZEN_UPWARD_PACKAGE_EDGES)
+    assert not new_up_pkg, f"New upward cross-package edge(s) introduced: {new_up_pkg[:25]}"
+    resolved_up_pkg = sorted(FROZEN_UPWARD_PACKAGE_EDGES - actual_up_pkg)
+    assert not resolved_up_pkg, (
+        f"Resolved upward cross-package edge(s) — shrink FROZEN_UPWARD_PACKAGE_EDGES ({len(resolved_up_pkg)}): "
+        f"{resolved_up_pkg[:25]}"
+    )
+
+    # 3. TYPE_CHECKING upward imports: strictly 0 in ua_kernel, shrink-only elsewhere.
+    ua_kernel_tc_violations: list[tuple[str, str]] = []
+    actual_up_tc: set[tuple[str, str]] = set()
+    for mod, path in sorted(modules.items()):
+        pkg = mod if path.name == "__init__.py" else (mod.rsplit(".", 1)[0] if "." in mod else "")
+        src_dp = module_dp[mod]
+        src_pkg = mod.split(".", 1)[0]
+        for imported in _collect_type_checking_imports(_parsed_ast(path), pkg=pkg):
+            target = _resolve_known_module(imported, modules)
+            if not target or target == mod:
+                continue
+            dst_dp = module_dp[target]
+            dst_pkg = target.split(".", 1)[0]
+            is_upward = (src_dp != dst_dp and DP_LAYER_INDEX[dst_dp] > DP_LAYER_INDEX[src_dp]) or (
+                src_pkg != dst_pkg and PACKAGE_LAYER_INDEX[dst_pkg] > PACKAGE_LAYER_INDEX[src_pkg]
+            )
+            if not is_upward:
+                continue
+            if src_pkg == "ua_kernel":
+                ua_kernel_tc_violations.append((mod, target))
+            else:
+                actual_up_tc.add((mod, target))
+
+    assert not ua_kernel_tc_violations, f"ua_kernel has upward TYPE_CHECKING import(s): {ua_kernel_tc_violations}"
+    new_up_tc = sorted(actual_up_tc - FROZEN_UPWARD_TYPE_CHECKING_EDGES)
+    assert not new_up_tc, f"New upward TYPE_CHECKING edge(s) introduced: {new_up_tc[:25]}"
+    resolved_up_tc = sorted(FROZEN_UPWARD_TYPE_CHECKING_EDGES - actual_up_tc)
+    assert not resolved_up_tc, (
+        f"Resolved upward TYPE_CHECKING edge(s) — shrink FROZEN_UPWARD_TYPE_CHECKING_EDGES: {resolved_up_tc[:25]}"
+    )
+
+
+def test_dynamic_imports_are_confined_to_entry_points_and_allowlist() -> None:
+    """Forbid unapproved importlib.import_module / __import__ calls in library packages (C05)."""
+    seen_library: set[tuple[str, str]] = set()
+    for mod, path in sorted(_production_module_map().items()):
+        if mod in {"assistant_cli", "strands_main"} or mod.startswith(_ALLOWED_DYNAMIC_IMPORT_PREFIXES):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        for node in ast.walk(_parsed_ast(path)):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = ast.unparse(node.func)
+            if fn in {"__import__", "importlib.import_module", "import_module"}:
+                seen_library.add((rel, fn))
+    new_sites = sorted(seen_library - _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES)
+    assert not new_sites, f"New dynamic import site(s) outside DPc entry points: {new_sites}"
+    stale_sites = sorted(_FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES - seen_library)
+    assert not stale_sites, f"Stale _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES entries — remove: {stale_sites}"
+
+
+def test_runtime_wiring_has_zero_library_importers() -> None:
+    """Only DPc entry points may import runtime_wiring, and runtime_wiring must never import docker (C05)."""
+    graph = _runtime_module_graph()
+    offenders: list[tuple[str, str]] = []
+    docker_edges: list[tuple[str, str]] = []
+    for src, targets in sorted(graph.items()):
+        if src == "runtime_wiring" or src.startswith("runtime_wiring."):
+            for dst in sorted(targets):
+                if dst == "docker" or dst.startswith("docker."):
+                    docker_edges.append((src, dst))
+            continue
+        if src in _ALLOWED_RUNTIME_WIRING_IMPORTERS:
+            continue
+        for dst in sorted(targets):
+            if dst == "runtime_wiring" or dst.startswith("runtime_wiring."):
+                offenders.append((src, dst))
+    assert not offenders, f"Library module(s) import runtime_wiring: {offenders}"
+    assert not docker_edges, f"runtime_wiring imports docker (creates cycle with launchers): {docker_edges}"
+
+
+def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
+    """Every module-level PortSlot instantiated in production must be listed in ALL_PORT_SLOTS (C01)."""
+    from runtime_wiring import ALL_PORT_SLOTS
+
+    declared_slot_names: set[str] = set()
+    for path in sorted(_production_module_map().values()):
+        tree = _parsed_ast(path)
+        for stmt in tree.body:
+            value: ast.expr | None = None
+            if isinstance(stmt, ast.Assign):
+                value = stmt.value
+            elif isinstance(stmt, ast.AnnAssign):
+                value = stmt.value
+            if not isinstance(value, ast.Call):
+                continue
+            fn_name = ast.unparse(value.func).rsplit(".", 1)[-1]
+            if fn_name != "PortSlot":
+                continue
+            slot_name: str | None = None
+            if value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
+                slot_name = value.args[0].value
+            else:
+                for kw in value.keywords:
+                    if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        slot_name = kw.value.value
+            assert slot_name, f"{path.relative_to(REPO_ROOT)}:{stmt.lineno} PortSlot missing string literal name"
+            assert slot_name not in declared_slot_names, f"Duplicate PortSlot name {slot_name!r}"
+            declared_slot_names.add(slot_name)
+
+    registered_names = {slot.name for slot in ALL_PORT_SLOTS}
+    assert len(registered_names) == len(ALL_PORT_SLOTS), "Duplicate PortSlot entry in ALL_PORT_SLOTS"
+    missing = sorted(declared_slot_names - registered_names)
+    assert not missing, f"PortSlot(s) missing from runtime_wiring.bootstrap.ALL_PORT_SLOTS: {missing}"
+    stale = sorted(registered_names - declared_slot_names)
+    assert not stale, f"Stale PortSlot(s) in runtime_wiring.bootstrap.ALL_PORT_SLOTS: {stale}"
