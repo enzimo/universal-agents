@@ -96,7 +96,7 @@ except ImportError:  # pragma: no cover - psycopg is installed in runtime enviro
 
 from access_catalog.catalog import FUNCTION_BACKING_BROKER_TOOLS, ToolCatalog
 from access_catalog.http_routes import classify_http_request
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.decisions import (
     UNCONFINED_EXECUTION_OPERATION,
     UNCONFINED_EXECUTION_TOOL_ID,
@@ -104,10 +104,10 @@ from access_control.decisions import (
     OperationCheck,
 )
 from access_control.entities import AgentPrincipal, PersonPrincipal, operation_id
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from assistant_gateway.attachments import extract_attachment_paths
 from config_loader import get_config
-from custom_agents.tool_setup_runs import run_id_for
+from custom_messages.records.tool_setup_runs import run_id_for
 from custom_messages.contracts.access_v2 import (
     AccessDecisionV1,
     AccessLevel,
@@ -176,7 +176,7 @@ from runtime_hosting.authorization import (
     SSHCallerContext,
     SSHCapability,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     ExecutionActivationKind,
@@ -187,7 +187,7 @@ from runtime_hosting.execution_contracts import (
 )
 from runtime_hosting.ssh import MAX_PTY_WRITE_BYTES
 from runtime_hosting.ssh_operations import validate_sudo_call_args
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     PERSON_PYTHON_ENVS_DIRNAME,
     PERSON_RESEARCH_DIRNAME,
     PERSON_UPLOADS_DIRNAME,
@@ -570,19 +570,23 @@ def _aar_review_extra_ops(
         return ()
     if agent is not None:
         tasks = getattr(agent, "task_manager", None)
-        if (
-            tasks is not None
-            and getattr(tasks, "operations_runtime", None) is not None
-            and hasattr(tasks, "get_after_action_report_review")
-        ):
-            review, error = lookup_pending_aar_review_for_lesson(
-                agent,
-                person_id=person_id,
-                review_id=review_id,
-                report_id=report_id,
-            )
-            if error is not None or review is None or not aar_review_matches_person(review, person_id):
-                return ()
+        if tasks is not None and getattr(tasks, "operations_runtime", None) is not None:
+            if getattr(tasks, "after_action_report_coordinator", None) is None:
+                logger.warning(
+                    "TaskManager is missing after_action_report_coordinator while checking AAR review access. "
+                    "event=call_access_checks_missing_aar_coordinator review_id=%s report_id=%s",
+                    review_id,
+                    report_id,
+                )
+            else:
+                review, error = lookup_pending_aar_review_for_lesson(
+                    agent,
+                    person_id=person_id,
+                    review_id=review_id,
+                    report_id=report_id,
+                )
+                if error is not None or review is None or not aar_review_matches_person(review, person_id):
+                    return ()
     resolution = catalog.resolve_function("knowledge_write", {"page": lesson.page})
     return (OperationCheck(resolution=resolution, hand_on_for_task=True),)
 
@@ -686,7 +690,7 @@ def _load_execution_store(
     job_id: str = "",
     revision_id: str = "",
 ) -> tuple[Any, Any] | None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
     if not configured_path:

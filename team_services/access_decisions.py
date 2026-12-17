@@ -64,8 +64,8 @@ from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_messages.wire.partitions import agent_partition
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from storage.team_custody_repository import (
@@ -158,10 +158,20 @@ def _lifetime_terms(lifetime: GrantLifetime, expires_at_utc: Optional[datetime])
     return lifetime.value, None
 
 
-def _effective_keep_hours(request: AccessRequestV1, resolved_body: Mapping[str, Any]) -> Optional[int]:
+def _resolved_field(resolved_body: Any, name: str) -> Any:
+    if isinstance(resolved_body, Mapping):
+        return resolved_body.get(name)
+    from pydantic import MISSING
+
+    from custom_messages.wire.frame import wire_optional
+
+    return wire_optional(getattr(resolved_body, name, MISSING))
+
+
+def _effective_keep_hours(request: AccessRequestV1, resolved_body: Any) -> Optional[int]:
     if request.keep_hours is not None and request.keep_hours >= 1:
         return request.keep_hours
-    raw_keep_hours = resolved_body.get("keep_hours")
+    raw_keep_hours = _resolved_field(resolved_body, "keep_hours")
     if isinstance(raw_keep_hours, int) and not isinstance(raw_keep_hours, bool) and raw_keep_hours >= 1:
         return raw_keep_hours
     return None
@@ -185,7 +195,7 @@ def resolve_granted_decision_terms(
     request: AccessRequestV1,
     access_repository: AccessRepository,
     *,
-    resolved_body: Mapping[str, Any],
+    resolved_body: Any,
 ) -> tuple[str, Optional[str]]:
     """Derive ``(lifetime, expires_at)`` for a ``GRANTED`` ``access.decision`` body (C05).
 
@@ -205,7 +215,7 @@ def resolve_granted_decision_terms(
     if (
         request.decision is AccessReviewChoice.APPROVE_TASK
         or request.decision_keep is False
-        or resolved_body.get("keep") is False
+        or _resolved_field(resolved_body, "keep") is False
     ) and request.work_id:
         return GrantLifetime.TASK.value, None
 
@@ -220,7 +230,7 @@ def resolve_granted_decision_terms(
 def _build_granted_status(
     request: AccessRequestV1,
     access_repository: AccessRepository,
-    resolved_body: Mapping[str, Any],
+    resolved_body: Any,
 ) -> dict[str, Any]:
     level = (
         AccessLevel.READ.value
@@ -248,7 +258,7 @@ def build_access_decision_body(
     *,
     task_id: str,
     access_repository: AccessRepository,
-    resolved_body: Mapping[str, Any],
+    resolved_body: Any,
 ) -> dict[str, Any]:
     """Map a decided ``AccessRequestV1`` to an ``access.decision.schema.json`` body (Decision 37)."""
 
@@ -264,7 +274,7 @@ def build_access_decision_body(
         message = refused_when_applied_text(request).strip()[:_NOTE_MAX_CHARS] or "Approved, but refused when applied."
         status_obj = {"state": "refused", "code": "invalid_target", "message": message}
     elif request.status is AccessRequestStatus.WITHDRAWN:
-        by = "person_message" if str(resolved_body.get("choice") or "") == "withdrawn_by_message" else "task_ended"
+        by = "person_message" if str(_resolved_field(resolved_body, "choice") or "") == "withdrawn_by_message" else "task_ended"
         status_obj = {"state": "withdrawn", "by": by}
     else:
         raise ValueError(f"Cannot build access.decision for non-decided status {request.status!r}")
@@ -397,15 +407,17 @@ class TeamAccessDecisionService:
     async def _verify_access_resolved(
         self,
         delivery: DurableDelivery,
-    ) -> tuple[AccessRequestV1, Mapping[str, Any]]:
+    ) -> tuple[AccessRequestV1, Any]:
         """Defense-in-depth verification of ``access.resolved`` sender, authority token, and stored request (C03)."""
+
+        from custom_messages.wire.models import AccessResolvedBody
 
         verified = delivery.verified
         message_id = verified.frame.message_id
-        raw_body = verified.raw.get("body")
-        if not isinstance(raw_body, Mapping):
-            raise FrameRefused("invalid_body", "access.resolved body must be an object", at="/body")
-        request_id = raw_body.get("request_id")
+        if not isinstance(verified.body, AccessResolvedBody):
+            raise FrameRefused("invalid_body", "access.resolved body must be an AccessResolvedBody", at="/body")
+        typed_body = verified.body
+        request_id = typed_body.request_id
         if not isinstance(request_id, str) or not request_id.strip():
             raise FrameRefused("invalid_body", "access.resolved requires a non-empty request_id", at="/body/request_id")
 
@@ -448,7 +460,7 @@ class TeamAccessDecisionService:
                 detail="access_request authority token person does not match the recorded decider",
             )
 
-        return request, raw_body
+        return request, typed_body
 
     async def _resolve_waiting_holder(self, request: AccessRequestV1) -> Optional[tuple[str, str, Any]]:
         """Return ``(task_id, holder_agent_id, custody_row)`` for an open agent wait, or ``None`` when no decision is sent."""
@@ -775,11 +787,14 @@ class TeamAccessDecisionService:
         """Process one verified ``access.resolved`` delivery and enqueue ``access.decision``."""
 
         if self._change_reviews is not None:
+            from custom_messages.wire.frame import wire_dump
+            from custom_messages.wire.models import AccessResolvedBody
+
             verified = delivery.verified
-            raw_body = verified.raw.get("body")
-            if not isinstance(raw_body, Mapping):
-                raise FrameRefused("invalid_body", "access.resolved body must be an object", at="/body")
-            raw_req_id = raw_body.get("request_id")
+            if not isinstance(verified.body, AccessResolvedBody):
+                raise FrameRefused("invalid_body", "access.resolved body must be an AccessResolvedBody", at="/body")
+            typed_body = verified.body
+            raw_req_id = typed_body.request_id
             if not isinstance(raw_req_id, str) or not raw_req_id.strip():
                 raise FrameRefused(
                     "invalid_body", "access.resolved requires a non-empty request_id", at="/body/request_id"
@@ -801,7 +816,7 @@ class TeamAccessDecisionService:
                     await self._change_reviews.handle_change_review_resolved(
                         delivery,
                         case=case,
-                        raw_body=raw_body,
+                        raw_body=wire_dump(typed_body),
                         decider_person=person,
                     ),
                 )

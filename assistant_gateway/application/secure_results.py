@@ -44,14 +44,14 @@ from assistant_gateway.application.request_service import (
     GatewayRequestService,
     request_task_ended,
 )
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayCredentialFormResultDispatch,
     GatewayProtocol1WorkPort,
     GatewayToolSetupResultDispatch,
 )
 # The chat request waits for a page the person is filling in.
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionResult,
     ToolSetupResultV1,

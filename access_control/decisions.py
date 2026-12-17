@@ -52,7 +52,7 @@ from access_control.folders import (
     paths_inside,
 )
 from access_control.grant_entries import GrantPlan, entry_key, plan_grants
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.standard_grants import is_standard_grant, standard_grants
 from access_control.stale_blocks import decided_grant
 from access_control.entities import (

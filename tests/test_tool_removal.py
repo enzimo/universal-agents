@@ -16,7 +16,7 @@ from access_catalog.instance_tools import (
     remove_proposed_tool_file,
     write_instance_tool,
 )
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.account_sharing import TeamAccountSharing
 from access_control.decision_effects import EffectJournal
 from access_control.entities import PersonPrincipal

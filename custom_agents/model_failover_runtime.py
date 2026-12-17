@@ -25,7 +25,7 @@ from custom_agents.person_model_runtime import person_model_active
 from custom_agents.provider_error_runtime import is_model_key_error, is_provider_failover_eligible_error
 from custom_agents.runtime_paths import agent_layout
 from custom_tools.runtime_context import current_task_work
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,

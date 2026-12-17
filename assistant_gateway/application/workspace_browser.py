@@ -3,7 +3,7 @@
 The root is ``<instance_root>/workspaces``. Every member sees their own folder
 under ``users/`` and the shared ``team/`` folder; administrators also see
 ``agents/``. Other people's folders stay private even to administrators
-(``runtime_settings.instance_layout``).
+(``ua_kernel.instance_layout``).
 """
 
 from __future__ import annotations
@@ -29,12 +29,12 @@ from assistant_gateway.application.workspace_text_presentation import (
     is_workspace_text_file,
     present_workspace_text,
 )
-from access_control import safe_open
-from access_control.people import is_administrator
+from ua_kernel import safe_open
+from ua_kernel.person_roles import is_administrator
 from access_control.ownership import RESOURCE_FILE_PATH, WORKSPACE_FILE_READ
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import is_sensitive_path
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     TEAM_DIRNAME,
     USERS_DIRNAME,
     WORKSPACE_HTML_SUFFIXES,
@@ -336,7 +336,7 @@ class WebsiteWorkspaceBrowser:
     @staticmethod
     @contextmanager
     def _safely() -> Iterator[None]:
-        """The browser's errors for the shared safe-open refusals (access_control.safe_open)."""
+        """The browser's errors for the shared safe-open refusals (ua_kernel.safe_open)."""
 
         try:
             yield

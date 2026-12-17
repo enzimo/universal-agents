@@ -45,14 +45,17 @@ def _normalize_positive_int(
     value: Any,
     *,
     field_name: str,
+    min_value: int = 1,
     max_value: Optional[int] = None,
 ) -> int:
     try:
         parsed = int(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{field_name} must be an integer.") from exc
-    if parsed < 1:
-        raise ValueError(f"{field_name} must be greater than 0.")
+    if parsed < min_value:
+        if min_value == 1:
+            raise ValueError(f"{field_name} must be greater than 0.")
+        raise ValueError(f"{field_name} must be at least {min_value}.")
     if max_value is not None and parsed > max_value:
         raise ValueError(f"{field_name} must be at most {max_value}.")
     return parsed

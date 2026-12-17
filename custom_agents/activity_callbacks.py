@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, Optional, TextIO
 
 from custom_agents.tool_use_unwrap import NameResolver, StreamingToolUseUnwrapper
 from custom_messages.enums import TaskActivityStage, TaskActivityType
-from knowledge_base.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
 LOGGER = logging.getLogger(__name__)
 

@@ -84,7 +84,7 @@ def test_failed_terminal_request_save_keeps_memory_and_durable_state_retryable(
         if terminal is ProgressState.COMPLETED:
             manager.complete_task("incoming", now)
         else:
-            assert manager.try_transition_task_state(
+            assert manager.runtime_operations_coordinator.try_transition_task_state(
                 "incoming", allowed_from={previous_state}, to_state=terminal,
                 timestamp=now, reason="The person stopped the request.",
             )
@@ -187,7 +187,7 @@ def test_failed_recovery_commit_restores_successor_memory_and_both_sources(
         successor.runtime_state_store, "commit_task_runtime_recovery", conflict
     )
     with pytest.raises(RuntimeRecoveryConflict):
-        successor.restore_runtime_state_for_owner_ids(["worker"])
+        successor.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(["worker"])
     assert successor.task_state.tasks is original_tasks
     assert list(successor.task_state.tasks) == ["existing"]
     assert list(successor.task_state.task_queue) == ["existing"]

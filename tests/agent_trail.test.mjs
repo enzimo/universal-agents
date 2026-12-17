@@ -50,7 +50,7 @@ test("one turn and six turns draw every triangle, alternating up and down, none 
 });
 
 test("older history (7 or 20 turns): the server sends the last six with has_older; six show, the leftmost hollow", () => {
-  // The server cuts any longer history to the same six plus the flag (assistant_gateway.domain.agent_trail,
+  // The server cuts any longer history to the same six plus the flag (ua_kernel.gateway_domain.agent_trail,
   // tested for 7 and 20 turns in tests/test_agent_trail_domain.py), so one case covers both here (review F13).
   const view = trailView(thread([LEAD, P, LEAD, WEB, P, LEAD], { older: true }));
   assert.deepEqual(shape(view), ["Lo", "P", "L", "W", "P", "L"]);

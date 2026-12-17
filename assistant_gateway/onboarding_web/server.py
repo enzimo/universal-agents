@@ -23,7 +23,7 @@ import yaml
 from aiohttp import web
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_settings.network import compose_public_base_url
 from assistant_gateway.interactive_apps.builtin_registry import (
     build_interactive_app_registry,
@@ -49,8 +49,8 @@ from assistant_gateway.onboarding_web.extensions import (
     OnboardingExtensionFactory,
     OnboardingWebExtension,
 )
-from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT, normalize_secrets_source
 from custom_agents.agent_catalog import (
     get_onboarding_agent_catalog,
     resolve_agent_definition_paths,

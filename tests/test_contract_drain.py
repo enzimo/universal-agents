@@ -183,7 +183,7 @@ async def test_a_draining_agent_says_in_its_status_that_it_takes_no_work(tmp_pat
     assert agent.get_self_status(info_type=ControlType.STATUS_REQUEST_FULL).accepting_work is False
 
 
-def test_a_draining_lead_fires_no_schedule_and_the_next_lead_fires_it_once(tmp_path) -> None:
+def test_a_draining_lead_fires_no_schedule_and_the_next_lead_fires_it_once(tmp_path, monkeypatch) -> None:
     """The lead's scheduler admits a due schedule's run as a task of its own, which a draining lead must not take on.
 
     The schedule stays due and unclaimed, so the next team lead, on the installation's contract, fires it at its
@@ -200,7 +200,9 @@ def test_a_draining_lead_fires_no_schedule_and_the_next_lead_fires_it_once(tmp_p
     from custom_messages.contracts.task_v1 import Task
     from custom_messages.enums import MessageMetaType
     from storage.config import resolve_storage_settings
-    from tests.test_schedule_tools import _LoopAgent
+    from tests.test_schedule_tools import _LoopAgent, _patch_loop_agent_runtime
+
+    _patch_loop_agent_runtime(monkeypatch)
 
     store = ScheduleStore(storage_settings=resolve_storage_settings(
         {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "runtime.db")}}), default_cron_timezone="UTC")

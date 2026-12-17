@@ -24,7 +24,7 @@ from runtime_hosting.authorization import (
     ExecutionAuthorizationDenied,
     SSHCallerContext,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     EnrolledSSHTargetV1,
     ExecutionActivationKind,
     InteractiveSessionStatus,
@@ -91,7 +91,7 @@ def _make_enrolled_target(
     host_algo, host_fp = ssh_public_key_sha256_fingerprint(host_pub)
     _cred_algo, cred_fp = ssh_public_key_sha256_fingerprint(credential_pub)
     expires = datetime.now(timezone.utc) + timedelta(hours=2)
-    from runtime_hosting.execution_contracts import enrolled_ssh_target_digest
+    from custom_messages.contracts.execution_v1 import enrolled_ssh_target_digest
 
     digest = enrolled_ssh_target_digest(
         target_id=target_id,
@@ -1765,7 +1765,7 @@ async def test_c58_cancel_shutdown_crash_pid_sweep_and_enroll_cancel_cleanup(tmp
 async def test_c59_and_c60_static_target_policy_bypass_legacy_expiry_tilde_and_sid_icacls(
     tmp_path: Path,
 ) -> None:
-    from runtime_hosting.execution_contracts import SSHConnectionTargetV1
+    from custom_messages.contracts.execution_v1 import SSHConnectionTargetV1
     from runtime_hosting.ssh_operations import build_bundle_extract_command, build_key_install_command
     from tests.execution_access_support import host_key_fingerprint, write_ssh_material
 

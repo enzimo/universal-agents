@@ -14,9 +14,18 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from default_values import AGENT_DEFAULTS
 from custom_messages.contracts.schedule_execution_v1 import (
     ScheduleExecutionScopeV1 as ScheduleExecutionScopeV1,
+)
+from ua_kernel.schedule_worker_defaults import (
+    SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
+    SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
+    SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS,
+    SCHEDULE_WORKER_RULE_INTERRUPTED_RUN_SKIP_WINDOW_SECONDS,
+    SCHEDULE_WORKER_RULE_LAUNCH_WHEN_BUSY,
+    SCHEDULE_WORKER_RULE_MAX_LAUNCH_ATTEMPTS_PER_OCCURRENCE,
+    SCHEDULE_WORKER_RULE_RETRY_BACKOFF_SECONDS,
+    SCHEDULE_WORKER_RULE_STARTUP_TIMEOUT_SECONDS,
 )
 
 
@@ -70,46 +79,38 @@ def occurrence_identity(schedule_id: str, due_at: str) -> str:
 
 class ScheduleWorkerRulesV1(WorkerContract):
     claim_wait_seconds: float = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"]["claim_wait_seconds"],
+        default=SCHEDULE_WORKER_RULE_CLAIM_WAIT_SECONDS,
         ge=0,
         le=86400,
     )
     startup_timeout_seconds: float = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"][
-            "startup_timeout_seconds"
-        ],
+        default=SCHEDULE_WORKER_RULE_STARTUP_TIMEOUT_SECONDS,
         gt=0,
         le=3600,
     )
     admission_timeout_seconds: float = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"][
-            "admission_timeout_seconds"
-        ],
+        default=SCHEDULE_WORKER_RULE_ADMISSION_TIMEOUT_SECONDS,
         gt=0,
         le=3600,
     )
     max_launch_attempts_per_occurrence: int = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"][
-            "max_launch_attempts_per_occurrence"
-        ],
+        default=SCHEDULE_WORKER_RULE_MAX_LAUNCH_ATTEMPTS_PER_OCCURRENCE,
         ge=1,
         le=10,
     )
     retry_backoff_seconds: float = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"][
-            "retry_backoff_seconds"
-        ],
+        default=SCHEDULE_WORKER_RULE_RETRY_BACKOFF_SECONDS,
         gt=0,
         le=300,
     )
-    launch_when_busy: bool = False
-    idle_ttl_seconds: float | None = Field(default=None, gt=0, le=86400)
+    launch_when_busy: bool = SCHEDULE_WORKER_RULE_LAUNCH_WHEN_BUSY
+    idle_ttl_seconds: float | None = Field(
+        default=SCHEDULE_WORKER_RULE_IDLE_TTL_SECONDS, gt=0, le=86400
+    )
     # An interrupted run is not rerun when the schedule's next run is due
     # within this window; that run does the work instead of overlapping it.
     interrupted_run_skip_window_seconds: float = Field(
-        default=AGENT_DEFAULTS.schedule_workers.value["defaults"][
-            "interrupted_run_skip_window_seconds"
-        ],
+        default=SCHEDULE_WORKER_RULE_INTERRUPTED_RUN_SKIP_WINDOW_SECONDS,
         ge=0,
         le=86400,
     )

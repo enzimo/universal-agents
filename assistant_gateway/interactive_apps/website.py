@@ -3,11 +3,11 @@
 from __future__ import annotations
 import asyncio
 import logging
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from pathlib import Path
 from typing import Any
 from aiohttp import ClientSession, ClientTimeout, web
-from access_control import safe_open
+from ua_kernel import safe_open
 from assistant_gateway.application.gateway_application import (
     GatewayDeliveryEvent,
 )

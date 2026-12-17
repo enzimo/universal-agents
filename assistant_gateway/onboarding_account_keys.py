@@ -52,7 +52,8 @@ from access_control.account_sharing import (
     fixed_sharing_text,
     starting_overview,
 )
-from access_control.people import PERSON_ROLE_ADMIN, account_sharing_refusal
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from access_control.people import account_sharing_refusal
 from assistant_gateway.application.ports import GatewaySecureBroker, GatewaySecureBrokerRefusal
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
@@ -69,7 +70,7 @@ from custom_messages.contracts.access_v2 import (
 from id_generation import new_id
 from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import PROVIDER_ENDPOINT_KINDS, WELL_KNOWN_PROVIDERS
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tools.chat_commands import link_command
 
 LOGGER = logging.getLogger(__name__)

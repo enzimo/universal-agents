@@ -24,7 +24,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from config_loader import load_config
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from default_values import STORAGE_DEFAULTS
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.multi_user_owner_migration import migrate_legacy_null_owner_rows

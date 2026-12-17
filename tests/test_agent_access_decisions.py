@@ -54,7 +54,7 @@ from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import TurnStartNotes, release_turn_start_notes
 from custom_agents.task_steering_runtime import send_interrupt_request_for_result
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     PIECE_ACCESS,
     RUN_WAITING,
     RunPieceV1,
@@ -68,8 +68,8 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, VerifiedFrame, verify_frame
 from custom_messages.wire.trust import sign_state
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
@@ -1228,7 +1228,7 @@ async def test_local_terminal_archived_and_unknown_task_handling(access_env, tmp
 
 @pytest.mark.asyncio
 async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_failure(
-    access_env, tmp_path: Path
+    access_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """C10: a transient persistence failure rolls back blocker removal so redelivery never strands a WAITING task."""
 
@@ -1257,7 +1257,7 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
         expires_at_frame=datetime.now(timezone.utc) + timedelta(days=7),
     )
 
-    real_persist = worker.task_manager._persist_runtime_state
+    real_persist = worker.task_manager.runtime_snapshot_coordinator._persist_runtime_state
     persist_calls = 0
     fail_once = True
 
@@ -1269,7 +1269,9 @@ async def test_resume_without_live_turn_is_atomic_and_rolls_back_on_persist_fail
             raise RuntimeError("transient sqlite busy")
         return real_persist(*args, **kwargs)
 
-    worker.task_manager._persist_runtime_state = _flaky_persist  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        worker.task_manager.runtime_snapshot_coordinator, "_persist_runtime_state", _flaky_persist
+    )
 
     with pytest.raises(RuntimeError, match="transient sqlite busy"):
         await access_request_runtime.handle_access_decision(worker, decision=decision)
@@ -1420,7 +1422,13 @@ async def test_f2_post_adoption_real_custody_coordinator_defers_and_setup_recove
 
     from custom_agents import tool_setup_run_runtime
     from custom_agents.protocol1_custody_runtime import Protocol1CustodyCoordinator
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING, WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        PIECE_ACCESS,
+        RUN_WAITING,
+        WAITING,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
 
     clock = _FakeClock()
     trust, _lead_id, ts_id = _build_identities()

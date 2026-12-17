@@ -9,7 +9,7 @@ from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
 from access_control.decisions import AccessService
 from access_control.entities import agent_role_resolver
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from mcp_control.registry import (
     MCPConnectionStore,
     resolve_mcp_connection_paths,
@@ -22,7 +22,7 @@ from runtime_hosting.execution_adapters import (
     LocalBatchExecutionAdapter,
     OpenShellBatchExecutionAdapter,
 )
-from runtime_hosting.execution_contracts import ExecutionBackendKind, ManagedServiceV1
+from custom_messages.contracts.execution_v1 import ExecutionBackendKind, ManagedServiceV1
 from runtime_hosting.kubernetes import (
     KubectlJobClient,
     KubectlResourceClient,

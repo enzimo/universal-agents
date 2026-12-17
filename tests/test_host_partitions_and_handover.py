@@ -35,7 +35,7 @@ from custom_transport.protocol1.host_partitions import (
 from custom_transport.protocol1.host_runtime import RenewalOutcome
 from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 INSTALLATION = "inst_host_part"
 TEAM = "team_alpha"
@@ -751,7 +751,6 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         instance_config_path=str(layout.root / "instance_config.yaml"),
         agent_definition_path=None,
         _refresh_skills_plugins=lambda: None,
-        _model_failover_retry_strategy_config=lambda: None,
         _configure_model=lambda: object(),
     )
 
@@ -869,15 +868,25 @@ async def test_rejoin_resets_usable_partitions_and_wakes_coordinator_to_reacquir
     renewed_doc = cluster.cert_docs["worker-1"]
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+
         renew_requests.append(body)
-        return SimpleNamespace(
-            raw={
-                "body": {
-                    "outcome": "ok",
-                    "certificate": renewed_doc,
-                    "connection": {"jwt": "renew-jwt", "expires_at": _ts(cluster.now + timedelta(seconds=600))},
-                }
-            }
+        conn_doc = {"jwt": "renew-jwt", "expires_at": _ts(cluster.now + timedelta(seconds=600))}
+        raw_body = {"outcome": "ok", "certificate": renewed_doc, "connection": conn_doc}
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=HostRenewReplyOk.model_construct(
+                outcome="ok",
+                certificate=CertificateDocument.model_validate(renewed_doc),
+                connection=ConnectionCredential.model_construct(**conn_doc),
+            ),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("inst", "authority", 1, "renew-ok-1"),
+            frame_digest="d",
+            raw={"body": raw_body},
         )
 
     mhost.live.request = fake_live_request  # type: ignore[attr-defined]
@@ -932,16 +941,26 @@ async def test_routine_renew_if_due_updates_usable_partitions_and_sync_refreshes
     renewed_doc = cluster.cert_docs["worker-1"]
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+
         assert body["partitions"] == [1, 3]
         assert "new_nats_public_key" not in body
-        return SimpleNamespace(
-            raw={
-                "body": {
-                    "outcome": "ok",
-                    "certificate": renewed_doc,
-                    "connection": {"jwt": "j1", "expires_at": _ts(cluster.now + timedelta(seconds=600))},
-                }
-            }
+        conn_doc = {"jwt": "j1", "expires_at": _ts(cluster.now + timedelta(seconds=600))}
+        raw_body = {"outcome": "ok", "certificate": renewed_doc, "connection": conn_doc}
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=HostRenewReplyOk.model_construct(
+                outcome="ok",
+                certificate=CertificateDocument.model_validate(renewed_doc),
+                connection=ConnectionCredential.model_construct(**conn_doc),
+            ),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("inst", "authority", 1, "renew-ok-2"),
+            frame_digest="d",
+            raw={"body": raw_body},
         )
 
     mhost.live.request = fake_live_request  # type: ignore[attr-defined]
@@ -1027,15 +1046,25 @@ async def test_renewal_paused_covers_pending_release_and_step3_retry_backoff_and
     renewed_doc = cluster.cert_docs["worker-1"]
 
     async def fake_live_request(kind: str, body: dict[str, Any], audience: Any, *, team: str) -> Any:
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import CertificateDocument, ConnectionCredential, HostRenewReplyOk
+
         seen_bodies.append(body)
-        return SimpleNamespace(
-            raw={
-                "body": {
-                    "outcome": "ok",
-                    "certificate": renewed_doc,
-                    "connection": {"jwt": "j-shrink", "expires_at": _ts(cluster.now + timedelta(seconds=600))},
-                }
-            }
+        conn_doc = {"jwt": "j-shrink", "expires_at": _ts(cluster.now + timedelta(seconds=600))}
+        raw_body = {"outcome": "ok", "certificate": renewed_doc, "connection": conn_doc}
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=HostRenewReplyOk.model_construct(
+                outcome="ok",
+                certificate=CertificateDocument.model_validate(renewed_doc),
+                connection=ConnectionCredential.model_construct(**conn_doc),
+            ),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("inst", "authority", 1, "renew-ok-3"),
+            frame_digest="d",
+            raw={"body": raw_body},
         )
 
     mhost.live.request = fake_live_request  # type: ignore[attr-defined]
@@ -1215,7 +1244,22 @@ async def test_f1_f2_message_host_renew_recovers_on_new_nats_public_key_refusal(
             },
             cluster.authority.private_key,
         )
-        return SimpleNamespace(raw={"body": {"outcome": "ok", "certificate": cert_doc}})
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import CertificateDocument, HostRenewReplyOk
+
+        raw_body = {"outcome": "ok", "certificate": cert_doc}
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=HostRenewReplyOk.model_construct(
+                outcome="ok", certificate=CertificateDocument.model_validate(cert_doc)
+            ),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("inst", "authority", 1, "renew-ok-4"),
+            frame_digest="d",
+            raw={"body": raw_body},
+        )
 
     host.live.request = fake_request  # type: ignore[attr-defined]
     outcome = await host.renew(partitions=[0], rotate_nats_key=False)

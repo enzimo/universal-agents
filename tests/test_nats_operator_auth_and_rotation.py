@@ -53,7 +53,7 @@ from installation_authority.expected_hosts import ExpectedHost, write_expected_h
 from installation_authority.process import credential_rotation_tick_seconds
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 needs_nats_server = pytest.mark.skipif(
     shutil.which("nats-server") is None,
@@ -362,7 +362,7 @@ def test_c17_run_installation_authority_bundled_wires_sys_adapter_and_operator_r
 
     from types import SimpleNamespace
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     import installation_authority.process as authority_process
 
     config = GatewayInstanceConfig.create(
@@ -526,9 +526,6 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 async def _self_refresh_loop(self) -> None:
                     await self._should_exit.wait()
 
-                async def _scheduler_loop(self) -> None:
-                    await self._should_exit.wait()
-
                 async def _cleanup_nats_runtime_on_exit(
                     self, adapter: Any, *, close_adapter: bool = True
                 ) -> None:
@@ -542,6 +539,10 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 # Signal immediate clean exit right after attach_agent runs.
                 agent._should_exit.set()
 
+            async def _wait_exit(agent_obj: Any) -> None:
+                await agent_obj._should_exit.wait()
+
+            monkeypatch.setattr("custom_agents.strands_agent.scheduler_loop", _wait_exit)
             monkeypatch.setattr("custom_agents.strands_agent.assign_partition_agent_id", AsyncMock())
             monkeypatch.setattr("custom_agents.strands_agent.attach_agent", _fake_attach)
             monkeypatch.setattr("custom_agents.strands_agent.AgentStateStore", lambda **_kw: SimpleNamespace())
@@ -1197,6 +1198,21 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     monkeypatch.setattr(authority, "_ensure_pool_consumers", lambda *_a, **_kw: _async_val(None))
     monkeypatch.setattr(authority, "_write_nats_revocations_signal", lambda _now: None)
 
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import HostJoinBody
+
+    def _join_vf(req: dict[str, Any]) -> VerifiedFrame:
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind="host.join", idempotency_key=req["idempotency_key"]),  # type: ignore[arg-type]
+            body=HostJoinBody.model_validate(req["body"]),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey(authority_keys.installation, "gateway", 1, req["message_id"]),
+            frame_digest="d",
+            raw=req,
+        )
+
     join_req = sign_join(
         gw_keys, authority_keys.installation, gw_profile, join_id="join-f5-1", issued=now
     )
@@ -1204,7 +1220,7 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     deferred_steady: list[Any] = []
     token_steady = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.steady")
     try:
-        resp_steady = await authority.answer_join(SimpleNamespace(raw=join_req), deferred=deferred_steady)  # type: ignore[arg-type]
+        resp_steady = await authority.answer_join(_join_vf(join_req), deferred=deferred_steady)
         assert resp_steady["outcome"] == "ok"
     finally:
         _CURRENT_REPLY_SUBJECT.reset(token_steady)
@@ -1219,7 +1235,7 @@ async def test_f5_staging_k2_preserves_k1_on_join_failure_and_preserves_unused_b
     deferred_boot: list[Any] = []
     token_boot = _CURRENT_REPLY_SUBJECT.set("_INBOX.gateway.join.1")
     try:
-        resp_boot = await authority.answer_join(SimpleNamespace(raw=join_req2), deferred=deferred_boot)  # type: ignore[arg-type]
+        resp_boot = await authority.answer_join(_join_vf(join_req2), deferred=deferred_boot)
         assert resp_boot["outcome"] == "ok"
     finally:
         _CURRENT_REPLY_SUBJECT.reset(token_boot)

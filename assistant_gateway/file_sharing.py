@@ -16,7 +16,7 @@ A person's folder (``workspaces/users/<folder>``) is private. Its owner can:
   ``users/<recipient>/received/<sender>/``. A move removes the original after
   the copy. Sending a file to the shared ``team/`` folder needs no approval.
 
-Every file is opened through ``access_control.safe_open`` from the workspaces
+Every file is opened through ``ua_kernel.safe_open`` from the workspaces
 root: agents' code can write these folders, so a planted link is refused, not
 followed.
 """
@@ -32,7 +32,7 @@ from datetime import timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.decisions import HandDownRefused
 from access_control.decision_effects import EffectJournal, OwnedFile
 from access_control.entities import PersonPrincipal
@@ -45,7 +45,7 @@ from access_control.folders import (
 )
 from access_control.requests import FILE_DELIVERY_CHANGE, AccessRequests
 from access_control.sensitive_paths import sensitive_reason
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,
@@ -66,8 +66,8 @@ from custom_messages.contracts.access_v2 import (
     summary_line,
 )
 from id_generation import new_id
-from runtime_settings.instance_layout import person_folder_name
-from size_presentation import size_words
+from ua_kernel.instance_layout import person_folder_name
+from ua_kernel.size_presentation import size_words
 from storage.access_repository import AccessStoreConflict, DecisionClaim, DecisionRecovery
 
 logger = logging.getLogger(__name__)

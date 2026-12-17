@@ -68,7 +68,7 @@ from storage.knowledge_repository import (
     KNOWLEDGE_RECEIPTS_PERSON_COLUMN,
     KNOWLEDGE_RECEIPTS_TABLE,
 )
-from storage.change_ledger import (
+from storage.change_ledger_schema import (
     CHANGE_CASES_TABLE,
     CHANGE_LEDGER_TABLE,
     CHANGE_PERSON_COLUMN,

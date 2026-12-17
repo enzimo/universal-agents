@@ -18,7 +18,7 @@ from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock
 
 from knowledge_base.text import slugify
-from knowledge_base.vocabulary import KnowledgeSpace
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 
 logger = logging.getLogger(__name__)
 

@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional, Sequence, cast
 
-from assistant_gateway.domain.delivery import (
+from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from assistant_gateway.domain.history import GatewayHistoryDeleted, GatewayHistoryScope
-from assistant_gateway.domain.identity import (
+from ua_kernel.gateway_domain.history import GatewayHistoryDeleted, GatewayHistoryScope
+from ua_kernel.gateway_domain.identity import (
     GatewayTeamPersonRecord,
     GatewayUserChannelBindingRecord,
     GatewayUserLinkCodeRecord,
@@ -23,12 +23,12 @@ from assistant_gateway.domain.identity import (
     GatewayUserWebTokenRecord,
     PendingDepartureRefsRecord,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     PendingQueryAdded,
     PendingQueryRecord,
     RequestRecord,
 )
-from assistant_gateway.domain.sessions import (
+from ua_kernel.gateway_domain.sessions import (
     SessionConversationListRecord,
     SessionConversationRecord,
     SessionListRecord,
@@ -36,7 +36,7 @@ from assistant_gateway.domain.sessions import (
     SessionRecord,
     SessionSearchRecord,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     CredentialCollectionRepository,
     DeliveryRepository,
     DeliveryUnitOfWork,
@@ -50,7 +50,7 @@ from assistant_gateway.ports.repositories import (
     TranscriptUnitOfWork,
 )
 from default_values import STORAGE_DEFAULTS
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import (
     GatewayStateRepository,

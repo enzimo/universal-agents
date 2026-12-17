@@ -9,7 +9,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from secure_tool_broker.redaction import redact_json, redact_text
+from ua_kernel.redaction import redact_json, redact_text
 from secure_tools.providers import ToolResult
 
 

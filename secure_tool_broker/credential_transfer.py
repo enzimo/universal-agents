@@ -44,10 +44,10 @@ from typing import TYPE_CHECKING, Any, Callable, ContextManager, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from access_control import safe_open
+from ua_kernel import safe_open
 
 if TYPE_CHECKING:
-    from team_transfer.team_ids import TeamIds
+    from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 
@@ -175,7 +175,7 @@ def renamed_credential_owners(records: list[dict[str, Any]], team_ids: "TeamIds"
     """``records`` with the export's team as owner filed under the team id the import gave it.
 
     The ``broker_credentials`` section's rename under a new team id (owner's decision 103,
-    ``team_transfer.team_ids``). Only a team owner names the team: a person owner names the
+    ``ua_kernel.team_ids``). Only a team owner names the team: a person owner names the
     person, and keys, values and owner-file paths name no team (the team's folder is derived from
     the owner when the record is stored). Another team's owner keeps its id, so ``_import_record``
     still refuses it. Index entries (``credential_index``) carry the same ``owner``, so the review
@@ -986,7 +986,7 @@ def _collection_request(record: CatalogEntryV1, original: Any) -> dict[str, Any]
     catalog's identity check still skips completed imports before this runs.
     """
 
-    from team_transfer.crypto import canonical_json
+    from ua_kernel.transfer.crypto import canonical_json
 
     identity = {
         "owner": record.owner.model_dump(mode="json"),
@@ -1015,7 +1015,7 @@ def _collection_request(record: CatalogEntryV1, original: Any) -> dict[str, Any]
 
 
 def _import_owner_file(record: OwnerFileV1) -> None:
-    from access_control import safe_open
+    from ua_kernel import safe_open
     from secure_tool_broker.credential_state import broker_credentials_root
 
     folder = _owner_folder(record.owner)

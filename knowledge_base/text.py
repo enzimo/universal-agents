@@ -17,7 +17,7 @@ import hashlib
 import re
 import unicodedata
 
-from knowledge_base.vocabulary import KnowledgeSpace
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 from visual_language.design import strip_front_matter
 
 SLUG_MAX_CHARS = 80

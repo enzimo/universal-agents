@@ -36,7 +36,7 @@ if str(ROOT) not in sys.path:
 
 from strands.interrupt import InterruptException
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 
 # Load the trusted catalog composition root as the agent runtime does before
 # services resolve agent definitions.

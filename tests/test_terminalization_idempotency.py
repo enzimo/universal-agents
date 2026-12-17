@@ -127,7 +127,7 @@ def _count_plan_actions(
     related_task_id: str | None = None,
     recovery_task_id: str | None = None,
 ) -> int:
-    plan = manager.get_plan(plan_id)
+    plan = manager.plan_coordinator.get_plan(plan_id)
     assert plan is not None
     return sum(
         1
@@ -164,7 +164,7 @@ def test_plan_step_retry_idempotent_across_split_writes(
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_final_persist)
     with pytest.raises(RuntimeError, match="disk busy on link commit"):
-        manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(3))
+        manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(3))
 
     # Link was rolled back to active/uncompleted so retry pass runs again.
     assert link.completed_at is None
@@ -172,13 +172,13 @@ def test_plan_step_retry_idempotent_across_split_writes(
 
     # Re-run with persistence restored: must reuse the already-created retry task and actions.
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", real_persist)
-    result = manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(4))
+    result = manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(4))
     assert result is not None
     assert result["next_step_enqueued"] is True
     assert link.completed_at == _ts(4)
 
     # Calling a third time is a clean no-op.
-    assert manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(5)) is None
+    assert manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(5)) is None
 
     step_tasks_for_step1 = [
         item.step_task_id
@@ -214,7 +214,7 @@ def test_plan_step_completed_and_isolated_recovery_do_not_duplicate_followups(
             {"title": "Step 2", "max_attempts": 1},
         ],
     )
-    plan_obj = manager.get_plan(plan_id)
+    plan_obj = manager.plan_coordinator.get_plan(plan_id)
     assert plan_obj is not None
     step2_id = plan_obj.plan_steps[1].step_id
 
@@ -233,10 +233,10 @@ def test_plan_step_completed_and_isolated_recovery_do_not_duplicate_followups(
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_link1_commit)
     with pytest.raises(RuntimeError, match="link commit failed"):
-        manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(3))
+        manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(3))
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", real_persist)
-    res1 = manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(4))
+    res1 = manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(4))
     assert res1 is not None and res1["next_step_enqueued"] is True
 
     step2_links = [
@@ -264,10 +264,10 @@ def test_plan_step_completed_and_isolated_recovery_do_not_duplicate_followups(
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_link2_commit)
     with pytest.raises(RuntimeError, match="link commit failed"):
-        manager.merge_plan_step_result_and_continue(step2_task_id, ProgressState.FAILED, _ts(5))
+        manager.plan_coordinator.merge_plan_step_result_and_continue(step2_task_id, ProgressState.FAILED, _ts(5))
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", real_persist)
-    res2 = manager.merge_plan_step_result_and_continue(step2_task_id, ProgressState.FAILED, _ts(6))
+    res2 = manager.plan_coordinator.merge_plan_step_result_and_continue(step2_task_id, ProgressState.FAILED, _ts(6))
     assert res2 is not None and res2["recovery_task_started"] is True
     assert len(manager.plan_state.recovery_links) == 1
     recovery_task_id = next(iter(manager.plan_state.recovery_links))
@@ -299,7 +299,7 @@ def test_orphan_followup_links_cleaned_on_add_task_error_and_dangling_links_drop
     # Re-bind operations port to use patched add_task.
     object.__setattr__(manager.plan_coordinator.operations, "add_task", exploding_add_task)
     with pytest.raises(RuntimeError, match="snapshot write failed"):
-        manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(3))
+        manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(3))
 
     # No orphan retry link should remain in plan_step_task_links.
     assert list(manager.plan_state.plan_step_task_links) == [step1_task_id]
@@ -318,7 +318,7 @@ def test_orphan_followup_links_cleaned_on_add_task_error_and_dangling_links_drop
 
     object.__setattr__(manager.plan_coordinator.operations, "add_task", real_add_task)
     monkeypatch.setattr(manager, "add_task", real_add_task)
-    result = manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(4))
+    result = manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.FAILED, _ts(4))
     assert result is not None and result["next_step_enqueued"] is True
     assert "ghost-retry" not in manager.plan_state.plan_step_task_links
     assert "ghost-retry" not in manager.plan_state.task_to_plan_id
@@ -375,7 +375,7 @@ def test_recovery_merge_resumes_once_and_writes_guidance_with_existing_plan_even
 
     object.__setattr__(manager.plan_coordinator.operations, "enqueue_task", fail_first_enqueue)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        manager.merge_recovery_result_and_resume_original(
+        manager.plan_coordinator.merge_recovery_result_and_resume_original(
             recovery_task_id, ProgressState.COMPLETED, _ts(5)
         )
 
@@ -385,7 +385,7 @@ def test_recovery_merge_resumes_once_and_writes_guidance_with_existing_plan_even
 
     # Pass 2 completes the ACTIVE RESUME_TASK action and enqueues root once.
     object.__setattr__(manager.plan_coordinator.operations, "enqueue_task", real_enqueue)
-    res = manager.merge_recovery_result_and_resume_original(
+    res = manager.plan_coordinator.merge_recovery_result_and_resume_original(
         recovery_task_id, ProgressState.COMPLETED, _ts(6)
     )
     assert res is not None and res["resumed"] is True
@@ -437,7 +437,7 @@ def test_recovery_merge_rerun_does_not_wake_original_waiting_on_new_work(
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_link_commit)
     with pytest.raises(RuntimeError, match="link commit failed"):
-        manager.merge_recovery_result_and_resume_original(
+        manager.plan_coordinator.merge_recovery_result_and_resume_original(
             recovery_task_id, ProgressState.COMPLETED, _ts(5)
         )
 
@@ -447,7 +447,7 @@ def test_recovery_merge_rerun_does_not_wake_original_waiting_on_new_work(
     manager.update_main_task_state("root-rewait", ProgressState.IN_PROGRESS, _ts(6))
     manager.update_main_task_state("root-rewait", ProgressState.WAITING, _ts(7))
 
-    res = manager.merge_recovery_result_and_resume_original(
+    res = manager.plan_coordinator.merge_recovery_result_and_resume_original(
         recovery_task_id, ProgressState.COMPLETED, _ts(8)
     )
     assert res is not None
@@ -480,14 +480,14 @@ def test_completed_plan_step_rerun_does_not_demote_running_root(
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_once)
     with pytest.raises(RuntimeError, match="link commit failed"):
-        manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(3))
+        manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(3))
 
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", real_persist)
     # Simulate root already picked up and running IN_PROGRESS before retry pass runs.
     manager.task_state.task_queue.clear()
     manager.update_main_task_state("root-run", ProgressState.IN_PROGRESS, _ts(4))
 
-    res = manager.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(5))
+    res = manager.plan_coordinator.merge_plan_step_result_and_continue(step1_task_id, ProgressState.COMPLETED, _ts(5))
     assert res is not None
     assert manager.get_task_info("root-run").state == ProgressState.IN_PROGRESS
     assert "root-run" not in manager.task_state.task_queue
@@ -504,7 +504,7 @@ def test_plan_execution_active_treats_missing_step_task_as_stalled(tmp_path: Pat
         "root-stalled",
         [{"title": "Step 1"}],
     )
-    plan = manager.get_plan(plan_id)
+    plan = manager.plan_coordinator.get_plan(plan_id)
     assert plan is not None
     assert plan_execution_active(plan, "root-stalled", active_task_ids=manager.task_state.tasks) is True
     assert manager.plan_coordinator.is_plan_execution_root_active("root-stalled") is True
@@ -528,7 +528,7 @@ def test_review_objective_after_task_terminal_deduplicates_and_reraises_save_fai
     )
     assert objective is not None
 
-    first = manager.review_objective_after_task_terminal(
+    first = manager.objective_coordinator.review_objective_after_task_terminal(
         task.task_id,
         ProgressState.FAILED,
         objective_id=objective.objective_id,
@@ -542,7 +542,7 @@ def test_review_objective_after_task_terminal_deduplicates_and_reraises_save_fai
     assert len(review_events_after_first) == 1
 
     # Second call for the same task_id must be a store-level no-op even on an open Objective.
-    second = manager.review_objective_after_task_terminal(
+    second = manager.objective_coordinator.review_objective_after_task_terminal(
         task.task_id,
         ProgressState.FAILED,
         objective_id=objective.objective_id,
@@ -566,7 +566,7 @@ def test_review_objective_after_task_terminal_deduplicates_and_reraises_save_fai
 
     monkeypatch.setattr(manager.objective_coordinator, "_commit_change", broken_commit)
     with pytest.raises(ObjectiveSaveFailed):
-        manager.review_objective_after_task_terminal(
+        manager.objective_coordinator.review_objective_after_task_terminal(
             task2.task_id,
             ProgressState.FAILED,
             objective_id=objective.objective_id,
@@ -701,7 +701,7 @@ def test_save_completed_task_isolates_plan_sync_propagates_archive_error_and_han
 
     # 1. Plan sync error does not block archiving.
     monkeypatch.setattr(
-        mgr,
+        mgr.plan_coordinator,
         "_sync_plan_from_task",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("plan db down")),
     )
@@ -733,9 +733,9 @@ def test_save_completed_task_isolates_plan_sync_propagates_archive_error_and_han
     assert mgr.get_task_from_db("t-arch-err") is not None
 
     # 3. Non-custody post-archive snapshot persist error logs warning after task is archived & removed.
-    orig_persist = mgr._persist_runtime_state
+    orig_persist = mgr.runtime_snapshot_coordinator._persist_runtime_state
     monkeypatch.setattr(
-        mgr,
+        mgr.runtime_snapshot_coordinator,
         "_persist_runtime_state",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("snapshot busy")),
     )
@@ -748,7 +748,7 @@ def test_save_completed_task_isolates_plan_sync_propagates_archive_error_and_han
 
     # 4. RuntimeCustodyLost during post-archive remove_task still propagates.
     monkeypatch.setattr(
-        mgr,
+        mgr.runtime_snapshot_coordinator,
         "_persist_runtime_state",
         lambda *_a, **_kw: (_ for _ in ()).throw(
             RuntimeCustodyLost("custody lost", store=CustodyStore.TASK_RUNTIME)
@@ -756,4 +756,4 @@ def test_save_completed_task_isolates_plan_sync_propagates_archive_error_and_han
     )
     with pytest.raises(RuntimeCustodyLost):
         mgr._save_completed_task("t-custody", ProgressState.FAILED)
-    monkeypatch.setattr(mgr, "_persist_runtime_state", orig_persist)
+    monkeypatch.setattr(mgr.runtime_snapshot_coordinator, "_persist_runtime_state", orig_persist)

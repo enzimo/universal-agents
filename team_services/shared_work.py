@@ -54,10 +54,10 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from id_generation import new_id
-from knowledge_base.sensitive_content import SensitiveContentRules
-from storage.change_ledger import CHANGE_REQUESTS_TABLE, RequestState
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
+from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState
 from storage.coordination_repository import (
     CHANGE_REQUESTS_KIND_COLUMN,
     CHANGE_REQUESTS_LAST_ACTIVITY_AT_COLUMN,
@@ -569,12 +569,26 @@ class SharedWorkOperations:
             self._wake_loop = None
 
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
+        from pydantic import MISSING
+
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import (
+            SharedWorkCheckBody,
+            SharedWorkClaimBody,
+            SharedWorkExtendBody,
+            SharedWorkListBody,
+            SharedWorkNoteBody,
+            SharedWorkReleaseBody,
+            SharedWorkWaitBody,
+            WireModel,
+        )
+
         kind = verified.frame.kind
-        body = verified.raw.get("body") or {}
+        typed_body = verified.require_body(WireModel)
         try:
             check = resolve_root_task_caller(
                 verified,
-                task_id=str(body.get("task_id") or ""),
+                task_id=str(wire_optional(getattr(typed_body, "task_id", MISSING), "") or ""),
                 people=self._people,
                 custody=self._custody,
                 logger=self._logger,
@@ -592,19 +606,19 @@ class SharedWorkOperations:
             if kind == "shared_work.count":
                 return self._handle_count(caller)
             if kind == "shared_work.list":
-                return self._handle_list(caller, body)
+                return self._handle_list(caller, verified.require_body(SharedWorkListBody))
             if kind == "shared_work.check":
-                return self._handle_check(caller, body)
+                return self._handle_check(caller, verified.require_body(SharedWorkCheckBody))
             if kind == "shared_work.claim":
-                return self._handle_claim(verified, caller, body)
+                return self._handle_claim(verified, caller, verified.require_body(SharedWorkClaimBody))
             if kind == "shared_work.extend":
-                return self._handle_extend(verified, caller, body)
+                return self._handle_extend(verified, caller, verified.require_body(SharedWorkExtendBody))
             if kind == "shared_work.release":
-                return self._handle_release(verified, caller, body)
+                return self._handle_release(verified, caller, verified.require_body(SharedWorkReleaseBody))
             if kind == "shared_work.note":
-                return self._handle_note(verified, caller, body)
+                return self._handle_note(verified, caller, verified.require_body(SharedWorkNoteBody))
             if kind == "shared_work.wait":
-                return self._handle_wait(verified, caller, body)
+                return self._handle_wait(verified, caller, verified.require_body(SharedWorkWaitBody))
             return self._validated_error_reply(kind, _message_reply("runtime_error", f"Unsupported operation {kind!r}."))
         except (FrameRefused, AnswerUnknown):
             raise
@@ -949,13 +963,15 @@ class SharedWorkOperations:
             return "waiting_for_person"
         return "running"
 
-    def _handle_list(self, caller: RootTaskCaller, body: Mapping[str, Any]) -> dict[str, Any]:
+    def _handle_list(self, caller: RootTaskCaller, body: Any) -> dict[str, Any]:
+        from custom_messages.wire.frame import wire_optional
+
         now = _utc(self._clock())
         now_iso = format_storage_utc(now)
         dialect = self._repository.dialect
         p = dialect.bind
-        offset = max(0, int(body.get("offset", 0)))
-        limit = max(1, min(64, int(body.get("limit", 16))))
+        offset = max(0, int(wire_optional(body.offset, 0)))
+        limit = max(1, min(64, int(wire_optional(body.limit, 16))))
 
         with self._repository.connect() as conn:
             own_claim_rows = conn.execute(
@@ -1198,8 +1214,8 @@ class SharedWorkOperations:
         ).fetchone()
         return row is not None and str(row[0]) != RequestState.OPEN.value
 
-    def _handle_check(self, caller: RootTaskCaller, body: Mapping[str, Any]) -> dict[str, Any]:
-        validated_keys, invalid_reply = self._validate_resource_list(body.get("resources"))
+    def _handle_check(self, caller: RootTaskCaller, body: Any) -> dict[str, Any]:
+        validated_keys, invalid_reply = self._validate_resource_list(body.resources)
         if invalid_reply is not None or validated_keys is None:
             return _validate_reply(_CHECK_REPLY, invalid_reply or _message_reply("invalid_request", "Invalid resources."))
 
@@ -1269,7 +1285,7 @@ class SharedWorkOperations:
         self,
         verified: VerifiedFrame,
         caller: RootTaskCaller,
-        body: Mapping[str, Any],
+        body: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.claim"
         once = self._once(verified, caller, kind=kind)
@@ -1277,13 +1293,13 @@ class SharedWorkOperations:
         if stored is not None:
             return stored
 
-        validated_keys, invalid_reply = self._validate_resource_list(body.get("resources"))
+        validated_keys, invalid_reply = self._validate_resource_list(body.resources)
         if invalid_reply is not None or validated_keys is None:
             return once.final(
                 _validate_reply(_CLAIM_REPLY, invalid_reply or _message_reply("invalid_request", "Invalid resources."))
             )
 
-        raw_reason_val = body.get("reason")
+        raw_reason_val = body.reason
         raw_reason = raw_reason_val.strip() if isinstance(raw_reason_val, str) else ""
         if not raw_reason or len(raw_reason) > 500:
             return once.final(
@@ -1468,7 +1484,7 @@ class SharedWorkOperations:
         self,
         verified: VerifiedFrame,
         caller: RootTaskCaller,
-        body: Mapping[str, Any],
+        body: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.extend"
         once = self._once(verified, caller, kind=kind)
@@ -1476,7 +1492,7 @@ class SharedWorkOperations:
         if stored is not None:
             return stored
 
-        claim_id = str(body.get("claim_id") or "").strip()
+        claim_id = str(body.claim_id or "").strip()
         if not claim_id:
             return once.final(_validate_reply(_EXTEND_REPLY, _message_reply("not_found", "Claim not found.")))
 
@@ -1576,7 +1592,7 @@ class SharedWorkOperations:
         self,
         verified: VerifiedFrame,
         caller: RootTaskCaller,
-        body: Mapping[str, Any],
+        body: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.release"
         once = self._once(verified, caller, kind=kind)
@@ -1584,7 +1600,7 @@ class SharedWorkOperations:
         if stored is not None:
             return stored
 
-        claim_id = str(body.get("claim_id") or "").strip()
+        claim_id = str(body.claim_id or "").strip()
         if not claim_id:
             return once.final(_validate_reply(_RELEASE_REPLY, _message_reply("not_found", "Claim not found.")))
 
@@ -1677,7 +1693,7 @@ class SharedWorkOperations:
         self,
         verified: VerifiedFrame,
         caller: RootTaskCaller,
-        body: Mapping[str, Any],
+        body: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.note"
         once = self._once(verified, caller, kind=kind)
@@ -1685,14 +1701,14 @@ class SharedWorkOperations:
         if stored is not None:
             return stored
 
-        raw_resource = body.get("resource")
+        raw_resource = body.resource
         resource_key = safe_validate_resource_key(raw_resource) if isinstance(raw_resource, str) else None
         if resource_key is None:
             return once.final(
                 _validate_reply(_NOTE_REPLY, _message_reply("invalid_request", f"Invalid resource key {raw_resource!r}."))
             )
 
-        raw_text_val = body.get("text")
+        raw_text_val = body.text
         raw_text = raw_text_val.strip() if isinstance(raw_text_val, str) else ""
         if not raw_text or len(raw_text) > NOTE_MAX_CHARS:
             return once.final(
@@ -1882,7 +1898,7 @@ class SharedWorkOperations:
         self,
         verified: VerifiedFrame,
         caller: RootTaskCaller,
-        body: Mapping[str, Any],
+        body: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.wait"
         once = self._once(verified, caller, kind=kind)
@@ -1890,10 +1906,8 @@ class SharedWorkOperations:
         if stored is not None:
             return stored
 
-        on_obj = body.get("on")
-        if not isinstance(on_obj, Mapping):
-            return once.final(_validate_reply(_WAIT_REPLY, _message_reply("invalid_request", "Missing wait target.")))
-        target_type = str(on_obj.get("type") or "")
+        on_obj = body.on
+        target_type = str(on_obj.type or "")
         if target_type == "resource":
             return self._handle_wait_resource(once, caller, on_obj)
         if target_type == "request":
@@ -1906,16 +1920,16 @@ class SharedWorkOperations:
         self,
         once: CommandOnce,
         caller: RootTaskCaller,
-        on_obj: Mapping[str, Any],
+        on_obj: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.wait"
-        raw_resource = on_obj.get("resource")
+        raw_resource = on_obj.resource
         resource_key = safe_validate_resource_key(raw_resource) if isinstance(raw_resource, str) else None
         if resource_key is None:
             return once.final(
                 _validate_reply(_WAIT_REPLY, _message_reply("invalid_request", f"Invalid resource key {raw_resource!r}."))
             )
-        raw_reason_val = on_obj.get("reason")
+        raw_reason_val = on_obj.reason
         reason = raw_reason_val.strip() if isinstance(raw_reason_val, str) else ""
         if not reason or len(reason) > 500:
             return once.final(
@@ -2098,7 +2112,7 @@ class SharedWorkOperations:
         self,
         once: CommandOnce,
         caller: RootTaskCaller,
-        on_obj: Mapping[str, Any],
+        on_obj: Any,
     ) -> dict[str, Any]:
         kind = "shared_work.wait"
         if not caller.person_id:
@@ -2108,7 +2122,7 @@ class SharedWorkOperations:
                     _message_reply("not_allowed", "Team maintenance may wait for resources, not for requests."),
                 )
             )
-        raw_root = on_obj.get("root_task_id")
+        raw_root = on_obj.root_task_id
         target_root_id = raw_root.strip() if isinstance(raw_root, str) else ""
         if not target_root_id:
             return once.final(_validate_reply(_WAIT_REPLY, _message_reply("invalid_request", "Missing root_task_id.")))

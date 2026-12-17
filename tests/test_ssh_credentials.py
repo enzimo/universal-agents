@@ -28,7 +28,7 @@ from custom_tools.code_sandbox import (
 )
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.authorization import ExecutionAccessGuard, SSHCallerContext
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ExecutionActivationKind,
     InteractiveSessionStatus,
     InteractiveSessionV1,
@@ -54,7 +54,7 @@ from runtime_hosting.ssh_credentials import (
     is_short_secret,
 )
 from runtime_hosting.ssh_network import ValidatedSSHHost, ssh_host_key_alias
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker import credential_catalog, credential_sources
 from secure_tool_broker.credential_catalog import (
     CatalogCredential,
@@ -2019,7 +2019,7 @@ def test_catalog_provider_uses_approved_credential_scope_and_verifies_fingerprin
     user_pub = user_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
     host_pub = host_key.with_suffix(".pub").read_text(encoding="utf-8").strip()
 
-    from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
+    from custom_messages.contracts.execution_v1 import ssh_public_key_sha256_fingerprint
 
     host_algo, host_fp = ssh_public_key_sha256_fingerprint(host_pub)
     _, team_pub_fp = ssh_public_key_sha256_fingerprint(team_pub)

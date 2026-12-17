@@ -68,11 +68,11 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType,
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     Protocol1DurableOutbox,
     PublishAttemptResult,
 )
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -134,8 +134,12 @@ def _fake_verified_frame(
     message_id: str | None = None,
     idempotency_key: str = "idem-1",
 ) -> Any:
+    from tests.team_services_support import make_test_verified_frame
+
     session = SimpleNamespace(agent_role=session_role, agent_type="TeamArchitect") if session_role else None
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        kind,
+        body,
         raw={"body": body},
         frame=SimpleNamespace(
             kind=kind,
@@ -446,7 +450,7 @@ async def test_team_services_custody_claim_commits_ledger_fact_transactionally_c
     )
     claim_verified = _fake_verified_frame(
         kind="task.claimed",
-        body={"task_id": "child-task-1"},
+        body={"task_id": "child-task-1", "claim_id": "claim-tx-1", "recovered": False},
         roles=("worker_host",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -580,7 +584,7 @@ async def test_team_services_access_decision_commits_ledger_fact_transactionally
     )
     gw_verified = _fake_verified_frame(
         kind="access.resolved",
-        body={"request_id": "areq-tx-1"},
+        body={"request_id": "areq-tx-1", "decision_id": "dec-tx-1", "choice": "deny"},
         roles=("gateway",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -590,16 +594,21 @@ async def test_team_services_access_decision_commits_ledger_fact_transactionally
         audience_target="team_services",
         audience_id=TEAM_EX,
     )
-    gw_verified.authority = SimpleNamespace(
-        token=SimpleNamespace(
-            bound_to=SimpleNamespace(type="access_request", id="areq-tx-1"),
-            person="pref-1",
-            schedule_id=None,
-        ),
-        certificate=SimpleNamespace(
-            roles=("gateway",),
-            installation=INSTALL_EX,
-            runtime="rt-gw",
+    from dataclasses import replace as dc_replace
+
+    gw_verified = dc_replace(
+        gw_verified,
+        authority=SimpleNamespace(  # type: ignore[arg-type]
+            token=SimpleNamespace(
+                bound_to=SimpleNamespace(type="access_request", id="areq-tx-1"),
+                person="pref-1",
+                schedule_id=None,
+            ),
+            certificate=SimpleNamespace(
+                roles=("gateway",),
+                installation=INSTALL_EX,
+                runtime="rt-gw",
+            ),
         ),
     )
     delivery = DurableDelivery(
@@ -996,7 +1005,12 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
     now = datetime.now(timezone.utc)
     stop_verified = _fake_verified_frame(
         kind="task.stop",
-        body={"task_id": "root-c21", "stop_id": "stop-c21", "reason": "user_cancelled"},
+        body={
+            "task_id": "root-c21",
+            "stop_id": "stop-c21",
+            "reason": "user_cancelled",
+            "cascade_to_subtasks": True,
+        },
         roles=("team_services",),
         issuer_installation=INSTALL_EX,
         issuer_team=TEAM_EX,
@@ -1534,8 +1548,8 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
             "question_id": "q-c24",
             "task_id": "sub-c24",
             "sequence": 1,
-            "can_answer": "lead_or_person",
-            "purpose": {"type": "input"},
+            "can_answer": "lead",
+            "purpose": {"type": "input", "allow_free_text": True},
             "text": "Need input?",
         },
         roles=("worker_host",),
@@ -1623,8 +1637,12 @@ async def test_c24_all_step3_wired_kinds_drive_work_ledger_through_real_receive_
         kind="task.result",
         body={
             "task_id": "sub-c24",
-            "custody_token": 1,
-            "outcome": {"state": "completed", "answer": {"form": "inline", "text": "Done"}},
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Done"},
+            },
         },
         roles=("worker_host",),
         issuer_agent="worker-1",
@@ -1726,8 +1744,12 @@ async def test_c27_inbound_ledger_effect_failure_prevents_replay_commit_and_retr
         kind="task.result",
         body={
             "task_id": "sub-c27",
-            "custody_token": 1,
-            "outcome": {"state": "completed", "answer": {"form": "inline", "text": "Done"}},
+            "sequence": 1,
+            "outcome": {
+                "state": "completed",
+                "custody_token": 1,
+                "answer": {"form": "text", "text": "Done"},
+            },
         },
         roles=("worker_host",),
         issuer_agent="worker-1",
@@ -1839,7 +1861,7 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: "root-1"),
+        task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1")),
         _logger=logging.getLogger("test.f1"),
     )
 
@@ -1950,7 +1972,7 @@ async def test_f5_stale_question_closed_skips_ledger_mutation_and_closed_wait_no
     close_ledger_wait_on_conn refuses to overwrite an already-closed wait."""
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.work_ledger_sql import WorkLedgerWaitClose, WorkLedgerWaitUpsert
 
     store = RuntimeStateStore(db_path=str(tmp_path / "f5.db"))

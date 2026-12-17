@@ -97,22 +97,31 @@ def _lead_frame(
         if include_authority and token_root_task_id is not None
         else None
     )
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
+
     session = SimpleNamespace(agent_role=session_role, agent_type="TeamArchitect") if session_role else None
-    return SimpleNamespace(
+    msg_id = _uuid7_like()
+    idem = f"{kind}:{body['request_id']}"
+    typed_body = body_model(kind)[0].validate_python(body)
+    return VerifiedFrame(
         raw={
             "body": body,
-            "idempotency_key": f"{kind}:{body['request_id']}",
+            "idempotency_key": idem,
             "body_digest": body_digest,
         },
-        frame=SimpleNamespace(
+        body=typed_body,
+        frame=SimpleNamespace(  # type: ignore[arg-type]
             kind=kind,
-            message_id=_uuid7_like(),
-            idempotency_key=f"{kind}:{body['request_id']}",
+            message_id=msg_id,
+            idempotency_key=idem,
+            body_digest=body_digest,
             issuer=SimpleNamespace(agent=issuer_agent, runtime="lead-host-1"),
         ),
-        certificate=SimpleNamespace(roles=roles, installation=INSTALLATION, runtime="lead-host-1"),
-        session=session,
-        authority=authority,
+        certificate=SimpleNamespace(roles=roles, installation=INSTALLATION, runtime="lead-host-1"),  # type: ignore[arg-type]
+        session=session,  # type: ignore[arg-type]
+        authority=authority,  # type: ignore[arg-type]
+        replay_key=ReplayKey(installation=INSTALLATION, runtime="lead-host-1", membership_epoch=1, message_id=msg_id),
+        frame_digest="0" * 64,
     )
 
 

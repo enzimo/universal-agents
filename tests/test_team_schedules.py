@@ -52,7 +52,7 @@ from assistant_gateway.application.session_service import GatewaySessionRoute, G
 from assistant_gateway.application.team_commands import GatewayTeamCommandService
 from assistant_gateway.application.website_application import WebScheduleControlRequestV1
 from assistant_gateway.application.website_services import WebsiteOperationsApplication
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.runtime_ports import (
     MembershipRoleIdentityAuthorizer,
     OwnershipPrivateResourceAuthorizer,
@@ -68,7 +68,7 @@ from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from custom_transport.protocol1.delivery_refs import DeliveryRefs, ensure_delivery_ref_key
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.people import CommandPerson
 from team_services.schedules import ScheduleOperations
 from tests.people_directory_support import access_store_at
@@ -1874,7 +1874,7 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
             meta=bo_meta,
         )
         bo_tm = _FakeTaskManager(db_path, bo_task_info)
-        bo_tm.get_task_objective_id = lambda _tid: None  # type: ignore[attr-defined]
+        bo_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
         bo_agent = SimpleNamespace(
             id="manager_1",
             name="TeamArchitect",
@@ -2029,7 +2029,7 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
                 meta=ada_meta,
             ),
         )
-        ada_tm.get_task_objective_id = lambda _tid: None  # type: ignore[attr-defined]
+        ada_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
         ada_agent = SimpleNamespace(
             id="manager_1",
             name="TeamArchitect",

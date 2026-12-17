@@ -33,7 +33,7 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from tests.task_work_support import bind_task, install_test_tool_sync, set_agent_ref
 from tests.broker_access_support import signed_task_token

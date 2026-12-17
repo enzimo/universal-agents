@@ -14,7 +14,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
+from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT, MAX_PARTITION_COUNT
 from custom_messages.wire.partitions import account_mappings
 from custom_messages.wire.permissions import HostPlacement, roles_permissions
@@ -50,8 +50,8 @@ from runtime_settings.transport import (
 from team_transfer.sections import ExportSource, RecordOutcome, SectionExport, SectionFiles
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingV1, SettingsSection
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from tests.pinned_memory_support import new_instance
 
 EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config.example.yaml"

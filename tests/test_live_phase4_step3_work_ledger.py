@@ -52,9 +52,9 @@ import nats
 import pytest
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
 from custom_agents.agent_host import LEAD_HOST_ROLES
 from custom_agents.agent_requests import configure_process_host
@@ -114,7 +114,7 @@ from custom_messages.wire.permissions import HostPlacement, host_permissions, ro
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import load_authority_keys, load_host_keys
 from custom_transport.protocol1.host_partitions import draw_agent_id
 from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
@@ -123,7 +123,7 @@ from custom_transport.protocol1.live import utc_now
 from custom_transport.protocol1.team_agents import TeamAgent
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.objective_repository import create_objective_repository
@@ -138,7 +138,8 @@ from team_services.ledger_facts import (
     normalize_fact_id,
     steering_seen_fact,
 )
-from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
 from team_services.tasks import TaskOperations
 from team_services.team_view import TeamViewWriter
 from team_services.work_inbox import TeamWorkInbox

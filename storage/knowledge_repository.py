@@ -51,7 +51,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator, Optional, Protocol
 
 from id_generation import new_id
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     ActivityReport,
     AgentActivity,
     HighRevisionPage,
@@ -81,7 +81,7 @@ from knowledge_base.records import (
     CODE_MERGED,
     CODE_WRITE_MISMATCH,
 )
-from knowledge_base.vocabulary import (
+from ua_kernel.knowledge.vocabulary import (
     LOWEST_REVISION_MILESTONE,
     PAGE_STATE_ACTIONS,
     FREEZE_REASON_EDIT_WAR,
@@ -100,9 +100,9 @@ from knowledge_base.vocabulary import (
     WriteOutcome,
 )
 from custom_messages.enums import ChangeRecordKind
-from runtime_settings.knowledge import KnowledgeWriteLimits
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
 from storage.change_ledger import (
-    ALL_FIELDS,
     ChangeRefused,
     ChangeType,
     ChangeWriter,
@@ -111,7 +111,6 @@ from storage.change_ledger import (
     RecordRef,
     check_change,
     check_live_claim_for_change,
-    ensure_ledger_tables,
     record_change,
     save_review,
     work_writer,
@@ -128,7 +127,7 @@ from storage.operation_outcomes import (
 )
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     KNOWLEDGE_WRITE_LOCK_KEY,

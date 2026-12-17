@@ -27,8 +27,8 @@ from typing import Any, Optional
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from runtime_settings.instance_config import GatewayInstanceConfig
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,
@@ -463,7 +463,11 @@ def test_objectives_list_scoping_filtering_pagination_and_details_file_overflow(
                 schedule_id: Any = PYDANTIC_MISSING,
                 agent_role: Optional[str] = "lead",
             ) -> Any:
-                return SimpleNamespace(
+                from tests.team_services_support import make_test_verified_frame
+
+                return make_test_verified_frame(
+                    "objectives.list",
+                    body,
                     frame=SimpleNamespace(
                         kind="objectives.list",
                         issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
@@ -1602,12 +1606,15 @@ def test_c27_lead_host_objectives_list_propagates_db_errors_as_runtime_error(
 
         monkeypatch.setattr(obj_repo, "list_objectives_page", _boom)
 
-        frame = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        frame = make_test_verified_frame(
+            "objectives.list",
+            {"request_id": "req_lead_c27", "offset": 0, "limit": 20},
             frame=SimpleNamespace(
                 kind="objectives.list",
                 issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
             ),
-            raw={"body": {"request_id": "req_lead_c27", "offset": 0, "limit": 20}},
             certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
             session=SimpleNamespace(agent_role="lead"),
             authority=SimpleNamespace(
@@ -1711,7 +1718,7 @@ def test_f5_objective_control_retries_all_five_actions_and_guards_deleted_summar
 
         # 3. Second-pass delete overwrites deletion_operation_id and _finish_deletion_locked never overwrites DELETED summary.
         _seed_objective(obj_repo, objective_id="obj_f5_del2", owner_canonical_user_id="usr_alice")
-        ops._manager.update_objective_status(
+        ops._manager.objective_coordinator.update_objective_status(
             "obj_f5_del2", ObjectiveStatus.DELETING, deletion_operation_id="req_del_first"
         )
         mid = obj_repo.get_objective("obj_f5_del2", owner_agent_id=scope)
@@ -1821,9 +1828,12 @@ def test_f18_objectives_list_sql_filtering_and_paging_past_100_rows(backend: str
             assert "next_offset" not in r_p2
 
             # lead_host paging past 100 rows also sees total == 110 and reaches offset=100!
-            lead_frame = SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            lead_frame = make_test_verified_frame(
+                "objectives.list",
+                {"request_id": "f18_lead_p2", "offset": 100, "limit": 20, "include_closed": True},
                 frame=SimpleNamespace(kind="objectives.list", issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1")),
-                raw={"body": {"request_id": "f18_lead_p2", "offset": 100, "limit": 20, "include_closed": True}},
                 certificate=SimpleNamespace(runtime="lead-host-1", roles=("lead_host",)),
                 session=SimpleNamespace(agent_role="lead"),
                 authority=SimpleNamespace(

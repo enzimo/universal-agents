@@ -241,7 +241,8 @@ def test_benchmark_knowledge_page_claim_key_matches_store_and_refused_write_keep
         _seed_real_store_pool,
         _try_real_store_checked_write,
     )
-    from storage.change_ledger import ensure_ledger_tables, open_request, work_writer
+    from storage.change_ledger_schema import ensure_ledger_tables
+    from storage.change_ledger import open_request, work_writer
     from storage.config import resolve_storage_settings
     from storage.coordination_repository import ensure_coordination_tables, insert_claim_tx
     from storage.sql_dialect import SQLITE
@@ -319,7 +320,8 @@ def test_benchmark_c23_refusal_refreshes_snapshot_and_stored_versions_match_succ
         _seed_real_store_pool,
         _try_real_store_checked_write,
     )
-    from storage.change_ledger import ensure_ledger_tables, open_request, work_writer
+    from storage.change_ledger_schema import ensure_ledger_tables
+    from storage.change_ledger import open_request, work_writer
     from storage.config import resolve_storage_settings
     from storage.coordination_repository import ensure_coordination_tables
     from storage.sql_dialect import SQLITE

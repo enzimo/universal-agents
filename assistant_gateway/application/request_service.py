@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_TASK_STEERING,
     REQUEST_STATUS_NOT_SENT,
@@ -12,7 +12,7 @@ from assistant_gateway.domain.request_state import (
     HeldGuidanceRecord,
     RequestRecord,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     RequestRepository,
     RequestUnitOfWorkFactory,
 )

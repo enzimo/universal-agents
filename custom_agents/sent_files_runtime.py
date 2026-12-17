@@ -25,7 +25,7 @@ is a task of its own with a conversation id of its own and no conversation
 turn, and the questions it asks name it. Files sent to such a task are the
 person's files for the request it runs for, so they are also kept on that
 request: its execution root, found through the task manager's plan-step and
-recovery links (``TaskManager.resolve_root_task_id``). Once the step's entry
+recovery links (``TaskManager.runtime_operations_coordinator.resolve_root_task_id``). Once the step's entry
 is written, they are merged into the root's conversation turn and written to
 the root's history as well, so the step's own turn, the request's later
 turns and follow-up requests can all name and open them.

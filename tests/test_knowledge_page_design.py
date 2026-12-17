@@ -272,7 +272,7 @@ def _make_knowledge_service(tmp_path: Path):
 
 def test_knowledge_service_revert_archive_metadata_and_preupgrade_proposal(tmp_path: Path) -> None:
     """C07 + C28: Revert refuses invalid designs; archive, metadata-only edits, and leading rules succeed; pre-upgrade proposals validate on publish."""
-    from knowledge_base.records import (
+    from custom_messages.records.knowledge import (
         CODE_INVALID,
         KnowledgeContribution,
         KnowledgeError,
@@ -282,7 +282,7 @@ def test_knowledge_service_revert_archive_metadata_and_preupgrade_proposal(tmp_p
     )
     from knowledge_base.service import DraftInput
     from knowledge_base.text import text_fingerprint
-    from knowledge_base.vocabulary import (
+    from ua_kernel.knowledge.vocabulary import (
         ChangeKind,
         ContributionKind,
         ContributionStatus,
@@ -467,7 +467,7 @@ def test_knowledge_service_revert_archive_metadata_and_preupgrade_proposal(tmp_p
 
 
 def test_knowledge_service_validates_design_across_all_write_paths(tmp_path: Path) -> None:
-    from knowledge_base.records import CODE_INVALID, KnowledgeError
+    from custom_messages.records.knowledge import CODE_INVALID, KnowledgeError
     from knowledge_base.service import DraftInput
     from tests.knowledge_support import agent, person
 
@@ -576,7 +576,7 @@ def test_knowledge_service_validates_design_across_all_write_paths(tmp_path: Pat
 def test_knowledge_service_keeps_legacy_unreadable_front_matter_editable_and_notes_data_image_limit(
     tmp_path: Path,
 ) -> None:
-    from knowledge_base.records import CODE_INVALID, KnowledgeError
+    from custom_messages.records.knowledge import CODE_INVALID, KnowledgeError
     from knowledge_base.service import DraftInput
     from tests.knowledge_support import person
 
@@ -608,7 +608,7 @@ def test_knowledge_service_keeps_legacy_unreadable_front_matter_editable_and_not
 
 def test_knowledge_text_link_extraction_ignores_front_matter() -> None:
     from knowledge_base.text import link_targets, parse_links, written_links
-    from knowledge_base.vocabulary import KnowledgeSpace
+    from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 
     body = (
         "---\n"

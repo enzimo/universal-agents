@@ -93,7 +93,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_INTERRUPT_KIND
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers.access import ACCESS_REQUEST_INTERRUPT_NAME
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 from id_generation import new_id

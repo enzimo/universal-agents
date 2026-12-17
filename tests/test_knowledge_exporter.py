@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from assistant_gateway.config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
+from runtime_settings.instance_config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
 from knowledge_base.export_html import is_safe_export_url, render_markdown_to_static_html
 from knowledge_base.export_links import MarkdownBlockLayout, extract_wikilinks, protect_table_wikilinks
 from assistant_gateway.knowledge_export_cli import load_knowledge_export_source
@@ -41,9 +41,9 @@ from knowledge_base.exporter import (
     format_editor_label,
     render_export_files,
 )
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, NoteStatus, PageStatus
+from ua_kernel.knowledge.vocabulary import ActorKind, KnowledgeSpace, NoteStatus, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.config import resolve_storage_settings
 from storage.knowledge_repository import create_knowledge_repository

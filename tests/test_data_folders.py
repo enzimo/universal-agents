@@ -21,7 +21,7 @@ import pytest
 from access_control.data_folders import DataFolderRefused, DataFolderRegistry, protected_locations, registration_problem
 from access_control.entities import PersonPrincipal
 from custom_tools.workspace_scope import configured_data_folders
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository, AccessStoreConflict
 from tests.data_folder_support import DATA_FOLDER_TEAM, agent_with_data_folders, sqlite_storage, store_data_folder
 

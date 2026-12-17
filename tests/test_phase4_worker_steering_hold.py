@@ -112,7 +112,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_tools.runtime_context import task_work
 from custom_tools.tool_stop import ToolStop
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -195,8 +195,20 @@ class _MiniTaskManager:
     def get_pending_recoverable_pause(self, _task_id: str) -> Any:
         return None
 
-    def get_active_runtime_lease(self, _task_id: str) -> Any:
-        return None
+    @property
+    def runtime_operations_coordinator(self) -> Any:
+        return SimpleNamespace(get_active_runtime_lease=lambda _task_id: None)
+
+    @property
+    def plan_coordinator(self) -> Any:
+        return SimpleNamespace(
+            is_plan_execution_root_active=lambda _task_id: False,
+            is_final_review_pending=lambda _task_id: False,
+        )
+
+    @property
+    def runtime_snapshot_coordinator(self) -> Any:
+        return SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
 
     def has_pending_subtasks(self, _task_id: str) -> bool:
         return False
@@ -204,18 +216,9 @@ class _MiniTaskManager:
     def is_waiting_on_task_query(self, _task_id: str) -> bool:
         return False
 
-    def is_plan_execution_root_active(self, _task_id: str) -> bool:
-        return False
-
-    def is_final_review_pending(self, _task_id: str) -> bool:
-        return False
-
     def enqueue_task(self, task_id: str) -> None:
         if task_id not in self.task_state.task_queue:
             self.task_state.task_queue.append(task_id)
-
-    def _persist_runtime_state(self) -> None:
-        return None
 
     def _check_queue_backlog_warning(self) -> None:
         return None
@@ -414,6 +417,9 @@ async def test_a3_hold_during_active_model_call_emits_only_immediate_then_pauses
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
         refresh_shared_work_count=AsyncMock(return_value=None),
+        emit_telemetry_turn=lambda _rec: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        telemetry_capture_settings=None,
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1321,7 +1327,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
                     "actions": [
                         {
                             "task_id": "sub_1",
-                            "action": {"type": "guidance", "text": "Use US Q4 figures."},
+                            "action": {"type": "guidance", "source": "lead", "text": "Use US Q4 figures."},
                         }
                     ],
                 },
@@ -1438,7 +1444,7 @@ async def test_a3_steering_seen_progress_receipt_updates_team_services_and_emits
     )
 
     # Team services ingests the verified task.progress copy through TeamCustodyService -> emits ledger.fact(steering_seen)!
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
 
     stack["js"].published.clear()
     await stack["custody"].handle_task_progress_copy(
@@ -1539,6 +1545,9 @@ async def test_a3_c29_stop_during_commit_hold_cancels_without_committing_and_c30
             build_lead_steering_context=AsyncMock(return_value=None),
             build_worker_intent_context=AsyncMock(return_value=None),
             refresh_shared_work_count=AsyncMock(return_value=None),
+            emit_telemetry_turn=lambda _rec: None,
+            resolve_telemetry_context=lambda **_kw: None,
+            telemetry_capture_settings=None,
         )
         tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
         tasks_ops.update(
@@ -1811,17 +1820,33 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     def _consume_stop_reason(tid: str) -> Optional[str]:
         return worker._stop_reasons_by_task_id.pop(tid, None)
 
-    async def _cancel_tree_locally(**kwargs: Any) -> Any:
-        cancel_invocations.append(
-            {
-                "reason": kwargs["reason"],
-                "send_response": kwargs.get("send_response", True),
-            }
-        )
-        return await cancel_task_tree_locally(worker, **kwargs)
+    import contextvars
+
+    orig_cancel_tree = cancel_task_tree_locally
+    orig_handle_interrupted = handle_interrupted_turn
+    in_interrupted_turn: contextvars.ContextVar[bool] = contextvars.ContextVar(
+        "in_interrupted_turn", default=False
+    )
+
+    async def _tracked_interrupted_turn(*args: Any, **kwargs: Any) -> Any:
+        token = in_interrupted_turn.set(True)
+        try:
+            return await orig_handle_interrupted(*args, **kwargs)
+        finally:
+            in_interrupted_turn.reset(token)
+
+    async def _cancel_tree_locally(target_agent: Any, **kwargs: Any) -> Any:
+        if in_interrupted_turn.get():
+            cancel_invocations.append(
+                {
+                    "reason": kwargs["reason"],
+                    "send_response": kwargs.get("send_response", True),
+                }
+            )
+        return await orig_cancel_tree(target_agent, **kwargs)
 
     worker._consume_stop_reason = _consume_stop_reason
-    worker._cancel_task_tree_locally = _cancel_tree_locally
+    monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", _cancel_tree_locally)
     worker._finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)
@@ -1895,6 +1920,9 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         build_lead_steering_context=AsyncMock(return_value=None),
         build_worker_intent_context=AsyncMock(return_value=None),
         refresh_shared_work_count=AsyncMock(return_value=None),
+        emit_telemetry_turn=lambda _rec: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        telemetry_capture_settings=None,
     )
     tasks_ops: dict[str, Any] = {item.name: _unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks_ops.update(
@@ -1955,7 +1983,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         try:
             await executor.process_llm_interaction(sub_info.task, sub_info.header, sub_info.meta)
         except asyncio.CancelledError:
-            await handle_interrupted_turn(worker, task_id="sub_c33", task_info=sub_info)
+            await _tracked_interrupted_turn(worker, task_id="sub_c33", task_info=sub_info)
 
     turn_host_task = asyncio.create_task(_run_turn_host())
     await asyncio.wait_for(entered_commit_wait.wait(), timeout=2.0)
@@ -2013,7 +2041,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     handle_task_stop's finally block preserves _stop_reasons_by_task_id until handle_interrupted_turn
     consumes it — yielding exactly 1 cancel reply with the real reason (0 on awaiting_custody)."""
 
-    from custom_agents.control_runtime import cancel_task_tree_locally, handle_interrupted_turn
+    from custom_agents.control_runtime import handle_interrupted_turn
     from custom_agents.protocol1_control_work import DecodedTaskStop, Protocol1ControlCoordinator
     from custom_agents.task_manager import TaskManager
     from custom_agents.turn_registry import TaskWork
@@ -2073,7 +2101,6 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         _logger=logging.getLogger("test.c38"),
     )
     worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
-    worker._cancel_task_tree_locally = lambda **kw: cancel_task_tree_locally(worker, **kw)
     worker._finalize_conversation_turn = AsyncMock(return_value=None)
     worker._discard_task_steering_memory = lambda **_kw: False
     worker._refresh_self_agent_state = AsyncMock(return_value=None)

@@ -193,9 +193,6 @@ class DrainAgent:
     def main_lane_busy(self) -> bool:
         return self._execution_lanes.main_busy
 
-    async def _announce_execution_state(self) -> None:
-        return None
-
     async def _refresh_self_agent_state(self, **_kwargs: Any) -> None:
         return None
 

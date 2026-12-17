@@ -24,9 +24,11 @@ from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS
 from custom_messages.wire.trust import kept_for
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.live import RequestRefused
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.relays import Relays
 from team_services.sessions import SessionService
 from tests.test_live_agent_hosts import DEFINITION, PERSON, _agent, _has_session, _until
@@ -226,7 +228,7 @@ async def test_startup_drain_keeps_own_recovered_work_and_adopts_no_other_work(t
     old.add_task(Task(task_id="saved_task", task_type=MessageMetaType.REQUEST, problem_statement="Saved request"),
                  MessageHeader(), MessageMeta(), owner_person_id=None)
     old.update_main_task_state("saved_task", ProgressState.WAITING, datetime.now(timezone.utc).isoformat())
-    old._persist_runtime_state()
+    old.runtime_snapshot_coordinator._persist_runtime_state()
     layout = InstanceLayout.at(tmp_path / "instance")
     profile = startup_agent_host_profile(TEAM, "agent-starting", "Researcher")
     process = AgentProcessHost(layout, profile, TEAM, drain_poll_seconds=0.02)

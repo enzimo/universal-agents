@@ -29,17 +29,17 @@ from assistant_gateway.application.commands import (
 )
 from assistant_gateway.application.commands.context import GatewayActorContext
 from assistant_gateway.application.link_results import GatewayLinkResults
-from assistant_gateway.domain.message_types import LINK_RESULT_MESSAGE_TYPE
+from ua_kernel.gateway_domain.message_types import LINK_RESULT_MESSAGE_TYPE
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.runtime_ports import SystemGatewayClock
 from secure_tool_broker.service import SecureToolBrokerService
-from secure_tool_broker.defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
-from team_transfer.export_requests import (
+from ua_kernel.broker_defaults import TEAM_EXPORT_PASSPHRASE_ROUTE, TEAM_EXPORT_RESULT_ROUTE
+from ua_kernel.transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     take_export_request,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, caller_headers, caller_token, open_gate
 
 PASSPHRASE = "correct horse battery staple"

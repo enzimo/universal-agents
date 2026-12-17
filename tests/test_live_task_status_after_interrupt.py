@@ -15,8 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from access_control.people import PERSON_ROLE_MEMBER
-from assistant_gateway.config import GatewayInstanceConfig
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.message_host import gateway_profile
 from custom_agents import agent_requests
 from custom_agents.agent_host import (
@@ -41,18 +41,18 @@ from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.protocol1.ids import new_message_id
 from installation_authority.queues import QueueTopology
 from installation_authority.service import AUTHORITY_RUNTIME
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
 from team_services.process import (
-    TEAM_SERVICES_RUNTIME,
     serve_team,
     team_operations,
-    team_services_profile,
 )
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_team_services import (
     DEFAULT_PARTITION_COUNT,
     TEAM,
@@ -65,6 +65,7 @@ from tests.test_live_team_services import (
     until_team_services_serve,
 )
 from tests.test_turn_action_outbox import _make_agent, _make_task_manager
+from custom_agents import subtask_watchdog_runtime
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -296,7 +297,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
         bridge_task = asyncio.create_task(worker_bridge.run(worker_msg_host, bridge_stop))
 
         try:
-            before = await requester._probe_subtask_task_status(subtask_info=child)
+            before = await subtask_watchdog_runtime._probe_subtask_task_status(requester, subtask_info=child)
             assert before is not None and before.is_known_task and before.responder_agent_id == worker.id
 
             # Deliver the person's interrupt answer over live NATS: gateway -> svc.team (tasks.steer)
@@ -327,7 +328,7 @@ async def test_status_reply_while_approval_resumes_a_long_turn(
 
             # While held_resume holds the resumed turn open, BOTH the requester's protocol 1 task.probe
             # on the worker's live address AND the gateway's tasks.probe over svc.team still succeed!
-            after = await requester._probe_subtask_task_status(subtask_info=child)
+            after = await subtask_watchdog_runtime._probe_subtask_task_status(requester, subtask_info=child)
             assert after is not None, "Approval resume blocked the worker's task probes"
             assert after.is_known_task and after.responder_agent_id == worker.id
 

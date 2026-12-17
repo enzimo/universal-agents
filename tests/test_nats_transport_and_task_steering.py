@@ -47,15 +47,9 @@ async def test_upstream_input_interrupt_is_refused_without_mutating_state(reply_
         task_type=MessageMetaType.REQUEST,
         problem_statement="Ask which account to use.",
     )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        _persist_runtime_state=lambda: None,
-        append_history_entry=MagicMock(),
-        update_main_task_state=MagicMock(),
-        task_state=TaskRuntimeState(
+    task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime(), append_history_entry=MagicMock(), update_main_task_state=MagicMock(), task_state=TaskRuntimeState(
             tasks={task.task_id: object()}, human_interaction_blockers={}
-        ),
-    )
+        ), runtime_snapshot_coordinator=SimpleNamespace(_persist_runtime_state=lambda: None))
     agent = SimpleNamespace(
         id="agent_requester",
         name="Requester",
@@ -166,25 +160,12 @@ async def test_stop_cancellation_discards_live_interrupt_session(monkeypatch) ->
         created_at="2026-08-19T00:00:00+00:00",
         interrupts=[TaskSteeringInterruptRecord(interrupt_id="interrupt_stopped")],
     )
-    task_manager = SimpleNamespace(
-        operations_runtime=TaskOperationRuntime(),
-        _persist_runtime_state=lambda: None,
-        resolve_root_task_id=lambda candidate: candidate,
-        get_execution_graph_task_infos=lambda candidate: (
+    task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime(), get_execution_graph_task_infos=lambda candidate: (
             [task_info] if candidate == task_id else []
-        ),
-        get_parent_task_id=lambda _task_id: None,
-        is_terminal_state=lambda state: (
+        ), get_parent_task_id=lambda _task_id: None, is_terminal_state=lambda state: (
             state
             in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}
-        ),
-        get_pending_subtasks=lambda _task_id: [],
-        get_subtasks=lambda _task_id: [],
-        get_task_info=lambda candidate: task_info if candidate == task_id else None,
-        append_history_entry=MagicMock(),
-        cancel_task=MagicMock(),
-        task_state=TaskRuntimeState(human_interaction_blockers={}),
-    )
+        ), get_pending_subtasks=lambda _task_id: [], get_subtasks=lambda _task_id: [], get_task_info=lambda candidate: task_info if candidate == task_id else None, append_history_entry=MagicMock(), cancel_task=MagicMock(), task_state=TaskRuntimeState(human_interaction_blockers={}), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda candidate: candidate), runtime_snapshot_coordinator=SimpleNamespace(_persist_runtime_state=lambda: None))
     agent = SimpleNamespace(
         id="manager",
         task_manager=task_manager,

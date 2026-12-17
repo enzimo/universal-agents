@@ -18,21 +18,21 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     RUN_STATE_RUNNING,
     REQUEST_STATUS_WAITING_FOR_CREDENTIAL,
     TOOL_SETUP_STATUS_WAITING,
     CredentialCollectionRecord,
     ToolSetupRecord,
 )
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     LINK_RESULT_MESSAGE_TYPE,
     SYSTEM_NOTIFICATION_MESSAGE_TYPE,
     TASK_PROGRESS_STATUS_MESSAGE_TYPE,
     TASK_STEERING_MESSAGE_TYPE,
 )
-from assistant_gateway.domain.sessions import ThreadHiddenAs, ThreadPlacementRecord
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.sessions import ThreadHiddenAs, ThreadPlacementRecord
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_DELIVERY_EVENT,
     TRANSCRIPT_SOURCE_GATEWAY_COMMAND,
     TRANSCRIPT_SOURCE_GATEWAY_LOCAL_RESPONSE,

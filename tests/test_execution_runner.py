@@ -18,7 +18,7 @@ from runtime_hosting.execution_adapters import (
     ExecutionAdapterError,
     LocalBatchExecutionAdapter,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     AutomationJobV2,
     AutomationScheduleKind,

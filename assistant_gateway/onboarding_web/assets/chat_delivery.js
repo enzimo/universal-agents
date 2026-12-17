@@ -4,7 +4,7 @@
   var DELIVERY_TIMEOUT_MS = 15000;
   var SENSITIVE_COMMAND_RESULT_KIND = "sensitive_command_result";
   // The gateway posts "link_result" when a page opened with /link ends
-  // (assistant_gateway.domain.message_types.LINK_RESULT_MESSAGE_TYPE).
+  // (ua_kernel.gateway_domain.message_types.LINK_RESULT_MESSAGE_TYPE).
   var LINK_RESULT_MESSAGE_TYPE = "link_result";
   // Card kinds that a later message finishes, and that message's type. A form
   // or setup page an agent task waits on ("secure_credential_collection",
@@ -31,7 +31,7 @@
   var TOOL_SETUP_RESULT_MESSAGE_TYPE = "tool_setup_result";
   // How a secure credential form ended, posted by the gateway under the form's
   // own id (its credential request id) as soon as the broker reports it
-  // (assistant_gateway.domain.message_types.SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE),
+  // (ua_kernel.gateway_domain.message_types.SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE),
   // so its countdown stops while the agent works on.
   var SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE = "secure_credential_result";
   var FINISHING_PAGE_MESSAGE_TYPES = Object.freeze({

@@ -23,9 +23,9 @@ from typing import Any, Optional
 
 from strands import tool
 
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers.knowledge import _by, _page_summary, _run
-from knowledge_base.records import KnowledgeActor, KnowledgeContribution, KnowledgeError
+from custom_messages.records.knowledge import KnowledgeActor, KnowledgeContribution, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
 
 

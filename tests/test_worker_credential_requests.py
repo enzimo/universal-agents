@@ -63,7 +63,7 @@ def test_specialist_turn_answers_offer_no_credential_actions(model):
 
 
 def _instance(tmp_path: Path) -> tuple[str, str, str]:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="creds", instance_root=str(tmp_path / "creds"), team_id="team_creds", timezone="UTC"

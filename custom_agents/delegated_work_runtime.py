@@ -122,7 +122,7 @@ def record_publication(
     """
 
     manager = agent.task_manager
-    root = manager.resolve_root_task_id(parent_task_id) or parent_task_id
+    root = manager.runtime_operations_coordinator.resolve_root_task_id(parent_task_id) or parent_task_id
     return delegated_tasks(agent).record_published(
         team_id=str(agent.team_id),
         task_id=subtask_id,
@@ -371,7 +371,7 @@ def end_unpublished_delegation(
             reason=NEVER_PUBLISHED_REASON,
             cancelled_at=now,
         )
-    if not manager.try_transition_task_state(
+    if not manager.runtime_operations_coordinator.try_transition_task_state(
         subtask_id,
         allowed_from=set(_OPEN_SUBTASK_STATES),
         to_state=ProgressState.FAILED,
@@ -806,7 +806,10 @@ async def fail_after_worker_losses(
         limit,
         ",".join(record.holders),
     )
-    await agent._fail_subtask_and_reconcile_parent(
+    from custom_agents import subtask_watchdog_runtime
+
+    await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+        agent,
         parent_task_id=record.parent_task_id,
         subtask_info=subtask,
         error_message=message,

@@ -298,8 +298,8 @@ def withheld_names(
 
     if process not in PROCESS_NAMES:
         raise ValueError(f"Unknown process {process!r}; expected one of {sorted(PROCESS_NAMES)}")
-    from runtime_settings.security import REMOVED_SIGNING_KEY_ENV_VARS
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
+    from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
 
     denying = [entry for entry in _entries_with_renames(listed, renamed or {}) if process not in entry.recipients]
     denying.extend(ListedVariable(name=name, recipients=frozenset()) for name in REMOVED_SIGNING_KEY_ENV_VARS)

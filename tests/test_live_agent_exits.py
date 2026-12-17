@@ -34,8 +34,10 @@ from custom_agents.agent_host import (
 )
 from custom_agents.live_controls import LIVE_CONTROL_HANDLERS
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from ua_kernel.instance_layout import InstanceLayout
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests.test_live_agent_controls import DEFINITION, WORKER_RUNTIME, _until, stand_in
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401 - broker is a fixture
 
@@ -157,9 +159,9 @@ async def _exit_while(broker_url: str, tmp_path: Path, *, connection_down: bool,
                 await asyncio.sleep(2.0)
                 proxy.refusing = False
             await _until(lambda: worker_id not in lead.known_agents.agent_map, timeout=60)
-            await _until(lambda: lead._fail_subtask_and_reconcile_parent.await_count > 0, timeout=30)
+            await _until(lambda: lead.fail_subtask_spy.await_count > 0, timeout=30)
             await asyncio.sleep(1.0)  # nothing more arrives
-            return lead._fail_subtask_and_reconcile_parent.await_count
+            return lead.fail_subtask_spy.await_count
         finally:
             # Stopped also when a check above fails, so the test ends rather than hangs.
             agent_requests.configure_process_host(None)
@@ -168,6 +170,21 @@ async def _exit_while(broker_url: str, tmp_path: Path, *, connection_down: bool,
             stop.set()
             await asyncio.gather(serving, return_exceptions=True)
             proxy.server.close()
+
+
+@pytest.fixture(autouse=True)
+def _route_fail_subtask_to_spy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_agents import subtask_watchdog_runtime
+
+    real_fail = subtask_watchdog_runtime._fail_subtask_and_reconcile_parent
+
+    async def _dispatch(agent, **kwargs):
+        spy = getattr(agent, "fail_subtask_spy", None)
+        if spy is not None:
+            return await spy(**kwargs)
+        return await real_fail(agent, **kwargs)
+
+    monkeypatch.setattr(subtask_watchdog_runtime, "_fail_subtask_and_reconcile_parent", _dispatch)
 
 
 @pytest.mark.asyncio
@@ -201,7 +218,7 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
     import logging
 
     from custom_agents.protocol1_work import create_agent_protocol1_work_bridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from storage.config import resolve_storage_settings
     from storage.delegated_task_repository import DelegatedTaskRepository
@@ -371,14 +388,14 @@ async def test_the_lead_withdraws_and_fails_only_what_nobody_took_from_a_departe
 
             with caplog.at_level(logging.INFO):
                 await asyncio.wrap_future(worker_host.detach(worker_id))
-                await _until(lambda: lead._fail_subtask_and_reconcile_parent.await_count > 0, timeout=30)
+                await _until(lambda: lead.fail_subtask_spy.await_count > 0, timeout=30)
                 await _until(
                     lambda: (row := custody_repo.get(TEAM, "sub_untaken")) is not None and row.state == STATE_WITHDRAWN,
                     timeout=15,
                 )
                 await asyncio.sleep(1.0)  # nothing more arrives
 
-            [failed] = lead._fail_subtask_and_reconcile_parent.await_args_list
+            [failed] = lead.fail_subtask_spy.await_args_list
             assert failed.kwargs["subtask_info"].task.task_id == "sub_untaken"
             assert "event=team_agent_left_subtask_kept" in caplog.text
             assert "subtask_id=sub_taken" in caplog.text

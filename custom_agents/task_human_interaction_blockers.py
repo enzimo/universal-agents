@@ -48,7 +48,10 @@ from custom_agents.shared_work_text import (
 )
 from custom_agents.task_runtime_state import TaskRuntimeState
 from custom_agents.timed_waits import TIMED_WAIT_KIND
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_messages.records.tool_setup_runs import (
+    TOOL_SETUP_RUN_KIND,
+    TOOL_SETUP_RUN_RESPONSE_KIND,
+)
 from custom_messages.contracts.task_v1 import (
     ACCESS_REQUEST_ID_KEY,
     ACCESS_REQUEST_INTERRUPT_KIND,
@@ -154,12 +157,15 @@ def answer_held(blocker: Mapping[str, Any] | None, holder_id: str | None = None)
     return holder_id is None or blocker.get(ANSWER_HELD_BY_KEY) == holder_id
 
 
+class _RuntimeSnapshotPersistHost(Protocol):
+    def _persist_runtime_state(self) -> None: ...
+
+
 class TaskHumanInteractionBlockerHost(Protocol):
     """Minimal TaskManager state needed to maintain blocker projections."""
 
     task_state: TaskRuntimeState
-
-    def _persist_runtime_state(self) -> None: ...
+    runtime_snapshot_coordinator: _RuntimeSnapshotPersistHost
 
 
 def record_human_interaction_blocker(
@@ -172,7 +178,7 @@ def record_human_interaction_blocker(
     if task_id not in host.task_state.tasks:
         raise KeyError(f"Task {task_id} is not tracked")
     host.task_state.human_interaction_blockers[task_id] = dict(blocker)
-    host._persist_runtime_state()
+    host.runtime_snapshot_coordinator._persist_runtime_state()
 
 
 def clear_human_interaction_blocker(
@@ -181,7 +187,7 @@ def clear_human_interaction_blocker(
 ) -> bool:
     removed = host.task_state.human_interaction_blockers.pop(task_id, None) is not None
     if removed:
-        host._persist_runtime_state()
+        host.runtime_snapshot_coordinator._persist_runtime_state()
     return removed
 
 
@@ -233,7 +239,7 @@ def mark_answer_held(
         ANSWER_HELD_BY_KEY: holder_id,
     }
     try:
-        host._persist_runtime_state()
+        host.runtime_snapshot_coordinator._persist_runtime_state()
     except Exception:
         # No answer will be held: the unmarked record goes back, so recovery
         # answers the turn on its next pass (module docstring).
@@ -267,7 +273,7 @@ def remove_answer_mark(
     unmarked = unmark_wait_record(blocker)
     if unmarked != blocker:
         host.task_state.human_interaction_blockers[task_id] = unmarked
-        host._persist_runtime_state()
+        host.runtime_snapshot_coordinator._persist_runtime_state()
     return dict(unmarked)
 
 
@@ -288,7 +294,7 @@ def clear_answer_marks(
     for task_id in marked:
         blockers[task_id] = unmark_wait_record(blockers[task_id])
     if marked:
-        host._persist_runtime_state()
+        host.runtime_snapshot_coordinator._persist_runtime_state()
     return marked
 
 

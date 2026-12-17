@@ -7,7 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import logging
-from typing import Any, Callable, Collection, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Collection, List, Optional, Sequence
+
+if TYPE_CHECKING:
+    from custom_agents.task_manager_after_action_reports import AfterActionReportCoordinator
+    from custom_agents.task_manager_objectives import ObjectiveCoordinator
+    from custom_agents.task_manager_plans import PlanCoordinator
+    from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
+    from custom_agents.task_manager_runtime_snapshots import RuntimeSnapshotCoordinator
 
 from custom_agents.task_manager_ports import run_task_archive_callbacks
 from custom_agents.task_records import TaskInfo
@@ -250,18 +257,15 @@ class TaskManagerTerminalizationMixin:
     _owner_agent_id: Optional[str]
     _owner_agent_name: Optional[str]
     objective_work_coordinator: Any
+    plan_coordinator: PlanCoordinator
+    objective_coordinator: ObjectiveCoordinator
+    runtime_operations_coordinator: RuntimeOperationsCoordinator
+    runtime_snapshot_coordinator: RuntimeSnapshotCoordinator
+    after_action_report_coordinator: AfterActionReportCoordinator
     get_task_info: Callable[[str], Optional[TaskInfo]]
     is_terminal_state: Callable[[ProgressState], bool]
-    try_transition_task_state: Callable[..., bool]
     append_history_entry: Callable[..., Any]
     _emit_activity: Callable[..., Any]
-    merge_recovery_result_and_resume_original: Callable[..., Any]
-    merge_plan_step_result_and_continue: Callable[..., Any]
-    review_objective_after_task_terminal: Callable[..., Any]
-    objective_id_for_task_end: Callable[[str], Optional[str]]
-    begin_after_action_report_completion_window: Callable[
-        ..., List[AfterActionReportReviewBatchRecord]
-    ]
 
     def _remember_archived_lineage(self, task_id: str, archive_id: str) -> None:
         """Remember the archive row id of a task whose archive insert was skipped as already present."""
@@ -399,7 +403,7 @@ class TaskManagerTerminalizationMixin:
         self._finish_pending_child_terminalizations(task_id)
         status_label = status.value if isinstance(status, ProgressState) else status
         try:
-            self._sync_plan_from_task(task_id, create=False)
+            self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         except Exception:
             self._logger.warning(
                 "Plan sync failed before task archive; continuing archive. "
@@ -435,7 +439,7 @@ class TaskManagerTerminalizationMixin:
                     previous_archive_id = record.archive_id
                     record.archive_id = own_archive_id
                     try:
-                        self._persist_runtime_state(task_id=task_id, single_task=True)
+                        self.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id, single_task=True)
                     except Exception:
                         record.archive_id = previous_archive_id
                         raise
@@ -470,7 +474,7 @@ class TaskManagerTerminalizationMixin:
         try:
             self.remove_task(task_id)
             if detached_children:
-                self._persist_runtime_state()
+                self.runtime_snapshot_coordinator._persist_runtime_state()
         except RuntimeCustodyLost:
             raise
         except Exception:
@@ -499,7 +503,7 @@ class TaskManagerTerminalizationMixin:
         single_task: bool = True,
     ) -> None:
         try:
-            self._persist_runtime_state(task_id=record.task_id, single_task=single_task)
+            self.runtime_snapshot_coordinator._persist_runtime_state(task_id=record.task_id, single_task=single_task)
         except RuntimeCustodyLost:
             raise
         except Exception:
@@ -545,7 +549,7 @@ class TaskManagerTerminalizationMixin:
                     task_id,
                     record.terminal_state.value,
                 )
-        self._persist_runtime_state()
+        self.runtime_snapshot_coordinator._persist_runtime_state()
 
     def _run_errors_effect(
         self, task_info: TaskInfo, record: TaskTerminalizationRecord
@@ -631,11 +635,11 @@ class TaskManagerTerminalizationMixin:
 
     def _run_objective_review_effect(self, record: TaskTerminalizationRecord) -> None:
         task_id = record.task_id
-        objective_id = record.objective_id or self.objective_id_for_task_end(task_id)
+        objective_id = record.objective_id or self.objective_coordinator.objective_id_for_task_end(task_id)
         if objective_id and record.objective_id is None:
             record.objective_id = objective_id
         try:
-            self._sync_plan_from_task(task_id, create=False)
+            self.plan_coordinator._sync_plan_from_task(task_id, create=False)
         except Exception:
             self._logger.warning(
                 "Plan sync failed before objective review; continuing review. "
@@ -649,7 +653,7 @@ class TaskManagerTerminalizationMixin:
             if record.terminal_state == ProgressState.COMPLETED
             else (record.reason or "")
         )
-        self.review_objective_after_task_terminal(
+        self.objective_coordinator.review_objective_after_task_terminal(
             task_id,
             record.terminal_state,
             objective_id=objective_id,
@@ -672,7 +676,7 @@ class TaskManagerTerminalizationMixin:
         elif effect == TerminalEffect.ACTIVITY:
             self._run_activity_effect(record)
         elif effect == TerminalEffect.RECOVERY_MERGE:
-            self.merge_recovery_result_and_resume_original(
+            self.plan_coordinator.merge_recovery_result_and_resume_original(
                 record.task_id,
                 record.terminal_state,
                 record.timestamp,
@@ -680,7 +684,7 @@ class TaskManagerTerminalizationMixin:
                 agent_id=self.identity.owner_agent_id,
             )
         elif effect == TerminalEffect.PLAN_STEP_MERGE:
-            self.merge_plan_step_result_and_continue(
+            self.plan_coordinator.merge_plan_step_result_and_continue(
                 record.task_id,
                 record.terminal_state,
                 record.timestamp,
@@ -715,7 +719,7 @@ class TaskManagerTerminalizationMixin:
         if not plan_id:
             return False
         try:
-            plan = self.get_plan(plan_id)
+            plan = self.plan_coordinator.get_plan(plan_id)
         except Exception:
             plan = None
         if plan is None:
@@ -805,7 +809,7 @@ class TaskManagerTerminalizationMixin:
     ) -> None:
         """Best-effort mark a force-archived plan step blocked and clear active execution so its root stays unstuck."""
         try:
-            plan = self.get_plan(link.plan_id)
+            plan = self.plan_coordinator.get_plan(link.plan_id)
             if plan is None:
                 return
             changed = self._clear_matching_step_for_forced_archive(
@@ -826,7 +830,7 @@ class TaskManagerTerminalizationMixin:
                 changed = True
             if changed:
                 plan.updated_at = now_ts
-                self._save_plan(plan)
+                self.plan_coordinator._save_plan(plan)
         except RuntimeCustodyLost:
             raise
         except Exception:
@@ -985,7 +989,7 @@ class TaskManagerTerminalizationMixin:
         """
         try:
             batches = tuple(
-                self.begin_after_action_report_completion_window(
+                self.after_action_report_coordinator.begin_after_action_report_completion_window(
                     record.task_id, timestamp=record.timestamp
                 )
             )
@@ -1365,7 +1369,7 @@ class TaskManagerTerminalizationMixin:
             )
             return None
 
-        objective_id = self.objective_id_for_task_end(task_id) if review_objective else None
+        objective_id = self.objective_coordinator.objective_id_for_task_end(task_id) if review_objective else None
         record = TaskTerminalizationRecord(
             task_id=task_id,
             terminal_state=to_state,
@@ -1382,7 +1386,7 @@ class TaskManagerTerminalizationMixin:
         # write saves both the terminal state and this record atomically.
         self.execution_state.terminalization_records[task_id] = record
         try:
-            transitioned = self.try_transition_task_state(
+            transitioned = self.runtime_operations_coordinator.try_transition_task_state(
                 task_id,
                 allowed_from=set(_TERMINAL_ALLOWED_FROM),
                 to_state=to_state,
@@ -1526,7 +1530,7 @@ class TaskManagerTerminalizationMixin:
             self.execution_state.terminalization_records.pop(task_id, None)
             record = None
         if record is None:
-            objective_id = self.objective_id_for_task_end(task_id) if review_objective else None
+            objective_id = self.objective_coordinator.objective_id_for_task_end(task_id) if review_objective else None
             record = TaskTerminalizationRecord(
                 task_id=task_id,
                 terminal_state=task_info.state,

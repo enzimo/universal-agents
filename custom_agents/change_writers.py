@@ -15,10 +15,13 @@ from fields in a message or tool call.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 from custom_messages.wire.authority_bindings import GATEWAY_ISSUER_ROLE, is_schedule_permit_binding
 from storage.change_ledger import ChangeWriter, work_writer
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -70,8 +73,8 @@ def resolve_coordination_root_task_id(
     1. ``task_info.protocol1_root_task_id`` on the active task's record.
     2. Verified signed context ``root_task_id`` or signed ``task_context.bound_to.id``
        (excluding per-schedule permit bindings).
-    3. ``task_manager.resolve_root_task_id(task_id)`` when the local task manager holds the
-       parent chain (or is itself a root task).
+    3. ``task_manager.runtime_operations_coordinator.resolve_root_task_id(task_id)`` when the local
+       task manager holds the parent chain (or is itself a root task).
     4. Never returns a missing parent's id when a worker process holds a delegated grandchild
        whose parent is not in the local task manager (C24): falls back to the bound ``task_id``.
     """
@@ -111,9 +114,15 @@ def resolve_coordination_root_task_id(
         return ""
 
     if task_manager is not None:
-        resolver = getattr(task_manager, "resolve_root_task_id", None)
-        if callable(resolver):
-            resolved = resolver(active_tid)
+        ops_coord = getattr(task_manager, "runtime_operations_coordinator", None)
+        if ops_coord is None:
+            _LOGGER.warning(
+                "TaskManager is missing runtime_operations_coordinator while resolving root_task_id; falling back to task_id. "
+                "event=change_writer_missing_runtime_operations_coordinator task_id=%s",
+                active_tid,
+            )
+        else:
+            resolved = ops_coord.resolve_root_task_id(active_tid)
             if isinstance(resolved, str) and resolved.strip():
                 return resolved.strip()
     return active_tid

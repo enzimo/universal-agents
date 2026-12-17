@@ -3,10 +3,10 @@
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.gateway_state_repository import create_gateway_state_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.operator_secrets import OperatorSecretsSection
 from team_transfer.people import PeopleSection
 from team_transfer.service import TransferError, export_source, export_team, import_team

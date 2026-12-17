@@ -88,7 +88,7 @@ from secure_tool_broker.credential_expiry import CredentialExpiryError
 from secure_tool_broker.credential_transfer_api import add_transfer_routes
 from secure_tool_broker.janitor import revoke_credential_links_before_delete
 from secure_tool_broker.team_export_page import add_team_export_routes
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     AUTH_PAGE_STATUS_ROUTE,
     DEFAULT_API_REQUEST_USER_AGENT,
     EXECUTION_SSH_ROUTE_PREFIX,
@@ -142,7 +142,7 @@ from secure_tool_broker.credential_catalog import (
     warn_legacy_env_catalog_credentials,
 )
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tool_broker.defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
+from ua_kernel.broker_defaults import DEFAULT_BIND_HOST, DEFAULT_BIND_PORT
 from secure_tool_broker.executors import (
     BITWARDEN_RESTART_UNLOCK_ACTION,
     execute_validated_action,
@@ -156,7 +156,7 @@ from secure_tool_broker.google_workspace import (
     login_google_with_token_json,
     store_team_client,
 )
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from runtime_settings.security import (
     reject_removed_signing_key_env_vars,
     reject_removed_tool_credential_env_vars,
@@ -167,8 +167,8 @@ from secure_tool_broker.mcp_config import BrokerMCPConfig
 from secure_tool_broker.janitor import run_broker_janitor
 from secure_tool_broker.tool_setup_status import TOOL_SETUP_PROVIDER, tool_setup_status
 from secure_tool_broker.tool_setup_tracking import note_broker_result
-from secure_tool_broker.redaction import redact_json, redact_text
-from secure_tools.auth_methods import (
+from ua_kernel.redaction import redact_json, redact_text
+from ua_kernel.auth_methods import (
     DEFAULT_AUTH_METHODS,
     GOOGLE_AUTH_METHODS,
     GOOGLE_TEAM_CLIENT_METHOD,
@@ -179,7 +179,7 @@ from secure_tools.auth_methods import (
     sign_in_command,
 )
 from custom_messages.contracts.model_keys_v1 import MODEL_KEY_AUTH_PROVIDER, TEAM_MODEL_KEY_METHOD
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     MODEL_KEY_ENDPOINTS_ROUTE,
     MODEL_KEY_LOOKUP_ROUTE,
     MODEL_KEY_REPORT_ROUTE,

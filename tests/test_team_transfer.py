@@ -19,9 +19,9 @@ from typing import Any
 import pytest
 
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError, decrypt, new_key_derivation
-from team_transfer.format import MANIFEST_MEMBER
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import TransferKeyError, decrypt, new_key_derivation
+from ua_kernel.transfer.format import MANIFEST_MEMBER
 from team_transfer.sections import (
     ExportSource,
     ImportContext,
@@ -232,7 +232,7 @@ def test_import_applies_writes_a_report_and_clears_its_marker(tmp_path: Path) ->
 
 
 def test_a_failed_import_blocks_the_runtime_and_a_retry_into_the_same_root(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     class Failing(NotesSection):
         def apply(self, records, plan, context) -> None:
@@ -306,7 +306,7 @@ def test_schedules_section_v10_upgrade_and_v11_kind_defaults_roundtrip(tmp_path:
     """Phase S (A4): Previous-release schedules@10 archives upgrade cleanly to v11, and v11
     archives carry schedule_kind_defaults across export/import while refusing unknown agent types."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.schedule_store import ScheduleStore
     from storage.gateway_state_repository import create_gateway_state_repository
     from team_transfer.people import PeopleSection

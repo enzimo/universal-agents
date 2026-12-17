@@ -17,7 +17,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from dotenv import load_dotenv
-from assistant_gateway.runtime_config import load_runtime_config_file
+from runtime_settings.runtime_config import load_runtime_config_file
 from config_loader import resolve_agent_type_settings, set_config
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.local_schedule_upgrade import (

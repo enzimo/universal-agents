@@ -250,10 +250,13 @@ class SessionService:
             return await self._open(verified)
 
     async def _open(self, verified: VerifiedFrame) -> dict[str, Any]:
+        from custom_messages.wire.models import SessionsOpenBody
+
         certificate = verified.certificate
         assert certificate is not None  # hosts send it with their certificate
-        team, body = verified.frame.issuer.team, verified.raw["body"]
-        agent, agent_type = str(body["agent"]), str(body["agent_type"])
+        team = verified.frame.issuer.team
+        body = verified.require_body(SessionsOpenBody)
+        agent, agent_type = body.agent, body.agent_type
         asked = {"team": team, "agent": agent, "host": certificate.runtime}
         if agent_type not in certificate.agent_types:
             return self._refusal("sessions.open", "not_allowed",
@@ -308,7 +311,7 @@ class SessionService:
             # Each placement of an agent later than the one before, so its placed_at names it (module docstring).
             now = parse_timestamp(previous.body.placed_at) + _PLACED_STEP
         placement = {"team": team, "agent": agent, "agent_type": agent_type, "host": certificate.runtime,
-                     "host_epoch": certificate.membership_epoch, "definition_sha256": str(body["definition_sha256"]),
+                     "host_epoch": certificate.membership_epoch, "definition_sha256": body.definition_sha256,
                      "placed_at": format_timestamp(now), "reason": "initial"}
         # Never below an earlier placement of the agent, also after a close deleted it (README "Sequences never go back").
         sequence = rising_sequence(previous.document.sequence if previous is not None else 0, now)
@@ -388,9 +391,12 @@ class SessionService:
     async def _own_session(self, verified: VerifiedFrame) -> tuple[Optional[AgentSession], Optional[dict[str, Any]]]:
         """The session a renewal or close names, when it places an agent on the asking host; else a refusal."""
 
+        from custom_messages.wire.models import SessionsCloseBody, SessionsRenewBody
+
         certificate = verified.certificate
         assert certificate is not None
-        team, session = verified.frame.issuer.team, str(verified.raw["body"]["session"])
+        team = verified.frame.issuer.team
+        session = verified.require_body((SessionsRenewBody, SessionsCloseBody)).session
         stored = await self._session(team, session)
         if stored is None or stored.runtime != certificate.runtime:
             asked = {"team": team, "agent": stored.agent if stored is not None else "-", "host": certificate.runtime}
@@ -445,7 +451,9 @@ class SessionService:
         if refusal is not None:
             return refusal
         assert stored is not None
-        reason = verified.raw["body"]["reason"]
+        from custom_messages.wire.models import SessionsCloseBody
+
+        reason = verified.require_body(SessionsCloseBody).reason
         now = self.clock()
         if reason == HANDED_OVER:
             # Persist the reason before ending the session. Its eventual retention

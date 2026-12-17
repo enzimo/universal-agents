@@ -120,7 +120,11 @@ def _verified_frame(
             person=actor_person_ref,
         )
         authority = SimpleNamespace(token=token, certificate=cert)
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        kind,
+        dict(body),
         frame=frame,
         raw={"body": dict(body)},
         certificate=cert,

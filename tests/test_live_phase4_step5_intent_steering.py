@@ -68,7 +68,7 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.enums import ProgressState
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, Receiver, utc_now
@@ -1045,7 +1045,7 @@ async def test_live_a5_b4_mid_hold_restart_of_lead_and_team_services(
 
             lead_tm_2 = TaskManager(storage_settings=lead_tm_storage)
             lead_tm_2.set_owner_identity(LEAD_AGENT_ID, LEAD_AGENT_ID, TEAM, LEAD_TYPE)
-            lead_tm_2.restore_runtime_state()
+            lead_tm_2.runtime_snapshot_coordinator.restore_runtime_state()
             assert lead_tm_2.get_task_info(root_id) is not None
             assert lead_tm_2.get_task_info(root_id).state == ProgressState.WAITING
 

@@ -16,7 +16,7 @@ from assistant_gateway.attachments import (
     stage_user_notification_attachments,
     validate_user_notification_attachments,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.delivery_v1 import UserNotification, UserNotificationAttachment
 from custom_messages.contracts.task_v1 import Task, TaskAnswer
 

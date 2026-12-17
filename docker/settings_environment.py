@@ -4,7 +4,7 @@ The headless launcher hands every child environment variables derived from
 the saved instance configuration (``build_instance_env_defaults``: model,
 embedding, website, broker and more), and children treat those variables as
 overrides of the file (``runtime_settings.environment``,
-``assistant_gateway.deployment_environment``). Restarts reuse each child's
+``runtime_settings.deployment_environment``). Restarts reuse each child's
 environment, so before this, a setting saved while the runtime ran (TeamLead's
 model change, the gateway's configuration editor) was overridden by the value
 from launch time even after the restart that was meant to apply it.
@@ -28,7 +28,7 @@ from typing import Callable, Mapping
 
 from datetime import datetime, timezone
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.status_v1 import EnvironmentOverridesV1, OverrideOrigin, OverrideSourceV1
 from env_secrets import FILE_SUFFIX, LISTED_VARIABLES
 from model_providers.endpoints import MODEL_KEY_ENV_VARS

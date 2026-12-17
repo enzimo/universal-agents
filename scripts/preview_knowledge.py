@@ -41,7 +41,7 @@ from knowledge_base.exporter import (
     format_editor_label,
 )
 from knowledge_base.text import slugify
-from knowledge_base.vocabulary import KnowledgeSpace, OPEN_NOTES_READ_LIMIT, PageStatus
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace, OPEN_NOTES_READ_LIMIT, PageStatus
 
 KNOWLEDGE_PREFIX = "/api/web-chat/knowledge"
 

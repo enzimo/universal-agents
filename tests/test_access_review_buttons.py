@@ -40,7 +40,7 @@ from assistant_gateway.application.request_context import (
     GatewayRequestContextService,
     GatewayRequestContextSettings,
 )
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     AccessDecisionPersonRefMissing,
     GatewayAccessResolvedDispatch,
 )

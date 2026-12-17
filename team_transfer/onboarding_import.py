@@ -31,7 +31,7 @@ Why these choices:
 - **Clean-up.** After a successful import the copied export and its review
   folder are deleted; the original stays wherever it was exported.
 - **A team id this version cannot carry** (owner's decision 103;
-  ``team_transfer.team_id_choice`` chooses the id, ``team_transfer.team_ids``
+  ``team_transfer.team_id_choice`` chooses the id, ``ua_kernel.team_ids``
   maps it). Opening such an export prepares no review: the
   reply carries a question (why the id does not fit, and a suggested new id),
   and ``POST /api/team-import/team-id`` prepares the review under the id the
@@ -73,12 +73,12 @@ from pydantic import Field, ValidationError
 
 from assistant_gateway.onboarding_web.extensions import OnboardingExtensionContext
 from custom_messages.wire.ids import TEAM_ID
-from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import NewTeamIdRefused, TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE, normalize_secrets_source
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.protocol1_ids import require_protocol1_agent_types
 from team_transfer.review import ReviewFiles, prepare_review, saved_review_team_id
 from team_transfer.review_session import ReviewApplyV1, ReviewSession, ReviewUpdateV1
@@ -517,8 +517,8 @@ def _review_under_new_id(layout: InstanceLayout, opened: _OpenImport, team_id: s
 def _completion(layout: InstanceLayout, opened: _OpenImport) -> dict[str, Any]:
     """What onboarding records after the import, as ``_handle_complete`` does after its write."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
-    from assistant_gateway.instance_secrets import environment_secret_values, missing_secrets
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from runtime_settings.instance_secrets import environment_secret_values, missing_secrets
 
     config = GatewayInstanceConfig.load_saved(layout.instance_config_path)
     missing: list[dict[str, Any]] = []

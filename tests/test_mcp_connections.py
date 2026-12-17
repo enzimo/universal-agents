@@ -48,7 +48,7 @@ from assistant_gateway.application.website_application import (
     WebMCPConnectionListRequestV1,
     WebMCPLifecycleRequestV1,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.access_setup import MembershipRoles, PersonChangeCheck
 from assistant_gateway.application.route_context import GatewayRouteContextV1
 from assistant_gateway.mcp_controls import GatewayMCPControls

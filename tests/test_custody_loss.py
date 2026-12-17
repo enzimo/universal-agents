@@ -76,9 +76,9 @@ def test_a_still_running_previous_owner_cannot_duplicate_a_task_after_takeover(t
     old = manager(tmp_path, OLD)
     admit(old, "work")
     new = manager(tmp_path, NEW)
-    new.restore_runtime_state_for_owner_ids([OLD])
+    new.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD])
     released: list[tuple[str, ...]] = []
-    old.set_custody_lost_listener(released.append)
+    old.runtime_snapshot_coordinator.set_custody_lost_listener(released.append)
 
     # The old owner keeps working; its next state change finds its row gone.
     with caplog.at_level(logging.WARNING), pytest.raises(RuntimeCustodyLost):
@@ -96,7 +96,7 @@ def test_a_still_running_previous_owner_cannot_duplicate_a_task_after_takeover(t
     later = manager(tmp_path, "later")
     caplog.clear()
     with caplog.at_level(logging.WARNING):
-        later.restore_runtime_state_for_owner_ids([OLD, NEW])
+        later.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD, NEW])
     assert sorted(info.task.task_id for info in later.list_task_infos()) == ["next", "work"]
     assert not [r for r in caplog.records if getattr(r, "reason", None) == "duplicate"]
 
@@ -134,7 +134,7 @@ async def test_custody_loss_stops_the_running_turn_without_a_handback_or_a_failu
     turn = asyncio.create_task(asyncio.sleep(60))
     turn_stop = ToolStop(agent_id=OLD, task_id="work")
     register_turn(agent, "work", turn, turn_stop)
-    manager(tmp_path, NEW).restore_runtime_state_for_owner_ids([OLD])
+    manager(tmp_path, NEW).runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD])
 
     with pytest.raises(RuntimeCustodyLost):
         await old.operations_runtime.run(old.update_main_task_state, "work", ProgressState.IN_PROGRESS, now())
@@ -184,9 +184,9 @@ def test_a_new_request_refused_by_the_custody_check_is_admitted_on_redelivery(tm
     """The first save after the takeover is a new request: it was never saved here."""
     old = manager(tmp_path, OLD)
     admit(old, "work")
-    manager(tmp_path, NEW).restore_runtime_state_for_owner_ids([OLD])
+    manager(tmp_path, NEW).runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD])
     released: list[tuple[str, ...]] = []
-    old.set_custody_lost_listener(released.append)
+    old.runtime_snapshot_coordinator.set_custody_lost_listener(released.append)
     with pytest.raises(RuntimeCustodyLost):  # not a KeyError from the admission rollback
         admit(old, "next")
     assert released == [("work",)]
@@ -226,7 +226,7 @@ async def taken_over_deferred(tmp_path, ids, *, old_had_task):
         await old_inbox.admit(_envelope(task_id))
     new = manager(tmp_path, NEW)
     if old_had_task:
-        new.restore_runtime_state_for_owner_ids([OLD])
+        new.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD])
     new_inbox = inbox_for(NEW, new)
     assert await new_inbox.restore_owners([OLD])
     return old, old_inbox, new, new_inbox
@@ -247,7 +247,7 @@ async def test_a_deferred_message_never_runs_twice_across_a_takeover(tmp_path, i
     """The reviewer's probe: every variant ran ``m1`` on both agents before the fix."""
     old, old_inbox, new, new_inbox = await taken_over_deferred(tmp_path, ids, old_had_task=old_noticed_first)
     if old_noticed_first:
-        old.set_custody_lost_listener(lambda task_ids: None)
+        old.runtime_snapshot_coordinator.set_custody_lost_listener(lambda task_ids: None)
         with pytest.raises(RuntimeCustodyLost):
             old.update_main_task_state("running", ProgressState.IN_PROGRESS, now())
     old_runs, new_runs = [], []
@@ -296,7 +296,7 @@ async def test_a_crash_right_after_the_hand_off_leaves_the_message_in_the_task_r
     assert handoff.committed
     # Nothing else runs in the old process. Its replacement takes both rows over.
     new = manager(tmp_path, NEW)
-    new.restore_runtime_state_for_owner_ids([OLD])
+    new.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([OLD])
     new_inbox = inbox_for(NEW, new)
     await new_inbox.restore_owners([OLD])
     assert [info.task.task_id for info in new.list_task_infos()] == ["m1"]

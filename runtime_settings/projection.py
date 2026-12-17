@@ -17,6 +17,12 @@ from default_values import (
     TRANSPORT_DEFAULTS,
 )
 from runtime_settings.governance import RowRetentionSettings, ToolPolicySettings
+from runtime_settings.telemetry import (
+    DEBUG_PREVIEW_MAX_CHARS_MAX,
+    DEBUG_PREVIEW_MAX_CHARS_MIN,
+    PREVIEW_MAX_CHARS_MAX,
+    PREVIEW_MAX_CHARS_MIN,
+)
 from runtime_settings.tool_presentation_contract import DEFAULT_TOOL_PRESENTATION
 from runtime_settings.values import deep_merge_dicts
 from runtime_settings.values import (
@@ -538,6 +544,36 @@ def _project_telemetry(
         "activity_collector_ingest_token_env_var": activity_collector_cfg.get(
             "ingest_token_env_var",
             ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
+        ),
+        "activity_collector_preview_max_chars": _normalize_positive_int(
+            activity_collector_cfg.get(
+                "preview_max_chars",
+                ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+            ),
+            field_name="activity_collector.preview_max_chars",
+            min_value=PREVIEW_MAX_CHARS_MIN,
+            max_value=PREVIEW_MAX_CHARS_MAX,
+        ),
+        "activity_collector_debug_preview_enabled": bool(
+            activity_collector_cfg.get(
+                "debug_preview_enabled",
+                ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+            )
+        ),
+        "activity_collector_debug_preview_max_chars": _normalize_positive_int(
+            activity_collector_cfg.get(
+                "debug_preview_max_chars",
+                ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+            ),
+            field_name="activity_collector.debug_preview_max_chars",
+            min_value=DEBUG_PREVIEW_MAX_CHARS_MIN,
+            max_value=DEBUG_PREVIEW_MAX_CHARS_MAX,
+        ),
+        "activity_collector_otlp_ingest_enabled": bool(
+            activity_collector_cfg.get(
+                "otlp_ingest_enabled",
+                ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
+            )
         ),
         "otel_enabled": otel_cfg.get("enabled", OTEL_DEFAULTS.enabled.value),
         "otel_enable_traces": otel_cfg.get(

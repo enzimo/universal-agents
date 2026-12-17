@@ -40,7 +40,7 @@ from model_providers.connection_test import (
     run_provider_call,
 )
 from custom_messages.endpoints import EndpointKind, checked_endpoint_url
-from runtime_settings.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS, LITELLM_API_MODE_RESPONSES
+from ua_kernel.model_request_options import LITELLM_API_MODE_CHAT_COMPLETIONS, LITELLM_API_MODE_RESPONSES
 
 KEY_FILE_ENV = "MODEL_ENDPOINT_KEY_FILE"
 

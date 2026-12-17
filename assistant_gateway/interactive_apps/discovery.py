@@ -15,7 +15,7 @@ from assistant_gateway.interactive_apps.contracts import (
     InteractiveAppPackageProvenance,
     InteractiveAppPluginOrigin,
 )
-from assistant_gateway.interactive_apps.identifiers import (
+from runtime_settings.interactive_app_identifiers import (
     INTERACTIVE_APP_ENTRY_POINT_GROUP,
     normalize_distribution_name,
 )

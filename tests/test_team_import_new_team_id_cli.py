@@ -3,7 +3,7 @@
 The new id is chosen once, for the first import into a fresh root: ``team review --new-team-id``
 (or ``team import --dry-run --new-team-id``). After that the tool already has it: the review
 folder records it for ``team import --review``, and the first import's receipt for later batches
-and ``team import-credentials`` (``team_transfer.team_ids``, ``team_transfer.review``). These
+and ``team import-credentials`` (``ua_kernel.team_ids``, ``team_transfer.review``). These
 tests run the real command line on a team with a 27-character id and every section, then search
 every file and stored value of the new instance for the old id and the ids the old instance
 derived from it.
@@ -19,13 +19,13 @@ from typing import Any
 
 import pytest
 
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.errors import NewTeamIdRefused, TransferError
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.errors import NewTeamIdRefused, TransferError
 from team_transfer.review import ReviewFiles, prepare_review, text_digest
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, plan_import
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 from tests.test_team_transfer_team_id_renames import _names, _stored_naming
 
 PASSPHRASE = "correct horse battery staple"
@@ -148,7 +148,7 @@ def _old_team(tmp_path: Path, registry: Any, monkeypatch: pytest.MonkeyPatch) ->
     import tests.test_team_transfer_schedules as schedule_tests
     from access_control.entities import agent_type_id
     from assistant_gateway.bootstrap import bootstrap_instance
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.internal_improvement_runtime import (
         internal_improvement_schedule_id,
         internal_improvement_schedule_name,
@@ -296,7 +296,7 @@ def _exported_every_section(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 def _files_naming(root: Path, needles: tuple[str, ...]) -> list[str]:
     """Each file under ``root`` but the import reports (SQLite stores aside) that names one of ``needles``."""
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     reports = set(InstanceLayout.at(root).team_import_dir.glob("report-*.json"))
     found = []
@@ -313,7 +313,7 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
     caplog: pytest.LogCaptureFixture, every_section: Any
 ) -> None:
     import team_transfer.review_web as review_web
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.generated_agent_runtime import GeneratedAgentProvisioningRecordV1
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.internal_improvement_runtime import internal_improvement_schedule_id
@@ -321,7 +321,7 @@ def test_a_long_team_id_moves_through_the_command_line_under_a_new_id(
     from custom_messages.contracts.access_v2 import AccountSharing
     from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from mcp_control.registry import MCPConnectionStore, reconcile_instance_mcp_connections, resolve_mcp_connection_paths
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.access_repository import AccessRepository
     from storage.gateway_state_repository import create_gateway_state_repository
     from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES, create_knowledge_repository
@@ -498,7 +498,7 @@ def test_a_postgres_team_moves_under_a_new_id_and_no_table_names_the_old_one(
 
     import team_transfer.review_web as review_web
     import tests.test_team_transfer_schedules as schedule_tests
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from instance_upgrades.protocol1_ids import check_ids_before_upgrade, load_saved_for_check
     from storage.access_repository import AccessRepository
     from storage.gateway_state_repository import create_gateway_state_repository

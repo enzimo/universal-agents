@@ -58,7 +58,7 @@ from custom_messages.enums import (
     TaskSteeringStatus,
     TaskSteeringType,
 )
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
 
@@ -452,7 +452,7 @@ async def _resume_change_review_without_live_turn(
             and await run(manager.is_executing_state, current_info.state)
             and not _already_resumed_change_review(current_info, request_id)
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
+            from protocol1_durable.durable_receiver import DeferDelivery
 
             logger.info(
                 "Deferring early change-review access.decision while the executing task stages its wait. "
@@ -542,7 +542,7 @@ async def handle_change_review_decision(
         else resolve_pending_takeover_from_holder(agent, task_id, include_adopted=True, task_info=task_info)
     )
     if task_info is None and pending_holder is not None:
-        from custom_transport.protocol1.durable_receiver import DeferDelivery
+        from protocol1_durable.durable_receiver import DeferDelivery
 
         logger.info(
             "Deferring change-review access.decision while custody takeover adoption is in flight. "
@@ -573,7 +573,7 @@ async def handle_change_review_decision(
                 and await run(manager.is_executing_state, task_info.state)
                 and not _already_resumed_change_review(task_info, decision.request_id)
             ):
-                from custom_transport.protocol1.durable_receiver import DeferDelivery
+                from protocol1_durable.durable_receiver import DeferDelivery
 
                 raise DeferDelivery(delay_seconds=0.5, reason="change_review_wait_not_staged")
             logger.warning(

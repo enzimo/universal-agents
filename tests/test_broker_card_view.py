@@ -24,7 +24,7 @@ from secure_tool_broker.model_key_page import model_key_reports, team_model_key_
 from secure_tool_broker.page_view import web_chat_origin
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.providers import ToolResult
-from team_transfer.export_requests import EXPORT_REQUESTS_BY_SUPERVISOR, EXPORT_REQUESTS_ENV
+from ua_kernel.transfer.export_requests import EXPORT_REQUESTS_BY_SUPERVISOR, EXPORT_REQUESTS_ENV
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, gateway_headers
 from tests.test_account_links import (  # noqa: F401 - pytest fixtures
     _isolated_credentials,

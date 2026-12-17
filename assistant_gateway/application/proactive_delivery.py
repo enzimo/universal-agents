@@ -13,7 +13,7 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 
 
 @dataclass(frozen=True)

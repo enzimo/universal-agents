@@ -1,7 +1,7 @@
 """Each section's records follow a new team id, and another team's records keep theirs (owner's decision 103).
 
 ``sections.read_section_records`` applies the rename each section registers in
-``TEAM_ID_RENAMES`` right after the version step (``team_transfer.team_ids``). These tests run
+``TEAM_ID_RENAMES`` right after the version step (``ua_kernel.team_ids``). These tests run
 the renames on the previous release's records (every real file for this feature is a 0.9
 export), on records naming every place a section holds the team id, and through imports under
 a new id. The team here is ``team_a``, which fits, so ``TeamIds`` is built directly: a new id is
@@ -19,12 +19,12 @@ from typing import Any
 
 import pytest
 
-from team_transfer.container import TransferReader
-from team_transfer.errors import NewTeamIdRefused
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.errors import NewTeamIdRefused
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.registry import TRANSFER_SECTIONS
 from team_transfer.sections import ImportContext, RecordOutcome, renamed_records, upgrade_records
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 OLD, NEW, OTHER = "team_a", "team_new", "team_other"
 IDS = TeamIds(OLD, NEW)
@@ -202,7 +202,7 @@ def test_a_new_id_another_teams_knowledge_already_has_is_refused() -> None:
 
 
 def test_objectives_follow_the_new_id_and_another_teams_objective_is_still_refused(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.objectives import ObjectivesSection
     from tests.test_team_transfer_objectives import _objective, _policy, _profile
 
@@ -538,7 +538,7 @@ def test_procedures_follow_the_new_id_and_keep_their_definition_id(tmp_path: Pat
 
 
 def _import(tmp_path: Path, config_path: Path, sections: tuple, *, team_ids: TeamIds = IDS) -> tuple[Any, Path]:
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.service import export_source, export_team, import_team
 
     out = tmp_path / "team.uatransfer"
@@ -591,7 +591,7 @@ def _knowledge_shared_with(tmp_path: Path, other_team: str) -> Path:
 def test_knowledge_imported_under_a_new_id_is_the_new_teams(tmp_path: Path) -> None:
     from dataclasses import replace
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.knowledge_repository import KNOWLEDGE_TRANSFER_TABLES, create_knowledge_repository
     from tests.test_team_transfer_knowledge import SECTIONS, _actor, _knowledge_service
 
@@ -624,7 +624,7 @@ def test_an_import_under_the_id_of_another_team_in_the_knowledge_is_refused_befo
 
 
 def test_objectives_imported_under_a_new_id_are_the_new_team_leads(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.objective_repository import create_objective_repository
     from team_transfer.objectives import owner_scope
     from tests.test_team_transfer_objectives import SECTIONS, _old_instance
@@ -699,7 +699,7 @@ def _files_naming(root: Path, needles: tuple[str, ...], *, leaving_out: Path) ->
 
 
 def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.installed_permissions import InstalledPermissionService, resolve_installed_permission_paths
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
     from custom_agents.providers.mcp_hosting import MCPHostingAdministration
@@ -710,7 +710,7 @@ def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tm
         reconcile_instance_mcp_connections,
         resolve_mcp_connection_paths,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.integrations import McpSection, ProceduresSection
     from team_transfer.settings import SettingsSection
     from tests.pinned_memory_support import new_instance
@@ -789,14 +789,14 @@ def _stored_naming(root: Path, needles: tuple[str, ...]) -> list[str]:
 def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_finds_them(
     tmp_path: Path,
 ) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.internal_improvement_runtime import (
         internal_improvement_schedule_id,
         internal_improvement_schedule_name,
     )
     from custom_agents.local_schedule_policy import local_schedule_service_id
     from custom_agents.schedule_execution_identity import execution_digest
-    from custom_agents.schedule_management import (
+    from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,
@@ -808,7 +808,7 @@ def test_schedules_imported_under_a_new_id_are_the_new_teams_and_its_runtime_fin
     from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
     from storage.gateway_state_repository import create_gateway_state_repository
     from storage.worker_pool_repository import WorkerPoolRepository
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.service import export_source, export_team, import_team
     from tests.test_team_transfer_schedules import PASSPHRASE, SECTIONS, WORKER, _old_instance
 
@@ -920,8 +920,8 @@ def test_a_schedule_this_version_cannot_read_gets_the_same_outcome_under_a_new_i
     """The rename leaves it under the export's id, so only the planner's refusal keeps the old id out."""
 
     import team_transfer.schedule_markdown as schedule_markdown
-    from team_transfer.crypto import new_key_derivation
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.service import export_source, export_team, import_team
     from tests.test_team_transfer_schedules import PASSPHRASE, SECTIONS, _old_instance
 
@@ -982,10 +982,10 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     import asyncio
     import logging
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_messages.endpoints import EndpointKind
     from internal_credentials import parse_env_file
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.credential_state import credential_owner_context
     from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
     from secure_tool_broker.model_keys import TEAM_SCOPE, ModelKeyStore, StoredModelKey
@@ -993,7 +993,7 @@ async def test_credentials_stored_after_an_import_under_a_new_id_are_the_new_tea
     from storage.gateway_state_repository import create_gateway_state_repository
     from team_transfer.broker_credentials import BrokerCredentialsSection
     from team_transfer.credential_handover import import_handed_over_credentials, write_credential_handover
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.people import PeopleSection
     from team_transfer.review import archive_records
     from team_transfer.service import export_source, export_team, import_team

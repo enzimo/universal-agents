@@ -52,7 +52,7 @@ from custom_messages.contracts.schedule_worker_v1 import (
     ScheduleReadinessCheckV1,
     ScheduleReadinessV1,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 
 TOOL_NOT_AVAILABLE_TO_WORKER_TYPE = "tool_not_available_to_worker_type"
 # Authorization off: the installed server's record does not name the worker type.

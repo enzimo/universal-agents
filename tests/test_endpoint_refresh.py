@@ -31,7 +31,7 @@ def _fresh_cache():
 
 
 def _save(config_path: Path, team: str, *, own_type: str | None = None, own: str | None = None) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load_saved(config_path)
     data = config.model_dump(mode="json")
@@ -70,7 +70,7 @@ def test_the_agent_types_own_endpoint_wins_over_the_teams(tmp_path: Path) -> Non
 
 
 def test_an_operators_variable_keeps_winning(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config_path = _write_config(tmp_path)
     _save(config_path, NEW)

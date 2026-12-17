@@ -30,18 +30,18 @@ _ALLOWED_HELP_PROJECT_MODULES = frozenset(
         "runtime_settings",
         "runtime_settings.code_sandbox_contract",
         "runtime_settings.common",
-        "runtime_settings.memory",
-        "runtime_settings.model_request_options",
-        "runtime_settings.runtime_values",
-        "runtime_settings.secrets_source",
         "runtime_settings.security",
         "runtime_settings.values",
-        "secure_tool_broker",
-        "secure_tool_broker.defaults",
-        "storage",
-        "storage.backends",
         "team_transfer",
         "team_transfer.cli_parsers",
+        "ua_kernel",
+        "ua_kernel.broker_defaults",
+        "ua_kernel.memory_defaults",
+        "ua_kernel.model_request_options",
+        "ua_kernel.removed_env_vars",
+        "ua_kernel.schedule_worker_defaults",
+        "ua_kernel.secrets_source",
+        "ua_kernel.storage_backends",
     }
 )
 
@@ -57,12 +57,12 @@ _ALLOWED_HELP_THIRD_PARTY = frozenset(
 )
 
 
-def test_interactive_apps_identifiers_does_not_import_registry_or_base() -> None:
-    """Phase 1.2: importing interactive_apps.identifiers stays decoupled from registry/base/contracts."""
+def test_interactive_app_identifiers_does_not_import_registry_or_base() -> None:
+    """Importing runtime_settings.interactive_app_identifiers stays decoupled from registry/base/contracts."""
 
     script = (
         "import json, sys\n"
-        "import assistant_gateway.interactive_apps.identifiers\n"
+        "import runtime_settings.interactive_app_identifiers\n"
         "loaded = {\n"
         "    m: (m in sys.modules)\n"
         "    for m in (\n"

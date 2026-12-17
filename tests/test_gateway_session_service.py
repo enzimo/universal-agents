@@ -7,8 +7,8 @@ import pytest
 from assistant_gateway.application.session_service import (
     GatewaySessionService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 
 
 class _FixedIds:

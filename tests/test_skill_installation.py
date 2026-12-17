@@ -29,7 +29,7 @@ from custom_agents import agent_catalog as _agent_catalog  # noqa: F401
 import custom_agents.skill_installation as skill_installation
 import custom_agents.team_skill_changes as team_skill_changes
 from access_control.changes import ChangeApproval
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_agents.skill_installation import (
     SkillInstallationService,

@@ -12,7 +12,7 @@ from importlib import import_module
 from importlib.util import find_spec
 
 from runtime_settings.interactive_apps import DiscordAppSettings, InternalWebsiteAppSettings, PhotonAppSettings, SignalAppSettings, TelegramAppSettings, WhatsAppAppSettings
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.contracts import (
     INTERACTIVE_APP_PLUGIN_API_VERSION,
     InteractiveAppBuildContext,
@@ -28,7 +28,7 @@ from assistant_gateway.interactive_apps.discovery import (
     InteractiveAppPackageSelection,
     discover_optional_interactive_apps,
 )
-from assistant_gateway.interactive_apps.identifiers import (
+from runtime_settings.interactive_app_identifiers import (
     BUILTIN_DISCORD_PLUGIN_ID,
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
     BUILTIN_PHOTON_PLUGIN_ID,

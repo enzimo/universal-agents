@@ -1,7 +1,7 @@
 """Team composition (TEAM_AGENTS.yaml) and generated-agent helpers.
 
 Both live in the instance's control/ folder, which only trusted runtime services
-write (runtime_settings.instance_layout).
+write (ua_kernel.instance_layout).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from custom_messages.wire.ids import AGENT_TYPE
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENT_BUNDLES_DIRNAME,
     GENERATED_AGENT_BUNDLES_DIRNAME,
     TEAM_COMPOSITION_FILENAME,

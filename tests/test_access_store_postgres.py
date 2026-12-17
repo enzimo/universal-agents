@@ -24,7 +24,7 @@ from uuid import uuid4
 import pytest
 
 from access_control.grant_entries import plan_grants
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessNoticeKind,

@@ -28,7 +28,7 @@ from assistant_gateway.application.pending_questions import (
     stored_task_query,
 )
 from assistant_gateway.application.ports import GatewayIdGenerator
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     GatewayTaskAnswerDispatch,
     TargetWorkerEndedError,
@@ -54,11 +54,11 @@ from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
 )
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE

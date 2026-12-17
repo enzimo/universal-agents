@@ -83,7 +83,7 @@ from custom_agents.pinned_memory_runtime import (
     normalize_bank_tags,
 )
 from custom_messages.contracts.access_v2 import PersonStanding
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (
@@ -180,8 +180,8 @@ def open_memory_instance(config_path: str) -> MemoryInstance:
     settings, because the lead (manager) owns the pinned memory store.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
-    from assistant_gateway.runtime_config import (
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from runtime_settings.runtime_config import (
         build_runtime_config_from_instance_config,
         is_instance_config_document,
     )

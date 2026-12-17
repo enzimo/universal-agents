@@ -8,13 +8,13 @@ configuration with an attachment.
 
 Paths are limited to the folders of the person the request is for (their
 folder under ``workspaces/users`` plus the shared ``team/`` and ``agents/``;
-see ``runtime_settings.instance_layout``). Credential file names (``.env``,
+see ``ua_kernel.instance_layout``). Credential file names (``.env``,
 ``.ssh``, key files; ``access_control.sensitive_paths``) are refused by name
 first, as the agent's own file tools refuse them, so no folder grant lets a
 command upload or overwrite one. Every other input and output is decided by the access service (``BrokerAccessGate.decide_folder_for_context``)
 for the verified agent and person before anything is copied in or out. Files
 are opened one path component at a time without following symbolic links
-(``access_control.safe_open``), and never handed to the CLI directly: inputs
+(``ua_kernel.safe_open``), and never handed to the CLI directly: inputs
 are copied into a private temporary folder before the CLI runs, and outputs
 are written by the CLI into that folder and copied out afterwards. The CLI
 therefore never opens a path the agent controls, which also closes
@@ -34,13 +34,13 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.decisions import REASON_ACCESS_DENIED
 from access_control.folders import FolderRoots, PathSpellingError, check_spelling_below
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessDecisionV1, AccessLevel
-from runtime_settings.instance_layout import InstanceLayout, WorkspaceScope
+from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +88,7 @@ class LocatedTaskFile:
     display: Path
     # Folder id derived from the normalized path text (the exact-spelling check
     # reads directory entries but resolves nothing). It names the real file only
-    # once opened through access_control.safe_open,
+    # once opened through ua_kernel.safe_open,
     # so callers must decide folder access first and open only via safe_open,
     # never via display.
     folder_id: str
@@ -192,7 +192,7 @@ def locate_task_file(
     Only the exact-spelling check reads the disk (directory entries of the
     components that exist, without following links): ``folder_id`` names the real file only when
     the caller enforces any folder decision on it and then opens or deletes the
-    file exclusively through ``access_control.safe_open`` using ``root`` and
+    file exclusively through ``ua_kernel.safe_open`` using ``root`` and
     ``parts`` (never ``display``).
     """
 

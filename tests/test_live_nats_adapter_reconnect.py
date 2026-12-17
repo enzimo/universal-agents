@@ -32,7 +32,7 @@ from custom_transport.protocol1.nats_operator import (
 )
 from docker.nats_service import write_local_nats_server_config
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.owned_processes import stop_owned_process
 
 pytestmark = [

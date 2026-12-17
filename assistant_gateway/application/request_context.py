@@ -18,8 +18,8 @@ from assistant_gateway.application.identity_service import (
     GatewayIdentityService,
     ResolvedGatewayUser,
 )
-from access_control.people import effective_roles
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.person_roles import effective_roles
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.routing_v1 import GatewayContext
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 

@@ -1,4 +1,4 @@
-"""Opening files below a trusted folder without following links (access_control.safe_open)."""
+"""Opening files below a trusted folder without following links (ua_kernel.safe_open)."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 
 
 @pytest.fixture
@@ -45,7 +45,7 @@ def test_a_pipe_is_refused_without_waiting_for_a_writer(root: Path) -> None:
     probe = """
 import sys
 from pathlib import Path
-from access_control import safe_open
+from ua_kernel import safe_open
 try:
     safe_open.read_bytes(Path(sys.argv[1]), ("docs", "pipe"))
 except safe_open.UnsafePath as exc:

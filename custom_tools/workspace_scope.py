@@ -30,7 +30,7 @@ from custom_tools.path_rules import (
     workspaces_root,
 )
 from custom_tools.runtime_context import get_agent_ref
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     InstanceLayout,
     WorkspaceScope,
     workspace_scope,

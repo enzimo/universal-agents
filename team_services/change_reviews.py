@@ -38,8 +38,8 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, VerifiedFrame, body_model, expected_idempotency_key
 from custom_messages.wire.kinds import KINDS
 from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_outbox import IdempotentOutboxEntry, Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_outbox import IdempotentOutboxEntry, Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused, DurableDelivery
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
 from storage.change_ledger import CaseState
 from storage.protocol1_durable_repository import NewDurableOutboxEntry

@@ -38,7 +38,10 @@ from custom_agents.task_human_interaction_blockers import get_human_interaction_
 from custom_agents import tool_setup_run_runtime
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.task_manager import TaskManager
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_messages.records.tool_setup_runs import (
+    TOOL_SETUP_RUN_KIND,
+    TOOL_SETUP_RUN_RESPONSE_KIND,
+)
 from custom_messages.contracts.access_v2 import AccessRequestStatus, AccessReviewChoice
 from custom_messages.enums import ProgressState
 from access_catalog.catalog import CatalogSource
@@ -524,7 +527,7 @@ async def test_a1_set_up_tools_crash_window_reuses_matching_run_and_access_reque
     """A1: crash after set_up_tools submits access request and before blocker save reuses the run and card."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_WAITING
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, RUN_WAITING
 
     lead = lead_agent(tmp_path)
     lead.task_manager.get_next_task_to_process()
@@ -584,7 +587,7 @@ async def test_a1_c04_set_up_tools_mismatched_retry_supersedes_run_and_closes_wo
     """A1 + C04: a mismatched retry after crash reuses shared cards, supersedes run A, and leaves no open access steps."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import (
+    from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
         RUN_WAITING,
@@ -708,7 +711,7 @@ async def test_c06_reused_request_from_stopped_setup_run_resumes_immediately_via
     """C06(b): request_access reusing a still-WAITING request from a stopped setup run resumes immediately on notice."""
 
     from custom_agents.task_human_interaction_blockers import ACCESS_REQUEST_BLOCKER, clear_human_interaction_blocker
-    from custom_agents.tool_setup_runs import RUN_STOPPED
+    from custom_messages.records.tool_setup_runs import RUN_STOPPED
     from custom_tools.providers.access import request_access
 
     lead = lead_agent(tmp_path)
@@ -763,7 +766,7 @@ async def test_c10_crash_mid_supersede_is_idempotent_and_preserves_active_steps(
     """C10: a crash during _supersede_orphaned_runs leaves the orphan WAITING and a retry finishes cleanly."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import (
+    from custom_messages.records.tool_setup_runs import (
         PIECE_ACCESS,
         RUN_STOPPED,
         RUN_WAITING,
@@ -853,7 +856,7 @@ async def test_c12_superseded_step_close_retries_conflict_and_defers_orphan_stop
 
     from custom_agents.access_workflows import AccessWorkflowService
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import (
+    from custom_messages.records.tool_setup_runs import (
         RUN_STOPPED,
         RUN_WAITING,
         STOP_REASON_SUPERSEDED,
@@ -959,7 +962,7 @@ async def test_f1_crash_after_workflow_submit_before_save_relinks_and_completes_
     """F1: reconcile_own_workflow restores own workflow links (base and :retryN keys) for reuse and superseding."""
 
     from custom_agents.tool_setup_run_runtime import reconcile_own_workflow, run_repository
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WORK_STEP_ID
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
 
     # Case 1a: run saved with workflow_id=None and piece.workflow_step_id=None while its workflow exists in DB.
@@ -1062,7 +1065,7 @@ async def test_f4_concurrent_decisions_during_setup_reuse_and_supersede_never_re
     """F4: concurrent access decisions during set_up_tools reuse/supersede retry conflicts and never open duplicate cards."""
 
     from custom_agents.tool_setup_run_runtime import run_repository
-    from custom_agents.tool_setup_runs import (
+    from custom_messages.records.tool_setup_runs import (
         DONE,
         PIECE_ACCESS,
         RUN_STOPPED,
@@ -1185,7 +1188,7 @@ async def test_f3_set_up_tools_reuse_relinks_request_to_workflow_step_after_link
     """F3: crash between create_request and _stored during set_up_tools still links the reused request to its step."""
 
     from access_control.requests import AccessRequests
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
 
     lead = lead_agent(tmp_path)
     lead.task_manager.get_next_task_to_process()
@@ -1225,7 +1228,7 @@ def test_cp4b_unreadable_historical_run_is_ignored_when_starting_new_setup(
 ) -> None:
     """An unreadable historical setup-run row for the task is logged and ignored when starting a fresh set_up_tools call."""
 
-    from custom_agents.tool_setup_runs import RUN_FINISHED, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import RUN_FINISHED, RunPieceV1, ToolSetupRunV1
 
     lead = lead_agent(tmp_path, enabled=False)
     broker_states(monkeypatch, {GITHUB: SIGNED_OUT})
@@ -1264,7 +1267,10 @@ def test_c25_interrupt_setup_run_id_uses_real_strands_tool_context(caplog) -> No
     from strands.interrupt import Interrupt, _InterruptState
     from strands.types.tools import ToolContext
 
-    from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, TOOL_SETUP_RUN_RESPONSE_KIND
+    from custom_messages.records.tool_setup_runs import (
+        TOOL_SETUP_RUN_KIND,
+        TOOL_SETUP_RUN_RESPONSE_KIND,
+    )
     from custom_tools.providers.tool_setup import interrupt_setup_run_id
 
     state = _InterruptState()
@@ -1318,7 +1324,11 @@ async def test_f1_same_agent_superseding_r2_not_equal_r1_on_shared_access_step_c
 
     from access_control.requests import SETUP_SUPERSEDED_WITHDRAWAL_REASON, is_setup_superseded_withdrawal
     from custom_agents.access_workflows import OUTCOME_SETUP_SUPERSEDED, workflow_service_for
-    from custom_agents.tool_setup_runs import PIECE_ACCESS, RUN_STOPPED, STOP_REASON_SUPERSEDED
+    from custom_messages.records.tool_setup_runs import (
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        STOP_REASON_SUPERSEDED,
+    )
     from custom_messages.contracts.access_workflow_v2 import WorkflowProgressV2, WorkflowStepState
     from storage.access_workflow_repository import WorkflowConflict
     from tests.tool_setup_run_support import OWNER

@@ -113,19 +113,26 @@ def visibility_scope_for_agent(
             resolved_tid = owner_tid
     root_tid = resolved_tid
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if resolved_tid and callable(resolve_root):
-        try:
-            candidate = resolve_root(resolved_tid)
-            if isinstance(candidate, str) and candidate.strip():
-                root_tid = candidate.strip()
-        except Exception as exc:
+    if resolved_tid and tm is not None:
+        ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+        if ops_coord is None:
             _LOGGER.warning(
-                "Falling back to task_id as root_task_id while resolving label visibility scope. "
-                "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                "TaskManager is missing runtime_operations_coordinator while resolving label visibility scope; using task_id. "
+                "event=label_intent_missing_runtime_operations_coordinator task_id=%s",
                 resolved_tid,
-                exc,
             )
+        else:
+            try:
+                candidate = ops_coord.resolve_root_task_id(resolved_tid)
+                if isinstance(candidate, str) and candidate.strip():
+                    root_tid = candidate.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Falling back to task_id as root_task_id while resolving label visibility scope. "
+                    "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                    resolved_tid,
+                    exc,
+                )
     if root_tid and ledger is not None:
         owner_row = ledger.get_task(resolved_tid) if resolved_tid else None
         if owner_row is not None and owner_row.root_task_id:
@@ -294,10 +301,16 @@ def allocate_action_label_idempotent(
         root_tid = cleaned_tid
         person_ref: Optional[str] = None
         if tm is not None:
-            resolve_root = getattr(tm, "resolve_root_task_id", None)
-            if callable(resolve_root):
+            ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+            if ops_coord is None:
+                _LOGGER.warning(
+                    "TaskManager is missing runtime_operations_coordinator during action label allocation; using task_id. "
+                    "event=label_intent_missing_runtime_operations_coordinator task_id=%s",
+                    cleaned_tid,
+                )
+            else:
                 try:
-                    resolved = resolve_root(cleaned_tid)
+                    resolved = ops_coord.resolve_root_task_id(cleaned_tid)
                     if isinstance(resolved, str) and resolved.strip():
                         root_tid = resolved.strip()
                 except Exception as exc:

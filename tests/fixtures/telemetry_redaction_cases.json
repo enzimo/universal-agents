@@ -1,0 +1,96 @@
+{
+  "must_redact": [
+    {
+      "label": "openai_sk_key",
+      "text": "key sk-proj-1234567890abcdefghij end",
+      "secret": "sk-proj-1234567890abcdefghij"
+    },
+    {
+      "label": "sk_key_before_non_ascii",
+      "text": "key sk-abcdefghijklmnop1234é",
+      "secret": "sk-abcdefghijklmnop1234"
+    },
+    {
+      "label": "aiza_key_before_non_ascii",
+      "text": "google AIzaSyA1234567890abcdefghijklmnopqrsé",
+      "secret": "AIzaSyA1234567890abcdefghijklmnopqrs"
+    },
+    {
+      "label": "three_part_dotted_token",
+      "text": "value abcdefghijklmnopqrstuvwxyz0123456789ABCD.abcdefghijklmnop1234.abcdefghijklmnop5678 end",
+      "secret": "abcdefghijklmnopqrstuvwxyz0123456789ABCD.abcdefghijklmnop1234.abcdefghijklmnop5678"
+    },
+    {
+      "label": "github_pat",
+      "text": "gh=ghp_1234567890abcdef123456",
+      "secret": "ghp_1234567890abcdef123456"
+    },
+    {
+      "label": "aws_access_key",
+      "text": "aws=AKIAIOSFODNN7EXAMPLE",
+      "secret": "AKIAIOSFODNN7EXAMPLE"
+    },
+    {
+      "label": "bearer_token",
+      "text": "Authorization: Bearer abcdefghijklmnopqrstuvwx123",
+      "secret": "abcdefghijklmnopqrstuvwx123"
+    },
+    {
+      "label": "jwt_token",
+      "text": "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+      "secret": "eyJhbGciOiJIUzI1NiJ9"
+    },
+    {
+      "label": "url_password",
+      "text": "postgres://admin:S3cr3tPass@db.internal:5432/ua",
+      "secret": "S3cr3tPass"
+    },
+    {
+      "label": "assigned_password",
+      "text": "password=hunter2",
+      "secret": "hunter2"
+    },
+    {
+      "label": "private_key_header",
+      "text": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQE\n-----END PRIVATE KEY-----",
+      "secret": "MIIEvAIBADANBgkqhkiG9w0BAQE"
+    },
+    {
+      "label": "us_ssn_separated",
+      "text": "ssn 123-45-6789 recorded",
+      "secret": "123-45-6789"
+    },
+    {
+      "label": "visa_card_luhn",
+      "text": "card 4111-1111-1111-1111 ok",
+      "secret": "4111-1111-1111-1111"
+    },
+    {
+      "label": "valid_iban",
+      "text": "iban DE89370400440532013000 ok",
+      "secret": "DE89370400440532013000"
+    }
+  ],
+  "must_keep": [
+    {
+      "label": "placeholder_password",
+      "text": "password=<password>"
+    },
+    {
+      "label": "placeholder_token",
+      "text": "token=stored"
+    },
+    {
+      "label": "git_commit_sha",
+      "text": "commit 953a290c1a4e7b8f9c2d1e0f3a4b5c6d7e8f9a0b merged"
+    },
+    {
+      "label": "non_card_number",
+      "text": "order 1234567890123456 ok"
+    },
+    {
+      "label": "ordinary_url_without_password",
+      "text": "https://docs.example.com/v1/telemetry"
+    }
+  ]
+}

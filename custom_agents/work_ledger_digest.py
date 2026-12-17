@@ -639,19 +639,26 @@ def _resolve_scope_for_agent_request(
 
     root_tid = cleaned_tid
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    if cleaned_tid and callable(resolve_root):
-        try:
-            resolved = resolve_root(cleaned_tid)
-            if isinstance(resolved, str) and resolved.strip():
-                root_tid = resolved.strip()
-        except Exception as exc:
+    if cleaned_tid and tm is not None:
+        ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+        if ops_coord is None:
             _LOGGER.warning(
-                "Falling back to task_id as root_task_id while resolving Your Work digest scope. "
-                "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                "TaskManager is missing runtime_operations_coordinator while resolving Your Work digest scope; using task_id. "
+                "event=work_ledger_digest_missing_runtime_operations_coordinator task_id=%s",
                 cleaned_tid,
-                exc,
             )
+        else:
+            try:
+                resolved = ops_coord.resolve_root_task_id(cleaned_tid)
+                if isinstance(resolved, str) and resolved.strip():
+                    root_tid = resolved.strip()
+            except Exception as exc:
+                _LOGGER.warning(
+                    "Falling back to task_id as root_task_id while resolving Your Work digest scope. "
+                    "event=work_ledger_root_task_resolve_failed task_id=%s error=%s",
+                    cleaned_tid,
+                    exc,
+                )
     if cleaned_tid and ledger is not None:
         owner_row = ledger.get_task(cleaned_tid)
         if owner_row is not None and owner_row.root_task_id:

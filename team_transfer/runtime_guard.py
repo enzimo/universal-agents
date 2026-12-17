@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Final, Iterator
 
-from team_transfer.errors import TransferError
+from ua_kernel.transfer.errors import TransferError
 
 # Logged when a start is refused because the team's import did not finish.
 IMPORT_UNFINISHED_EVENT: Final = "team_import_unfinished"

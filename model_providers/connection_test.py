@@ -35,7 +35,7 @@ from urllib import request as urllib_request
 from default_values import LLM_DEFAULTS
 from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import WELL_KNOWN_PROVIDERS
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODE_RESPONSES,
     normalize_litellm_api_mode,
 )

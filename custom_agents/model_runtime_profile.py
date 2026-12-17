@@ -6,7 +6,7 @@ from typing import Any, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODE_CHAT_COMPLETIONS,
     normalize_litellm_api_mode,
     normalize_reasoning_summary,

@@ -107,8 +107,10 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         if agent._context_engine is not None
         else None
     )
+    from custom_agents import model_failover_runtime
+
     agent_signature = inspect.signature(agent_class)
-    retry_strategy_config = agent._model_failover_retry_strategy_config()
+    retry_strategy_config = model_failover_runtime.retry_strategy_config(agent)
     agent_kwargs: Dict[str, Any] = {}
     if (
         retry_strategy_config is not None

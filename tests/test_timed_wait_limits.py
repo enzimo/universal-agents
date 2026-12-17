@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.runtime_settings_service import operator_only_runtime_setting_reason
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
 from runtime_settings.timed_waits import WAIT_MINUTES_CEILING, TimedWaitLimits

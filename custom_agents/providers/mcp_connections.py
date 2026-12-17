@@ -131,7 +131,7 @@ def apply_mcp_connection_reconciliation(agent_config: dict[str, Any]) -> dict[st
     instance_config_path = str(agent_config.get("instance_config_path") or "").strip()
     if not instance_config_path or not Path(instance_config_path).is_file():
         return _withheld_without_registry(agent_config)
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load_for_process(instance_config_path)
     reconcile_instance_mcp_connections(config)

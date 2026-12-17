@@ -25,7 +25,7 @@ from custom_agents.memory_plugins.config import (
     normalize_memory_config,
 )
 from custom_agents.pinned_memory_runtime import PINNED_MEMORY_BANKS
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._user_scope import (
     _pinned_memory_context_for_agent,
     _pinned_memory_scope_denial_payload,

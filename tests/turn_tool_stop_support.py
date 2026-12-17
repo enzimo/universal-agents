@@ -30,7 +30,7 @@ from custom_agents.structured_llm_messages import (
     ModelWorkerTurnDecision,
 )
 from custom_tools.non_interactive_shell import shell
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def turn_invoke_kwargs(task_id: str = "task-1") -> dict[str, Any]:

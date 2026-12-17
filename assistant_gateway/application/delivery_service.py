@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from assistant_gateway.domain.delivery import (
+from ua_kernel.gateway_domain.delivery import (
     AttachmentRecord,
     DeliveryRecord,
     ScheduledTargetRecord,
 )
-from assistant_gateway.ports.repositories import (
+from ua_kernel.gateway_domain.repositories import (
     DeliveryRepository,
     DeliveryUnitOfWorkFactory,
 )

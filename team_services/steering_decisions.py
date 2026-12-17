@@ -27,7 +27,13 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.frame import VerifiedFrame, body_model, wire_dump, wire_optional
+from custom_messages.wire.models import (
+    IntentSetBody,
+    SteeringDecideBody,
+    SteeringDecideBodyDecisionDecided,
+    SteeringDecideBodyDecisionExtendHold,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
 from storage.protocol1_durable_repository import DurableOutboxEntry, NewDurableOutboxEntry
@@ -193,10 +199,10 @@ class SteeringDecisionService:
         """Handle ``steering.decide`` (``decided`` or ``extend_hold``) atomically and idempotently."""
 
         lead_agent_id, token_root_id, actor_key = verify_lead_root_authority(verified)
-        body = verified.raw["body"]
-        person_steering_id = str(body["person_steering_id"]).strip()
-        target_root = str(body["root_task_id"]).strip()
-        decision = body["decision"]
+        body = verified.require_body(SteeringDecideBody)
+        person_steering_id = str(body.person_steering_id).strip()
+        target_root = str(body.root_task_id).strip()
+        decision = body.decision
 
         once = CommandOnce.for_frame(
             self._repository,
@@ -233,26 +239,25 @@ class SteeringDecisionService:
             body_model("steering.decide.reply")[0].validate_python(reply)
             return reply
 
-        decision_type = str(decision.get("type") or "")
-        if decision_type == "extend_hold":
+        if isinstance(decision, SteeringDecideBodyDecisionExtendHold):
             reply = await self._handle_extend_hold(
                 once=once,
                 person_steering_id=person_steering_id,
                 root_task_id=target_root,
-                raw_until=str(decision["until"]),
+                raw_until=str(decision.until),
             )
-        elif decision_type == "decided":
+        elif isinstance(decision, SteeringDecideBodyDecisionDecided):
             reply = await self._handle_decided(
                 once=once,
                 person_steering_id=person_steering_id,
                 root_task_id=target_root,
-                actions=decision.get("actions") or (),
-                note=decision.get("note"),
+                actions=[wire_dump(item) for item in decision.actions],
+                note=wire_optional(decision.note),
             )
         else:
             reply = await asyncio.to_thread(
                 once.final,
-                _message_reply("not_own_request", f"Unsupported steering decision type: {decision_type!r}."),
+                _message_reply("not_own_request", f"Unsupported steering decision type: {decision.type!r}."),
             )
         body_model("steering.decide.reply")[0].validate_python(reply)
         return reply
@@ -529,10 +534,10 @@ class SteeringDecisionService:
         """Handle ``intent.set`` atomically (implicit v0 per C06), broadcasting ``ledger.fact(intent_changed)``."""
 
         lead_agent_id, token_root_id, actor_key = verify_lead_root_authority(verified)
-        body = verified.raw["body"]
-        target_root = str(body["root_task_id"]).strip()
-        seen_version = int(body["seen_version"])
-        text = str(body["text"])
+        body = verified.require_body(IntentSetBody)
+        target_root = str(body.root_task_id).strip()
+        seen_version = int(body.seen_version)
+        text = str(body.text)
 
         once = CommandOnce.for_frame(
             self._repository,

@@ -25,7 +25,7 @@ from custom_agents.schedule_installation import (
 from custom_agents.task_runtime_state import TurnStartNotes
 from custom_agents.task_records import TaskInfo, task_answer_text
 from custom_agents.worker_result_reports import is_worker_result_report, prepare_worker_result_report
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     DELIVERY_STATE_NOTIFICATION_QUEUED,
     DELIVERY_STATE_SUPPRESSED,
 )
@@ -535,7 +535,7 @@ async def _defer_terminal_task_response_for_pending_parent_work(
     )
     if not pending_subtasks and not waiting_on_task_query:
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_plan_execution_root_active, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_plan_execution_root_active, incoming_content.task_id
         ):
             return None  # The caller retains the runtime plan's existing wait.
         if await self.task_manager.operations_runtime.run(
@@ -631,12 +631,14 @@ async def _delegation_wait_notification_already_sent(self, task_id: str) -> bool
 async def _notify_user_delegated_work_started(
     self,
     *,
-    parent_task_id: str,
+    parent_task_id: Optional[str],
     delegated_task_id: Optional[str],
     target_named_agent_type: Optional[str],
 ) -> bool:
     """Send one nonterminal progress note for an interactive delegated task."""
 
+    if not parent_task_id:
+        return False
     parent_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, parent_task_id
     )
@@ -967,7 +969,7 @@ async def _end_unpublished_delegation(self: Any, record: Any, exc: Exception) ->
         return False
     if outcome.claimed_by:
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record.action_id,
             status="dispatched",
             side_effects={PUBLISH_CONFIRMED: PUBLISHED_BY_CLAIM, "publish_confirmed_by_claim": outcome.claimed_by},
@@ -1007,7 +1009,7 @@ async def _schedule_turn_action_recovery(
     exc: Exception,
 ) -> None:
     record = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_turn_action_record, action_id
+        self.task_manager.runtime_operations_coordinator.get_turn_action_record, action_id
     )
     if record is None:
         raise RuntimeError(f"Missing turn action record {action_id}") from exc
@@ -1032,7 +1034,7 @@ async def _schedule_turn_action_recovery(
         "side_effects": dict(record.side_effects or {}),
     }
     await self.task_manager.operations_runtime.run(
-        self.task_manager.block_turn_actions_after,
+        self.task_manager.runtime_operations_coordinator.block_turn_actions_after,
         batch_id,
         record.action_index,
         reason=f"Action {action_id} failed before later actions ran.",
@@ -1059,10 +1061,10 @@ async def _schedule_turn_action_recovery(
         and record.phase in automatic_retry_phases
         and record.attempt_count < max_auto_attempts
     ):
-        retry_delay = self._turn_action_retry_delay_seconds(record.attempt_count + 1)
+        retry_delay = _turn_action_retry_delay_seconds(self, record.attempt_count + 1)
         retry_at = datetime.now(timezone.utc) + timedelta(seconds=retry_delay)
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             action_id,
             status="retry_scheduled",
             next_retry_at=retry_at.isoformat(),
@@ -1070,7 +1072,7 @@ async def _schedule_turn_action_recovery(
             failure_report=failure_report,
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
             batch_id,
             "retrying",
             current_action_index=record.action_index,
@@ -1123,12 +1125,12 @@ async def _schedule_turn_action_recovery(
         "max_inline_recovery_attempts_per_batch", 2
     )
     batch = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_turn_action_batch, batch_id
+        self.task_manager.runtime_operations_coordinator.get_turn_action_batch, batch_id
     )
     inline_count = batch.inline_recovery_attempt_count if batch else 0
     if inline_count < inline_limit:
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             action_id,
             status=failed("failed_recoverable"),
             recoverability="model_recovery",
@@ -1136,14 +1138,14 @@ async def _schedule_turn_action_recovery(
             failure_report=failure_report,
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
             batch_id,
             "needs_model_recovery",
             current_action_index=record.action_index,
             increment_inline_recovery=True,
         )
         recovery_brief = await self.task_manager.operations_runtime.run(
-            self.task_manager.build_turn_action_recovery_brief, batch_id
+            self.task_manager.runtime_operations_coordinator.build_turn_action_recovery_brief, batch_id
         )
         await self.task_manager.operations_runtime.run(
             self.task_manager.append_runtime_resume_directive,
@@ -1163,10 +1165,10 @@ async def _schedule_turn_action_recovery(
             details=failure_report,
         )
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_plan_id, source_task_id
+            self.task_manager.plan_coordinator.get_task_plan_id, source_task_id
         ):
             await self.task_manager.operations_runtime.run(
-                self.task_manager.record_plan_action,
+                self.task_manager.plan_coordinator.record_plan_action,
                 source_task_id,
                 PlanActionType.RECORD_FAILURE,
                 f"Runtime action {action_id} failed at phase {record.phase}.",
@@ -1178,7 +1180,7 @@ async def _schedule_turn_action_recovery(
                 timestamp=now_ts,
             )
             await self.task_manager.operations_runtime.run(
-                self.task_manager.record_plan_action,
+                self.task_manager.plan_coordinator.record_plan_action,
                 source_task_id,
                 PlanActionType.START_INLINE_RECOVERY,
                 "Queued original task for inline runtime action recovery.",
@@ -1203,16 +1205,16 @@ async def _schedule_turn_action_recovery(
         ) from exc
 
     recovery_brief = await self.task_manager.operations_runtime.run(
-        self.task_manager.build_turn_action_recovery_brief, batch_id
+        self.task_manager.runtime_operations_coordinator.build_turn_action_recovery_brief, batch_id
     )
     source_info = await self.task_manager.operations_runtime.run(
         self.task_manager.get_task_info, source_task_id
     )
     if source_info is not None and await self.task_manager.operations_runtime.run(
-        self.task_manager.get_task_plan_id, source_task_id
+        self.task_manager.plan_coordinator.get_task_plan_id, source_task_id
     ):
         recovery_info = await self.task_manager.operations_runtime.run(
-            self.task_manager.start_isolated_recovery_task,
+            self.task_manager.plan_coordinator.start_isolated_recovery_task,
             source_task_id,
             failure_type="turn_action_recovery_limit",
             failure_summary=f"Runtime action {action_id} failed after inline recovery attempts were exhausted.",
@@ -1233,7 +1235,7 @@ async def _schedule_turn_action_recovery(
         )
         if recovery_info is not None:
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 action_id,
                 status=failed("failed_recoverable"),
                 recoverability="isolated_recovery",
@@ -1241,7 +1243,7 @@ async def _schedule_turn_action_recovery(
                 failure_report=failure_report,
             )
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_batch_status,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
                 batch_id,
                 "isolated_recovery_started",
                 current_action_index=record.action_index,
@@ -1302,7 +1304,7 @@ async def _record_terminal_action_failure(
     dispatched (``_end_unpublished_delegation``).
     """
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record.action_id,
         status=status,
         recoverability="terminal",
@@ -1310,7 +1312,7 @@ async def _record_terminal_action_failure(
         failure_report=failure_report,
     )
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_batch_status,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
         record.batch_id,
         "failed",
         current_action_index=record.action_index,
@@ -1392,15 +1394,18 @@ async def _execute_turn_action_record(
     incoming_meta: MessageMeta,
     structured_output_details: Optional[Dict[str, Any]] = None,
 ) -> ContentType:
+    from custom_agents import delegation_runtime, subtask_watchdog_runtime
+    from custom_agents.sdk.strands import turn as llm_turn_runtime
+
     record = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_turn_action_record, record_id
+        self.task_manager.runtime_operations_coordinator.get_turn_action_record, record_id
     )
     if record is None:
         raise RuntimeError(f"Turn action record {record_id} is missing.")
 
     if isinstance(action, NoOpAction):
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             status="completed",
             phase="complete",
@@ -1414,7 +1419,7 @@ async def _execute_turn_action_record(
         in {"retry_scheduled", "failed_recoverable", "dispatching", "dispatched"}
     ):
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             status="dispatching",
             phase="post_publish_finalize",
@@ -1423,7 +1428,8 @@ async def _execute_turn_action_record(
         task_id = action.task.task_id or record.source_task_id
         if (
             not task_id
-            or not await self._complete_local_task_finalization_after_dispatch(
+            or not await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+                self,
                 task_id=task_id,
                 after_action_report_sent=False,
             )
@@ -1432,7 +1438,7 @@ async def _execute_turn_action_record(
                 f"Unable to finalize already-dispatched task response for task {task_id or record.source_task_id}."
             )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             status="completed",
             phase="complete",
@@ -1444,7 +1450,7 @@ async def _execute_turn_action_record(
         # after publishing run again: publishing again could fail and end a
         # task a worker may already run (2026-10-18).
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record, record_id,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record, record_id,
             status="dispatching", phase="publish", increment_attempt=True,
         )
         return await _complete_published_delegation(self, record=record, action=action)
@@ -1460,7 +1466,7 @@ async def _execute_turn_action_record(
         agent_id=self.id,
     )
     _validate_manager_mediated_worker_delegation(self, action)
-    comms_message = self._comms_message_from_turn_action(action)
+    comms_message = _comms_message_from_turn_action(self, action)
     if comms_message is None:
         raise RuntimeError(f"Unsupported turn action type: {type(action).__name__}")
 
@@ -1475,7 +1481,7 @@ async def _execute_turn_action_record(
     content = await result_with_answer_files(self, content, incoming_content)
     comms_message.msg_content = content
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         status="prepared",
         phase="validate",
@@ -1528,7 +1534,7 @@ async def _execute_turn_action_record(
         agent_id_by_name=self._agent_id_by_name,
         logger=self._logger,
     )
-    parsed_comms_snapshot = self._parsed_comms_routing_snapshot(comms_message, header)
+    parsed_comms_snapshot = llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)
     if (
         isinstance(content, Task)
         and content.task_type == MessageMetaType.REQUEST
@@ -1590,7 +1596,7 @@ async def _execute_turn_action_record(
     )
 
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record, record_id, phase="local_commit"
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record, record_id, phase="local_commit"
     )
     if isinstance(content, Task):
         if suppress_outbound_dispatch and post_activation_guard_content is not None:
@@ -1654,7 +1660,8 @@ async def _execute_turn_action_record(
                             )
                         else:
                             resolved_delegated_attachments.append(cleaned_ref)
-                task_info = await self._create_subtask_request(
+                task_info = await delegation_runtime._create_subtask_request(
+                    self,
                     comms_message,
                     attachment_ids=resolved_delegated_attachments,
                 )
@@ -1663,7 +1670,7 @@ async def _execute_turn_action_record(
                 raise RuntimeError(
                     "Failed to register delegated subtask locally; aborting outbound dispatch."
                 )
-            content = self._task_request_transport_copy(task_info.task)
+            content = delegation_runtime._task_request_transport_copy(task_info.task)
             header = task_info.header
             meta = task_info.meta
             delegated_target_type = getattr(
@@ -1712,7 +1719,7 @@ async def _execute_turn_action_record(
             if delegated_expected_offline_until is not None:
                 local_side_effects["expected_offline_until"] = delegated_expected_offline_until
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 record_id,
                 side_effects=local_side_effects,
             )
@@ -1763,7 +1770,7 @@ async def _execute_turn_action_record(
                 content = deferred_wait_content
                 suppress_outbound_dispatch = True
             elif await self.task_manager.operations_runtime.run(
-                self.task_manager.is_plan_execution_root_active,
+                self.task_manager.plan_coordinator.is_plan_execution_root_active,
                 incoming_content.task_id,
             ):
                 now_ts = datetime.now(timezone.utc).isoformat()
@@ -1793,7 +1800,7 @@ async def _execute_turn_action_record(
                 suppress_outbound_dispatch = True
             else:
                 final_review = await self.task_manager.operations_runtime.run(
-                    self.task_manager.begin_final_review_if_needed,
+                    self.task_manager.plan_coordinator.begin_final_review_if_needed,
                     incoming_content.task_id,
                     attempted_answer=content.answer,
                     agent_name=self.name,
@@ -1910,18 +1917,19 @@ async def _execute_turn_action_record(
                             delivery_state=DELIVERY_STATE_NOTIFICATION_QUEUED,
                             delivery_via="runtime_notify_user",
                         )
-                    if await self._prepare_local_task_finalization_before_dispatch(
+                    if await subtask_watchdog_runtime._prepare_local_task_finalization_before_dispatch(
+                        self,
                         incoming_task=incoming_content,
                         outgoing_task=content,
                     ):
                         local_finalization_task_id = incoming_content.task_id
                         suppress_outbound_dispatch = (
                             await self.task_manager.operations_runtime.run(
-                                self.task_manager.is_isolated_recovery_task,
+                                self.task_manager.plan_coordinator.is_isolated_recovery_task,
                                 incoming_content.task_id,
                             )
                             or await self.task_manager.operations_runtime.run(
-                                self.task_manager.is_plan_step_task,
+                                self.task_manager.plan_coordinator.is_plan_step_task,
                                 incoming_content.task_id,
                             )
                             or explicit_suppressed_response
@@ -1961,7 +1969,7 @@ async def _execute_turn_action_record(
             if esc_meta is not None and isinstance(incoming_content, Task):
                 await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 record_id,
                 status="completed",
                 phase="complete",
@@ -2011,7 +2019,7 @@ async def _execute_turn_action_record(
             if esc_meta is not None and isinstance(incoming_content, Task):
                 await _complete_escalation_task_for_mediation(self, incoming_content.task_id)
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 record_id,
                 status="completed",
                 phase="complete",
@@ -2136,7 +2144,7 @@ async def _execute_turn_action_record(
             request_id=turn_action_install_request_id(record_id),
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             status="completed",
             phase="complete",
@@ -2154,7 +2162,7 @@ async def _execute_turn_action_record(
         agent_id=self.id,
     )
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         status="dispatching",
         phase="publish",
@@ -2228,11 +2236,12 @@ async def _execute_turn_action_record(
                 routing_key = await _current_exact_route(
                     self, header, routing_key, target_named_agent_type, target_agent_name
                 )
-            elif not await self._verify_delegation_target(target_named_agent_type, None):
-                raise RuntimeError(
-                    "Delegated task was not published because its worker type is not "
-                    "registered."
-                )
+            else:
+                if not await delegation_runtime._verify_delegation_target(self, target_named_agent_type, None):
+                    raise RuntimeError(
+                        "Delegated task was not published because its worker type is not "
+                        "registered."
+                    )
         await _record_delegation_before_publish(self, content, meta, delegated_target_type)
         out_env = MessageEnvelope(msg_content=content, msg_meta=meta, msg_header=header)
         from custom_agents.protocol1_work import send_agent_outbound
@@ -2246,7 +2255,7 @@ async def _execute_turn_action_record(
             expected_offline_until=delegated_expected_offline_until,
         )
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         status=TURN_ACTION_HELD_BACK if held_back else "dispatched",
         phase="publish",
@@ -2275,13 +2284,13 @@ async def _execute_turn_action_record(
         )
         parent_root_task_id = (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.resolve_root_task_id, content.parent_task_id
+                self.task_manager.runtime_operations_coordinator.resolve_root_task_id, content.parent_task_id
             )
             or content.parent_task_id
         )
         if (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.get_active_runtime_lease, parent_root_task_id
+                self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, parent_root_task_id
             )
             is None
         ):
@@ -2300,13 +2309,13 @@ async def _execute_turn_action_record(
     ):
         parent_root_task_id = (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.resolve_root_task_id, content.parent_task_id
+                self.task_manager.runtime_operations_coordinator.resolve_root_task_id, content.parent_task_id
             )
             or content.parent_task_id
         )
         if (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.get_active_runtime_lease, parent_root_task_id
+                self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, parent_root_task_id
             )
             is None
         ):
@@ -2323,13 +2332,13 @@ async def _execute_turn_action_record(
     ):
         parent_root_task_id = (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.resolve_root_task_id, content.parent_task_id
+                self.task_manager.runtime_operations_coordinator.resolve_root_task_id, content.parent_task_id
             )
             or content.parent_task_id
         )
         if (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.get_active_runtime_lease, parent_root_task_id
+                self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, parent_root_task_id
             )
             is None
         ):
@@ -2364,17 +2373,18 @@ async def _execute_turn_action_record(
 
     if local_finalization_task_id:
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             phase="post_publish_finalize",
         )
-        await self._complete_local_task_finalization_after_dispatch(
+        await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
+            self,
             task_id=local_finalization_task_id,
             after_action_report_sent=after_action_report_sent,
         )
 
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         status=TURN_ACTION_HELD_BACK if held_back else "completed",
         phase="complete",
@@ -2401,19 +2411,19 @@ async def _after_delegation_published(
     )
     if wait_notification_sent:
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_record,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
             record_id,
             side_effects={"delegation_wait_notification_sent": True},
         )
     parent_root_task_id = (
         await self.task_manager.operations_runtime.run(
-            self.task_manager.resolve_root_task_id, content.parent_task_id
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, content.parent_task_id
         )
         or content.parent_task_id
     )
     if (
         await self.task_manager.operations_runtime.run(
-            self.task_manager.get_active_runtime_lease, parent_root_task_id
+            self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, parent_root_task_id
         )
         is None
     ):
@@ -2444,7 +2454,7 @@ async def _after_delegation_published(
             )
         )
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         side_effects={"delegated_publish_sequence": publish_sequence},
     )
@@ -2467,7 +2477,7 @@ async def _finish_claim_confirmed_delegation(
     if not isinstance(action, DelegateTaskAction):
         return None
     record = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_turn_action_record, record_id
+        self.task_manager.runtime_operations_coordinator.get_turn_action_record, record_id
     )
     if record is None or (record.status, record.phase) != ("dispatching", "publish"):
         return None
@@ -2485,7 +2495,7 @@ async def _finish_claim_confirmed_delegation(
     if task_info is None:
         return None
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record,
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
         record_id,
         status="dispatched",
         side_effects={PUBLISH_CONFIRMED: PUBLISHED_BY_CLAIM, "publish_confirmed_by_claim": holder},
@@ -2502,7 +2512,7 @@ async def _finish_claim_confirmed_delegation(
         type(exc).__name__,
     )
     refreshed = await self.task_manager.operations_runtime.run(
-        self.task_manager.get_turn_action_record, record_id
+        self.task_manager.runtime_operations_coordinator.get_turn_action_record, record_id
     )
     return await _complete_published_delegation(self, record=refreshed or record, action=action)
 
@@ -2524,9 +2534,11 @@ async def _complete_published_delegation(self: Any, *, record: Any, action: Any)
             f"Runtime action {record.action_id} published delegated subtask {subtask_id}, "
             "but the local task record is missing."
         )
-    content = self._task_request_transport_copy(task_info.task)
+    from custom_agents import delegation_runtime
+
+    content = delegation_runtime._task_request_transport_copy(task_info.task)
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record, record.action_id, status="dispatched", phase="publish",
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record, record.action_id, status="dispatched", phase="publish",
     )
     await _after_delegation_published(
         self,
@@ -2538,7 +2550,7 @@ async def _complete_published_delegation(self: Any, *, record: Any, action: Any)
         publish_sequence=side_effects.get("delegated_publish_sequence"),
     )
     await self.task_manager.operations_runtime.run(
-        self.task_manager.mark_turn_action_record, record.action_id, status="completed", phase="complete"
+        self.task_manager.runtime_operations_coordinator.mark_turn_action_record, record.action_id, status="completed", phase="complete"
     )
     return content
 
@@ -2555,7 +2567,8 @@ async def _execute_turn_action_with_recovery(
     structured_output_details: Optional[Dict[str, Any]] = None,
 ) -> ContentType:
     try:
-        return await self._execute_turn_action_record(
+        return await _execute_turn_action_record(
+            self,
             record_id=record_id,
             action=action,
             incoming_content=incoming_content,
@@ -2571,7 +2584,8 @@ async def _execute_turn_action_with_recovery(
         )
         if confirmed is not None:
             return confirmed
-        await self._schedule_turn_action_recovery(
+        await _schedule_turn_action_recovery(
+            self,
             batch_id=batch_id,
             action_id=record_id,
             exc=exc,
@@ -2655,7 +2669,7 @@ async def _execute_turn_decision_outbox(
             raise RuntimeError(
                 "Cannot execute multi-action turn without a source task id."
             )
-        comms_message = self._comms_message_from_turn_action(decision.actions[0])
+        comms_message = _comms_message_from_turn_action(self, decision.actions[0])
         if comms_message is None:
             raise RuntimeError(
                 f"Unsupported turn action type: {type(decision.actions[0]).__name__}"
@@ -2693,11 +2707,11 @@ async def _execute_turn_decision_outbox(
             }
         )
     batch = await self.task_manager.operations_runtime.run(
-        self.task_manager.create_turn_action_batch,
+        self.task_manager.runtime_operations_coordinator.create_turn_action_batch,
         source_task_id,
         action_payloads,
         plan_id=await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_plan_id, source_task_id
+            self.task_manager.plan_coordinator.get_task_plan_id, source_task_id
         ),
         release_notes=start_notes,
     )
@@ -2705,7 +2719,7 @@ async def _execute_turn_decision_outbox(
         raise RuntimeError("Failed to create durable runtime action batch.")
     root_task_id = (
         await self.task_manager.operations_runtime.run(
-            self.task_manager.resolve_root_task_id, source_task_id
+            self.task_manager.runtime_operations_coordinator.resolve_root_task_id, source_task_id
         )
         or source_task_id
     )
@@ -2734,16 +2748,16 @@ async def _execute_turn_decision_outbox(
         info_message="No runtime action executed."
     )
     records = await self.task_manager.operations_runtime.run(
-        self.task_manager.list_turn_action_records, batch.batch_id
+        self.task_manager.runtime_operations_coordinator.list_turn_action_records, batch.batch_id
     )
     batch_final_status = "completed"
     try:
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status, batch.batch_id, "executing"
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status, batch.batch_id, "executing"
         )
         for record, action in zip(records, decision.actions):
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_batch_status,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
                 batch.batch_id,
                 "executing",
                 current_action_index=record.action_index,
@@ -2751,7 +2765,8 @@ async def _execute_turn_decision_outbox(
             await self.task_manager.operations_runtime.run(
                 coordinator.update_batch_action_index, lease_id, record.action_index
             )
-            result_content = await self._execute_turn_action_with_recovery(
+            result_content = await _execute_turn_action_with_recovery(
+                self,
                 batch_id=batch.batch_id,
                 record_id=record.action_id,
                 action=action,
@@ -2776,7 +2791,7 @@ async def _execute_turn_decision_outbox(
                     now_ts,
                 )
                 await self.task_manager.operations_runtime.run(
-                    self.task_manager.block_turn_actions_after,
+                    self.task_manager.runtime_operations_coordinator.block_turn_actions_after,
                     batch.batch_id,
                     record.action_index,
                     reason=external_wait_reason,
@@ -2800,14 +2815,14 @@ async def _execute_turn_decision_outbox(
                 batch_final_status = BATCH_WAITING_EXTERNAL_RESULT
                 break
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
             batch.batch_id,
             batch_final_status,
         )
     except RuntimeBatchInterrupted:
         batch_final_status = "interrupted"
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status, batch.batch_id, "failed"
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status, batch.batch_id, "failed"
         )
         raise
     except Exception:

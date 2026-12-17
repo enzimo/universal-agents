@@ -71,7 +71,7 @@ from custom_agents.tool_use_unwrap import (
     record_original_tool_use,
     resolve_tool_use,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 
 logger = logging.getLogger(__name__)
 

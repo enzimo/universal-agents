@@ -19,7 +19,7 @@ from threading import Barrier
 
 import pytest
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     RUN_STATE_RUNNING,
     HeldGuidanceRecord,
     PendingQueryStatus,

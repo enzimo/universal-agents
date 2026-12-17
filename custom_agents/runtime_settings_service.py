@@ -48,11 +48,10 @@ from custom_agents.endpoint_switch import (
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
-    atomic_write_bytes,
     canonical_json_sha256,
     model_digest,
-    sha256_bytes,
 )
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_agents.runtime_settings_summary import summarize_runtime_settings
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1
@@ -879,7 +878,7 @@ class RuntimeSettingsService:
         )
 
     def _load_canonical_config(self):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured_path = str(
             getattr(self.agent, "instance_config_path", "") or ""
@@ -1485,7 +1484,7 @@ class RuntimeSettingsService:
         expected_revision: str,
         backup_path: Path,
     ) -> str:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         # Build from the same saved file whose approved revision the write
         # checks. The earlier model may predate a concurrent settings writer.
@@ -1505,7 +1504,7 @@ class RuntimeSettingsService:
 
         from runtime_settings.models import AgentTypeLLMOverrideSettings
         from runtime_settings.agent_types import AgentTypeRuntimeSettings
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
         from runtime_settings.schedule_workers import SCHEDULE_WORKER_ELIGIBILITY_PATH
 
         config = config.model_copy(deep=True)

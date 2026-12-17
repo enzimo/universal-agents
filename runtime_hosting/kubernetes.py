@@ -21,7 +21,7 @@ from runtime_hosting.execution_adapters import (
     OutputCallback,
     StartedCallback,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     ArtifactStorageBackend,
     ExecutionBackendKind,

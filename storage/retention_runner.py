@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from storage.backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
 from storage.retention_rules import (

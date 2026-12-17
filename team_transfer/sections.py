@@ -26,7 +26,7 @@ newer, is refused before anything is written, with import/export instructions
 and the guide's release-specific paths (``readable_version_problem``).
 
 A new team id (owner's decision 103): right after the version step, the records
-are renamed for the team id the import writes (``team_transfer.team_ids``),
+are renamed for the team id the import writes (``ua_kernel.team_ids``),
 through the rename each section registers in ``TEAM_ID_RENAMES`` beside its
 version steps. Every section registers one, ``holds_no_team_id`` when its
 records name no team, so a new section must decide; a section without one is
@@ -47,24 +47,24 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Protocol
 
 from pydantic import BaseModel
 
-from team_transfer.container import (
+from ua_kernel.transfer.container import (
     TransferFileError,
     TransferReader,
     TransferWriter,
     check_member_name,
 )
-from team_transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
-from team_transfer.errors import TransferError
-from team_transfer.format import (
-    CREDENTIALS_DIR,
+from ua_kernel.transfer.crypto import TransferKeys, canonical_json, decrypt, encrypt
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import (
     SectionDocumentV1,
+    encrypted_member,
     section_files_prefix,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
-    from runtime_settings.instance_layout import InstanceLayout
+    from runtime_settings.instance_config import GatewayInstanceConfig
+    from ua_kernel.instance_layout import InstanceLayout
 
 SectionRecords = list[dict[str, Any]]
 SectionUpgrade = Callable[[SectionRecords], SectionRecords]
@@ -78,7 +78,7 @@ TeamIdRename = Callable[[SectionRecords, TeamIds], SectionRecords]
 
 # section name -> how its records (at this version) name the team, applied only when the import
 # gives the team a new id. Each rename changes values through ``TeamIds`` alone (the one rename
-# rule in ``team_transfer.team_ids``) and returns new records, leaving its input as it was.
+# rule in ``ua_kernel.team_ids``) and returns new records, leaving its input as it was.
 TEAM_ID_RENAMES: dict[str, TeamIdRename] = {}
 
 
@@ -141,7 +141,7 @@ class DestinationChoices:
 
     Only a first import into a fresh root uses them; later batches cannot move
     existing data or keys. ``secrets_source`` is ``launch.secrets_source``
-    (``runtime_settings.secrets_source``): the old instance's choice travels
+    (``ua_kernel.secrets_source``): the old instance's choice travels
     in the ``settings`` section, but the new host may differ (for example a
     Docker Swarm service that gives every secret as a Docker secret), so
     onboarding's Import asks and its answer wins.
@@ -176,7 +176,7 @@ class ImportContext:
     layout: "InstanceLayout"
     # This version's section versions, by name (from the section registry).
     versions: dict[str, int]
-    # The export's team id and the one the import writes (``team_transfer.team_ids``). Given
+    # The export's team id and the one the import writes (``ua_kernel.team_ids``). Given
     # explicitly by every caller, since ``reader`` may be a ``TransferReader`` or the broker's
     # ``CredentialBundle``.
     team_ids: TeamIds = field(kw_only=True)
@@ -255,10 +255,6 @@ class TransferSection(Protocol):
     def apply(
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None: ...
-
-
-def encrypted_member(section: str) -> str:
-    return f"{CREDENTIALS_DIR}/{section}.enc"
 
 
 def encrypt_section(

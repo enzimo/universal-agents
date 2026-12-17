@@ -34,8 +34,8 @@ from custom_messages.wire.queues import (
 )
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DurableConsumerSpec,
     DurableDelivery,
@@ -44,7 +44,7 @@ from custom_transport.protocol1.durable_receiver import (
 from installation_authority.expected_hosts import ExpectedHost
 from installation_authority.queues import QueueTopology
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
 from tests.message_contract_support import CONTRACT, EXAMPLES, NOW, private_key, trust_store
@@ -748,43 +748,71 @@ def test_queue_topology_ensure_and_authority_join_renew_upkeep_pool_consumers(tm
         {lead_expected.runtime: lead_expected, gw_expected.runtime: gw_expected},
     )
 
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import ApplicationKey, HostJoinBody, HostRenewBody
+
+    def _join_vf(raw_body: dict[str, Any], key: str) -> VerifiedFrame:
+        full = dict(raw_body)
+        if isinstance(full.get("application_key"), dict):
+            full["application_key"] = ApplicationKey.model_construct(**full["application_key"])
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind="host.join", idempotency_key=key),  # type: ignore[arg-type]
+            body=HostJoinBody.model_construct(**full),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_one", full["runtime"], 1, key),
+            frame_digest="d",
+            raw={"body": raw_body},
+        )
+
+    def _renew_vf(cert: Any, raw_body: dict[str, Any], key: str) -> VerifiedFrame:
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind="host.renew", idempotency_key=key),  # type: ignore[arg-type]
+            body=HostRenewBody.model_construct(**raw_body),
+            certificate=cert,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_one", cert.runtime, int(cert.membership_epoch), key),
+            frame_digest="d",
+            raw={"body": raw_body},
+        )
+
     # 2a. Gateway join does NOT provision any pool consumers
     gw_nats = NatsSigningKey.generate("user").public_key
-    gw_join = SimpleNamespace(
-        raw={
-            "body": join_body(
-                runtime="gw-host-1",
-                application_key={"key_id": "gw.key1", "public_key": gw_pub},
-                roles=["gateway"],
-                teams=["team_one"],
-                agent_types=[],
-                session_limit=0,
-                nats_public_key=gw_nats,
-                profile_sha256="",
-            )
-        }
+    gw_join = _join_vf(
+        join_body(
+            runtime="gw-host-1",
+            application_key={"key_id": "gw.key1", "public_key": gw_pub},
+            roles=["gateway"],
+            teams=["team_one"],
+            agent_types=[],
+            session_limit=0,
+            nats_public_key=gw_nats,
+            profile_sha256="",
+        ),
+        "join-gw-1",
     )
-    gw_reply = asyncio.run(authority.answer_join(gw_join))  # type: ignore[arg-type]
+    gw_reply = asyncio.run(authority.answer_join(gw_join))
     assert gw_reply["outcome"] == "ok"
     assert recorded_pools == []
 
     # 2b. Lead/worker join provisions pool consumers for granted + catalog types
     lead_nats = NatsSigningKey.generate("user").public_key
-    lead_join = SimpleNamespace(
-        raw={
-            "body": join_body(
-                runtime="lead-host-1",
-                application_key={"key_id": "lead.key1", "public_key": lead_pub},
-                roles=["lead_host", "worker_host"],
-                teams=["team_one"],
-                agent_types=["researcher"],
-                session_limit=4,
-                nats_public_key=lead_nats,
-                profile_sha256="",
-            )
-        }
+    lead_join = _join_vf(
+        join_body(
+            runtime="lead-host-1",
+            application_key={"key_id": "lead.key1", "public_key": lead_pub},
+            roles=["lead_host", "worker_host"],
+            teams=["team_one"],
+            agent_types=["researcher"],
+            session_limit=4,
+            nats_public_key=lead_nats,
+            profile_sha256="",
+        ),
+        "join-lead-1",
     )
-    lead_reply = asyncio.run(authority.answer_join(lead_join))  # type: ignore[arg-type]
+    lead_reply = asyncio.run(authority.answer_join(lead_join))
     assert lead_reply["outcome"] == "ok"
     assert recorded_pools == [("team_one", ("researcher",))]
 
@@ -822,12 +850,8 @@ def test_queue_topology_ensure_and_authority_join_renew_upkeep_pool_consumers(tm
         membership_epoch=1,
         nats_public_key=lead_nats,
     )
-    verified_renew = SimpleNamespace(
-        certificate=held,
-        frame=SimpleNamespace(idempotency_key="renew-lead-1"),
-        raw={"body": {"profile_sha256": ""}},
-    )
-    renew_reply = asyncio.run(authority.answer_renew(verified_renew))  # type: ignore[arg-type]
+    verified_renew = _renew_vf(held, {"profile_sha256": ""}, "renew-lead-1")
+    renew_reply = asyncio.run(authority.answer_renew(verified_renew))
     assert renew_reply["outcome"] == "ok"
     assert recorded_pools == [("team_one", ("dynamic_specialist", "researcher"))]
 
@@ -844,12 +868,12 @@ def test_queue_topology_ensure_and_authority_join_renew_upkeep_pool_consumers(tm
         held.session_limit,
         held.connection_class,
     ).giving_up().digest()
-    verified_give_up = SimpleNamespace(
-        certificate=held,
-        frame=SimpleNamespace(idempotency_key="renew-lead-giveup"),
-        raw={"body": {"profile_sha256": give_up_digest, "new_nats_public_key": give_up_nats}},
+    verified_give_up = _renew_vf(
+        held,
+        {"profile_sha256": give_up_digest, "new_nats_public_key": give_up_nats},
+        "renew-lead-giveup",
     )
-    give_up_reply = asyncio.run(authority.answer_renew(verified_give_up))  # type: ignore[arg-type]
+    give_up_reply = asyncio.run(authority.answer_renew(verified_give_up))
     assert give_up_reply["outcome"] == "ok"
     assert recorded_pools == []
 

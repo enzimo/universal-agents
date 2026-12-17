@@ -49,7 +49,7 @@ from access_control.entities import (
     role_id,
 )
 from access_control.folders import STANDARD_SHARED_FOLDERS
-from access_control.people import PERSON_ROLE_MEMBER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER
 from custom_messages.contracts.runtime_v1 import KNOWLEDGE_CURATOR_AGENT_TYPE
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

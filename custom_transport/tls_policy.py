@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Iterable, Optional, Sequence
 from urllib.parse import urlsplit
 
-from runtime_settings.transport import validate_nats_endpoints_tls_policy
+from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
 
 
 def require_tls_for_remote_nats_endpoints(

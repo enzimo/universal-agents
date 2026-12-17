@@ -188,7 +188,7 @@ def _policy_grants(policy: dict[str, Any], handled: int) -> list[tuple[str, int]
     grants += [(path, device_rights) for path in policy.get("device", [])]
     # Writable folders get every right except making device files, which code
     # never needs there. Links may be made (Python environments need them):
-    # trusted code opens files without following links (access_control.safe_open).
+    # trusted code opens files without following links (ua_kernel.safe_open).
     write_rights = handled & ~(_MAKE_CHAR | _MAKE_BLOCK)
     grants += [(path, write_rights) for path in policy.get("write", [])]
     return grants

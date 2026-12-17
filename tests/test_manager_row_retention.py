@@ -1150,39 +1150,30 @@ def test_f4_f5_f14_quiet_thread_epochs_zero_write_lock_steady_state_and_keep_for
 def test_f2_postgres_dialect_database_row_hermetic_all_owners(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F2: exercise manager, execution, gateway, and activity retention with POSTGRES dialect + real DatabaseRow."""
+    """F2: exercise Python-owned manager, execution, and gateway retention with POSTGRES dialect + real DatabaseRow."""
     import re
-    from storage.activity_collector_repository import (
-        SqliteActivityCollectorRepository,
-        build_activity_collector_retention_handlers,
-    )
     from storage.execution_retention import build_execution_retention_handlers
     from storage.gateway_retention import build_gateway_retention_handlers
     from storage.gateway_state_repository import SqliteGatewayStateRepository
     from storage.postgres_connection import DatabaseRow
     from storage.sql_dialect import POSTGRES
-    import storage.activity_collector_repository as act_repo_mod
     import storage.execution_retention as exec_ret_mod
     import storage.gateway_retention as gw_ret_mod
     import storage.manager_retention as mgr_ret_mod
     import storage.retention_runner as runner_mod
-    from custom_messages.contracts.activity_v1 import TaskActivityEvent
     from storage.execution_control_repository import SqliteExecutionControlRepository
 
     artifacts_dir = tmp_path / "pg_artifacts"
 
     mgr_settings = _settings(tmp_path, "pg_mgr.db")
     gw_settings = _settings(tmp_path, "pg_gw.db")
-    act_settings = _settings(tmp_path, "pg_act.db")
     mgr_db = str(mgr_settings.sqlite_path)
     gw_db = str(gw_settings.sqlite_path)
-    act_db = str(act_settings.sqlite_path)
 
     SqliteConversationRepository(mgr_db, artifacts_dir=str(tmp_path / "conv_art"))
     AccessRepository(mgr_settings)
     SqliteExecutionControlRepository(mgr_db)
     SqliteGatewayStateRepository(gw_db)
-    act_repo = SqliteActivityCollectorRepository(act_db)
 
     # Seed rows for all 5 F2 unpacking sites (quiet_scheduled_runs, access_requests_decided,
     # access_grants_ended_task, access_notices_read, execution_run_attempts) + gateway + activity.
@@ -1274,26 +1265,6 @@ def test_f2_postgres_dialect_database_row_hermetic_all_owners(
         )
         conn.commit()
 
-    act_repo.upsert_events(
-        [
-            TaskActivityEvent(
-                activity_event_id="pg_act_old",
-                created_at=_iso(60),
-                sequence=1,
-                team_id=TEAM_ID,
-                top_level_task_id="t1",
-                task_id="t1",
-                agent_id="a1",
-                agent_name="Agent",
-                activity_type="tool_phase",
-                stage="running",
-                summary="Old",
-                user_visible=True,
-                details={"k": 1},
-            )
-        ]
-    )
-
     for_update_seen: list[str] = []
 
     class _FakePgCursor:
@@ -1351,7 +1322,7 @@ def test_f2_postgres_dialect_database_row_hermetic_all_owners(
     def _fake_pg_connect(st: StorageSettings, **_kwargs):
         return _FakePgConn(connect_sqlite(str(st.sqlite_path)))
 
-    for mod in (runner_mod, mgr_ret_mod, exec_ret_mod, gw_ret_mod, act_repo_mod):
+    for mod in (runner_mod, mgr_ret_mod, exec_ret_mod, gw_ret_mod):
         if hasattr(mod, "storage_dialect"):
             monkeypatch.setattr(mod, "storage_dialect", lambda _st: POSTGRES)
         if hasattr(mod, "connect_for_retention"):
@@ -1408,16 +1379,5 @@ def test_f2_postgres_dialect_database_row_hermetic_all_owners(
     )
     assert gw_res.succeeded is True
     assert next(o for o in gw_res.outcomes if o.rule_id == "gateway_user_events").rows == 1
-
-    act_res = run_retention_pass(
-        owner=RetentionProcess.ACTIVITY_COLLECTOR,
-        rules=rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR),
-        handlers=build_activity_collector_retention_handlers(act_settings),
-        group_days={RetentionSettingGroup.ACTIVITY_EVENTS.value: 45},
-        dry_run_override=False,
-        now=NOW,
-    )
-    assert act_res.succeeded is True
-    assert act_res.outcomes[0].rows == 1
 
 

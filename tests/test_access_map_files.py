@@ -18,7 +18,7 @@ import pytest
 
 from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInboxSettings
 from assistant_gateway.access_setup import MembershipRoles
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 
 ROOT = Path(__file__).resolve().parents[1]

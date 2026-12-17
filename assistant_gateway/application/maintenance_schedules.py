@@ -64,7 +64,7 @@ from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.enums import (
     RequesterType,

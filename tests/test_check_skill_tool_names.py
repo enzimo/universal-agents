@@ -17,7 +17,7 @@ from strands import Skill
 from access_catalog.catalog import load_catalog
 from access_catalog.tool_functions import functions_of_tools
 from custom_agents.tool_loading import declared_skill_tool_ids
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from scripts.check_skill_tool_names import (
     KIND_INVALID,

@@ -40,7 +40,7 @@ from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller, agent_cal
 from assistant_gateway.application.website_application import (
     WebHostedMCPServerV1,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import HOSTED_MCP_SOURCE
 from custom_agents import access_runtime
 from custom_agents.access_runtime import runtime_requests

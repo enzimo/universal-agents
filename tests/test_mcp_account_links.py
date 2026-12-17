@@ -19,7 +19,7 @@ from aiohttp.test_utils import TestServer
 
 from access_catalog.catalog import CatalogSource, load_catalog
 from access_control.caller_tokens import CALLER_MANAGER, BrokerCaller
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
     AccountLinkV1,
     InjectionPlacement,

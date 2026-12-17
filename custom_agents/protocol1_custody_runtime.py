@@ -54,7 +54,7 @@ from custom_agents.protocol1_delegation import (
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.frame import VerifiedFrame
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 from custom_transport.protocol1.live import utc_now
 from storage.delegated_task_repository import ClaimOutcome, DelegatedTaskRepository
 from storage.team_custody_repository import (
@@ -237,16 +237,22 @@ def _resolve_root_task_id(task_manager: Any, info: Any, meta: Optional[_Awaiting
     if bound_id:
         return bound_id
     parent_task_id = getattr(info.task, "parent_task_id", None)
-    resolver = getattr(task_manager, "resolve_root_task_id", None)
+    ops_coord = getattr(task_manager, "runtime_operations_coordinator", None)
+    if task_manager is not None and ops_coord is None:
+        _LOGGER.warning(
+            "TaskManager is missing runtime_operations_coordinator while resolving custody root_task_id; using task_id. "
+            "event=custody_runtime_missing_runtime_operations_coordinator task_id=%s",
+            info.task.task_id,
+        )
     if parent_task_id is None:
-        if callable(resolver):
-            resolved = resolver(info.task.task_id)
+        if ops_coord is not None:
+            resolved = ops_coord.resolve_root_task_id(info.task.task_id)
             if isinstance(resolved, str) and resolved.strip():
                 return resolved.strip()
         return str(info.task.task_id)
     tasks_map = getattr(getattr(task_manager, "task_state", None), "tasks", None)
-    if isinstance(tasks_map, dict) and parent_task_id in tasks_map and callable(resolver):
-        resolved = resolver(info.task.task_id)
+    if isinstance(tasks_map, dict) and parent_task_id in tasks_map and ops_coord is not None:
+        resolved = ops_coord.resolve_root_task_id(info.task.task_id)
         if isinstance(resolved, str) and resolved.strip():
             resolved_id = resolved.strip()
             resolved_info = tasks_map.get(resolved_id)

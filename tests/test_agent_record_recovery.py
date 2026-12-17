@@ -10,6 +10,7 @@ import pytest
 from custom_agents import agent_host, agent_requests
 from custom_messages.wire.partitions import agent_record_key
 from tests.test_agent_host_sessions import _Answers, _hosted, _process
+from custom_agents.turn_registry import end_turn, start_turn
 
 # Agent a1's record key, which names its partition.
 A1_RECORD = agent_record_key("team_one", "a1")
@@ -340,8 +341,8 @@ async def test_the_real_universal_agent_reports_its_running_turns_request_to_its
 
     async def turn():
         with task_work("task_1"):
-            agent._set_active_execution_context("task_1")
-            agent._clear_active_execution_context()
+            start_turn(agent, "task_1")
+            end_turn(agent)
 
     await asyncio.create_task(turn())
     assert [report[3] for report in reports] == [("task_request_1",), ()]

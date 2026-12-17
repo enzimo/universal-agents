@@ -31,22 +31,28 @@ import asyncio
 import contextlib
 import logging
 from datetime import datetime, timedelta
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from custom_agents.conversation_store import ConversationStore
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import Receiver
+from custom_messages.wire.frame import Receiver, wire_optional
+from custom_messages.wire.models import (
+    DeliveryReceiptBody,
+    DeliveryRefusedBody,
+    TaskRequestBody,
+    TaskResultBody,
+)
 from custom_messages.wire.queues import QueueConsumer, team_consumers
 from custom_transport.base import FetchPolicy
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from custom_transport.protocol1.durable_outbox import (
+from protocol1_durable.durable_outbox import (
     ExpiredCallback,
     OUTBOX_BACKOFF_SECONDS,
     Protocol1DurableOutbox,
     jetstream_for_host,
 )
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableConsumerSpec,
     DurableDelivery,
@@ -267,14 +273,14 @@ class TeamWorkInbox:
 
     async def _handle_delivery_receipt(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, DeliveryReceiptBody):
             raise DeliveryRefused("task_unknown")
-        receipt_id = str(body.get("receipt_id") or "")
-        task_id = str(body.get("task_id") or "")
-        conversation_id = str(body.get("conversation_id") or "")
-        via = str(body.get("via") or "")
-        delivered_at = str(verified.raw.get("issued_at") or format_timestamp(self._clock()))
+        body = verified.body
+        receipt_id = str(body.receipt_id or "")
+        task_id = str(wire_optional(body.task_id) or "")
+        conversation_id = str(wire_optional(body.conversation_id) or "")
+        via = str(body.via or "")
+        delivered_at = str(verified.frame.issued_at or format_timestamp(self._clock()))
 
         if self._conversations is None:
             status = await asyncio.to_thread(self._replay_ledger.record_standalone, delivery.admission)
@@ -320,14 +326,13 @@ class TeamWorkInbox:
 
     async def _handle_task_request_copy(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if isinstance(body, Mapping) and self._blobs is not None and verified.authority is not None:
-            task_id = str(body.get("task_id") or "")
-            work = body.get("work")
-            root_task_id = str(work.get("root_task_id") or "") if isinstance(work, Mapping) else ""
+        body = verified.body
+        if isinstance(body, TaskRequestBody) and self._blobs is not None and verified.authority is not None:
+            task_id = str(body.task_id or "")
+            root_task_id = str(body.work.root_task_id or "")
             bound_to = getattr(verified.authority.token, "bound_to", None)
             request_id = getattr(bound_to, "request_id", None)
-            allowed_role = _allowed_holder_role_for_request_copy(verified) if isinstance(work, Mapping) else None
+            allowed_role = _allowed_holder_role_for_request_copy(verified)
             if (
                 allowed_role is not None
                 and task_id
@@ -353,11 +358,10 @@ class TeamWorkInbox:
 
     async def _handle_task_result_copy(self, delivery: DurableDelivery) -> ReplayStatus:
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if isinstance(body, Mapping) and self._blobs is not None:
-            task_id = str(body.get("task_id") or "")
-            outcome = body.get("outcome")
-            state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
+        body = verified.body
+        if isinstance(body, TaskResultBody) and self._blobs is not None:
+            task_id = str(body.task_id or "")
+            state = str(body.outcome.state or "")
             if task_id and state in _TERMINAL_OUTCOME_STATES:
                 sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
                 if self._blobs.shares_storage(self._replay_ledger.settings):
@@ -378,16 +382,20 @@ class TeamWorkInbox:
         return self._replay_ledger.record_standalone(delivery.admission)
 
     async def _handle_delivery_refused(self, delivery: DurableDelivery) -> ReplayStatus:
-        body = delivery.verified.raw.get("body")
+        body = delivery.verified.body if isinstance(delivery.verified.body, DeliveryRefusedBody) else None
+        refused_message_id = str(body.refused_message_id) if body is not None else ""
+        refused_kind = str(body.refused_kind) if body is not None else ""
+        reason = str(body.reason) if body is not None else ""
+        refused_task_id = str(wire_optional(body.task_id) or "") if body is not None else ""
         self._logger.warning(
             "Team services received delivery.refused on work.team. "
             "event=team_services_delivery_refused team=%s refused_message_id=%s "
             "refused_kind=%s reason=%s task_id=%s",
             self.team_id,
-            body.get("refused_message_id") if isinstance(body, Mapping) else "-",
-            body.get("refused_kind") if isinstance(body, Mapping) else "-",
-            body.get("reason") if isinstance(body, Mapping) else "-",
-            body.get("task_id") if isinstance(body, Mapping) else "-",
+            refused_message_id or "-",
+            refused_kind or "-",
+            reason or "-",
+            refused_task_id or "-",
         )
         raw_sender = delivery.verified.frame.issuer.agent
         sender_agent_id = (
@@ -397,42 +405,42 @@ class TeamWorkInbox:
         )
         if (
             self._person_steering is not None
-            and isinstance(body, Mapping)
-            and body.get("refused_kind") == "task.steer"
+            and body is not None
+            and refused_kind == "task.steer"
         ):
             # Step 8 C03 / SEC-4: a holder refused a person's accepted guidance; pass the
             # verified frame issuer agent so forged refusals from other hosts/agents are ignored.
             await self._person_steering.notify_refused(
-                refused_message_id=str(body.get("refused_message_id") or ""),
-                reason=str(body.get("reason") or ""),
+                refused_message_id=refused_message_id,
+                reason=reason,
                 sender_agent_id=sender_agent_id,
             )
         if (
             self._access_decisions is not None
-            and isinstance(body, Mapping)
-            and body.get("refused_kind") == "access.decision"
-            and body.get("reason") == "not_holder"
+            and body is not None
+            and refused_kind == "access.decision"
+            and reason == "not_holder"
         ):
             # F3 / CON-2: a former holder refused access.decision after custody transferred;
             # verify the refusing agent against the outbox entry and re-route to the current holder.
             return await self._access_decisions.handle_decision_refused(
                 delivery,
-                refused_message_id=str(body.get("refused_message_id") or ""),
-                reason=str(body.get("reason") or ""),
+                refused_message_id=refused_message_id,
+                reason=reason,
                 sender_agent_id=sender_agent_id,
             )
         if (
             self._custody is not None
-            and isinstance(body, Mapping)
-            and body.get("refused_kind") == "task.request"
-            and body.get("reason") == "edge_not_allowed"
-            and str(body.get("task_id") or "").strip()
+            and body is not None
+            and refused_kind == "task.request"
+            and reason == "edge_not_allowed"
+            and refused_task_id.strip()
         ):
             status = await self._custody.handle_task_request_refused(
                 delivery,
-                refused_message_id=str(body.get("refused_message_id") or ""),
-                reason=str(body.get("reason") or ""),
-                task_id=str(body.get("task_id") or "").strip(),
+                refused_message_id=refused_message_id,
+                reason=reason,
+                task_id=refused_task_id.strip(),
             )
             if status is ReplayStatus.NEW and self._replay_ledger.lookup(delivery.admission.replay_key) is None:
                 return self._replay_ledger.record_standalone(delivery.admission)

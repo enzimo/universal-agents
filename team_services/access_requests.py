@@ -45,8 +45,8 @@ from custom_messages.contracts.access_v2 import (
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -456,28 +456,33 @@ class TeamAccessRequestService:
     async def handle_access_request(self, delivery: DurableDelivery) -> ReplayStatus:
         """Process one verified durable ``access.request`` on ``work.team``."""
 
+        from pydantic import MISSING
+
+        from custom_messages.wire.frame import wire_dump, wire_optional
+        from custom_messages.wire.models import AccessRequestBody
+
         verified = delivery.verified
-        raw_body = verified.raw.get("body")
-        if not isinstance(raw_body, Mapping):
-            raise FrameRefused("invalid_body", "access.request body must be an object", at="/body")
-        request_id = valid_record_id(raw_body.get("request_id"))
-        task_id = valid_record_id(raw_body.get("task_id"))
-        what = raw_body.get("what")
-        if not request_id or not task_id or not isinstance(what, Mapping):
+        if not isinstance(verified.body, AccessRequestBody):
+            raise FrameRefused("invalid_body", "access.request body must be an AccessRequestBody", at="/body")
+        typed_body = verified.body
+        request_id = valid_record_id(typed_body.request_id)
+        task_id = valid_record_id(typed_body.task_id)
+        what_model = typed_body.what
+        if not request_id or not task_id:
             raise FrameRefused("invalid_body", "access.request requires request_id, task_id, and what", at="/body")
 
         sender_agent_id, sender_agent_type, sender_role = self._verify_agent_sender(verified)
 
         # Phase 4 Step 7 R2: Change reviews run BEFORE authorization_enabled_fn so they work
         # regardless of whether team authorization is enabled or disabled.
-        if str(what.get("type") or "").strip() == "change_review" and self._change_reviews is not None:
+        if str(what_model.type or "").strip() == "change_review" and self._change_reviews is not None:
             return cast(
                 ReplayStatus,
                 await self._change_reviews.handle_change_review_request(
                     delivery,
                     request_id=request_id,
                     task_id=task_id,
-                    what=what,
+                    what=wire_dump(what_model),
                     sender_agent_id=sender_agent_id,
                     sender_agent_type=sender_agent_type,
                 ),
@@ -667,7 +672,7 @@ class TeamAccessRequestService:
                 extra_entries=tuple(rebuilt_extra),
             )
 
-        what_type = str(what.get("type") or "").strip()
+        what_type = str(what_model.type or "").strip()
         if what_type != "access":
             decision_body: dict[str, Any] = {
                 "request_id": request_id,
@@ -702,17 +707,19 @@ class TeamAccessRequestService:
             work_id=work_id,
             schedule_id=schedule_id,
         )
-        reason = str(raw_body.get("reason") or "").strip() or "Access requested by task."
+        reason = str(wire_optional(typed_body.reason, "")).strip() or "Access requested by task."
 
         try:
-            raw_target = what.get("target")
-            target = _parse_access_target(raw_target if isinstance(raw_target, Mapping) else {})
-            level = AccessLevel(str(what.get("level") or "").strip().lower())
-            lifetime = GrantLifetime(str(what.get("lifetime") or "until_revoked").strip().lower())
-            raw_hours = what.get("hours")
+            raw_target = wire_optional(getattr(what_model, "target", MISSING))
+            target = _parse_access_target(wire_dump(raw_target) if raw_target is not None else {})
+            level = AccessLevel(str(wire_optional(getattr(what_model, "level", MISSING), "") or "").strip().lower())
+            lifetime = GrantLifetime(
+                str(wire_optional(getattr(what_model, "lifetime", MISSING), "until_revoked") or "until_revoked").strip().lower()
+            )
+            raw_hours = wire_optional(getattr(what_model, "hours", MISSING))
             hours = int(raw_hours) if isinstance(raw_hours, int) and not isinstance(raw_hours, bool) else None
-            hand_on = bool(what.get("hand_on", False))
-            raw_digest = what.get("action_digest")
+            hand_on = bool(wire_optional(getattr(what_model, "hand_on", MISSING), False))
+            raw_digest = wire_optional(getattr(what_model, "action_digest", MISSING))
             action_digest = str(raw_digest).strip() if isinstance(raw_digest, str) and raw_digest.strip() else None
 
             outcome: RequestOutcome = await asyncio.to_thread(

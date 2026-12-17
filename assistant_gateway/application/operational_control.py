@@ -56,8 +56,8 @@ from assistant_gateway.application.team_commands import (
     TeamServicesNoAnswer,
     TeamServicesUnavailable,
 )
-from assistant_gateway.domain.request_state import REQUEST_STATUS_NOT_SENT
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_NOT_SENT
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.control_v1 import SystemStatusMessage
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta

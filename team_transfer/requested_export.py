@@ -1,7 +1,7 @@
 """The export process an owner's ``/upgrade`` starts (``assistant_cli team export-requested``).
 
 The supervisor starts this process for one export request
-(``team_transfer.export_requests``), with its full environment, because the
+(``ua_kernel.transfer.export_requests``), with its full environment, because the
 export carries every operator secret and needs the broker's operator token.
 It runs the same engine as ``team export``:
 
@@ -19,7 +19,7 @@ It runs the same engine as ``team export``:
 What the passphrase protects: the archive's stored sign-ins and keys and its
 operator secrets are encrypted with it, and the whole archive is signed with
 it. The other records are readable by anyone holding the file
-(``team_transfer.export_requests``), so the file must stay private.
+(``ua_kernel.transfer.export_requests``), so the file must stay private.
 
 Any failure after the request was taken is reported the same way, so the page
 and the chat always say how the export ended: expected failures with their
@@ -56,7 +56,7 @@ from pathlib import Path
 from typing import Mapping, Sequence
 
 from access_control.people import TEAM_EXPORT_OWNER_REQUIRED
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     TEAM_EXPORT_ENDED_ROUTE,
     TEAM_EXPORT_PASSPHRASE_ROUTE,
     TEAM_EXPORT_RESULT_ROUTE,
@@ -68,10 +68,10 @@ from team_transfer.broker_credentials import (
     call_broker,
     supervisor_broker_endpoint,
 )
-from team_transfer.container import PARTIAL_SUFFIX, TransferFileError
-from team_transfer.crypto import TransferKeyError
-from team_transfer.errors import TransferError
-from team_transfer.export_requests import (
+from ua_kernel.transfer.container import PARTIAL_SUFFIX, TransferFileError
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.export_requests import (
     EXPORT_FILE_SUFFIX,
     EXPORT_NOTICES_MAX,
     TeamExportPassphraseRequestV1,
@@ -409,7 +409,7 @@ def report_export_process_ended(
 def remove_leftover_partials(exports_dir: Path, pid: int) -> tuple[str, ...]:
     """Remove the half-written archives process ``pid`` left in ``exports/``; their names.
 
-    Only that process's own temporary files (``team_transfer.container.partial_path``):
+    Only that process's own temporary files (``ua_kernel.transfer.container.partial_path``):
     another export's work and finished archives stay.
     """
 

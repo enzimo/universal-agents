@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.request_state import RUN_STATE_RUNNING
-from assistant_gateway.domain.sessions import ParallelSettingOutcome
+from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.sessions import ParallelSettingOutcome
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
 from tests.test_gateway_question_store import _postgres_settings

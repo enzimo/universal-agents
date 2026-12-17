@@ -151,7 +151,7 @@ def test_a_change_made_outside_an_authorized_path_still_waits_for_review(lead):
 
 def _refresh_with(lead, *, owner_id: str | None = None, delivery_ref: str | None = None, **gateway_fields):
     from custom_agents.schedule_execution_identity import follow_authorized_change
-    from custom_agents.schedule_management import (
+    from storage.schedule_permits import (
         ScheduleMutationAuthorityMode,
         ScheduleMutationOperation,
         build_schedule_mutation_permit,

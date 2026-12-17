@@ -19,7 +19,7 @@ from custom_tools.providers.execution_control import (
 )
 from tests.task_work_support import set_agent_ref
 from runtime_hosting.authorization import ExecutionAccessGuard
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     ArtifactReferenceV1,
     ArtifactStorageBackend,

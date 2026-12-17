@@ -140,7 +140,7 @@ async def test_startup_checks_work_delegated_by_name_only_after_restoring_it(tmp
     agent.user_queue_postfix = "user"
     agent._worker_ready = False
     agent._self_refresh_loop = AsyncMock()
-    agent._scheduler_loop = AsyncMock()
+    monkeypatch.setattr(strands_agent, "scheduler_loop", AsyncMock())
     events = []
 
     async def recover():

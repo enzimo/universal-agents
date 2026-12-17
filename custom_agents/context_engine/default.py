@@ -47,7 +47,7 @@ from custom_agents.verified_sender import (
 from custom_agents.token_estimation import count_text_tokens
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
 from custom_agents.workspace_prompt_context import build_workspace_turn_context
-from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
 from custom_messages.contracts.routing_v1 import MessageMeta
 from custom_messages.contracts.task_v1 import Task
@@ -1015,14 +1015,21 @@ class DefaultContextEngine:
                     team_id=team_id.strip(),
                     owner_agent_id=agent_id.strip(),
                 )
-            resolve_root = getattr(self.task_manager, "resolve_root_task_id", None)
-            if callable(resolve_root) and request.execution_task_id:
-                try:
-                    candidate = resolve_root(request.execution_task_id)
-                    if isinstance(candidate, str) and candidate.strip():
-                        root_tid = candidate.strip()
-                except Exception:
-                    root_tid = None
+            if self.task_manager is not None and request.execution_task_id:
+                ops_coord = getattr(self.task_manager, "runtime_operations_coordinator", None)
+                if ops_coord is None:
+                    self.logger.warning(
+                        "TaskManager is missing runtime_operations_coordinator while resolving root_task_id; using task_id. "
+                        "event=context_engine_missing_runtime_operations_coordinator task_id=%s",
+                        request.execution_task_id,
+                    )
+                else:
+                    try:
+                        candidate = ops_coord.resolve_root_task_id(request.execution_task_id)
+                        if isinstance(candidate, str) and candidate.strip():
+                            root_tid = candidate.strip()
+                    except Exception:
+                        root_tid = None
         return render_incoming_message_summary(
             content=request.incoming_content,
             header=request.incoming_header,

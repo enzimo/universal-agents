@@ -15,7 +15,7 @@ a team id that does not fit to its next step, which asks for a new one (owner's 
 
 What it checks, as the launcher does for the catalog: the team id the import writes
 (``TransferReader.team_ids``: the export's own, or the new id the import gives the team,
-owner's decision 103 and ``team_transfer.team_ids``) and every agent type its ``control``
+owner's decision 103 and ``ua_kernel.team_ids``) and every agent type its ``control``
 section defines (``control.defined_agent_types``), selected or not. The release's own agent
 types fit. Agent ids are not checked: no section carries the records that hold them. A team
 id that does not fit is refused naming how to give the team a new one; an agent type keeps
@@ -30,16 +30,15 @@ from __future__ import annotations
 
 import logging
 
-from custom_messages.wire.ids import TEAM_ID
-from instance_upgrades.protocol1_ids import (
-    IMPORT_REFUSED_EVENT,
+from custom_messages.wire.ids import (
+    TEAM_ID,
     IdOverCap,
     agent_types_over_cap,
-    import_refusal_message,
     team_id_over_cap,
 )
-from team_transfer.container import TransferReader
-from team_transfer.errors import TransferError
+from team_transfer.id_caps import IMPORT_REFUSED_EVENT, import_refusal_message
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.errors import TransferError
 
 LOGGER = logging.getLogger(__name__)
 

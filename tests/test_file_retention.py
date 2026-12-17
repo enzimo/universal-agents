@@ -23,7 +23,7 @@ from assistant_gateway.application.file_retention_page import (
     FileRetentionInvalid,
     FileRetentionRefused,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.file_retention import GatewayFileRetention
 from assistant_gateway.storage_capacity import StorageCapacity, StorageLevels
 from assistant_gateway.storage_usage import StorageUsageNotices

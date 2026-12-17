@@ -20,7 +20,7 @@ from custom_tools.path_policy import (
     PROTECTED_RUNTIME_CONTROL_DENIED,
     PathPolicyError,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.test_workspace_scope_policy import as_person
 from tests.test_workspace_scope_policy import layout as _scope_layout
 

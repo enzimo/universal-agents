@@ -31,7 +31,7 @@ from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.live import LiveHost, request_subject, serving_subject
 from custom_transport.protocol1 import trust_state
 from custom_transport.protocol1.trust_state import DAMAGED_MARK, TRUST_STATE_FILENAME, PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests import message_contract_support as fixtures
 
 MESSAGE_ID = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"

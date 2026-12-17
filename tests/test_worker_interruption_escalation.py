@@ -100,6 +100,14 @@ def lead(tmp_path, monkeypatch):
     with store.worker_records._connect() as conn:
         ensure_occurrence_schema(conn)
         conn.commit()
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._probe_live_named_agent_type",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "custom_agents.subtask_watchdog_runtime._fail_subtask_and_reconcile_parent",
+        AsyncMock(),
+    )
     return SimpleNamespace(
         id="lead",
         name="Lead",
@@ -109,10 +117,8 @@ def lead(tmp_path, monkeypatch):
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"},
         _logger=logging.getLogger("test.escalation"),
-        _probe_live_named_agent_type=AsyncMock(return_value=None),
         _schedule_store=store,
         _handle_task_request=AsyncMock(),
-        _fail_subtask_and_reconcile_parent=AsyncMock(),
         stop_calls=stop_calls,
         notify_calls=notify_calls,
     )

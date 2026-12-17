@@ -23,10 +23,10 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import tests.test_onboarding_team_import as onboarding_tests
 import tests.test_team_transfer_schedules as schedules_tests
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.schedule_store import ScheduleStore
 from internal_credentials import parse_env_file
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from team_transfer.credential_handover import import_handed_over_credentials
@@ -216,7 +216,7 @@ async def test_an_id_another_team_in_the_knowledge_already_has_is_refused_by_the
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tests.test_team_transfer_knowledge as knowledge_tests
-    from team_transfer.crypto import new_key_derivation
+    from ua_kernel.transfer.crypto import new_key_derivation
     from team_transfer.service import export_source, export_team
     from tests.test_team_transfer_team_id_renames import _knowledge_shared_with
 

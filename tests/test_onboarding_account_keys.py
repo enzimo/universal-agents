@@ -24,7 +24,7 @@ from assistant_gateway.onboarding_account_keys import (
     write_handover,
 )
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1, LinkOwnerKind, LinkPurpose
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.credential_catalog import load_catalog
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.model_key_page import model_key_reports, team_model_key_store
@@ -268,7 +268,7 @@ async def _first_start_with_a_model_key(instance: Path, running, *, roles: tuple
     from types import SimpleNamespace
 
     from assistant_gateway import gateway as gateway_module
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.status_page import StatusPage
     from custom_messages.contracts.access_v2 import OnboardingModelKeyV1
     from custom_messages.endpoints import EndpointKind

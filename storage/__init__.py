@@ -8,35 +8,10 @@ from typing import Any
 
 _LAZY_EXPORTS = {
     "DEFAULT_SQLITE_STORAGE_PATH": ("storage.config", "DEFAULT_SQLITE_STORAGE_PATH"),
-    "SUPPORTED_STORAGE_BACKENDS": ("storage.backends", "SUPPORTED_STORAGE_BACKENDS"),
     "PostgresStorageSettings": ("storage.config", "PostgresStorageSettings"),
     "SqliteStorageSettings": ("storage.config", "SqliteStorageSettings"),
     "StorageSettings": ("storage.config", "StorageSettings"),
     "resolve_storage_settings": ("storage.config", "resolve_storage_settings"),
-    "DeliveryRecord": ("assistant_gateway.domain.delivery", "DeliveryRecord"),
-    "PendingQueryRecord": (
-        "assistant_gateway.domain.request_state",
-        "PendingQueryRecord",
-    ),
-    "RequestRecord": ("assistant_gateway.domain.request_state", "RequestRecord"),
-    "ScheduledTargetRecord": (
-        "assistant_gateway.domain.delivery",
-        "ScheduledTargetRecord",
-    ),
-    "SessionConversationListRecord": (
-        "assistant_gateway.domain.sessions",
-        "SessionConversationListRecord",
-    ),
-    "SessionConversationRecord": (
-        "assistant_gateway.domain.sessions",
-        "SessionConversationRecord",
-    ),
-    "SessionListRecord": ("assistant_gateway.domain.sessions", "SessionListRecord"),
-    "SessionRecord": ("assistant_gateway.domain.sessions", "SessionRecord"),
-    "SessionSearchRecord": (
-        "assistant_gateway.domain.sessions",
-        "SessionSearchRecord",
-    ),
     "AfterActionReportRepository": (
         "storage.after_action_report_repository",
         "AfterActionReportRepository",

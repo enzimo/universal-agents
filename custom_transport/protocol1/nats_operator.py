@@ -39,7 +39,7 @@ from custom_transport.protocol1.nats_jwt import (
     encode_user_jwt,
 )
 from custom_transport.protocol1.private_files import NotAPrivateFile, read_private_file, write_private_file
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 NATS_ACCOUNT_SIGNING_FILENAME = "nats-account-signing.json"
 NATS_BUNDLED_OPERATOR_FILENAME = "nats-bundled-operator.json"

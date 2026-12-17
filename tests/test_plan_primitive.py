@@ -55,7 +55,7 @@ def _seed_manager_plan(manager: TaskManager, task_id: str) -> str:
         goal_summary="Seeded manager objective summary.",
         current_focus="Plan primitive test",
     )
-    plan_id = manager.get_task_plan_id(task_id)
+    plan_id = manager.plan_coordinator.get_task_plan_id(task_id)
     assert plan_id is not None
     return plan_id
 
@@ -74,7 +74,7 @@ def test_recovery_link_restores_from_runtime_snapshot_and_resumes_original(tmp_p
         owner_person_id=None,
     )
     _seed_manager_plan(manager, task.task_id)
-    recovery_info = manager.start_isolated_recovery_task(
+    recovery_info = manager.plan_coordinator.start_isolated_recovery_task(
         task.task_id,
         failure_type="runtime_restart",
         failure_summary="Recovery link must survive restart.",
@@ -88,12 +88,12 @@ def test_recovery_link_restores_from_runtime_snapshot_and_resumes_original(tmp_p
     assert manager.update_main_task_state(task.task_id, ProgressState.WAITING, "2026-04-28T12:00:00+00:00")
 
     restored = _task_manager(tmp_path)
-    restored_result = restored.restore_runtime_state()
+    restored_result = restored.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored_result is not None
-    restored_link = restored.get_recovery_link("recovery_task_1")
+    restored_link = restored.plan_coordinator.get_recovery_link("recovery_task_1")
     assert restored_link is not None
     assert restored_link.original_task_id == "task_root"
-    assert restored.get_task_plan_id("recovery_task_1") == restored_link.original_plan_id
+    assert restored.plan_coordinator.get_task_plan_id("recovery_task_1") == restored_link.original_plan_id
 
     restored_recovery = restored.get_task_info("recovery_task_1")
     assert restored_recovery is not None
@@ -104,7 +104,7 @@ def test_recovery_link_restores_from_runtime_snapshot_and_resumes_original(tmp_p
     assert original_info is not None
     assert original_info.state == ProgressState.PARTIAL
     assert restored.get_next_task_to_process() == "task_root"
-    assert restored.get_recovery_link("recovery_task_1").merge_status == "resumed"
+    assert restored.plan_coordinator.get_recovery_link("recovery_task_1").merge_status == "resumed"
 
 
 def test_activate_plan_execution_creates_runtime_owned_steps_and_first_internal_task(tmp_path: Path) -> None:
@@ -121,7 +121,7 @@ def test_activate_plan_execution_creates_runtime_owned_steps_and_first_internal_
         owner_person_id=None,
     )
 
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[
             {
@@ -153,8 +153,8 @@ def test_activate_plan_execution_creates_runtime_owned_steps_and_first_internal_
 
     step_task_id = plan.plan_steps[0].current_step_task_id
     assert step_task_id is not None
-    assert manager.is_plan_step_task(step_task_id)
-    link = manager.get_plan_step_task_link(step_task_id)
+    assert manager.plan_coordinator.is_plan_step_task(step_task_id)
+    link = manager.plan_coordinator.get_plan_step_task_link(step_task_id)
     assert link is not None
     assert link.root_task_id == task.task_id
     assert link.plan_id == plan.plan_id
@@ -168,7 +168,7 @@ def test_activate_plan_execution_creates_runtime_owned_steps_and_first_internal_
     assert step_info.meta.conversation_id != "conversation_original"
     assert "llm_supplied_id_must_be_ignored" not in step_info.task.problem_statement
     assert task.task_id not in step_info.task.problem_statement
-    latest_plan = manager.get_plan(plan.plan_id)
+    latest_plan = manager.plan_coordinator.get_plan(plan.plan_id)
     assert latest_plan is not None
     user_notices = [action for action in latest_plan.plan_actions if action.action_type == PlanActionType.USER_NOTICE]
     assert any("Created a runtime plan with 3 steps" in action.summary for action in user_notices)
@@ -187,7 +187,7 @@ def test_plan_step_completion_merges_result_and_queues_next_step_then_root(tmp_p
         MessageMeta(from_agent_name="user", conversation_id="conversation_original"),
         owner_person_id=None,
     )
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[
             {"title": "First step", "objective": "Produce the first result."},
@@ -204,13 +204,13 @@ def test_plan_step_completion_merges_result_and_queues_next_step_then_root(tmp_p
 
     manager.complete_task(first_task_id, "2026-04-28T12:01:00+00:00")
 
-    plan_after_first = manager.get_plan(plan.plan_id)
+    plan_after_first = manager.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_first is not None
     assert plan_after_first.plan_steps[0].status == ExecutionPlanItemStatus.COMPLETED
     assert plan_after_first.plan_steps[0].result_summary == "First step result."
     second_task_id = plan_after_first.plan_steps[1].current_step_task_id
     assert second_task_id is not None
-    assert manager.is_plan_step_task(second_task_id)
+    assert manager.plan_coordinator.is_plan_step_task(second_task_id)
     assert manager.get_task_info(task.task_id).state == ProgressState.ACCEPTED
 
     second_info = manager.get_task_info(second_task_id)
@@ -222,7 +222,7 @@ def test_plan_step_completion_merges_result_and_queues_next_step_then_root(tmp_p
     assert root_info is not None
     assert root_info.state == ProgressState.PARTIAL
     assert manager.get_next_task_to_process() == task.task_id
-    plan_after_second = manager.get_plan(plan.plan_id)
+    plan_after_second = manager.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_second is not None
     assert [step.status for step in plan_after_second.plan_steps] == [
         ExecutionPlanItemStatus.COMPLETED,
@@ -247,7 +247,7 @@ def test_plan_step_failure_retries_once_then_resumes_root_for_replan(tmp_path: P
         MessageMeta(from_agent_name="user", conversation_id="conversation_original"),
         owner_person_id=None,
     )
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[{"title": "Fragile step", "objective": "Complete despite one transient failure."}],
         final_review=False,
@@ -258,7 +258,7 @@ def test_plan_step_failure_retries_once_then_resumes_root_for_replan(tmp_path: P
 
     manager.fail_task(first_task_id, "temporary provider error", "2026-04-28T12:01:00+00:00")
 
-    plan_after_retry = manager.get_plan(plan.plan_id)
+    plan_after_retry = manager.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_retry is not None
     retry_step = plan_after_retry.plan_steps[0]
     assert retry_step.status == ExecutionPlanItemStatus.IN_PROGRESS
@@ -271,7 +271,7 @@ def test_plan_step_failure_retries_once_then_resumes_root_for_replan(tmp_path: P
 
     manager.fail_task(retry_task_id, "temporary provider error again", "2026-04-28T12:02:00+00:00")
 
-    plan_after_cap = manager.get_plan(plan.plan_id)
+    plan_after_cap = manager.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_cap is not None
     blocked_step = plan_after_cap.plan_steps[0]
     assert blocked_step.status == ExecutionPlanItemStatus.BLOCKED
@@ -297,7 +297,7 @@ def test_plan_step_links_restore_from_runtime_snapshot(tmp_path: Path) -> None:
         MessageMeta(from_agent_name="user", conversation_id="conversation_original"),
         owner_person_id=None,
     )
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task.task_id,
         steps=[{"title": "Restored step", "objective": "Complete after restore."}],
         final_review=False,
@@ -307,9 +307,9 @@ def test_plan_step_links_restore_from_runtime_snapshot(tmp_path: Path) -> None:
     assert step_task_id is not None
 
     restored = _task_manager(tmp_path)
-    restored_result = restored.restore_runtime_state()
+    restored_result = restored.runtime_snapshot_coordinator.restore_runtime_state()
     assert restored_result is not None
-    restored_link = restored.get_plan_step_task_link(step_task_id)
+    restored_link = restored.plan_coordinator.get_plan_step_task_link(step_task_id)
     assert restored_link is not None
     assert restored_link.root_task_id == "task_root"
     restored_step_info = restored.get_task_info(step_task_id)
@@ -343,11 +343,11 @@ def test_specialist_task_manager_does_not_create_first_class_plan(tmp_path: Path
         "Specialist-local execution digest should not become a first-class Plan.",
     )
 
-    assert manager.get_task_plan_id(task.task_id) is None
+    assert manager.plan_coordinator.get_task_plan_id(task.task_id) is None
     assert {entry.plan_id for entry in task.execution_history} == {None}
     manager.plan_state.task_to_plan_id[task.task_id] = "legacy_specialist_plan_id"
-    assert manager._export_runtime_state()["task_to_plan_id"] == {}
-    action = manager.record_plan_action(
+    assert manager.runtime_snapshot_coordinator._export_runtime_state()["task_to_plan_id"] == {}
+    action = manager.plan_coordinator.record_plan_action(
         task.task_id,
         PlanActionType.START_INLINE_RECOVERY,
         "Specialists cannot create manager plan actions.",

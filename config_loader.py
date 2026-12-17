@@ -18,7 +18,7 @@ from runtime_settings.resolution import (
     validate_agent_tool_lists,
     validate_memory_configurations,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.legacy_layout import (
     drop_removed_location_settings,
     present_removed_location_settings,
@@ -39,7 +39,7 @@ from default_values import (
     BUILTIN_OBJECTIVE_EXECUTION_POLICY_URI,
 )
 from runtime_settings.network import compose_public_base_url
-from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 from storage import DEFAULT_SQLITE_STORAGE_PATH, resolve_storage_settings
 from custom_agents.xai_oauth_auth import (
     is_xai_oauth_provider,
@@ -50,7 +50,7 @@ from custom_agents.model_runtime_profile import (
     MODEL_TOOL_LIMIT_FIELD,
     MODEL_TUNING_FIELDS,
 )
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
@@ -1306,7 +1306,7 @@ def resolve_agent_type_settings(
     instance_root = resolve_instance_root(agent_cfg.get("instance_root"))
     layout = InstanceLayout.at(instance_root)
     # Agents work under workspaces/; the per-task folder inside it is chosen
-    # from the person the task runs for (runtime_settings.instance_layout).
+    # from the person the task runs for (ua_kernel.instance_layout).
     workspace_dir = str(layout.workspaces_dir)
     sqlite_cfg = _mapping_or_empty(storage_cfg.get("sqlite"))
     configured_sqlite_path = sqlite_cfg.get("path")

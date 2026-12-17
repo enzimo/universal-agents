@@ -76,6 +76,9 @@ class WorkspaceSkillInstallationSettings(BaseModel):
         return parsed
 
 
+# Docstring text is frozen in team-transfer settings/31 (GatewayInstanceConfig.schema.json);
+# the module now lives at ua_kernel.instance_layout. Change the text only together with a
+# new settings section version.
 class WorkspaceSettings(BaseModel):
     """Workspace behavior. Locations are derived from the instance root
     (``runtime_settings.instance_layout``) and are not configurable."""

@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from access_control.identity import DEFAULT_CONTEXT_LIFETIME
+from ua_kernel.identity_defaults import DEFAULT_CONTEXT_LIFETIME
 from custom_messages.contracts.schedule_worker_v1 import ScheduleOccurrenceV1
 from storage.schema_setup import begin_schema_setup
 from storage.sql_dialect import SqlDialect

@@ -71,7 +71,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 from nats.js.errors import APIError, NotFoundError
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_transport.protocol1.dead_letters import (
@@ -92,7 +92,7 @@ from installation_authority.expected_hosts import (
     read_expected_hosts,
     write_expected_hosts,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres
@@ -103,7 +103,7 @@ from storage.sqlite_connection import connect_sqlite
 from storage.table_columns import ensure_column, table_column_names
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -2004,7 +2004,7 @@ def _resolve_legacy_global_jetstream_dir(
 ) -> Path | None:
     """Return ``<bundled_nats_store_dir>/jetstream/$G`` if a pre-0.10 bundled global-account store exists (F2)."""
 
-    from assistant_gateway.instance_secrets import uses_local_nats_endpoint
+    from runtime_settings.instance_secrets import uses_local_nats_endpoint
     from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, resolve_nats_service_root
 
     store_dir = bundled_nats_store_dir
@@ -2475,7 +2475,7 @@ def _write_pending_report(
     issues: Sequence[GatewayWorkUpgradeIssue],
     now: datetime,
 ) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
 
     body = {
         "team_id": team_id,
@@ -2538,7 +2538,7 @@ def _write_marker(
     now: datetime,
     nats_checked: bool = True,
 ) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
     from release_version import release_version
 
     body = {

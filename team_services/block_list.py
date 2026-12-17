@@ -26,7 +26,7 @@ from typing import Any, Callable, Iterable, Mapping, Optional
 
 from access_catalog.catalog import ToolCatalog
 from access_control.entities import agent_type_of
-from access_control.people import effective_roles
+from ua_kernel.person_roles import effective_roles
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import (
     GrantKind,

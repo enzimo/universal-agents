@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -49,7 +49,7 @@ from team_transfer.sections import (
 )
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.pinned_memory_transfer import (
         ExportedFactV1,
         PinnedMemoryExportV1,
@@ -73,7 +73,7 @@ def _fact_key(fact: "ExportedFactV1") -> str:
 def memory_config(config: "GatewayInstanceConfig") -> dict[str, Any]:
     """The memory limits of the team lead, which owns the pinned memory store (``lead_memory_config``)."""
 
-    from assistant_gateway.runtime_config import lead_memory_config
+    from runtime_settings.runtime_config import lead_memory_config
 
     return lead_memory_config(config)
 
@@ -183,7 +183,7 @@ class PinnedMemorySection:
                 "event=team_transfer_pinned_memory_no_room facts=%s",
                 ",".join(no_room),
             )
-            from team_transfer.errors import TransferError
+            from ua_kernel.transfer.errors import TransferError
 
             raise TransferError(
                 "Pinned memory capacity changed while importing; the import is unfinished."

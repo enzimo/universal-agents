@@ -126,7 +126,7 @@ def person_chat_route(
     if raw_reply.startswith("edge:") and len(raw_reply) > len("edge:"):
         return raw_reply
     if instance_config_path:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         config = GatewayInstanceConfig.load_for_process(instance_config_path)
         route = str(config.manager.response_queue_name or "").strip()

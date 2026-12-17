@@ -22,7 +22,7 @@ from access_catalog.catalog import load_catalog
 from access_catalog.tool_functions import functions_of_tool_sets
 from access_control.standard_grants import INTERNET_SET, STANDARD_TOOL_SETS_BY_ROLE
 from custom_agents.tool_loading import shown_names
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from runtime_settings.tool_presentation_contract import (
     TOOL_PRESENTATION_FULL_DEFINITIONS,

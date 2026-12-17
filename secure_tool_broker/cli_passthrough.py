@@ -31,7 +31,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Sequence
 
-from access_catalog.cli_commands import argv_from_params
+from ua_kernel.cli_argv import argv_from_params
 from access_catalog.cli_tables import (
     CliPolicy,
     CommandFileRules,

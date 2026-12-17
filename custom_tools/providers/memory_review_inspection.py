@@ -16,7 +16,7 @@ from typing import Any, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, RESOURCE_MEMORY_REVIEW, private_access
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.result_pages import page_size, text_page
 from custom_tools.runtime_context import get_agent_ref
 

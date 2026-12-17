@@ -24,7 +24,7 @@ from custom_transport.protocol1.host_keys import HOST_KEYS_FILENAME, load_author
 from docker import message_hosts
 from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts
 from installation_authority.service import AUTHORITY_RUNTIME
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import QueueSettings, TransportSettings
 from team_services import serving
 

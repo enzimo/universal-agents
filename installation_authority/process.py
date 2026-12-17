@@ -24,7 +24,7 @@ import signal
 import time
 from typing import Any, Callable, Optional
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.wire.partitions import account_mappings
 from custom_messages.wire.queues import QueueLimits
 from custom_transport.nats_adapter import (

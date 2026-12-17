@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from runtime_settings.instance_layout import InstanceLayout, WorkspaceScope
+from ua_kernel.instance_layout import InstanceLayout, WorkspaceScope
 
 
 def build_workspace_prompt_context(layout: InstanceLayout) -> str:

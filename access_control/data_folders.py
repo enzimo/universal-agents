@@ -28,7 +28,7 @@ from pathlib import Path
 
 from access_control.entities import PersonPrincipal
 from access_control.folders import DataFolder, FolderRoots, data_folder_problem
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.sensitive_paths import sensitive_reason
 from custom_messages.contracts.access_v2 import (
     DATA_FOLDER_NAME_PATTERN,
@@ -38,7 +38,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
 )
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository, AccessStoreConflict
 
 logger = logging.getLogger(__name__)

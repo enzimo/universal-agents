@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     ArtifactReferenceV1,
     ArtifactStorageBackend,

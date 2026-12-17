@@ -28,8 +28,8 @@ from custom_agents.internal_improvement_runtime import (
 )
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from runtime_hosting.artifacts import FilesystemArtifactStore
-from runtime_hosting.execution_contracts import ArtifactKind
-from runtime_settings.instance_layout import InstanceLayout
+from custom_messages.contracts.execution_v1 import ArtifactKind
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.execution_control_repository import SqliteExecutionControlRepository
@@ -487,7 +487,7 @@ def test_c16_put_bytes_recovers_from_concurrent_unlink_and_empty_shard_removal(
 
 def test_f6_put_bytes_rejects_symlink_without_modifying_target_mtime(tmp_path: Path) -> None:
     """F6: put_bytes inspects lstat BEFORE touching timestamps so symlink targets are untouched."""
-    from runtime_hosting.artifacts import ArtifactIntegrityError
+    from ua_kernel.artifact_locks import ArtifactIntegrityError
     import hashlib
 
     artifacts_dir = tmp_path / "artifacts"
@@ -526,7 +526,7 @@ def test_f6_put_bytes_rejects_symlink_without_modifying_target_mtime(tmp_path: P
 def test_f7_put_bytes_and_artifact_sweep_coordinate_via_flock(tmp_path: Path) -> None:
     """F7: put_bytes (LOCK_SH) and execution_artifacts_sweep (LOCK_EX) serialize via .artifact_sweep.lock."""
     import threading
-    from runtime_hosting.artifacts import ARTIFACT_SWEEP_LOCK_FILENAME, artifact_store_lock
+    from ua_kernel.artifact_locks import ARTIFACT_SWEEP_LOCK_FILENAME, artifact_store_lock
 
     artifacts_dir = tmp_path / "artifacts"
     settings = _settings(tmp_path, "f7.db")

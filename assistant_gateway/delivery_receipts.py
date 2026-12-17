@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from assistant_gateway.domain.protocol1_ports import GatewayDeliveryReceiptDispatch
+from ua_kernel.gateway_domain.protocol1_ports import GatewayDeliveryReceiptDispatch
 from custom_messages.contracts.common_v1 import contract_sha256
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

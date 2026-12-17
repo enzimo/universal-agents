@@ -168,7 +168,7 @@ def test_after_action_report_review_tools_list_and_resolve(tmp_path):
         evidence_refs=["task_child_aar#benchmark_source"],
         recommended_importance=TaskHistoryImportance.HIGH,
     )
-    recorded = task_manager.record_after_action_report(
+    recorded = task_manager.after_action_report_coordinator.record_after_action_report(
         report, identity=NOBODY, agent_name="Researcher", agent_id="specialist_agent"
     )
     assert recorded is not None
@@ -306,7 +306,7 @@ def test_start_isolated_recovery_tool_queues_fresh_manager_task(tmp_path, monkey
     ]
     assert len(recovery_links) == 1
     recovery_task_id = recovery_links[0].recovery_task_id
-    assert recovery_links[0].original_plan_id == task_manager.get_task_plan_id(task.task_id)
+    assert recovery_links[0].original_plan_id == task_manager.plan_coordinator.get_task_plan_id(task.task_id)
     assert recovery_links[0].checkpoint_schedule_id is not None
     checkpoint = schedule_store.get_scheduled_message(recovery_links[0].checkpoint_schedule_id)
     assert checkpoint is not None
@@ -337,7 +337,7 @@ def test_start_isolated_recovery_tool_queues_fresh_manager_task(tmp_path, monkey
     assert "conversation_original" not in recovery_info.task.problem_statement
     assert "plan_id" not in recovery_info.task.model_dump()
 
-    plan = task_manager.get_plan(task_manager.get_task_plan_id(task.task_id))
+    plan = task_manager.plan_coordinator.get_plan(task_manager.plan_coordinator.get_task_plan_id(task.task_id))
     assert plan is not None
     assert recovery_task_id in plan.related_task_ids
     assert recovery_task_id in plan.recovery_task_ids
@@ -653,7 +653,7 @@ def test_get_recovery_context_returns_sanitized_original_context(tmp_path):
             "error": "Verifier timed out.",
         },
     )
-    recovery_info = task_manager.start_isolated_recovery_task(
+    recovery_info = task_manager.plan_coordinator.start_isolated_recovery_task(
         original_task.task_id,
         failure_type="delegated_specialist_timeout",
         failure_summary="Verifier timed out while checking the implementation.",

@@ -48,7 +48,7 @@ from custom_tools.providers import access as access_tools
 from tests.task_work_support import set_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
 from runtime_settings.code_sandbox_contract import ENV_CODE_SANDBOX_MODE
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
@@ -354,7 +354,7 @@ def _alice_share_linked_to(world, target_kind: str) -> tuple[Path, str, Path]:
 
     from access_control.entities import PersonPrincipal
     from custom_messages.contracts.access_v2 import GrantV1, SubjectKind, SubjectRefV1
-    from runtime_settings.instance_layout import person_folder_name
+    from ua_kernel.instance_layout import person_folder_name
 
     world.layout.soul_path.write_text("soul-secret\n", encoding="utf-8")
     alice = PersonPrincipal("alice", TEAM, ("member",))
@@ -568,7 +568,7 @@ def test_link_inside_registered_data_folder_is_not_mounted(world, tmp_path: Path
 def test_linked_person_folder_with_authorization_on_is_skipped_and_noted(world, caplog) -> None:
     """C04(2): replacing the task person's own folder with a link to another person's folder is refused."""
 
-    from runtime_settings.instance_layout import person_folder_name
+    from ua_kernel.instance_layout import person_folder_name
 
     alice_dir = world.layout.person_dir("alice")
     alice_dir.mkdir(parents=True, exist_ok=True)
@@ -652,7 +652,7 @@ def test_ungranted_data_folder_with_file_block_produces_no_note(world, tmp_path:
 def test_workspace_root_outside_workspaces_is_skipped_with_warning(world, tmp_path: Path, caplog) -> None:
     """C05: a WorkspaceScope root outside workspaces/ is skipped with a warning rather than resolved and mounted."""
 
-    from runtime_settings.instance_layout import WorkspaceScope
+    from ua_kernel.instance_layout import WorkspaceScope
 
     outside = tmp_path / "outside_root"
     outside.mkdir()

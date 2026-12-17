@@ -38,10 +38,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from strands import tool
 
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE
-from custom_agents.schedule_management import (
-    ScheduleMutationOperation,
-    is_system_managed_schedule,
-)
+from storage.schedule_permits import ScheduleMutationOperation, is_system_managed_schedule
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.objective_lifecycle import (
     LinkSwitchResult,
@@ -75,7 +72,7 @@ from custom_messages.enums import (
     SystemScheduleKind,
 )
 from custom_tools.action_inputs import actions, input_refusal
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_tools.providers.objective_work import (
     objective_work_profiles,
@@ -141,7 +138,7 @@ def _objective_payload(agent: "UniversalAgent", objective: ObjectiveRecord) -> d
         "version": objective_version(objective),
         "objective": objective.model_dump(mode="json"),
         "markdown": agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.render_objective_markdown, objective.objective_id
+            agent.task_manager.objective_coordinator.render_objective_markdown, objective.objective_id
         ),
     }
 
@@ -263,7 +260,7 @@ def _plan_in_view(agent: "UniversalAgent", plan_id: str) -> bool:
     """
 
     plan = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_plan, plan_id
+        agent.task_manager.plan_coordinator.get_plan, plan_id
     )
     if plan is None:
         return False
@@ -297,7 +294,7 @@ def _resolve_plan_id_for_tool(
     )
     objective = (
         agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.get_objective, resolved_objective_id
+            agent.task_manager.objective_coordinator.get_objective, resolved_objective_id
         )
         if resolved_objective_id
         else None
@@ -309,7 +306,7 @@ def _resolve_plan_id_for_tool(
         return ""
     return (
         agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.get_task_plan_id, task_id
+            agent.task_manager.plan_coordinator.get_task_plan_id, task_id
         )
         or ""
     )
@@ -373,10 +370,10 @@ def create_objective(
     # A person's task can share a team Objective's Plan. Creating an
     # Objective from it must not move that Plan into personal ownership.
     source_objective_id = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_task_objective_id, resolved_task_id
+        agent.task_manager.objective_coordinator.get_task_objective_id, resolved_task_id
     )
     source_plan_id = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_task_plan_id, resolved_task_id
+        agent.task_manager.plan_coordinator.get_task_plan_id, resolved_task_id
     )
     if (
         source_objective_id
@@ -391,7 +388,7 @@ def create_objective(
         constraints = _parse_json_list(constraints_json, field_name="constraints_json")
         non_goals = _parse_json_list(non_goals_json, field_name="non_goals_json")
         objective = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.create_objective,
+            agent.task_manager.objective_coordinator.create_objective,
             task_id=resolved_task_id,
             title=title,
             desired_outcome=desired_outcome,
@@ -457,7 +454,7 @@ def _get_objective(objective_id: str = "", task_id: str = "", plan_id: str = "")
             }
         )
     objective = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_objective, resolved_objective_id
+        agent.task_manager.objective_coordinator.get_objective, resolved_objective_id
     )
     if objective is None:
         return json.dumps({"objective_id": resolved_objective_id, "objective": None})
@@ -486,7 +483,7 @@ def _list_objectives(
     if view is None:
         return json.dumps({"returned": 0, "objectives": []})
     rows = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.list_objectives,
+        agent.task_manager.objective_coordinator.list_objectives,
         view=view,
         limit=limit,
         statuses=_parse_objective_status_list(statuses),
@@ -540,7 +537,7 @@ def _update_progress(
             field_name="criterion_updates_json",
         )
         objective = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.update_objective_progress,
+            agent.task_manager.objective_coordinator.update_objective_progress,
             resolved_objective_id,
             progress_summary=progress_summary if progress_summary else None,
             current_focus=current_focus if current_focus else None,
@@ -849,7 +846,7 @@ def start_objective_task(
         )
 
     objective = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_objective, resolved_objective_id
+        agent.task_manager.objective_coordinator.get_objective, resolved_objective_id
     )
     return json.dumps(
         {
@@ -969,7 +966,7 @@ def set_execution_plan(
         {
             "task_id": current_task_id,
             "plan_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_plan_id, current_task_id
+                agent.task_manager.plan_coordinator.get_task_plan_id, current_task_id
             ),
             "digest": digest.model_dump(mode="json"),
         },
@@ -1026,7 +1023,7 @@ def update_execution_plan_step(
         {
             "task_id": current_task_id,
             "plan_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_plan_id, current_task_id
+                agent.task_manager.plan_coordinator.get_task_plan_id, current_task_id
             ),
             "step": item.model_dump(mode="json"),
         },
@@ -1075,7 +1072,7 @@ def update_execution_unknown(
         {
             "task_id": current_task_id,
             "plan_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_plan_id, current_task_id
+                agent.task_manager.plan_coordinator.get_task_plan_id, current_task_id
             ),
             "unknown": item.model_dump(mode="json"),
         },
@@ -1142,7 +1139,7 @@ def record_plan_action(
 
     try:
         action = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.record_plan_action,
+            agent.task_manager.plan_coordinator.record_plan_action,
             current_task_id,
             parsed_action_type,
             summary,
@@ -1169,7 +1166,7 @@ def record_plan_action(
         {
             "task_id": current_task_id,
             "plan_id": agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_plan_id, current_task_id
+                agent.task_manager.plan_coordinator.get_task_plan_id, current_task_id
             ),
             "plan_action": action.model_dump(mode="json"),
         },
@@ -1235,7 +1232,7 @@ def activate_plan_execution(
 
     try:
         plan = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.activate_plan_execution,
+            agent.task_manager.plan_coordinator.activate_plan_execution,
             current_task_info.task.task_id,
             steps=semantic_steps,
             final_review=_coerce_tool_bool(final_review),
@@ -1340,10 +1337,10 @@ def start_isolated_recovery(
     recovery_meta.to_agent_name = agent.name
     recovery_meta.to_named_agent_type = agent.named_agent_type
     plan_id = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_task_plan_id, current_task_info.task.task_id
+        agent.task_manager.plan_coordinator.get_task_plan_id, current_task_info.task.task_id
     )
     objective_id = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_task_objective_id, current_task_info.task.task_id
+        agent.task_manager.objective_coordinator.get_task_objective_id, current_task_info.task.task_id
     )
     recovery_meta.objective_id = objective_id
     link_preview = SimpleNamespace(
@@ -1361,7 +1358,7 @@ def start_isolated_recovery(
 
     try:
         recovery_task_info = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.start_isolated_recovery_task,
+            agent.task_manager.plan_coordinator.start_isolated_recovery_task,
             current_task_info.task.task_id,
             failure_type=failure_type,
             failure_summary=failure_summary,
@@ -1458,7 +1455,7 @@ def start_isolated_recovery(
                 reason="Isolated recovery checkpoint schedule.",
             )
             agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.set_recovery_checkpoint_schedule_id,
+                agent.task_manager.plan_coordinator.set_recovery_checkpoint_schedule_id,
                 recovery_task_id,
                 checkpoint_schedule_id,
             )

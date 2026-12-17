@@ -1,7 +1,7 @@
 """Private, editable review files bound to one authenticated backup, target and team id.
 
 The team id: a review records the id its records are read under (``ImportReviewV1.team_id``,
-``team_transfer.team_ids``): the export's own, or the new id a first import gives a team whose
+``ua_kernel.team_ids``): the export's own, or the new id a first import gives a team whose
 id does not fit (owner's decision 103). It is chosen once, when the review is prepared
 (``prepare_review``: the requested new id for a fresh target, the receipt's id for a target a
 first import created). After that the review folder is its source: ``ReviewFiles.open`` reads
@@ -31,18 +31,18 @@ from typing import TYPE_CHECKING, Any
 import yaml
 from pydantic import Field
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from team_transfer.editable_yaml import load_editable_yaml
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import read_section_records, renamed_records
 from team_transfer.selection import keyed_records
 from team_transfer.team_id_choice import new_team_ids, target_team_ids
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from team_transfer.container import TransferReader
-    from team_transfer.format import TransferManifestV1
+    from ua_kernel.transfer.container import TransferReader
+    from ua_kernel.transfer.format import TransferManifestV1
 
 LOGGER = logging.getLogger(__name__)
 
@@ -158,7 +158,7 @@ def _reader_for_new_review(
 ) -> "TransferReader":
     """``reader`` under the ids a new review records, checked before the review is written."""
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.protocol1_ids import require_protocol1_ids
 
     layout = InstanceLayout.at(target_root)

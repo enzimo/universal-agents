@@ -57,6 +57,7 @@ from tests.test_turn_action_outbox import (
     _make_task_manager,
     _now,
 )
+from custom_agents import turn_action_outbox_runtime
 
 OWNER = "person-1"
 
@@ -147,7 +148,8 @@ def test_a_final_answer_held_for_open_workflow_steps_queues_the_task_to_run_agai
     info = manager.get_task_info(parent.task_id)
 
     result = asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=_final_answer("Here are the prices."),
             incoming_content=parent,
             incoming_header=info.header,
@@ -217,14 +219,14 @@ def _with_pending_query(manager, task_id: str) -> None:
 
 
 def _with_active_plan(manager, task_id: str) -> None:
-    plan = manager.activate_plan_execution(
+    plan = manager.plan_coordinator.activate_plan_execution(
         task_id,
         steps=[{"title": "Check the prices", "objective": "Look up the domain prices."}],
         final_review=False,
         agent_name="manager",
         agent_id=manager.identity.owner_agent_id,
     )
-    assert plan is not None and manager.is_plan_execution_root_active(task_id)
+    assert plan is not None and manager.plan_coordinator.is_plan_execution_root_active(task_id)
 
 
 def _history_marks(manager, task_id: str) -> list[str]:
@@ -269,7 +271,8 @@ def _queue_agent(tmp_path, manager, turns, **agent_settings):
 
     async def process_llm_interaction(*, msg_content, msg_header, msg_meta):
         decision = await pending.pop(0)(agent, msg_content)
-        return await agent._execute_turn_decision_outbox(
+        return await turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision, incoming_content=msg_content, incoming_header=msg_header, incoming_meta=msg_meta
         )
 
@@ -419,7 +422,9 @@ def test_a_second_answer_without_progress_fails_the_task_and_tells_the_person(tm
 # -- the same held answer run again after a failure is held again (project review F2) --
 
 
-def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bool]:
+def _fail_once_after_the_hold(
+    manager, task_id: str, fault: str, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, bool]:
     """One storage fault between the hold's effects and the outbox saving the answer as held back."""
 
     failed = {"done": False}
@@ -431,7 +436,7 @@ def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bo
         )
 
     if fault == "held_back_save":
-        save = manager.mark_turn_action_record
+        save = manager.runtime_operations_coordinator.mark_turn_action_record
 
         def flaky_save(action_id, *args, **kwargs):
             if kwargs.get("status") == "held_back" and not failed["done"]:
@@ -439,7 +444,7 @@ def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bo
                 raise OSError("database is locked")
             return save(action_id, *args, **kwargs)
 
-        manager.mark_turn_action_record = flaky_save
+        monkeypatch.setattr(manager.runtime_operations_coordinator, "mark_turn_action_record", flaky_save)
     else:  # a failed cancellation lookup counts as cancelled (it fails closed)
         store = manager.runtime_state_store
         lookup = store.get_task_cancellation
@@ -463,7 +468,9 @@ def _fail_once_after_the_hold(manager, task_id: str, fault: str) -> dict[str, bo
 # -- the turn that runs again knows what the held turn did and answered (project review F3) --
 
 
-def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(tmp_path) -> None:
+def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The fault right after the hold (project review F2) stops the outbox before it returns, so the note is
     saved where the outbox raised; the retry then holds the answer again and the task runs again."""
 
@@ -472,7 +479,7 @@ def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(tm
     agent = _make_agent(tmp_path, task_manager=manager, turn_action_outbox=RETRY_AT_ONCE)
     object.__setattr__(agent, "_continue_pending_work", AsyncMock())  # the retry timer is not part of this test
     _open_workflow(manager, parent.task_id)
-    _fail_once_after_the_hold(manager, parent.task_id, "held_back_save")
+    failed = _fail_once_after_the_hold(manager, parent.task_id, "held_back_save", monkeypatch)
 
     async def scenario() -> None:
         try:
@@ -483,6 +490,7 @@ def test_a_resumed_turn_whose_held_answer_meets_a_fault_still_leaves_its_note(tm
 
     asyncio.run(scenario())
 
+    assert failed["done"] is True
     [note] = turn_work_notes(manager.get_task(parent.task_id))
     assert note.details["ended_by"] == ENDED_BY_ANSWER_HELD
     assert note.details["sent"] == ["final answer, held back and not sent: Set up; here are the prices."]

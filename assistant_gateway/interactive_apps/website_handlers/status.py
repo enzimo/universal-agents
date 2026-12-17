@@ -13,7 +13,7 @@ import asyncio
 
 from aiohttp import web
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from assistant_gateway.interactive_apps.website_handlers.access_inbox import SignedInAccessHandlers
 from assistant_gateway.interactive_apps.website_handlers.pagination import list_page_query
 from custom_messages.contracts.status_v1 import StatusSeverity

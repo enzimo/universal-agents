@@ -1,6 +1,6 @@
 """Stopped-receiver status reporting for durable pull receive loops.
 
-Protocol 1 durable receivers (``custom_transport.protocol1.durable_receiver``)
+Protocol 1 durable receivers (``protocol1_durable.durable_receiver``)
 use ``PullRunner`` (``custom_transport.nats_pull``) and report any receive loop
 that exits unexpectedly through ``on_stopped``. Those stopped receivers are
 surfaced as Status page problems on both the gateway and agents

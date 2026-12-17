@@ -37,7 +37,7 @@ from custom_messages.contracts.worker_handback_v1 import (
     handback_identity,
     parse_handback_wire_reason,
 )
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_messages.enums import MessageMetaType, ProgressState
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings
@@ -126,7 +126,6 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
             lease_expires_at_utc=datetime.now(timezone.utc) - timedelta(seconds=5),
         ),
         _send_task_error_response=AsyncMock(),
-        _cancel_task_tree_locally=AsyncMock(),
         exited=False,
     )
     adapter = _Adapter()
@@ -222,6 +221,8 @@ async def test_wind_down_hands_back_running_and_unstarted_work_then_exits(
         payload_json={"message": "Sent the weekly summary."},
         status="dispatched",
     )
+    cancel_spy = AsyncMock()
+    monkeypatch.setattr("custom_agents.control_runtime.cancel_task_tree_locally", cancel_spy)
     agent = _worker(manager, monkeypatch=monkeypatch)
     turn_cancelled = asyncio.Event()
 
@@ -245,7 +246,7 @@ async def test_wind_down_hands_back_running_and_unstarted_work_then_exits(
 
     assert agent._protocol1_work_bridge.pool_stops == 1
     assert turn_cancelled.is_set()
-    agent._cancel_task_tree_locally.assert_not_awaited()
+    cancel_spy.assert_not_awaited()
     assert agent.team_comms.sent == []
     handbacks = {item["task_id"]: item for item in agent._protocol1_work_bridge.handbacks()}
     assert set(handbacks) == {"running", "queued"}
@@ -812,7 +813,7 @@ async def test_wind_down_leaves_a_taken_over_timed_wait_alone_without_answering_
     # The real custody transfer: a second agent of the same type adopts the saved row.
     new_owner = TaskManager(db_path=str(tmp_path / "tasks.db"))
     new_owner.set_owner_identity("worker_2", "Worker", "team", "WebResearchAgent")
-    assert new_owner.restore_runtime_state_for_owner_ids(["worker_1"])
+    assert new_owner.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(["worker_1"])
     stop_requests: list[str] = []
 
     async def record_stop(_agent, *, parent_task_id, subtask_info, reason):

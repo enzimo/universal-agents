@@ -12,7 +12,7 @@ would; nothing is saved. New Chat adds an empty, unnamed thread the same way
 (``new_thread``), so the page can switch to it and back.
 
 Each sample also has the agents that worked on its requests, built into the
-row's agent trail by the gateway's own rule (``assistant_gateway.domain.
+row's agent trail by the gateway's own rule (``ua_kernel.gateway_domain.
 agent_trail``), and some have agents working now or a busy mark, which the
 preview's live updates carry like the gateway's (``live_states``): a row with
 two agents working, a busy row nobody has reported on yet, a row with twenty
@@ -41,9 +41,9 @@ from assistant_gateway.application.website_application import (
     WebChatThreadAction,
     web_chat_threads_revision,
 )
-from assistant_gateway.domain.agent_trail import TRAIL_REQUESTS_READ, TrailAgent, encode_thread_trail, thread_trail
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import ThreadHiddenAs, WebChatThreadRecord
+from ua_kernel.gateway_domain.agent_trail import TRAIL_REQUESTS_READ, TrailAgent, encode_thread_trail, thread_trail
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import ThreadHiddenAs, WebChatThreadRecord
 
 OWNER = "usr_dev_preview"
 PROACTIVE_SESSION_KEY = "heartbeat"

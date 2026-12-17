@@ -21,7 +21,7 @@ from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
 )
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     build_schedule_mutation_permit,
@@ -97,12 +97,10 @@ class _Manager:
         self.availability_requests = []
         self.availability_result = True
 
-    async def _probe_live_named_agent_type(
-        self,
-        named_agent_type,
-    ):
-        self.availability_requests.append(named_agent_type)
-        return SimpleNamespace() if self.availability_result else None
+
+async def _probe_manager_availability(agent, named_agent_type):
+    agent.availability_requests.append(named_agent_type)
+    return SimpleNamespace() if agent.availability_result else None
 
 
 @pytest.mark.asyncio
@@ -234,6 +232,10 @@ async def test_a_maintenance_run_is_signed_by_the_scheduler_as_work_for_no_perso
     manager._schedule_store.add(schedule)
     sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
     sched.scheduler.renew_permits()
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._probe_live_named_agent_type",
+        _probe_manager_availability,
+    )
 
     assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True
 
@@ -266,7 +268,7 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     import os
     from datetime import datetime, timedelta, timezone
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     layout.ensure_directories()
@@ -319,6 +321,10 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     manager._schedule_store.add(schedule)
     sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
     sched.scheduler.renew_permits()
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._probe_live_named_agent_type",
+        _probe_manager_availability,
+    )
 
     with caplog.at_level(logging.INFO):
         assert await enqueue_internal_improvement_job(manager, schedule.schedule_id, schedule) is True

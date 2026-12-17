@@ -23,9 +23,16 @@ from custom_tools.providers.knowledge_curation import (
     read_contribution,
     revert_knowledge_page,
 )
-from knowledge_base.records import CODE_CONFLICT, CODE_FROZEN, CODE_INVALID, CODE_NOT_FOUND, CODE_SCOPE, KnowledgeError
+from custom_messages.records.knowledge import (
+    CODE_CONFLICT,
+    CODE_FROZEN,
+    CODE_INVALID,
+    CODE_NOT_FOUND,
+    CODE_SCOPE,
+    KnowledgeError,
+)
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ContributionStatus, PageStatus
+from ua_kernel.knowledge.vocabulary import ContributionStatus, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.knowledge_repository import create_knowledge_repository
 from tests.knowledge_support import BACKENDS, NOW, TEAM, agent, knowledge_storage, person

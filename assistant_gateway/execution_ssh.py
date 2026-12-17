@@ -37,12 +37,12 @@ from assistant_gateway.application.execution_ssh_page import (
     ExecutionSSHRevokeResult,
 )
 from assistant_gateway.application.ports import GatewayPersonChangeCheck
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.execution_changes import (
     SSH_INTERACTION_CHANGE_KIND,
     SSH_TARGET_ENROLL_CHANGE_KIND,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     EnrolledSSHTargetV1,
     InteractiveSessionStatus,
     InteractiveSessionV1,

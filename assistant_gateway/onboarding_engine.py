@@ -13,10 +13,9 @@ from access_catalog.catalog import CatalogSource
 from access_control.account_sharing import onboarding_choices
 from assistant_gateway.bootstrap import bootstrap_instance, hand_over_onboarding_keys, seed_default_gateway_user
 from assistant_gateway.onboarding_account_keys import keys_from_answers, model_keys_from_answers, sharing_from_answers
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_secrets import (
     SecretRequirement,
     environment_secret_values,
-    ensure_instance_sealbox_material,
     ensure_internal_credential_env_file,
     missing_secrets,
 )
@@ -31,7 +30,7 @@ from assistant_gateway.onboarding_reconciliation import (
 from runtime_settings.telemetry import ActivityCollectorSettings
 from runtime_settings.agent_types import AgentTypeRuntimeSettings
 from runtime_settings.agents import AgentRuntimeDefaultsSettings
-from assistant_gateway.config import DeliverySettings, GatewayInstanceConfig, GatewayUsersSettings, StartupAgentSettings, ensure_required_startup_agents
+from runtime_settings.instance_config import DeliverySettings, GatewayInstanceConfig, GatewayUsersSettings, StartupAgentSettings, ensure_required_startup_agents
 from runtime_settings.execution import ExecutionControlSettings
 from runtime_settings.governance import ToolPolicySettings
 from runtime_settings.interactive_apps import InteractiveAppsSettings
@@ -59,15 +58,15 @@ from internal_credentials import (
     merge_env_file,
     parse_env_file,
 )
-from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import (
-    SECRETS_SOURCE_ENV_FILE,
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.secrets_source import (
     SECRETS_SOURCE_ENVIRONMENT,
+    SECRETS_SOURCE_ENV_FILE,
     normalize_secrets_source,
 )
-from secure_tool_broker.defaults import DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL
+from ua_kernel.broker_defaults import DEFAULT_INTERNAL_BASE_URL as DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     normalize_litellm_api_mode,
     normalize_reasoning_summary,
 )
@@ -940,6 +939,8 @@ def write_onboarded_instance(
         )
         if generated_env not in created_paths:
             created_paths.append(generated_env)
+        from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
+
         _append_new_paths(
             created_paths,
             ensure_instance_sealbox_material(
@@ -996,6 +997,8 @@ def _write_instance_with_environment_secrets(
     created_paths = _bootstrap_onboarded_instance(
         config, answers, source_env_file_path=None, expected_config_revision=expected_config_revision
     )
+    from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
+
     _append_new_paths(created_paths, ensure_instance_sealbox_material(config))
     env = environment_secret_values()
     seed_default_gateway_user(config, env=env)

@@ -35,7 +35,7 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.application.team_commands import (
     GatewayTeamCommandService,
     TeamCommandRefused,

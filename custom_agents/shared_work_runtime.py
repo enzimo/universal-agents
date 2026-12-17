@@ -582,8 +582,19 @@ async def _release_unwanted_grant(
     meta = getattr(task_info, "meta", None)
     token = extract_authority_token_from_meta(meta, allow_schedule_permit=False) if meta is not None else None
     tm = getattr(agent, "task_manager", None)
-    resolve_root = getattr(tm, "resolve_root_task_id", None)
-    root_id = str(resolve_root(task_id) if callable(resolve_root) else task_id).strip() or task_id
+    if tm is not None:
+        ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+        if ops_coord is None:
+            logger.warning(
+                "TaskManager is missing runtime_operations_coordinator while resolving root_task_id for late shared_work grant; using task_id. "
+                "event=shared_work_missing_runtime_operations_coordinator task_id=%s",
+                task_id,
+            )
+            root_id = str(task_id).strip() or task_id
+        else:
+            root_id = str(ops_coord.resolve_root_task_id(task_id)).strip() or task_id
+    else:
+        root_id = str(task_id).strip() or task_id
     matched = match_root_task_authority(token, expected_root_task_id=root_id)
     if matched is None:
         logger.warning(
@@ -849,7 +860,7 @@ async def _resume_matched_wait(
     run_ops = manager.operations_runtime.run
     if await run_ops(manager.is_executing_state, task_info.state):
         if not fallback:
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
+            from protocol1_durable.durable_receiver import DeferDelivery
 
             raise DeferDelivery(0.25, reason=f"shared_work_wait_task_executing:{wait_id}")
         return False
@@ -1023,7 +1034,7 @@ async def handle_wait_ended(
         if not budget_exhausted and (
             frame_expires_at is None or moment < frame_expires_at.astimezone(timezone.utc)
         ):
-            from custom_transport.protocol1.durable_receiver import DeferDelivery
+            from protocol1_durable.durable_receiver import DeferDelivery
 
             if is_executing or task_info.state in (ProgressState.ACCEPTED, ProgressState.PARTIAL):
                 logger.info(

@@ -115,7 +115,7 @@ from access_control.folders import (
 )
 from access_control.grant_entries import GrantPlan
 from access_control.mcp_servers import default_proposal_grants
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.requests import ACCESS_PROPOSAL_CHANGE, LEVEL_WORDS, AccessRequests
 from access_control.stale_blocks import active_operation_blocks_for_tool, report_stale_blocks
 from custom_messages.contracts.access_v2 import (
@@ -675,7 +675,7 @@ class ProposalCompiler:
                 assert provider is not None
                 base = provider()
             else:
-                from runtime_settings.instance_layout import InstanceLayout
+                from ua_kernel.instance_layout import InstanceLayout
 
                 base = FolderRoots.for_layout(InstanceLayout.at(self.instance_root))
         else:
@@ -1539,7 +1539,7 @@ class ProposalApplier:
         records = recovery.effects.get("removed_tool_files", ())
         if not records:
             return True
-        from runtime_settings.instance_layout import InstanceLayout
+        from ua_kernel.instance_layout import InstanceLayout
 
         directory = InstanceLayout.at(self.instance_root).instance_tools_dir
         removed = [RemovedFile.model_validate(record) for record in records]
@@ -1584,7 +1584,7 @@ class ProposalApplier:
             self._discard_removed_staging(recovery, raise_on_error=True)
             return current
         effects = recovery.effects
-        from runtime_settings.instance_layout import InstanceLayout
+        from ua_kernel.instance_layout import InstanceLayout
 
         directory = InstanceLayout.at(self.instance_root).instance_tools_dir
         written = [OwnedFile.model_validate(record) for record in effects["tool_files"]]

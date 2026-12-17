@@ -19,7 +19,7 @@ from typing import Any, Callable
 from access_catalog.catalog import ToolCatalog
 from access_control.folders import folder_chain
 from access_control.system_agents import builtin_system_agent_types
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, effective_roles
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, effective_roles
 from custom_messages.contracts.access_v2 import (
     GrantKind,
     GrantV1,

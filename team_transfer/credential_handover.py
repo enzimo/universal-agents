@@ -51,10 +51,10 @@ from team_transfer.broker_credentials import (
     CredentialImportReport,
     import_credential_bundle,
 )
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferManifestV1, TransferModel
-from team_transfer.private_files import write_private_json
-from team_transfer.sections import encrypted_member
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferManifestV1, TransferModel
+from ua_kernel.transfer.private_files import write_private_json
+from ua_kernel.transfer.format import encrypted_member
 
 logger = logging.getLogger(__name__)
 
@@ -146,7 +146,7 @@ def import_handed_over_credentials(
     the file then stays for the next start.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.load_for_process(config_path)
     path = config.layout.team_import_credentials_path

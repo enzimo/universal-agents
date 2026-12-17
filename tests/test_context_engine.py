@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,7 @@ from custom_messages.contracts.routing_v1 import (
 )
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _request(**kwargs) -> ContextAssemblyRequest:
@@ -67,10 +68,9 @@ class _TaskManager:
         task = Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="")
         return TaskInfo(task, MessageHeader(), MessageMeta(), owner_person_id=None)
 
-    def resolve_root_task_id(self, task_id: str) -> str:
-        """Each task here is its own request: no plan-step, recovery or delegation links."""
-
-        return task_id
+    @property
+    def runtime_operations_coordinator(self):
+        return SimpleNamespace(resolve_root_task_id=lambda task_id: task_id)
 
 
 class _ConversationCompactor:

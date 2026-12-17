@@ -1267,7 +1267,7 @@ def test_api_request_user_agent_setting_in_schemas_example_and_env(
 ) -> None:
     import yaml
 
-    from assistant_gateway.config import (
+    from runtime_settings.instance_config import (
         GatewayInstanceConfig,
         _INSTANCE_CONFIG_COMMENTS,
         dump_instance_config_yaml,

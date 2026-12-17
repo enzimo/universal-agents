@@ -175,8 +175,19 @@ async def withdraw_request_access(
         current = bound_task_id()
         if current:
             tm = getattr(agent, "task_manager", None)
-            resolve_root = getattr(tm, "resolve_root_task_id", None)
-            resolved_root = str(resolve_root(current) if callable(resolve_root) else current).strip()
+            if tm is not None:
+                ops_coord = getattr(tm, "runtime_operations_coordinator", None)
+                if ops_coord is None:
+                    _LOGGER.warning(
+                        "TaskManager is missing runtime_operations_coordinator while resolving root_task_id; using current task_id. "
+                        "event=lead_request_controls_missing_runtime_operations_coordinator task_id=%s",
+                        current,
+                    )
+                    resolved_root = str(current).strip()
+                else:
+                    resolved_root = str(ops_coord.resolve_root_task_id(current)).strip()
+            else:
+                resolved_root = str(current).strip()
     if not resolved_root:
         raise ValueError("withdraw_request_access requires a root_task_id or active task context.")
     _require_matches_active_turn_root(agent, resolved_root=resolved_root, kind=ACCESS_WITHDRAW_KIND)

@@ -25,9 +25,9 @@ was cancelled and the thread returned. A sync tool that is not otherwise
 tracked, such as skill staging, gets that wait for this call only.
 
 Kept outside ``UniversalAgent``, whose size is capped
-(``tests/test_runtime_architecture_boundaries.py``); the agent keeps thin
-``_set_active_execution_context`` and ``_clear_active_execution_context``
-methods for the turn executor and the resumed-turn path.
+(``tests/test_runtime_architecture_boundaries.py``); the turn executor binds
+``partial(start_turn, self)`` and ``partial(end_turn, self)``, and the
+resumed-turn path calls ``start_turn`` and ``end_turn`` directly.
 """
 
 from __future__ import annotations

@@ -81,7 +81,7 @@ def test_cancelled_execution_graph_cannot_resurrect_during_role_takeover(
         failure_type="worker_timeout",
         failure_summary="The delegated worker did not respond.",
     )
-    original._persist_runtime_state()
+    original.runtime_snapshot_coordinator._persist_runtime_state()
     assert {
         info.task.task_id
         for info in original.get_execution_graph_task_infos(recovery.task_id)
@@ -96,7 +96,7 @@ def test_cancelled_execution_graph_cannot_resurrect_during_role_takeover(
     )
 
     replacement = _manager(tmp_path, agent_id="manager_replacement")
-    restored = replacement.restore_runtime_state_for_owner_ids(
+    restored = replacement.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(
         ["manager_original"]
     )
 

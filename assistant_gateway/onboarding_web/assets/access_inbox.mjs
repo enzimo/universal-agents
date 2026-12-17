@@ -26,7 +26,7 @@
 import { ATTENTION_COUNT_POLL_MS, ATTENTION_COUNT_SOON_MS, createAttentionCount } from "./settings_support.mjs";
 
 export const ACCESS_INBOX_API = "/api/web-chat/access-inbox";
-/** System messages announcing an access request (assistant_gateway.domain.message_types.ACCESS_REVIEW_MESSAGE_TYPE). */
+/** System messages announcing an access request (ua_kernel.gateway_domain.message_types.ACCESS_REVIEW_MESSAGE_TYPE). */
 export const ACCESS_REVIEW_MESSAGE_TYPE = "access_review";
 export const ACCESS_REQUEST_LINK_KEY = "access_request";
 

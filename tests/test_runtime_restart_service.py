@@ -32,7 +32,7 @@ from tests.tool_result_support import tool_json
 from strands.interrupt import Interrupt, InterruptException
 
 from access_control.entities import PersonPrincipal
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime, runtime_restart_service
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.runtime_restart_service import (

@@ -34,7 +34,7 @@ from external_adapters.base import (
     build_outside_agent_task_request,
     check_outside_party_standing_access,
 )
-from runtime_settings.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
+from ua_kernel.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
 
 LOGGER = logging.getLogger(__name__)
 

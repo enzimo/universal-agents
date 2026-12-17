@@ -46,7 +46,10 @@ import hashlib
 import json
 import logging
 import threading
+import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import lru_cache, partial
 from typing import Any, cast
@@ -57,6 +60,7 @@ from strands.tools.structured_output.structured_output_tool import StructuredOut
 from access_catalog.catalog import CatalogSource, ToolCatalog
 from access_control.cedar import CedarAccessClient
 from access_control.data_folders import folder_roots_provider
+from runtime_hosting.turn_context import turn_scoped
 from access_control.decisions import AccessService, HandDownRefused, OperationCheck
 from access_control.entities import (
     AGENT_ROLE_SYSTEM,
@@ -532,6 +536,15 @@ def verified_person_id(agent: Any) -> str | None:
     _task_id, meta = active_task_context(agent)
     _report_person_claim(agent, meta, verified_person_id=person_id, context_id=principal.work_id)
     return person_id
+
+
+def _resolve_verified_person_for_telemetry(agent: Any) -> str | None:
+    return verified_person_id(agent)
+
+
+from custom_agents.telemetry_capture import register_verified_person_resolver as _register_verified_person_resolver  # noqa: E402
+
+_register_verified_person_resolver(_resolve_verified_person_for_telemetry)
 
 
 def verified_meta_person_id(
@@ -1913,7 +1926,7 @@ def _adopted_task_request_ids(agent: Any, task_id: str) -> tuple[list[str], bool
         if not run_id:
             return [], False
         try:
-            from custom_agents.tool_setup_runs import PIECE_ACCESS, WAITING
+            from custom_messages.records.tool_setup_runs import PIECE_ACCESS, WAITING
             from storage.tool_setup_run_repository import ToolSetupRunRepository
 
             storage = getattr(agent.task_manager, "storage_settings", None)
@@ -1947,7 +1960,7 @@ def complete_setup_access_steps(agent: Any, run: Any) -> int:
     """Complete each workflow access step of ``run`` whose pieces are all settled (logged on failure)."""
 
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import ACCESS_APPROVED_CODE, settled_access_steps
+    from custom_messages.records.tool_setup_runs import ACCESS_APPROVED_CODE, settled_access_steps
     from custom_messages.contracts.access_workflow_v2 import CLOSED_STEP_STATES, WorkflowProgressV2
 
     if not run.workflow_id:
@@ -1988,7 +2001,7 @@ def complete_open_setup_access_steps_for_task(
     if storage is None or not team_id or not task_id:
         return 0
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import settled_access_steps
+    from custom_messages.records.tool_setup_runs import settled_access_steps
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 
     candidate_task_ids: set[str] = {task_id}
@@ -2149,7 +2162,7 @@ def _waiting_setup_runs_for_archived_task(agent: Any, task_id: str) -> tuple[Any
     if not team_id:
         return None, []
     try:
-        from custom_agents.tool_setup_runs import RUN_WAITING
+        from custom_messages.records.tool_setup_runs import RUN_WAITING
         from storage.tool_setup_run_repository import run_repository_for_agent
 
         repo = run_repository_for_agent(agent, optional=True)
@@ -2190,7 +2203,7 @@ def _stop_archived_setup_runs(
 
     if repo is None or not runs:
         return 0
-    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+    from custom_messages.records.tool_setup_runs import TASK_ENDED_STOP_REASON
 
     stopped = 0
     for run in runs:
@@ -2792,7 +2805,7 @@ def _stop_outlived_setup_runs(
 ) -> int:
     if setup_run_repository is None or not waiting_runs:
         return 0
-    from custom_agents.tool_setup_runs import TASK_ENDED_STOP_REASON
+    from custom_messages.records.tool_setup_runs import TASK_ENDED_STOP_REASON
 
     stopped = 0
     for run in waiting_runs:
@@ -3018,6 +3031,38 @@ def _is_turn_output(event: BeforeToolCallEvent) -> bool:
     return isinstance(getattr(event, "selected_tool", None), StructuredOutputTool)
 
 
+_active_action_telemetry_ctx: ContextVar[tuple[tuple[str, dict[str, Any]], ...]] = turn_scoped(
+    ContextVar("active_action_telemetry_ctx", default=()),
+    (),
+)
+
+
+def _clear_active_action_telemetry() -> None:
+    if _active_action_telemetry_ctx.get():
+        _active_action_telemetry_ctx.set(())
+
+
+def _push_active_action_telemetry(
+    call_key: str, entry: dict[str, Any], *, nested: bool
+) -> None:
+    if nested:
+        _active_action_telemetry_ctx.set((*_active_action_telemetry_ctx.get(), (call_key, entry)))
+    else:
+        _active_action_telemetry_ctx.set(((call_key, entry),))
+
+
+def _pop_active_action_telemetry(call_key: str) -> dict[str, Any] | None:
+    stack = _active_action_telemetry_ctx.get()
+    if not stack:
+        return None
+    for idx in range(len(stack) - 1, -1, -1):
+        if stack[idx][0] == call_key:
+            entry = stack[idx][1]
+            _active_action_telemetry_ctx.set(stack[:idx] + stack[idx + 1 :])
+            return entry
+    return None
+
+
 class AccessDecisionHook:
     """Strands hook that decides every function tool call (see module docstring)."""
 
@@ -3025,28 +3070,88 @@ class AccessDecisionHook:
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
+        self._action_attempts: OrderedDict[tuple[str, str], int] = OrderedDict()
         if getattr(agent, "task_manager", None) is not None:
             register_task_access_cleanup(agent)
+
+    def _next_action_attempt(self, task_id: str | None, action_id: str) -> int:
+        key = (str(task_id or ""), action_id)
+        attempt = self._action_attempts.get(key, 0) + 1
+        self._action_attempts[key] = attempt
+        self._action_attempts.move_to_end(key)
+        # Evict only the oldest entries when bounded capacity is exceeded (C91).
+        while len(self._action_attempts) > 2048:
+            self._action_attempts.popitem(last=False)
+        return attempt
+
+    def _emit_action(self, **kwargs: Any) -> None:
+        from custom_agents.telemetry_capture import emit_tool_action_safe
+
+        emit_tool_action_safe(self.agent, **kwargs)
+
+    def _safe_resolve_telemetry_context(
+        self,
+        *,
+        task_id: str | None,
+        tool_name: str,
+    ) -> Any:
+        """Resolve ``TelemetryContext`` with a fail-closed ``private_unowned`` fallback (C122)."""
+        from custom_agents.telemetry_capture import (
+            TelemetryContext,
+            resolve_telemetry_context,
+        )
+
+        fallback = TelemetryContext(
+            visibility_scope="private_unowned",
+            owner_canonical_user_id=None,
+            team_id=getattr(self.agent, "team_id", None),
+            conversation_id=None,
+            top_level_task_id=task_id,
+            task_id=task_id,
+            parent_task_id=None,
+            objective_id=None,
+            agent_id=getattr(self.agent, "agent_id", None) or getattr(self.agent, "id", None),
+            agent_name=getattr(self.agent, "name", None),
+            named_agent_type=getattr(self.agent, "named_agent_type", None),
+        )
+        try:
+            resolved = resolve_telemetry_context(self.agent, task_id=task_id)
+            if isinstance(resolved, TelemetryContext):
+                return resolved
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Telemetry context resolution failed in access hook; continuing with private_unowned fallback. "
+                "event=access_hook_telemetry_prep_failed tool=%s error=%s",
+                tool_name,
+                exc,
+            )
+        return fallback
 
     def register_hooks(self, registry: HookRegistry, **_: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call, order=ACCESS_HOOK_ORDER)
         registry.add_callback(AfterToolCallEvent, self.after_tool_call, order=-ACCESS_HOOK_ORDER)
 
     async def before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        from custom_agents.telemetry_capture import (
+            compute_input_fingerprint,
+            get_agent_capture_settings,
+            prepare_preview,
+        )
         from custom_tools.runtime_context import (
             ActiveToolCall,
             begin_active_tool_call,
+            bound_task_id as _bound_task_id,
             drop_active_tool_calls,
         )
         from custom_tools.tool_script_context import in_tool_script
 
         nested = in_tool_script()
         if not nested:
-            # Drop any stale frame left by a previous top-level call that unwound
-            # without AfterToolCallEvent before evaluating, skipping, or cancelling.
+            # Drop any stale frame and telemetry entry in THIS task context left by a
+            # previous call that paused or unwound without AfterToolCallEvent (C91, C92).
+            # Because both are ContextVars, sibling ConcurrentToolExecutor tasks are isolated.
             drop_active_tool_calls()
-        if event.cancel_tool:
-            return
+            _clear_active_action_telemetry()
         function = str(event.tool_use.get("name") or "").strip()
         call_key = _hook_call_key(event)
 
@@ -3066,7 +3171,76 @@ class AccessDecisionHook:
             )
 
         if _is_turn_output(event):
-            _push_undecided_frame()
+            if not event.cancel_tool:
+                _push_undecided_frame()
+            return
+
+        arguments = event.tool_use.get("input")
+        # When no model step exists in message history, call_operation_id logs
+        # event=tool_call_without_model_step and returns None; an ephemeral
+        # random id stays non-resumable while still letting this call's hook
+        # and in-tool checks share one id.
+        op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
+        tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
+        initial_task_id = _bound_task_id()
+        attempt_number = self._next_action_attempt(initial_task_id, op_id)
+        # C121(5), C122: Guard telemetry prep so a capture fault can never block a tool access
+        # decision or raise after spending a one-time grant. Always keep a valid TelemetryContext.
+        telemetry_ctx = self._safe_resolve_telemetry_context(
+            task_id=initial_task_id,
+            tool_name=function,
+        )
+        try:
+            input_fp = compute_input_fingerprint(function, arguments)
+            capture_settings = get_agent_capture_settings(self.agent)
+            prepared_input = (
+                prepare_preview(arguments, capture_settings=capture_settings)
+                if arguments is not None
+                else None
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Telemetry capture preparation failed in access hook; continuing without preview. "
+                "event=access_hook_telemetry_prep_failed tool=%s error=%s",
+                function,
+                exc,
+            )
+            input_fp = None
+            prepared_input = None
+        # Emit 'proposed' here where op_id and the complete tool input are known (C85).
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="proposed",
+            raw_tool_use_id=tool_use_id,
+            precomputed_input=prepared_input,
+            input_fingerprint=input_fp,
+            task_id=initial_task_id,
+            telemetry_ctx=telemetry_ctx,
+            status="proposed",
+            attempt_number=attempt_number,
+        )
+
+        if event.cancel_tool:
+            cancel_reason = (
+                event.cancel_tool
+                if isinstance(event.cancel_tool, str)
+                else "tool cancelled by an earlier hook"
+            )
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="failed",
+                raw_tool_use_id=tool_use_id,
+                precomputed_input=prepared_input,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
+                status="cancelled",
+                error_kind="cancelled_by_hook",
+                denial_reason=cancel_reason,
+                attempt_number=attempt_number,
+            )
             return
         if event.selected_tool is None:
             # The agent has no tool by this name, so nothing can run: Strands
@@ -3081,14 +3255,24 @@ class AccessDecisionHook:
                 event.tool_use.get("name"),
             )
             _push_undecided_frame()
+            _push_active_action_telemetry(
+                call_key,
+                {
+                    "action_id": op_id,
+                    "raw_tool_use_id": tool_use_id,
+                    "tool_name": function,
+                    "catalog_tool_id": None,
+                    "operation_name": None,
+                    "input_fingerprint": input_fp,
+                    "started_at": time.monotonic(),
+                    "attempt_number": attempt_number,
+                    "task_id": initial_task_id,
+                    "telemetry_ctx": telemetry_ctx,
+                    "unknown_tool": True,
+                },
+                nested=nested,
+            )
             return
-        arguments = event.tool_use.get("input")
-        # When no model step exists in message history, call_operation_id logs
-        # event=tool_call_without_model_step and returns None; an ephemeral
-        # random id stays non-resumable while still letting this call's hook
-        # and in-tool checks share one id.
-        op_id = call_operation_id(self.agent, event) or _ephemeral_call_operation_id()
-        tool_use_id = str(event.tool_use.get("toolUseId") or "") or None
         try:
             outcome = await asyncio.to_thread(
                 partial(
@@ -3102,11 +3286,25 @@ class AccessDecisionHook:
                 function,
                 arguments if isinstance(arguments, Mapping) else None,
             )
-        except Exception:  # noqa: BLE001 - a decision that cannot run denies
+        except Exception as exc:  # noqa: BLE001 - a decision that cannot run denies
             logger.exception(
                 "Access decision failed; refusing the tool call. event=access_decision_failed agent_id=%s tool=%s",
                 getattr(self.agent, "id", None),
                 function,
+            )
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="denied",
+                raw_tool_use_id=tool_use_id,
+                precomputed_input=prepared_input,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
+                status="denied",
+                error_kind=type(exc).__name__,
+                denial_reason="The access check could not run, so the call was refused.",
+                attempt_number=attempt_number,
             )
             event.cancel_tool = json.dumps(
                 {"status": "access_denied", "reason_code": "access_decision_failed",
@@ -3116,10 +3314,76 @@ class AccessDecisionHook:
         if outcome is None:
             _push_undecided_frame()
             self._record_post_access_outward_begin(event, function, arguments)
+            _push_active_action_telemetry(
+                call_key,
+                {
+                    "action_id": op_id,
+                    "raw_tool_use_id": tool_use_id,
+                    "tool_name": function,
+                    "catalog_tool_id": None,
+                    "operation_name": None,
+                    "input_fingerprint": input_fp,
+                    "started_at": time.monotonic(),
+                    "attempt_number": attempt_number,
+                    "task_id": initial_task_id,
+                    "telemetry_ctx": telemetry_ctx,
+                },
+                nested=nested,
+            )
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="started",
+                raw_tool_use_id=tool_use_id,
+                precomputed_input=prepared_input,
+                input_fingerprint=input_fp,
+                task_id=initial_task_id,
+                telemetry_ctx=telemetry_ctx,
+                status="running",
+                attempt_number=attempt_number,
+            )
             return
+        catalog_tool_id = getattr(outcome.decision, "tool_id", None)
+        operation_name = getattr(outcome.decision, "operation", None)
+        resolved_task_id = outcome.task_id or initial_task_id
+        if resolved_task_id and resolved_task_id != telemetry_ctx.task_id:
+            telemetry_ctx = self._safe_resolve_telemetry_context(
+                task_id=resolved_task_id,
+                tool_name=function,
+            )
         if not outcome.decision.allowed:
+            self._emit_action(
+                action_id=op_id,
+                tool_name=function,
+                phase="denied",
+                raw_tool_use_id=tool_use_id,
+                precomputed_input=prepared_input,
+                input_fingerprint=input_fp,
+                task_id=resolved_task_id,
+                telemetry_ctx=telemetry_ctx,
+                catalog_tool_id=catalog_tool_id,
+                operation_name=operation_name,
+                status="denied",
+                denial_reason=getattr(outcome.decision, "reason", None)
+                or outcome.refusal_reason_code,
+                attempt_number=attempt_number,
+            )
             event.cancel_tool = refusal_text(outcome.decision, reason_code=outcome.refusal_reason_code)
             return
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="allowed",
+            raw_tool_use_id=tool_use_id,
+            precomputed_input=prepared_input,
+            input_fingerprint=input_fp,
+            task_id=resolved_task_id,
+            telemetry_ctx=telemetry_ctx,
+            catalog_tool_id=catalog_tool_id,
+            operation_name=operation_name,
+            status="allowed",
+            attempt_number=attempt_number,
+        )
         if outcome.identity_key is not None:
             begin_active_tool_call(
                 ActiveToolCall(
@@ -3133,6 +3397,35 @@ class AccessDecisionHook:
                 nested=nested,
             )
         self._record_post_access_outward_begin(event, function, arguments, task_id=outcome.task_id)
+        _push_active_action_telemetry(
+            call_key,
+            {
+                "action_id": op_id,
+                "raw_tool_use_id": tool_use_id,
+                "tool_name": function,
+                "catalog_tool_id": catalog_tool_id,
+                "operation_name": operation_name,
+                "input_fingerprint": input_fp,
+                "started_at": time.monotonic(),
+                "attempt_number": attempt_number,
+                "task_id": resolved_task_id,
+                "telemetry_ctx": telemetry_ctx,
+            },
+            nested=nested,
+        )
+        self._emit_action(
+            action_id=op_id,
+            tool_name=function,
+            phase="started",
+            raw_tool_use_id=tool_use_id,
+            input_fingerprint=input_fp,
+            task_id=resolved_task_id,
+            telemetry_ctx=telemetry_ctx,
+            catalog_tool_id=catalog_tool_id,
+            operation_name=operation_name,
+            status="running",
+            attempt_number=attempt_number,
+        )
 
     def _record_post_access_outward_begin(
         self,
@@ -3169,24 +3462,68 @@ class AccessDecisionHook:
         )
         from custom_tools.runtime_context import bound_task_id, end_active_tool_call
 
-        end_active_tool_call(_hook_call_key(event))
+        call_key = _hook_call_key(event)
+        end_active_tool_call(call_key)
         resolved_task_id = bound_task_id()
+        result = getattr(event, "result", None)
+        exc = getattr(event, "exception", None)
+        in_tool_denied = False
+        is_error_result = False
+        if isinstance(result, Mapping) and result.get("status") == "error":
+            is_error_result = True
+            content = result.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
+                        in_tool_denied = True
+                        break
         if resolved_task_id:
-            result = getattr(event, "result", None)
-            in_tool_denied = False
-            if isinstance(result, Mapping) and result.get("status") == "error":
-                content = result.get("content")
-                if isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, Mapping) and '"access_denied"' in str(block.get("text") or ""):
-                            in_tool_denied = True
-                            break
             record_post_access_tool_end(
                 self.agent,
                 task_id=resolved_task_id,
                 call_key=tool_call_action_key(event),
-                succeeded=(getattr(event, "exception", None) is None),
+                succeeded=(exc is None),
                 cancelled=bool(getattr(event, "cancel_tool", False) or in_tool_denied),
+            )
+        active = _pop_active_action_telemetry(call_key)
+        if active is not None:
+            elapsed_ms = max(0, int(round((time.monotonic() - active["started_at"]) * 1000.0)))
+            unknown_tool = bool(active.get("unknown_tool"))
+            failed = (
+                unknown_tool
+                or exc is not None
+                or is_error_result
+                or bool(getattr(event, "cancel_tool", False))
+            )
+            phase = "denied" if in_tool_denied else ("failed" if failed else "completed")
+            error_kind = (
+                "unknown_tool"
+                if unknown_tool
+                else (
+                    type(exc).__name__
+                    if exc is not None
+                    else (
+                        "access_denied"
+                        if in_tool_denied
+                        else ("tool_error" if is_error_result else None)
+                    )
+                )
+            )
+            self._emit_action(
+                action_id=active["action_id"],
+                tool_name=active["tool_name"],
+                phase=phase,
+                raw_tool_use_id=active["raw_tool_use_id"],
+                tool_output=result,
+                input_fingerprint=active["input_fingerprint"],
+                task_id=resolved_task_id or active["task_id"],
+                telemetry_ctx=active.get("telemetry_ctx"),
+                catalog_tool_id=active["catalog_tool_id"],
+                operation_name=active["operation_name"],
+                status="denied" if in_tool_denied else ("error" if failed else "success"),
+                duration_ms=elapsed_ms,
+                error_kind=error_kind,
+                attempt_number=active["attempt_number"],
             )
 
 

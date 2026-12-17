@@ -99,12 +99,11 @@ def test_onboarding_web_does_not_import_team_transfer() -> None:
 
 def test_importing_onboarding_web_server_pins_allowed_transitive_team_transfer_modules() -> None:
     """Importing onboarding_web.server never loads onboarding_import/review/service/credential_handover
-    and pins the exact set of transitive team_transfer modules still reachable on release/0.10.
+    and pins the exact set of transitive team_transfer modules still reachable.
 
-    On release/0.10 (without transfer_codec), assistant_gateway.application still imports
-    team_transfer.export_requests and custom_agents.internal_improvement_runtime still imports
-    team_transfer.review_cleanup. Pinning the exact allowed transitive set ensures no new
-    indirect team_transfer dependency creeps into onboarding_web.server.
+    Pure transfer codecs and export request models live in ua_kernel.transfer, so
+    only team_transfer.review_cleanup (imported by custom_agents.internal_improvement_runtime)
+    remains transitively reachable from onboarding_web.server.
     """
 
     probe = """
@@ -113,15 +112,7 @@ import assistant_gateway.onboarding_web.server
 
 allowed = {
     "team_transfer",
-    "team_transfer.container",
-    "team_transfer.crypto",
-    "team_transfer.errors",
-    "team_transfer.export_requests",
-    "team_transfer.format",
-    "team_transfer.private_files",
     "team_transfer.review_cleanup",
-    "team_transfer.sections",
-    "team_transfer.team_ids",
 }
 loaded = {
     name

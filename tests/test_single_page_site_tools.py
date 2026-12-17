@@ -20,7 +20,7 @@ from tests.test_file_access import BINARY as CEDAR_BINARY
 from tests.test_file_access import _swap_after_check
 from tests.test_workspace_scope_policy import TEAM, as_person, task_agent
 from tests.test_workspace_scope_policy import layout as _people_layout
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 # A trimmed stats.json (schema 1) from the coder-critic-team sample run.
 WORK_REPORT_STATS = Path(__file__).parent / "fixtures" / "work_report" / "stats.json"

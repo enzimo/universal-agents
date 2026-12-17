@@ -33,7 +33,7 @@ from assistant_gateway.application.access_reviews import (
     AccessReviewOutcome,
 )
 from runtime_settings.interactive_apps import INTERACTIVE_APP_EXECUTION_ADAPTER_HOST
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.contracts.adapter_host_v1 import (
     ACCESS_REVIEW_DECISION_COMMAND,
     ADAPTER_HOST_PROTOCOL_VERSION,
@@ -56,7 +56,7 @@ from assistant_gateway.interactive_apps.host_ports import (
     InteractiveAppRuntimeContext,
     LocalInteractiveAppAttachmentStore,
 )
-from assistant_gateway.interactive_apps.identifiers import (
+from runtime_settings.interactive_app_identifiers import (
     BUILTIN_INTERNAL_WEBSITE_PLUGIN_ID,
 )
 from assistant_gateway.interactive_apps.registry import InteractiveAppRegistry

@@ -15,7 +15,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import docker.run_bundle as run_bundle_module
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.postgres_connection import BUNDLED_POSTGRES_ADDRESS_ENV
 from docker.nats_service import (
     BUNDLED_NATS_STORE_DIR_ENV,
@@ -153,7 +153,7 @@ def test_start_local_nats_writes_operator_mode_config_with_private_permissions(
     )
 
     from docker.nats_service import start_local_nats
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     process = start_local_nats(
@@ -200,7 +200,7 @@ def test_start_local_nats_reuses_operator_keys_across_restarts(tmp_path: Path, m
         load_nats_account_signing_keys,
     )
     from docker.nats_service import start_local_nats
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     first_env: dict[str, str] = {}
@@ -256,7 +256,7 @@ def test_start_local_nats_refuses_removed_shared_login_vars(
     )
 
     from docker.nats_service import start_local_nats
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     with pytest.raises(ValueError, match="removed in 0.10"):
         start_local_nats(
@@ -564,7 +564,7 @@ def test_run_bundle_bundled_upgrade_cleans_env_config_ambient_and_hands_off_to_l
 
     import stat
 
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
     from docker import launch_headless
 
     instance_root = tmp_path / "instance"
@@ -772,7 +772,7 @@ def test_run_bundle_external_nats_refuses_before_any_disk_mutation(
 
     from custom_transport.protocol1.nats_jwt import NatsSigningKey
     from custom_transport.protocol1.nats_operator import ensure_external_account_signing_keys
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     instance_root = tmp_path / "instance"
     (instance_root / "control").mkdir(parents=True)

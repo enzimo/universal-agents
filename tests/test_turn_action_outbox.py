@@ -51,6 +51,8 @@ from custom_messages.enums import (
     TaskQueryReason,
     RecoverablePauseTrigger,
 )
+from custom_agents import task_message_runtime
+from custom_agents import turn_action_outbox_runtime
 
 
 def _now() -> str:
@@ -176,7 +178,8 @@ def test_secure_credential_collection_blocks_later_same_turn_response(tmp_path, 
     )
 
     result = asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=task_info.header,
@@ -207,7 +210,7 @@ def test_secure_credential_collection_blocks_later_same_turn_response(tmp_path, 
     assert "Secure credential collection request dispatched" in (
         records[1].last_error or ""
     )
-    batch = manager.get_turn_action_batch(records[0].batch_id)
+    batch = manager.runtime_operations_coordinator.get_turn_action_batch(records[0].batch_id)
     assert batch is not None
     assert batch.status == "waiting_external_result"
 
@@ -259,7 +262,7 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
 ) -> None:
     manager = _make_task_manager(tmp_path)
     _add_active_parent_task(manager)
-    batch = manager.create_turn_action_batch(
+    batch = manager.runtime_operations_coordinator.create_turn_action_batch(
         "task_parent",
         [
             {
@@ -274,7 +277,7 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
     )
     assert batch is not None
     action_id = f"{batch.batch_id}_action_0"
-    record = manager.mark_turn_action_record(
+    record = manager.runtime_operations_coordinator.mark_turn_action_record(
         action_id, status="dispatching", phase="publish"
     )
     assert record is not None
@@ -282,10 +285,10 @@ def test_task_manager_marks_live_stale_dispatching_action_due_for_retry(
         datetime.now(timezone.utc) - timedelta(seconds=120)
     ).isoformat()
 
-    marked = manager.mark_stale_dispatching_turn_actions(stale_after_seconds=30.0)
+    marked = manager.runtime_operations_coordinator.mark_stale_dispatching_turn_actions(stale_after_seconds=30.0)
 
     assert [item.action_id for item in marked] == [action_id]
-    restored_record = manager.get_turn_action_record(action_id)
+    restored_record = manager.runtime_operations_coordinator.get_turn_action_record(action_id)
     assert restored_record is not None
     assert restored_record.status == "retry_scheduled"
     assert restored_record.next_retry_at
@@ -301,7 +304,7 @@ def test_delegation_outbox_publishes_to_the_type_queue_and_records_it_as_waiting
     parent = _add_active_parent_task(manager)
     agent = _make_agent(tmp_path, task_manager=manager)
     agent.team_comms.send_message = AsyncMock(return_value=42)
-    agent._probe_live_named_agent_type = AsyncMock()
+    probe_spy = AsyncMock()
 
     decision = StructuredAgentTurnDecision(
         actions=[
@@ -316,19 +319,23 @@ def test_delegation_outbox_publishes_to_the_type_queue_and_records_it_as_waiting
         ]
     )
 
-    result = asyncio.run(
-        agent._execute_turn_decision_outbox(
-            decision=decision,
-            incoming_content=parent,
-            incoming_header=manager.get_task_info(parent.task_id).header,
-            incoming_meta=manager.get_task_info(parent.task_id).meta,
+    from unittest.mock import patch
+
+    with patch("custom_agents.delegation_runtime._probe_live_named_agent_type", new=probe_spy):
+        result = asyncio.run(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
+                decision=decision,
+                incoming_content=parent,
+                incoming_header=manager.get_task_info(parent.task_id).header,
+                incoming_meta=manager.get_task_info(parent.task_id).meta,
+            )
         )
-    )
 
     assert isinstance(result, Task)
     assert result.parent_task_id == parent.task_id
     agent.team_comms.send_message.assert_awaited_once()
-    agent._probe_live_named_agent_type.assert_not_awaited()
+    probe_spy.assert_not_awaited()
     from custom_agents.delegated_work_runtime import delegated_tasks
 
     record = delegated_tasks(agent).get(str(agent.team_id), result.task_id)
@@ -365,7 +372,8 @@ def _delegate(agent, manager, parent, *, named_type, agent_name=None):
         ]
     )
     return asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=manager.get_task_info(parent.task_id).header,
@@ -399,7 +407,6 @@ def test_a_delegation_by_name_the_lead_cannot_ask_for_yet_is_refused_with_the_le
     parent = _add_active_parent_task(manager)
     agent = _make_agent(tmp_path, task_manager=manager)
     availability = AsyncMock(side_effect=AgentUnreachable("agent lead_1 has no session yet", clears=True))
-    object.__setattr__(agent, "_probe_live_named_agent_type", availability)
     decision = StructuredAgentTurnDecision(
         actions=[
             DelegateTaskAction(
@@ -414,15 +421,19 @@ def test_a_delegation_by_name_the_lead_cannot_ask_for_yet_is_refused_with_the_le
         ]
     )
 
-    with pytest.raises(TurnActionRecoveryScheduled):
-        asyncio.run(
-            agent._execute_turn_decision_outbox(
-                decision=decision,
-                incoming_content=parent,
-                incoming_header=manager.get_task_info(parent.task_id).header,
-                incoming_meta=manager.get_task_info(parent.task_id).meta,
+    from unittest.mock import patch
+
+    with patch("custom_agents.delegation_runtime._probe_live_named_agent_type", new=availability):
+        with pytest.raises(TurnActionRecoveryScheduled):
+            asyncio.run(
+                turn_action_outbox_runtime._execute_turn_decision_outbox(
+                    agent,
+                    decision=decision,
+                    incoming_content=parent,
+                    incoming_header=manager.get_task_info(parent.task_id).header,
+                    incoming_meta=manager.get_task_info(parent.task_id).meta,
+                )
             )
-        )
 
     agent.team_comms.send_message.assert_not_awaited()
     [abort] = [
@@ -505,7 +516,8 @@ def test_user_guided_timeout_resolution_terminalizes_affected_child(
     )
 
     asyncio.run(
-        agent._handle_task_query_message(
+        task_message_runtime._handle_task_query_message(
+            agent,
             task_query_msg=response,
             incoming_msg_header=MessageHeader(from_agent_id="gateway"),
             incoming_msg_meta=MessageMeta(requester_type=RequesterType.USER_REQUESTER),
@@ -559,7 +571,8 @@ def test_delegation_outbox_defers_same_turn_terminal_response_until_child_return
     )
 
     result = asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=task_info.header,
@@ -669,12 +682,13 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
     )
 
     model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
-    decision = agent._turn_decision_from_structured_output(model_decision)
+    decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, model_decision)
     assert decision is not None
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=info.header,
@@ -683,20 +697,20 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
         )
 
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert repair_code not in agent._runtime_repair_anomaly_counts
 
     # Simulate a process restart: reload the same SQLite outbox DB on a fresh TaskManager/agent.
     restarted_manager = _make_task_manager(tmp_path)
-    restarted_manager.restore_runtime_state()
-    restarted_record = restarted_manager.get_turn_action_record(stored.action_id)
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_record = restarted_manager.runtime_operations_coordinator.get_turn_action_record(stored.action_id)
     assert restarted_record is not None
     assert (
         restarted_record.payload_json["action"][payload_key]["parent_task_id"]
         == parent.task_id
     )
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         restarted_record.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -715,7 +729,7 @@ def test_credential_and_signup_actions_persist_parent_task_id_across_restart_wit
     dispatched_envelope, _ = published_messages[0]
     assert dispatched_envelope.msg_content.parent_task_id == parent.task_id
     assert repair_code not in restarted_agent._runtime_repair_anomaly_counts
-    completed_record = restarted_manager.get_turn_action_record(stored.action_id)
+    completed_record = restarted_manager.runtime_operations_coordinator.get_turn_action_record(stored.action_id)
     assert completed_record is not None
     assert completed_record.status == "completed"
 
@@ -775,12 +789,13 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     single_model_decision = ModelAgentTurnDecision.model_validate(
         {"actions": [action_payload]}
     )
-    decision_tq = agent_tq._turn_decision_from_structured_output(single_model_decision)
+    decision_tq = turn_action_outbox_runtime._turn_decision_from_structured_output(agent_tq, single_model_decision)
     assert decision_tq is not None
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent_tq._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent_tq,
                 decision=decision_tq,
                 incoming_content=incoming_query,
                 incoming_header=info_tq.header,
@@ -788,7 +803,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
             )
         )
     tq_batch = next(iter(manager_tq.execution_state.turn_action_batches.values()))
-    (tq_stored,) = manager_tq.list_turn_action_records(tq_batch.batch_id)
+    (tq_stored,) = manager_tq.runtime_operations_coordinator.list_turn_action_records(tq_batch.batch_id)
     assert tq_stored.payload_json["action"][payload_key]["parent_task_id"] == parent_tq.task_id
     assert agent_tq._runtime_repair_anomaly_counts == {}
 
@@ -827,11 +842,12 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
             ]
         }
     )
-    decision_direct = agent_direct._turn_decision_from_structured_output(multi_model_decision)
+    decision_direct = turn_action_outbox_runtime._turn_decision_from_structured_output(agent_direct, multi_model_decision)
     assert decision_direct is not None
 
     asyncio.run(
-        agent_direct._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent_direct,
             decision=decision_direct,
             incoming_content=incoming_result_direct,
             incoming_header=info_direct.header,
@@ -843,7 +859,7 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     assert first_attempt_env.msg_content.parent_task_id == parent_direct.task_id
     assert agent_direct._runtime_repair_anomaly_counts == {}
     direct_batch = next(iter(manager_direct.execution_state.turn_action_batches.values()))
-    direct_records = manager_direct.list_turn_action_records(direct_batch.batch_id)
+    direct_records = manager_direct.runtime_operations_coordinator.list_turn_action_records(direct_batch.batch_id)
     assert direct_records[0].payload_json["action"][payload_key]["parent_task_id"] == parent_direct.task_id
     assert direct_records[0].status == "completed"
     assert direct_records[1].status == "blocked"
@@ -876,12 +892,13 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
     agent_replay.team_comms.send_message = AsyncMock(
         side_effect=TimeoutError("broker publish timed out on non-Task turn")
     )
-    decision_replay = agent_replay._turn_decision_from_structured_output(single_model_decision)
+    decision_replay = turn_action_outbox_runtime._turn_decision_from_structured_output(agent_replay, single_model_decision)
     assert decision_replay is not None
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent_replay._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent_replay,
                 decision=decision_replay,
                 incoming_content=incoming_result_replay,
                 incoming_header=info_replay.header,
@@ -889,13 +906,13 @@ def test_credential_and_signup_from_incoming_task_query_and_non_task_link_parent
             )
         )
     replay_batch = next(iter(manager_replay.execution_state.turn_action_batches.values()))
-    (stored,) = manager_replay.list_turn_action_records(replay_batch.batch_id)
+    (stored,) = manager_replay.runtime_operations_coordinator.list_turn_action_records(replay_batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent_replay.task_id
     assert agent_replay._runtime_repair_anomaly_counts == {}
 
     restarted_manager = _make_task_manager(replay_dir)
-    restarted_manager.restore_runtime_state()
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         stored.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -961,11 +978,12 @@ def test_credential_and_signup_empty_parent_task_id_filled_without_anomaly(
 
     agent.team_comms.send_message = AsyncMock(side_effect=capture)
     model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
-    decision = agent._turn_decision_from_structured_output(model_decision)
+    decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, model_decision)
     assert decision is not None
 
     asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision,
             incoming_content=parent,
             incoming_header=info.header,
@@ -975,7 +993,7 @@ def test_credential_and_signup_empty_parent_task_id_filled_without_anomaly(
     assert len(published) == 1
     assert published[0][0].msg_content.parent_task_id == parent.task_id
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert agent._runtime_repair_anomaly_counts == {}
 
@@ -1044,12 +1062,13 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
         side_effect=TimeoutError("broker publish timed out")
     )
     model_decision = ModelAgentTurnDecision.model_validate({"actions": [action_payload]})
-    decision = agent._turn_decision_from_structured_output(model_decision)
+    decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, model_decision)
     assert decision is not None
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=info.header,
@@ -1058,7 +1077,7 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
         )
 
     batch = next(iter(manager.execution_state.turn_action_batches.values()))
-    (stored,) = manager.list_turn_action_records(batch.batch_id)
+    (stored,) = manager.runtime_operations_coordinator.list_turn_action_records(batch.batch_id)
     assert stored.payload_json["action"][payload_key]["parent_task_id"] == parent.task_id
     assert agent._runtime_repair_anomaly_counts == {expected_event: 1}
     recorded = agent._runtime_repair_anomalies[-1]
@@ -1069,8 +1088,8 @@ def test_credential_and_signup_mismatched_parent_task_id_overwritten_and_recorde
     assert recorded["details"]["expected_parent_task_id"] == parent.task_id
 
     restarted_manager = _make_task_manager(tmp_path)
-    restarted_manager.restore_runtime_state()
-    restarted_manager.mark_turn_action_record(
+    restarted_manager.runtime_snapshot_coordinator.restore_runtime_state()
+    restarted_manager.runtime_operations_coordinator.mark_turn_action_record(
         stored.action_id,
         next_retry_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
     )
@@ -1235,12 +1254,13 @@ def test_worker_direct_delegation_to_specialist_is_rejected(tmp_path) -> None:
             )
         ]
     )
-    runtime_decision = agent._turn_decision_from_structured_output(model_decision)
+    runtime_decision = turn_action_outbox_runtime._turn_decision_from_structured_output(agent, model_decision)
     assert runtime_decision is not None
 
     with pytest.raises(RuntimeError, match="manager_escalation task to TeamArchitect"):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
                 decision=runtime_decision,
                 incoming_content=parent,
                 incoming_header=task_info.header,
@@ -1276,7 +1296,8 @@ def test_publish_timeout_schedules_automatic_retry_without_model_reentry(
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=manager.get_task_info(parent.task_id).header,
@@ -1329,7 +1350,8 @@ def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
 
     with pytest.raises(TurnActionRecoveryScheduled):
         asyncio.run(
-            agent._execute_turn_decision_outbox(
+            turn_action_outbox_runtime._execute_turn_decision_outbox(
+                agent,
                 decision=decision,
                 incoming_content=parent,
                 incoming_header=manager.get_task_info(parent.task_id).header,
@@ -1348,7 +1370,7 @@ def test_partial_failure_blocks_later_actions_and_builds_inline_recovery_brief(
     ]
     assert records[1].recoverability == "model_recovery"
     assert manager.get_task_info(parent.task_id).state == ProgressState.PARTIAL
-    brief = manager.build_turn_action_recovery_brief(records[1].batch_id)
+    brief = manager.runtime_operations_coordinator.build_turn_action_recovery_brief(records[1].batch_id)
     assert "Runtime Action Recovery Brief" in brief
     assert "Completed actions:" in brief
     assert "Blocked actions not attempted:" in brief
@@ -1392,15 +1414,20 @@ def _turn_on_the_real_outbox(agent, manager, model_call):
             "count_recoverable_pauses": manager.count_recoverable_pauses,
         },
     )
+    from functools import partial
+
     executor.effects = dataclasses.replace(
-        executor.effects, execute_turn_decision_outbox=agent._execute_turn_decision_outbox
+        executor.effects,
+        execute_turn_decision_outbox=partial(
+            turn_action_outbox_runtime._execute_turn_decision_outbox, agent
+        ),
     )
     return executor
 
 
 def _saved_note(tmp_path, task_id: str) -> str:
     reloaded = _make_task_manager(tmp_path)
-    reloaded.restore_runtime_state()
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
     return reloaded.read_runtime_resume_directive(task_id) or ""
 
 
@@ -1516,6 +1543,8 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
                 {"interrupt_id": "interrupt_1", "response": {"access_request_id": "areq_1", "status": "granted"}}
             ],
         )
+        from unittest.mock import patch
+
         agent = SimpleNamespace(
             id="agent_id_manager",
             name="manager",
@@ -1524,19 +1553,26 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
             _pending_interrupt_responses={parent.task_id: steering},
             _strands_agent=None,
             _strands_agent_replacement_required=False,
-            _set_active_execution_context=lambda task_id: stops.append(
-                ToolStop(agent_id="agent_id_manager", task_id=task_id)
-            )
-            or stops[-1],
-            _clear_active_execution_context=lambda: None,
             _refresh_self_agent_state=AsyncMock(),
             _logger=logging.getLogger("test_turn_action_outbox"),
         )
-        resumed = asyncio.create_task(task_steering_runtime.resume_interrupted_task_turn(agent, parent.task_id))
-        await asyncio.wait_for(model_called.wait(), 5)
-        resumed.cancel()  # shutdown cancels the resumed turn before its decision
-        with pytest.raises(asyncio.CancelledError):
-            await resumed
+        with (
+            patch(
+                "custom_agents.turn_registry.start_turn",
+                new=lambda _a, task_id: stops.append(
+                    ToolStop(agent_id="agent_id_manager", task_id=task_id)
+                )
+                or stops[-1],
+            ),
+            patch("custom_agents.turn_registry.end_turn", new=lambda _a: None),
+        ):
+            resumed = asyncio.create_task(
+                task_steering_runtime.resume_interrupted_task_turn(agent, parent.task_id)
+            )
+            await asyncio.wait_for(model_called.wait(), 5)
+            resumed.cancel()  # shutdown cancels the resumed turn before its decision
+            with pytest.raises(asyncio.CancelledError):
+                await resumed
 
     asyncio.run(scenario())
     assert stops and stops[0].reason == "turn_cancelled"  # its tool work was ended
@@ -1552,13 +1588,13 @@ def test_a_recorded_batch_and_its_released_note_are_saved_together(tmp_path) -> 
     manager.append_runtime_resume_directive(parent.task_id, ACCESS_NOTE)
     read = TurnStartNotes(parent.task_id, resume_directive=ACCESS_NOTE)
 
-    assert manager.create_turn_action_batch("task_unknown", [], release_notes=read) is None
+    assert manager.runtime_operations_coordinator.create_turn_action_batch("task_unknown", [], release_notes=read) is None
     assert ACCESS_NOTE in _saved_note(tmp_path, parent.task_id)  # no decision recorded, note kept
 
-    batch = manager.create_turn_action_batch(parent.task_id, [], release_notes=read)
+    batch = manager.runtime_operations_coordinator.create_turn_action_batch(parent.task_id, [], release_notes=read)
     reloaded = _make_task_manager(tmp_path)
-    reloaded.restore_runtime_state()
-    assert reloaded.get_turn_action_batch(batch.batch_id) is not None
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
+    assert reloaded.runtime_operations_coordinator.get_turn_action_batch(batch.batch_id) is not None
     assert reloaded.read_runtime_resume_directive(parent.task_id) is None
 
 
@@ -1615,7 +1651,8 @@ def test_suppressed_memory_review_outbox_closes_protocol1_custody(
     assert info is not None
 
     asyncio.run(
-        agent._execute_turn_decision_outbox(
+        turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision,
             incoming_content=task,
             incoming_header=info.header,

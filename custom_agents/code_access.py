@@ -13,7 +13,7 @@ command it asks here:
   the folder itself) is not mounted at all (the command result says so) rather
   than mounted with the blocked part exposed. Before mounting, each folder's
   path is walked component by component from its trusted root without
-  following symbolic links (``access_control.safe_open``): folders reached
+  following symbolic links (``ua_kernel.safe_open``): folders reached
   through a symbolic link, non-directories (code mounts are folders only), and
   folders the runtime cannot open are skipped with a log entry and a sandbox
   note. One-time grants never count: a mount lasts the whole command.
@@ -69,7 +69,7 @@ from access_control.folders import (
 from access_control.decisions import AccessService
 from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.identity import IdentityRejected
-from access_control.safe_open import (
+from ua_kernel.safe_open import (
     REASON_LINK,
     REASON_NOT_DIRECTORY,
     REASON_NOT_FOUND,
@@ -98,7 +98,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from runtime_hosting.process_run import PROCESS_RUN_ID_ENV
-from runtime_settings.instance_layout import WorkspaceScope
+from ua_kernel.instance_layout import WorkspaceScope
 
 logger = logging.getLogger(__name__)
 

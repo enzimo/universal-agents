@@ -36,7 +36,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
 from assistant_gateway.application.manager_client import (
@@ -299,10 +299,12 @@ def _verified_command(
         if actor_person_ref is not None
         else None
     )
+    from custom_messages.wire.frame import body_model
+
     frame = SimpleNamespace(kind=kind, issuer=SimpleNamespace(runtime="caller-1"))
     return VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=SimpleNamespace(**body),
+        body=body_model(kind)[0].validate_python(body),
         certificate=cert,  # type: ignore[arg-type]
         session=None,
         authority=authority,

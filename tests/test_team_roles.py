@@ -18,12 +18,9 @@ from pathlib import Path
 import pytest
 
 from access_control.ownership import RESOURCE_FILE_PATH, RESOURCE_TEAM_MEMORY, WORKSPACE_FILE_READ, private_access
-from access_control.people import (
-    effective_roles,
-    is_administrator,
-)
+from ua_kernel.person_roles import effective_roles, is_administrator
 from assistant_gateway.application.identity_service import GatewayIdentityService, GatewayIdentitySettings
-from assistant_gateway.domain.identity import TeamRoleHolderRequired
+from ua_kernel.gateway_domain.identity import TeamRoleHolderRequired
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from tests.people_directory_support import people_directory

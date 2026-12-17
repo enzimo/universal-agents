@@ -23,7 +23,7 @@ Safety invariants:
   st_ctime_ns)`` at unlink time so a concurrent ``FilesystemArtifactStore.put_bytes``
   dedup refresh (``os.utime``) prevents deletion.
 - **No symlink traversal**: every directory walk and unlink uses ``O_NOFOLLOW`` via
-  ``access_control.safe_open``; symlinks are logged and skipped, never followed or
+  ``ua_kernel.safe_open``; symlinks are logged and skipped, never followed or
   removed, and empty shard directories are cleaned up atomically with ``os.rmdir``.
 """
 
@@ -40,9 +40,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from access_control import safe_open
-from runtime_hosting.artifacts import artifact_store_lock
-from runtime_hosting.execution_contracts import TERMINAL_RUN_ATTEMPT_STATUSES
+from ua_kernel import safe_open
+from ua_kernel.artifact_locks import artifact_store_lock
+from custom_messages.contracts.execution_v1 import TERMINAL_RUN_ATTEMPT_STATUSES
 from storage.config import StorageSettings
 from storage.retention_runner import (
     RetentionRuleContext,

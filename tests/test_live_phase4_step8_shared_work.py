@@ -86,7 +86,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.providers.schedules import create_scheduled_job, manage_schedule_kind_defaults
 from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_messages.wire.frame import Receiver
 from custom_transport.protocol1.live import LiveHost, utc_now
 from storage.change_ledger import (
@@ -469,7 +469,7 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
 
         # 3. Phase D `claims_seen` pre-check over live NATS (remote host check path).
         from custom_messages.wire.authority_bindings import AuthorityTokenRecord
-        from runtime_settings.instance_layout import InstanceLayout, workspace_scope
+        from ua_kernel.instance_layout import InstanceLayout, workspace_scope
 
         loop = asyncio.get_running_loop()
         live_check_calls: list[list[str]] = []
@@ -522,11 +522,7 @@ async def test_live_separate_identities_claim_wait_busy_inbox_control_wake_and_p
             _should_exit=asyncio.Event(),
             _owned_tasks=set(),
             _logger=LOGGER,
-            task_manager=SimpleNamespace(
-                storage_settings=w2_db,
-                resolve_root_task_id=lambda tid: "req_live_2" if tid == "task_w2_2" else tid,
-                get_task_info=lambda tid: SimpleNamespace(meta=w2_meta) if tid == "task_w2_2" else None,
-            ),
+            task_manager=SimpleNamespace(storage_settings=w2_db, get_task_info=lambda tid: SimpleNamespace(meta=w2_meta) if tid == "task_w2_2" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "req_live_2" if tid == "task_w2_2" else tid)),
         )
 
         def _run_phase_d() -> Optional[dict[str, Any]]:
@@ -881,12 +877,7 @@ async def test_live_phase_s_and_b11_deduplicated_account_setup_across_gateway_re
         team_id=TEAM,
         is_team_lead=True,
         named_agent_type="TeamArchitect",
-        task_manager=SimpleNamespace(
-            storage_settings=sched_storage,
-            operations_runtime=SimpleNamespace(run_sync=lambda fn, *a, **k: fn(*a, **k)),
-            get_task_info=lambda tid: ti_s if tid == "task_s_live" else None,
-            get_task_objective_id=lambda _tid: None,
-        ),
+        task_manager=SimpleNamespace(storage_settings=sched_storage, operations_runtime=SimpleNamespace(run_sync=lambda fn, *a, **k: fn(*a, **k)), get_task_info=lambda tid: ti_s if tid == "task_s_live" else None, objective_coordinator=SimpleNamespace(get_task_objective_id=lambda _tid: None)),
         schedule_store=sched_store,
         _schedule_store=sched_store,
         authorization_config={"enabled": False},

@@ -26,7 +26,7 @@ from knowledge_base.exporter import (
 def load_knowledge_export_source(config_path: str | Path, team_id: str | None = None) -> tuple[StorageSettings, str]:
     """Read ``instance_config.yaml`` and return the manager storage settings and the team to export."""
 
-    from assistant_gateway.config import GatewayInstanceConfig, inspect_instance_config_version
+    from runtime_settings.instance_config import GatewayInstanceConfig, inspect_instance_config_version
 
     resolved = Path(config_path).expanduser()
     if not resolved.is_file():

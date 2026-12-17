@@ -49,8 +49,8 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressRequest,
     GatewayTaskProgressService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting

@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from tests import live_website_support
 
 pytestmark = pytest.mark.asyncio
