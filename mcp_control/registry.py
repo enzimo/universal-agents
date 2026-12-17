@@ -60,7 +60,6 @@ _OPERATION_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
 
 class MCPConnectionTransport(StrEnum):
     STREAMABLE_HTTP = "streamable_http"
-    LEGACY_SSE = "legacy_sse"
     WEBSOCKET = "websocket"
     STDIO = "stdio"
 
@@ -110,9 +109,13 @@ def normalize_mcp_transport(value: Any) -> MCPConnectionTransport:
     if isinstance(value, MCPConnectionTransport):
         return value
     normalized = str(value or "").strip().lower().replace("-", "_")
+    if normalized in {"sse", "legacy_sse"}:
+        raise ValueError(
+            "Legacy MCP SSE transport ('sse'/'legacy_sse') has been removed. "
+            "Switch this MCP server to 'streamable_http', 'websocket', or 'stdio' "
+            "(for Crawl4AI, use transport: 'websocket' with ws://.../mcp/ws)."
+        )
     aliases = {
-        "sse": MCPConnectionTransport.LEGACY_SSE,
-        "legacy_sse": MCPConnectionTransport.LEGACY_SSE,
         "streamable_http": MCPConnectionTransport.STREAMABLE_HTTP,
         "streamablehttp": MCPConnectionTransport.STREAMABLE_HTTP,
         "web_socket": MCPConnectionTransport.WEBSOCKET,
@@ -124,13 +127,12 @@ def normalize_mcp_transport(value: Any) -> MCPConnectionTransport:
         return aliases[normalized]
     except KeyError as exc:
         raise ValueError(
-            "MCP transport must be streamable_http, legacy_sse, websocket, or stdio."
+            "MCP transport must be streamable_http, websocket, or stdio."
         ) from exc
 
 
 def runtime_mcp_transport(value: MCPConnectionTransport | str) -> str:
-    transport = normalize_mcp_transport(value)
-    return "sse" if transport == MCPConnectionTransport.LEGACY_SSE else transport.value
+    return normalize_mcp_transport(value).value
 
 
 def _normalized_name(value: Any, *, field_name: str) -> str:

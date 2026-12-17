@@ -206,7 +206,6 @@ async def test_mcp_command_uses_current_exact_digest_and_authenticated_context()
                             "operation_count": 1,
                             "operations": ["search"],
                             "credential_mode": "none",
-                            "legacy_sse": False,
                             "from_operator_configuration": False,
                             "created_at_utc": "2026-08-24T12:00:00Z",
                             "updated_at_utc": "2026-08-24T12:00:00Z",

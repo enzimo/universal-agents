@@ -6,26 +6,17 @@ import asyncio
 import json
 import logging
 import socket
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import anyio
-import httpcore
-import httpx
-from anyio.abc import TaskStatus
-from httpx_sse import SSEError, aconnect_sse
+import httpcore2
+import httpx2
 from mcp import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.message import SessionMessage
-
-# MCP SDK 1.x only: the pinned HTTP clients below are httpx clients built for
-# the SDK's 1.x client factory. The 2.x SDK takes httpx2 clients, so the move
-# ports _PinnedAsyncHTTPTransport, _pinned_http_client_factory and the SSE
-# reader to httpx2 (access plan 7e; TODO "mcp 2.x"). Other SDK names come from
-# mcp_control.sdk_compat.
-from mcp.shared._httpx_utils import McpHttpClientFactory, create_mcp_http_client
 
 from mcp_control import sdk_compat
 from mcp_control.registry import resolve_mcp_server_url
@@ -34,13 +25,30 @@ from websockets.typing import Subprotocol
 
 
 LOGGER = logging.getLogger(__name__)
+McpHttpClientFactory = Callable[..., httpx2.AsyncClient]
+
+
+def create_mcp_http_client(
+    headers: dict[str, str] | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+) -> httpx2.AsyncClient:
+    """Build an httpx2 client for MCP 2.x streamable HTTP sessions."""
+
+    return httpx2.AsyncClient(
+        headers=headers,
+        timeout=timeout,
+        auth=auth,
+        follow_redirects=True,
+        trust_env=False,
+    )
 
 
 def _normalized_dns_name(value: str) -> str:
     return str(value or "").strip().rstrip(".").encode("idna").decode("ascii").lower()
 
 
-class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+class _PinnedAsyncNetworkBackend(httpcore2.AsyncNetworkBackend):
     """Connect an approved origin only to its prevalidated address snapshot."""
 
     def __init__(
@@ -50,7 +58,7 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         expected_port: int,
         addresses: tuple[str, ...],
     ) -> None:
-        from httpcore._backends.auto import AutoBackend
+        from httpcore2._backends.auto import AutoBackend
 
         self._expected_host = _normalized_dns_name(expected_host)
         self._expected_port = int(expected_port)
@@ -69,7 +77,7 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
             _normalized_dns_name(host) != self._expected_host
             or int(port) != self._expected_port
         ):
-            raise httpcore.ConnectError(
+            raise httpcore2.ConnectError(
                 "MCP redirect or transport attempted an unapproved origin."
             )
         last_error: Exception | None = None
@@ -86,7 +94,7 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
                 last_error = exc
         if last_error is not None:
             raise last_error
-        raise httpcore.ConnectError("MCP endpoint has no approved network address.")
+        raise httpcore2.ConnectError("MCP endpoint has no approved network address.")
 
     async def connect_unix_socket(
         self,
@@ -94,14 +102,14 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         timeout: float | None = None,
         socket_options: Any = None,
     ) -> Any:
-        raise httpcore.ConnectError("MCP remote transports cannot open Unix sockets.")
+        raise httpcore2.ConnectError("MCP remote transports cannot open Unix sockets.")
 
     async def sleep(self, seconds: float) -> None:
         await self._backend.sleep(seconds)
 
 
-class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
-    """HTTPX transport that preserves TLS SNI while pinning the TCP address."""
+class _PinnedAsyncHTTPTransport(httpx2.AsyncHTTPTransport):
+    """HTTPX2 transport that preserves TLS SNI while pinning the TCP address."""
 
     def __init__(
         self,
@@ -117,7 +125,7 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
             _normalized_dns_name(expected_host),
             int(expected_port),
         )
-        # HTTPX does not expose a resolver hook. HTTP Core does, and retains the
+        # HTTPX2 does not expose a resolver hook. httpcore2 does, and retains the
         # original URL host for Host and TLS SNI while this backend pins TCP.
         self._pool._network_backend = _PinnedAsyncNetworkBackend(
             expected_host=expected_host,
@@ -125,7 +133,7 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
             addresses=addresses,
         )
 
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         request_origin = (
             request.url.scheme.lower(),
             _normalized_dns_name(request.url.host),
@@ -135,7 +143,7 @@ class _PinnedAsyncHTTPTransport(httpx.AsyncHTTPTransport):
             ),
         )
         if request_origin != self._expected_origin:
-            raise httpx.ConnectError(
+            raise httpx2.ConnectError(
                 "MCP redirect attempted an unapproved origin.",
                 request=request,
             )
@@ -154,10 +162,10 @@ def _pinned_http_client_factory(
 
     def create_client(
         headers: dict[str, str] | None = None,
-        timeout: httpx.Timeout | None = None,
-        auth: httpx.Auth | None = None,
-    ) -> httpx.AsyncClient:
-        return httpx.AsyncClient(
+        timeout: httpx2.Timeout | None = None,
+        auth: httpx2.Auth | None = None,
+    ) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
             headers=headers,
             timeout=timeout,
             auth=auth,
@@ -186,7 +194,7 @@ async def _streamable_http_transport(
 ):
     client = httpx_client_factory(
         headers=headers,
-        timeout=httpx.Timeout(timeout, read=sse_read_timeout),
+        timeout=httpx2.Timeout(timeout, read=sse_read_timeout),
     )
     async with client:
         async with streamable_http_client(
@@ -197,117 +205,7 @@ async def _streamable_http_transport(
             yield streams
 
 
-def _same_origin_endpoint(url: str, endpoint_path: str) -> str:
-    """The POST endpoint an SSE server announces; it must share the connection's origin."""
-
-    endpoint_url = urljoin(url, endpoint_path)
-    source = urlparse(url)
-    endpoint = urlparse(endpoint_url)
-    if source.netloc != endpoint.netloc or source.scheme != endpoint.scheme:
-        raise ValueError(
-            "MCP SSE endpoint origin does not match "
-            f"the connection origin: {endpoint_url}"
-        )
-    return endpoint_url
-
-
 @asynccontextmanager
-async def _fail_fast_sse_client(
-    url: str,
-    headers: dict[str, Any] | None = None,
-    timeout: float = 5,
-    sse_read_timeout: float = 60 * 5,
-    httpx_client_factory: McpHttpClientFactory = create_mcp_http_client,
-    auth: httpx.Auth | None = None,
-):
-    """Open an MCP SSE transport that fails pending calls when POST delivery fails.
-
-    The MCP Python SDK logs and swallows exceptions from its SSE ``post_writer``.
-    That leaves the event stream open and any corresponding JSON-RPC request
-    waiting forever. This transport preserves the upstream wire behavior while
-    delivering the POST exception to the session and closing its read stream so
-    Strands can return a tool error immediately.
-    """
-    read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
-    write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
-
-    async with anyio.create_task_group() as task_group:
-        try:
-            async with httpx_client_factory(
-                headers=headers,
-                auth=auth,
-                timeout=httpx.Timeout(timeout, read=sse_read_timeout),
-            ) as client:
-                async with aconnect_sse(client, "GET", url) as event_source:
-                    event_source.response.raise_for_status()
-
-                    async def sse_reader(
-                        task_status: TaskStatus[str] = anyio.TASK_STATUS_IGNORED,
-                    ) -> None:
-                        try:
-                            async for event in event_source.aiter_sse():
-                                if event.event == "endpoint":
-                                    task_status.started(_same_origin_endpoint(url, event.data))
-                                    continue
-
-                                if event.event != "message" or not event.data:
-                                    continue
-                                try:
-                                    message = SessionMessage(
-                                        sdk_compat.parse_jsonrpc_message(event.data)
-                                    )
-                                except Exception as exc:
-                                    LOGGER.exception("Unable to parse MCP SSE message")
-                                    await read_stream_writer.send(exc)
-                                    continue
-                                await read_stream_writer.send(message)
-                        except SSEError:
-                            LOGGER.exception("MCP SSE reader failed")
-                            raise
-                        except Exception as exc:
-                            LOGGER.exception("MCP SSE reader failed")
-                            await read_stream_writer.send(exc)
-                        finally:
-                            await read_stream_writer.aclose()
-
-                    async def post_writer(endpoint_url: str) -> None:
-                        try:
-                            async with write_stream_reader:
-                                async for session_message in write_stream_reader:
-                                    response = await client.post(
-                                        endpoint_url,
-                                        json=session_message.message.model_dump(
-                                            by_alias=True,
-                                            mode="json",
-                                            exclude_none=True,
-                                        ),
-                                    )
-                                    response.raise_for_status()
-                        except Exception as exc:
-                            LOGGER.exception(
-                                "MCP SSE POST failed; closing the session",
-                                extra={"mcp_endpoint_url": endpoint_url},
-                            )
-                            # The active ClientSession normally consumes this
-                            # immediately. Bound the notification in case it has
-                            # already closed so transport teardown cannot hang.
-                            with anyio.move_on_after(1, shield=True):
-                                await read_stream_writer.send(exc)
-                            await read_stream_writer.aclose()
-                        finally:
-                            await write_stream.aclose()
-
-                    endpoint_url = await task_group.start(sse_reader)
-                    task_group.start_soon(post_writer, endpoint_url)
-                    try:
-                        yield read_stream, write_stream
-                    finally:
-                        task_group.cancel_scope.cancel()
-        finally:
-            await read_stream_writer.aclose()
-            await write_stream.aclose()
-
-
 async def _websocket_client(
     url: str,
     *,
@@ -425,22 +323,11 @@ def build_mcp_transport(server_config: Mapping[str, Any]):
             )
         )
 
-    if transport == "sse":
-        server_url = _remote_server_url(server_config, transport_label="sse")
-        httpx_client_factory = (
-            _pinned_http_client_factory(
-                endpoint=server_url,
-                addresses=pinned_addresses,
-            )
-            if pinned_addresses
-            else create_mcp_http_client
-        )
-        return lambda: _fail_fast_sse_client(
-            server_url,
-            headers=dict(server_config.get("headers") or {}) or None,
-            timeout=float(server_config.get("timeout", 5)),
-            sse_read_timeout=float(server_config.get("sse_read_timeout", 300)),
-            httpx_client_factory=httpx_client_factory,
+    if transport in {"sse", "legacy_sse", "legacy-sse"}:
+        raise ValueError(
+            "Legacy MCP SSE transport has been removed. Switch this MCP server to "
+            "'streamable_http', 'websocket', or 'stdio' "
+            "(for Crawl4AI, use transport: 'websocket' with ws://.../mcp/ws)."
         )
 
     if transport in {"streamable_http", "streamable-http"}:
@@ -478,7 +365,7 @@ def build_mcp_transport(server_config: Mapping[str, Any]):
 
     raise ValueError(
         f"Unsupported MCP transport '{server_config.get('transport')}'. "
-        "Supported values: stdio, sse, streamable_http, websocket."
+        "Supported values: stdio, streamable_http, websocket."
     )
 
 

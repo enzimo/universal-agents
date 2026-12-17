@@ -208,6 +208,7 @@ anyio==4.16.0 \
     #   anthropic
     #   google-genai
     #   httpx
+    #   httpx2
     #   litellm
     #   mcp
     #   openai
@@ -1292,6 +1293,7 @@ h11==0.16.0 \
     # via
     #   -c requirements.lock.txt
     #   httpcore
+    #   httpcore2
     #   uvicorn
 h2==4.4.1 \
     --hash=sha256:0e25f1462b23c9cb82d9eb02e28bc706dac2a68cb457c6a0d74d63c8a2a5d0e6 \
@@ -1334,6 +1336,13 @@ httpcore==1.0.9 \
     #   -r requirements.txt
     #   httpx
     #   python-telegram-bot
+httpcore2==2.18.1 \
+    --hash=sha256:102fedc5041ea203b7776445c5a3a41566d8225b030a4bb33cd9c7486645cd5e \
+    --hash=sha256:7efa2a2bb6ee1c499859276252e65083b7ac434f9781a96c9a6d7178b9eec252
+    # via
+    #   -c requirements.lock.txt
+    #   -r requirements.txt
+    #   httpx2
 httpx==0.28.1 \
     --hash=sha256:75e98c5f16b0f35b567856f597f06ff2270a374470a5c2392242528e3e3e42fc \
     --hash=sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad
@@ -1344,17 +1353,22 @@ httpx==0.28.1 \
     #   google-genai
     #   huggingface-hub
     #   litellm
-    #   mcp
     #   openai
     #   python-telegram-bot
     #   strands-agents
-httpx-sse==0.4.3 \
-    --hash=sha256:0ac1c9fe3c0afad2e0ebb25a934a59f4c7823b60792691f779fad2c5568830fc \
-    --hash=sha256:9b1ed0127459a66014aec3c56bebd93da3c1bc8bb6618c8082039a44889a755d
+httpx2==2.18.1 \
+    --hash=sha256:72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372 \
+    --hash=sha256:f88c9d269efd0b6ee4a8e646a58d2729e91deca8573c99b735de5c9623cb58d6
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
     #   mcp
+httpx2-jsfetch==1.0 ; sys_platform == 'emscripten' \
+    --hash=sha256:70a0e3eabfef7cce5ad9c629f7d01ca05e418f586646f4ddf14782e4c1454c60 \
+    --hash=sha256:cb916b707601e69a07721aabc8f3f6659be3a6893bc1ff5c6f9e02241df2da32
+    # via
+    #   -c requirements.lock.txt
+    #   httpx2
 huggingface-hub==1.28.0 \
     --hash=sha256:46a2e950c09234de54093d587d1675382f0d08dbd600d9fb599b5932f5b2c6cb \
     --hash=sha256:58a8bacb03072edfc38067065e9dc24bbb34805410fcd36a1632de0b329660bb
@@ -1376,6 +1390,7 @@ idna==3.22 \
     #   -c requirements.lock.txt
     #   anyio
     #   httpx
+    #   httpx2
     #   requests
     #   yarl
 importlib-metadata==8.9.0 \
@@ -1836,13 +1851,19 @@ markupsafe==3.0.4 \
     #   -c requirements.lock.txt
     #   jinja2
     #   mkdocs
-mcp==1.30.0 \
-    --hash=sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4 \
-    --hash=sha256:666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0
+mcp==2.3.0 \
+    --hash=sha256:8b147a50441cf059dc88c684e0aeed3687f0aa0f39c6cde7b90330effd2b34d8 \
+    --hash=sha256:dd0c44c089d16453e8ae31a3877a0054d7a2314caaa81f5e0541b9b1734b2377
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
     #   strands-agents
+mcp-types==2.3.0 \
+    --hash=sha256:968efdbdaedfab06adae40d378a34395f1090c5921d4be3c9cde283aaf76d91d \
+    --hash=sha256:d1e46549edb35ee19a94940fcee6d1addd7e589ab7ea92dda83f5d84781fc362
+    # via
+    #   -c requirements.lock.txt
+    #   mcp
 mdurl==0.1.2 \
     --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8 \
     --hash=sha256:bb413d29f5eea38f31dd4754dd7377d4465116fb207585f97bf925588687c1ba
@@ -2204,6 +2225,7 @@ opentelemetry-api==1.46.1 \
     --hash=sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5
     # via
     #   -c requirements.lock.txt
+    #   mcp
     #   opentelemetry-exporter-http-transport
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-instrumentation
@@ -2585,6 +2607,7 @@ pydantic==2.14.4 \
     #   google-genai
     #   litellm
     #   mcp
+    #   mcp-types
     #   openai
     #   pydantic-settings
     #   strands-agents
@@ -2738,7 +2761,6 @@ pydantic-settings==2.16.4 \
     # via
     #   -c requirements.lock.txt
     #   litellm
-    #   mcp
 pygments==2.21.0 \
     --hash=sha256:2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9 \
     --hash=sha256:610ca751c9bc2492b38eb9a38a7fbc93edbbb2d7182edaf34e66ae493dee5c8c
@@ -3352,9 +3374,9 @@ starlette==1.10.0 \
     #   -c requirements.lock.txt
     #   mcp
     #   sse-starlette
-strands-agents==1.69.0 \
-    --hash=sha256:591f4da5407a7635793c09af3e1fc4ed351a0c4737e01126c4f2632e99962977 \
-    --hash=sha256:6b814764e8679ca609b5d09df3cd8ce442cdd09f5c8d3bccecbed48ca24854b9
+strands-agents==1.70.0 \
+    --hash=sha256:8bb960c7b7d9f4d75ef3478e442d658714cf640f3c4c611605613b0309f29691 \
+    --hash=sha256:afa50b443a4d39f012c068b061fb47fa5c7a4f48bd63450c4fc11c4090c487cb
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
@@ -3551,6 +3573,13 @@ tqdm==4.70.1 \
     #   -c requirements.lock.txt
     #   huggingface-hub
     #   openai
+truststore==0.10.5 \
+    --hash=sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd \
+    --hash=sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c
+    # via
+    #   -c requirements.lock.txt
+    #   httpcore2
+    #   httpx2
 twilio==9.14.0 \
     --hash=sha256:a145d2ffc9da69b6604c01b5e52a86c5eddeddd8a3d8a6f827858e8b420f380d \
     --hash=sha256:ad8a10de9036a0dbb2392cd04a78cfe5ae5e386424c4163217bdc0809fd378e6
@@ -3577,9 +3606,11 @@ typing-extensions==4.16.0 \
     #   anyio
     #   cyclonedx-python-lib
     #   google-genai
+    #   httpx2
     #   huggingface-hub
     #   litellm
     #   mcp
+    #   mcp-types
     #   mypy
     #   openai
     #   opentelemetry-api

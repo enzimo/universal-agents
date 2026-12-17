@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Final, Iterator
 from pydantic import BaseModel, Field, JsonValue, ValidationError
 
 from runtime_settings.interactive_apps import RETIRED_UA_ATTACHMENTS_SETTINGS
+from runtime_settings.mcp import RETIRED_LEGACY_SSE_SETTINGS
 from runtime_settings.retired_concurrency import RETIRED_CONCURRENCY_SETTING
 from runtime_settings.transport import (
     CREDENTIAL_LIFETIME_SETTING,
@@ -164,7 +165,8 @@ class SettingsSection:
     # 31: transport.tls (ca_cert_path, client_cert_path, client_key_path, check_hostname) joined it; not carried (_INSTALLATION_SETTINGS).
     # 32: activity_collector.preview_max_chars (default 512), debug_preview_enabled (default False),
     #     debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True) joined it.
-    schema_version: ClassVar[int] = 32
+    # 33: retired mcp.legacy_sse settings left it (legacy MCP SSE transport was removed).
+    schema_version: ClassVar[int] = 33
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -905,16 +907,19 @@ __all__ = [
 # V32 added activity_collector.preview_max_chars (default 512), debug_preview_enabled (default
 # False), debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True); older
 # exports omit them and take their defaults while explicit choices travel unchanged.
+# V33 removed retired mcp.legacy_sse settings (legacy MCP SSE transport was retired); older
+# exports drop those keys on import.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 32 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 33 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
         RETIRED_CONCURRENCY_SETTING,
         *RETIRED_UA_ATTACHMENTS_SETTINGS,
         *RETIRED_NATS_AUTH_SETTINGS,
+        *RETIRED_LEGACY_SSE_SETTINGS,
     }
     upgraded: SectionRecords = []
     for record in records:
@@ -927,6 +932,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

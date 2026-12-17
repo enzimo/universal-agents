@@ -12,9 +12,8 @@ line is feature-probed rather than version-parsed, pure renames are resolved
 once, and ``MCP_V2`` is checked only where behavior differs. Both branches were
 checked against mcp 1.30 and 2.1.
 
-Not covered: the address-pinning HTTP transport in ``mcp_control.transports``
-is built on ``httpx`` and the SDK's 1.x client factory; 2.x uses ``httpx2``,
-so the move ports that transport (TODO "mcp 2.x").
+The address-pinning HTTP transport in ``mcp_control.transports`` builds
+``httpx2`` clients for MCP 2.x ``streamable_http_client``.
 """
 
 from __future__ import annotations
