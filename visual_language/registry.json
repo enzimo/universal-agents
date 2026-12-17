@@ -282,7 +282,7 @@
     "figure": {
       "label": "Figure",
       "fence": "ua-figure",
-      "description": "Embedded raster data-URI image with alt text and optional caption.",
+      "description": "Embedded base64 raster data-URI image with alt text and optional caption. On knowledge pages the embedded image counts toward the page body limit (roughly 17 KB under the default 24,000-character limit); generated sites are not bound by the page body limit.",
       "fields": {
         "src": {
           "type": "image_src",

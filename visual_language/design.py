@@ -7,8 +7,14 @@ Front matter is defined narrowly (C07):
   ``front_matter_max_bytes`` (8192 bytes)
 - Content that parses as a YAML mapping under the pinned failsafe subset
 
-Anything else (including a page that opens with a Markdown horizontal rule
-``---``) is treated as ordinary page text and is never refused.
+A bounded ``--- ... ---`` block that violates the failsafe YAML subset (for
+example anchors, aliases, explicit tags, duplicate keys, disallowed control or
+Unicode line-break characters, lone surrogates, or excessive depth/items) is
+reported as unreadable front matter rather than raising during parsing (C15).
+``validate_page_design`` refuses an unreadable block only when it contains a
+top-level ``design`` key, so existing pages with unrelated front matter remain
+editable; ``strip_front_matter`` hides unreadable blocks on display and
+``merge_front_matter`` emits a single exporter block.
 """
 
 from __future__ import annotations
@@ -26,11 +32,23 @@ import yaml
 from visual_language.yaml_subset import (
     YamlSubsetError,
     parse_yaml_mapping_or_none,
+    strip_ascii_whitespace,
+    utf8_byte_length,
 )
 
 _REGISTRY_PATH = Path(__file__).resolve().parent / "registry.json"
 _DELIM_RE = re.compile(r"^---[ \t]*$")
 _TOP_DESIGN_KEY_RE = re.compile(r"""^(?:design|"design"|'design')[ \t]*:(.*)$""")
+_TOP_OR_EXPLICIT_DESIGN_RE = re.compile(
+    r"""^(?:(?:design|"design"|'design')[ \t]*:|\?[ \t]+(?:design|"design"|'design')(?:[ \t]*(?:#.*)?$))"""
+)
+_FLOW_DESIGN_KEY_RE = re.compile(
+    r"""(?:^|[{,])[ \t]*(?:design|"design"|'design')[ \t]*:"""
+)
+_UNSAFE_REWRITE_MESSAGE = (
+    "This page's front matter is written in a form the Design panel cannot change safely. "
+    "Edit the design: lines in the Markdown source."
+)
 
 
 class DesignValidationError(ValueError):
@@ -77,6 +95,7 @@ class FrontMatterResult:
     body: str
     bom: str
     newline: str
+    unreadable_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,7 +111,10 @@ class _RawFrontMatterSplit:
 @lru_cache(maxsize=1)
 def load_registry() -> dict[str, Any]:
     """Load and cache the canonical shared visual-language registry."""
-    return json.loads(_REGISTRY_PATH.read_text(encoding="utf-8"))
+    loaded = json.loads(_REGISTRY_PATH.read_text(encoding="utf-8"))
+    if not isinstance(loaded, dict):
+        raise ValueError("Visual language registry must be a JSON object.")
+    return loaded
 
 
 def _split_lines_keepends(text: str) -> list[str]:
@@ -106,12 +128,9 @@ def _split_lines_keepends(text: str) -> list[str]:
     while idx < length:
         ch = text[idx]
         if ch == "\r":
-            if idx + 1 < length and text[idx + 1] == "\n":
-                lines.append(text[start : idx + 2])
-                idx += 2
-            else:
-                lines.append(text[start : idx + 1])
-                idx += 1
+            step = 2 if (idx + 1 < length and text[idx + 1] == "\n") else 1
+            lines.append(text[start : idx + step])
+            idx += step
             start = idx
         elif ch == "\n":
             lines.append(text[start : idx + 1])
@@ -142,6 +161,33 @@ def _line_ending_of(line: str) -> str:
     return ""
 
 
+def _strip_leading_blank_line(body: str) -> str:
+    if body.startswith("\r\n"):
+        return body[2:]
+    if body.startswith("\n"):
+        return body[1:]
+    return body
+
+
+def _find_closing_delimiter_index(
+    lines: list[str],
+    *,
+    max_lines: int,
+    max_bytes: int,
+) -> int | None:
+    block_bytes = 0
+    for idx in range(1, len(lines)):
+        line = lines[idx]
+        if _DELIM_RE.match(_strip_line_ending(line)):
+            return idx
+        if (idx - 1) >= max_lines:
+            return None
+        block_bytes += utf8_byte_length(line)
+        if block_bytes > max_bytes:
+            return None
+    return None
+
+
 def _split_leading_front_matter_raw(text: str) -> _RawFrontMatterSplit | None:
     """Locate a leading ``--- ... ---`` candidate within strict line and byte bounds."""
     if not isinstance(text, str) or not text:
@@ -158,41 +204,66 @@ def _split_leading_front_matter_raw(text: str) -> _RawFrontMatterSplit | None:
         return None
 
     limits = load_registry()["limits"]
-    max_lines = int(limits["front_matter_max_lines"])
-    max_bytes = int(limits["front_matter_max_bytes"])
+    close_idx = _find_closing_delimiter_index(
+        lines,
+        max_lines=int(limits["front_matter_max_lines"]),
+        max_bytes=int(limits["front_matter_max_bytes"]),
+    )
+    if close_idx is None:
+        return None
+    return _RawFrontMatterSplit(
+        bom=bom,
+        newline="\r\n" if first_ending == "\r\n" else "\n",
+        open_line=first_line,
+        raw_block="".join(lines[1:close_idx]),
+        close_line=lines[close_idx],
+        body="".join(lines[close_idx + 1 :]),
+    )
 
-    block_lines: list[str] = []
-    block_bytes = 0
-    for idx in range(1, len(lines)):
-        line = lines[idx]
-        if _DELIM_RE.match(_strip_line_ending(line)):
-            raw_block = "".join(block_lines)
-            body = "".join(lines[idx + 1 :])
-            newline = "\r\n" if first_ending == "\r\n" else "\n"
-            return _RawFrontMatterSplit(
-                bom=bom,
-                newline=newline,
-                open_line=first_line,
-                raw_block=raw_block,
-                close_line=line,
-                body=body,
-            )
-        if len(block_lines) >= max_lines:
-            return None
-        block_bytes += len(line.encode("utf-8"))
-        if block_bytes > max_bytes:
-            return None
-        block_lines.append(line)
-    return None
+
+def _leading_indent(line: str) -> int:
+    count = 0
+    for ch in line:
+        if ch in (" ", "\t"):
+            count += 1
+        else:
+            break
+    return count
+
+
+def _raw_block_mentions_design_key(raw_block: str) -> bool:
+    """Return True when an unreadable front-matter block defines a top-level ``design`` key."""
+    meaningful: list[str] = []
+    for raw_line in _split_lines_keepends(raw_block):
+        plain = _strip_line_ending(raw_line)
+        trimmed = strip_ascii_whitespace(plain)
+        if not trimmed or trimmed.startswith("#"):
+            continue
+        meaningful.append(plain)
+    if not meaningful:
+        return False
+    first_trimmed = strip_ascii_whitespace(meaningful[0])
+    if first_trimmed.startswith("{"):
+        return bool(_FLOW_DESIGN_KEY_RE.search(" ".join(meaningful)))
+    min_indent = min(_leading_indent(line) for line in meaningful)
+    for line in meaningful:
+        if _leading_indent(line) != min_indent:
+            continue
+        candidate = line[min_indent:].lstrip("\ufeff")
+        if _TOP_OR_EXPLICIT_DESIGN_RE.match(candidate):
+            return True
+    return False
 
 
 def parse_front_matter(text: str) -> FrontMatterResult:
-    """Parse leading YAML front matter if present and a valid failsafe mapping.
+    """Parse leading YAML front matter into absent, valid, or unreadable states.
 
-    Raises ``DesignValidationError`` when a bounded front-matter mapping uses
-    forbidden YAML features (anchors, aliases, tags, duplicate keys, or
-    excessive nesting). Pages without front matter or opening with a Markdown
-    horizontal rule return ``has_front_matter=False`` and the untouched text.
+    - No bounded ``--- ... ---`` mapping (or ordinary prose/horizontal rule):
+      ``has_front_matter=False, unreadable_reason=None``.
+    - Valid failsafe YAML mapping: ``has_front_matter=True, unreadable_reason=None``.
+    - Bounded block that violates the failsafe YAML subset (anchors, aliases,
+      tags, duplicate keys, disallowed characters, or exceeded limits):
+      ``has_front_matter=True, unreadable_reason=<plain reason>, data={}``.
     """
     source = str(text or "")
     bom = "\ufeff" if source.startswith("\ufeff") else ""
@@ -206,6 +277,7 @@ def parse_front_matter(text: str) -> FrontMatterResult:
             body=source,
             bom=bom,
             newline=newline,
+            unreadable_reason=None,
         )
 
     limits = load_registry()["limits"]
@@ -215,9 +287,18 @@ def parse_front_matter(text: str) -> FrontMatterResult:
             max_bytes=int(limits["front_matter_max_bytes"]),
             max_depth=int(limits["yaml_max_depth"]),
             max_nodes=int(limits["yaml_max_nodes"]),
+            allow_leading_bom=False,
         )
     except YamlSubsetError as exc:
-        raise DesignValidationError(f"Invalid page front matter: {exc}") from exc
+        return FrontMatterResult(
+            has_front_matter=True,
+            raw_front_matter=raw.raw_block,
+            data={},
+            body=raw.body,
+            bom=raw.bom,
+            newline=raw.newline,
+            unreadable_reason=str(exc),
+        )
 
     if not is_mapping or parsed is None:
         return FrontMatterResult(
@@ -227,6 +308,7 @@ def parse_front_matter(text: str) -> FrontMatterResult:
             body=source,
             bom=bom,
             newline=newline,
+            unreadable_reason=None,
         )
 
     return FrontMatterResult(
@@ -236,27 +318,16 @@ def parse_front_matter(text: str) -> FrontMatterResult:
         body=raw.body,
         bom=raw.bom,
         newline=raw.newline,
+        unreadable_reason=None,
     )
 
 
 def strip_front_matter(text: str) -> str:
-    """Return ``text`` without a valid leading front-matter block.
-
-    If a legacy page carries malformed front matter that fails strict subset
-    checks, returns ``text`` unchanged rather than raising during display.
-    """
-    try:
-        parsed = parse_front_matter(text)
-    except DesignValidationError:
-        return str(text or "")
+    """Return ``text`` without a leading front-matter block (readable or unreadable)."""
+    parsed = parse_front_matter(text)
     if not parsed.has_front_matter:
         return parsed.body
-    body = parsed.body
-    if body.startswith("\r\n"):
-        return body[2:]
-    if body.startswith("\n"):
-        return body[1:]
-    return body
+    return _strip_leading_blank_line(parsed.body)
 
 
 def _format_choices(names: Any) -> str:
@@ -290,12 +361,12 @@ def _validate_design_mapping(raw_design: Any, *, context_label: str) -> PageDesi
         if field not in raw_design:
             return default
         value = raw_design[field]
-        if not isinstance(value, str) or not value.strip():
+        if not isinstance(value, str) or not strip_ascii_whitespace(value):
             raise DesignValidationError(
                 f"{context_label} design '{field}' must be a non-empty name. "
                 f"Choose one of: {_format_choices(allowed.keys())}."
             )
-        cleaned = value.strip()
+        cleaned = strip_ascii_whitespace(value)
         if cleaned not in allowed:
             raise DesignValidationError(
                 f"Unknown {context_label.lower()} design {field} '{cleaned}'. "
@@ -322,23 +393,33 @@ def _validate_design_mapping(raw_design: Any, *, context_label: str) -> PageDesi
 def validate_page_design(body: str) -> PageDesign | None:
     """Validate optional ``design:`` front matter on a knowledge page write.
 
-    Returns ``None`` when the page has no front matter or no ``design`` key.
-    Raises ``DesignValidationError`` with a plain-language message when front
-    matter uses forbidden YAML features or ``design`` is not a valid mapping.
+    Returns ``None`` when the page has no front matter, no ``design`` key, or
+    unreadable legacy front matter that does not define a top-level ``design``
+    key (C15). Raises ``DesignValidationError`` with a plain-language message
+    when a ``design`` block is unreadable or invalid.
     """
     parsed = parse_front_matter(body)
-    if not parsed.has_front_matter or "design" not in parsed.data:
+    if not parsed.has_front_matter:
+        return None
+    if parsed.unreadable_reason is not None:
+        if _raw_block_mentions_design_key(parsed.raw_front_matter):
+            raise DesignValidationError(
+                f"Invalid page front matter: {parsed.unreadable_reason}"
+            )
+        return None
+    if "design" not in parsed.data:
         return None
     return _validate_design_mapping(parsed.data["design"], context_label="Page")
 
 
 def resolve_page_design_lenient(body: str) -> PageDesign | None:
     """Resolve a page's ``design:`` block for reading, ignoring unknown values."""
-    try:
-        parsed = parse_front_matter(body)
-    except DesignValidationError:
-        return None
-    if not parsed.has_front_matter or "design" not in parsed.data:
+    parsed = parse_front_matter(body)
+    if (
+        not parsed.has_front_matter
+        or parsed.unreadable_reason is not None
+        or "design" not in parsed.data
+    ):
         return None
     raw_design = parsed.data["design"]
     if not isinstance(raw_design, Mapping):
@@ -352,17 +433,16 @@ def resolve_page_design_lenient(body: str) -> PageDesign | None:
     layouts = registry["layouts"]
 
     raw_style = raw_design.get("style")
-    style = (
-        raw_style.strip()
-        if isinstance(raw_style, str) and raw_style.strip() in styles
-        else str(registry["default_style"])
-    )
+    cleaned_style = strip_ascii_whitespace(raw_style) if isinstance(raw_style, str) else ""
+    style = cleaned_style if cleaned_style in styles else str(registry["default_style"])
     defaults = styles[style]
 
     def _pick(field: str, allowed: Mapping[str, Any], fallback: str) -> str:
         val = raw_design.get(field)
-        if isinstance(val, str) and val.strip() in allowed:
-            return val.strip()
+        if isinstance(val, str):
+            cleaned = strip_ascii_whitespace(val)
+            if cleaned in allowed:
+                return cleaned
         return fallback
 
     return PageDesign(
@@ -388,27 +468,21 @@ def merge_front_matter_fields(
     """Merge page front matter with authoritative exporter fields.
 
     Returns ``(merged_fields, stripped_body)`` where exporter keys take
-    precedence and non-conflicting page keys (including ``design``) are
-    preserved in one front-matter block.
+    precedence and non-conflicting readable page keys (including ``design``)
+    are preserved in one front-matter block. Unreadable legacy front matter is
+    dropped from the exported block so the exported file still has exactly one
+    front-matter block (C15).
     """
     merged: dict[str, Any] = dict(exporter_fields)
-    try:
-        parsed = parse_front_matter(page_body)
-    except DesignValidationError:
-        return merged, str(page_body or "")
-
+    parsed = parse_front_matter(page_body)
     if not parsed.has_front_matter:
         return merged, parsed.body
 
-    for key, value in parsed.data.items():
-        if key not in merged:
-            merged[key] = value
-    body = parsed.body
-    if body.startswith("\r\n"):
-        body = body[2:]
-    elif body.startswith("\n"):
-        body = body[1:]
-    return merged, body
+    if parsed.unreadable_reason is None:
+        for key, value in parsed.data.items():
+            if key not in merged:
+                merged[key] = value
+    return merged, _strip_leading_blank_line(parsed.body)
 
 
 def merge_front_matter(exporter_fields: Mapping[str, Any], page_body: str) -> str:
@@ -418,89 +492,177 @@ def merge_front_matter(exporter_fields: Mapping[str, Any], page_body: str) -> st
     return f"---\n{dumped}---\n\n{body}"
 
 
+def _step_flow_char(
+    ch: str,
+    state: tuple[int, bool, bool, bool],
+) -> tuple[bool, tuple[int, bool, bool, bool]]:
+    """Advance one character of a YAML flow mapping scanner; returns ``(stop, next_state)``."""
+    brace_depth, in_single, in_double, escaped = state
+    if escaped:
+        return (False, (brace_depth, in_single, in_double, False))
+    if in_double:
+        return (False, (brace_depth, False, ch != '"', ch == "\\"))
+    if in_single:
+        return (False, (brace_depth, ch != "'", False, False))
+    if ch == "#":
+        return (True, state)
+    if ch == '"':
+        return (False, (brace_depth, False, True, False))
+    if ch == "'":
+        return (False, (brace_depth, True, False, False))
+    delta = 1 if ch == "{" else (-1 if ch == "}" else 0)
+    return (False, (brace_depth + delta, False, False, False))
+
+
+def _scan_flow_line_braces(
+    scan_line: str,
+    start_col: int,
+    brace_depth: int,
+    in_single: bool,
+    in_double: bool,
+) -> tuple[int, bool, bool]:
+    state = (brace_depth, in_single, in_double, False)
+    for ch in scan_line[start_col:]:
+        stop, state = _step_flow_char(ch, state)
+        if stop:
+            break
+    return state[0], state[1], state[2]
+
+
+def _scan_flow_mapping_end(lines: list[str], start_idx: int) -> int:
+    brace_depth = 0
+    in_single = False
+    in_double = False
+    scan_idx = start_idx
+    while scan_idx < len(lines):
+        scan_line = _strip_line_ending(lines[scan_idx])
+        start_col = scan_line.find(":") + 1 if scan_idx == start_idx else 0
+        brace_depth, in_single, in_double = _scan_flow_line_braces(
+            scan_line, start_col, brace_depth, in_single, in_double
+        )
+        scan_idx += 1
+        if brace_depth <= 0:
+            break
+    return scan_idx
+
+
+def _scan_indented_block_end(lines: list[str], start_idx: int) -> int:
+    last_indented = start_idx
+    for scan_idx in range(start_idx + 1, len(lines)):
+        candidate = _strip_line_ending(lines[scan_idx])
+        if not strip_ascii_whitespace(candidate):
+            continue
+        if candidate[0] in (" ", "\t"):
+            last_indented = scan_idx
+            continue
+        break
+    return last_indented + 1
+
+
 def _find_top_level_design_span(lines: list[str]) -> tuple[int, int] | None:
-    """Find ``[start, end)`` line indices for the top-level ``design:`` entry.
+    """Find ``[start, end)`` line indices for a column-0 ``design:`` entry.
 
     Only consumes lines strictly belonging to the ``design:`` key/value so
     comments and unrelated keys above and below survive byte for byte.
     """
-    count = len(lines)
-    idx = 0
-    while idx < count:
-        plain = _strip_line_ending(lines[idx])
+    for idx, line in enumerate(lines):
+        plain = _strip_line_ending(line)
         if not plain or plain[0] in (" ", "\t", "#", "-"):
-            idx += 1
             continue
         match = _TOP_DESIGN_KEY_RE.match(plain)
         if not match:
-            idx += 1
             continue
-
-        rest = match.group(1).strip()
-        # Strip inline comment from unquoted flow/empty check.
-        rest_no_comment = rest.split("#", 1)[0].strip() if not rest.startswith(('"', "'")) else rest
-
-        # Single-line or multi-line flow mapping: design: {style: studio}
+        rest = strip_ascii_whitespace(match.group(1))
+        rest_no_comment = (
+            strip_ascii_whitespace(rest.split("#", 1)[0])
+            if not rest.startswith(('"', "'"))
+            else rest
+        )
         if rest_no_comment.startswith("{"):
-            brace_depth = 0
-            in_single = False
-            in_double = False
-            scan_idx = idx
-            while scan_idx < count:
-                scan_line = _strip_line_ending(lines[scan_idx])
-                j = scan_line.find(":") + 1 if scan_idx == idx else 0
-                escaped = False
-                while j < len(scan_line):
-                    ch = scan_line[j]
-                    if escaped:
-                        escaped = False
-                    elif in_double:
-                        if ch == "\\":
-                            escaped = True
-                        elif ch == '"':
-                            in_double = False
-                    elif in_single:
-                        if ch == "'":
-                            in_single = False
-                    else:
-                        if ch == '"':
-                            in_double = True
-                        elif ch == "'":
-                            in_single = True
-                        elif ch == "#":
-                            break
-                        elif ch == "{":
-                            brace_depth += 1
-                        elif ch == "}":
-                            brace_depth -= 1
-                    j += 1
-                scan_idx += 1
-                if brace_depth <= 0:
-                    break
-            return (idx, scan_idx)
-
-        # Single-line scalar value (e.g. design: studio) with no nested block.
+            return (idx, _scan_flow_mapping_end(lines, idx))
         if rest_no_comment and rest_no_comment not in ("|", "|-", "|+", ">", ">-", ">+"):
             return (idx, idx + 1)
-
-        # Nested block mapping or block scalar: consume indented lines only,
-        # stopping before any trailing blank lines or column-0 comments/keys.
-        end = idx + 1
-        last_indented = idx
-        scan_idx = idx + 1
-        while scan_idx < count:
-            candidate = _strip_line_ending(lines[scan_idx])
-            if not candidate.strip():
-                scan_idx += 1
-                continue
-            if candidate[0] in (" ", "\t"):
-                last_indented = scan_idx
-                scan_idx += 1
-                continue
-            break
-        end = last_indented + 1
-        return (idx, end)
+        return (idx, _scan_indented_block_end(lines, idx))
     return None
+
+
+def _prepend_design_block(source: str, design: PageDesign) -> tuple[str, str]:
+    bom = "\ufeff" if source.startswith("\ufeff") else ""
+    without_bom = source[1:] if bom else source
+    nl = "\r\n" if "\r\n" in without_bom else "\n"
+    block = nl.join(["---", *design.to_yaml_lines(), "---"])
+    if not without_bom:
+        return f"{bom}{block}{nl}", ""
+    if without_bom.startswith(("\r\n", "\n")):
+        return f"{bom}{block}{nl}{without_bom}", without_bom
+    return f"{bom}{block}{nl}{nl}{without_bom}", f"{nl}{without_bom}"
+
+
+def _verify_rewritten_front_matter(
+    *,
+    original: FrontMatterResult,
+    candidate: str,
+    expected_design: PageDesign | None,
+    expected_body: str,
+) -> None:
+    """Re-parse a rewritten document and refuse if any front-matter invariant broke (C16)."""
+    other_keys = {key: value for key, value in original.data.items() if key != "design"}
+    after = parse_front_matter(candidate)
+
+    if expected_design is None:
+        if not other_keys:
+            if after.has_front_matter or after.body != expected_body:
+                raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+            return
+        if (
+            not after.has_front_matter
+            or after.unreadable_reason is not None
+            or "design" in after.data
+            or after.data != other_keys
+            or after.body != expected_body
+        ):
+            raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+        return
+
+    if not after.has_front_matter or after.unreadable_reason is not None:
+        raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+    after_other = {key: value for key, value in after.data.items() if key != "design"}
+    if after_other != other_keys or after.body != expected_body:
+        raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+    if after.data.get("design") != expected_design.to_dict():
+        raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+
+
+def _normalize_optional_design(
+    design: Mapping[str, Any] | PageDesign | None,
+) -> PageDesign | None:
+    if design is None:
+        return None
+    if isinstance(design, PageDesign):
+        return design
+    return _validate_design_mapping(design, context_label="Page")
+
+
+def _build_updated_front_matter_lines(
+    raw_lines: list[str],
+    replacement_lines: list[str],
+    *,
+    nl: str,
+    had_design_key: bool,
+) -> list[str] | None:
+    span = _find_top_level_design_span(raw_lines)
+    if span is not None:
+        start_idx, end_idx = span
+        return raw_lines[:start_idx] + replacement_lines + raw_lines[end_idx:]
+    if not replacement_lines:
+        if had_design_key:
+            raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
+        return None
+    updated = list(raw_lines)
+    if updated and not _line_ending_of(updated[-1]):
+        updated[-1] = f"{updated[-1]}{nl}"
+    updated.extend(replacement_lines)
+    return updated
 
 
 def rewrite_design_front_matter(
@@ -510,60 +672,55 @@ def rewrite_design_front_matter(
     """Rewrite or insert only the ``design:`` block in page front matter.
 
     Preserves BOM, CRLF/LF line endings, comments, and all unrelated keys above
-    and below byte for byte (C08).
+    and below byte for byte (C08). Re-parses and verifies the result before
+    returning so unusual YAML layouts or bound overflows raise a plain
+    ``DesignValidationError`` instead of corrupting the page (C16).
     """
     source = str(text or "")
-    normalized_design: PageDesign | None = None
-    if design is not None:
-        normalized_design = (
-            design
-            if isinstance(design, PageDesign)
-            else _validate_design_mapping(design, context_label="Page")
-        )
-
+    normalized_design = _normalize_optional_design(design)
     parsed = parse_front_matter(source)
-    raw = _split_leading_front_matter_raw(source) if parsed.has_front_matter else None
+    if parsed.unreadable_reason is not None:
+        raise DesignValidationError(_UNSAFE_REWRITE_MESSAGE)
 
+    raw = _split_leading_front_matter_raw(source) if parsed.has_front_matter else None
     if raw is None:
         if normalized_design is None:
             return source
-        bom = "\ufeff" if source.startswith("\ufeff") else ""
-        without_bom = source[1:] if bom else source
-        nl = "\r\n" if "\r\n" in without_bom else "\n"
-        block = nl.join(["---", *normalized_design.to_yaml_lines(), "---"])
-        if not without_bom:
-            return f"{bom}{block}{nl}"
-        sep = nl if without_bom.startswith(("\r\n", "\n")) else f"{nl}{nl}"
-        return f"{bom}{block}{sep}{without_bom}"
+        candidate, expected_body = _prepend_design_block(source, normalized_design)
+        _verify_rewritten_front_matter(
+            original=parsed,
+            candidate=candidate,
+            expected_design=normalized_design,
+            expected_body=expected_body,
+        )
+        return candidate
 
     nl = raw.newline
-    raw_lines = _split_lines_keepends(raw.raw_block)
-    span = _find_top_level_design_span(raw_lines)
     replacement_lines = (
         [f"{line}{nl}" for line in normalized_design.to_yaml_lines()]
         if normalized_design is not None
         else []
     )
+    new_lines = _build_updated_front_matter_lines(
+        _split_lines_keepends(raw.raw_block),
+        replacement_lines,
+        nl=nl,
+        had_design_key="design" in parsed.data,
+    )
+    if new_lines is None:
+        return source
 
-    if span is not None:
-        start_idx, end_idx = span
-        new_lines = raw_lines[:start_idx] + replacement_lines + raw_lines[end_idx:]
+    if not any(strip_ascii_whitespace(_strip_line_ending(line)) for line in new_lines):
+        candidate = f"{raw.bom}{_strip_leading_blank_line(raw.body)}"
+        expected_body = candidate
     else:
-        if not replacement_lines:
-            return source
-        new_lines = list(raw_lines)
-        if new_lines and not _line_ending_of(new_lines[-1]):
-            new_lines[-1] = f"{new_lines[-1]}{nl}"
-        new_lines.extend(replacement_lines)
+        candidate = f"{raw.bom}{raw.open_line}{''.join(new_lines)}{raw.close_line}{raw.body}"
+        expected_body = raw.body
 
-    # If removing `design:` leaves an empty front-matter block with no other
-    # lines or comments, remove the delimiters cleanly.
-    if not any(_strip_line_ending(line).strip() for line in new_lines):
-        body = raw.body
-        if body.startswith("\r\n"):
-            body = body[2:]
-        elif body.startswith("\n"):
-            body = body[1:]
-        return f"{raw.bom}{body}"
-
-    return f"{raw.bom}{raw.open_line}{''.join(new_lines)}{raw.close_line}{raw.body}"
+    _verify_rewritten_front_matter(
+        original=parsed,
+        candidate=candidate,
+        expected_design=normalized_design,
+        expected_body=expected_body,
+    )
+    return candidate

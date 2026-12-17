@@ -3,13 +3,16 @@
 Every scalar is decoded strictly as a string (no YAML 1.1 implicit typing of
 dates, sexagesimal times like ``12:30``, ``yes``/``no``, octal ``010``, or
 underscored integers like ``1_000``). Anchors, aliases, explicit tags,
-non-string mapping keys, multiple YAML documents, and duplicate keys are
-refused so Python and the browser parser agree identically on every input.
+directives, non-string mapping keys, multiple YAML documents, duplicate keys,
+and cross-version line-break or control characters (U+0085, U+2028, U+2029,
+non-leading BOM, lone surrogates, and control characters other than tab/CR/LF)
+are refused so Python and the browser parser agree identically on every input.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+import re
 from typing import Any
 
 import yaml
@@ -18,15 +21,46 @@ DEFAULT_MAX_BYTES = 8192
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_NODES = 500
 
+_ASCII_WHITESPACE = " \t\r\n"
+_DISALLOWED_YAML_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u0085\u2028\u2029\ud800-\udfff]"
+)
+
 
 class YamlSubsetError(ValueError):
     """Raised when YAML violates the pinned failsafe subset rules."""
 
 
-def _normalize_yaml_source(source: str) -> str:
+def strip_ascii_whitespace(value: str) -> str:
+    """Trim only ASCII space, tab, CR, and LF so Python and JS match identically."""
+    return value.strip(_ASCII_WHITESPACE)
+
+
+def utf8_byte_length(text: str) -> int:
+    """Count UTF-8 bytes without raising ``UnicodeEncodeError`` on lone surrogates."""
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _validate_and_normalize_yaml_source(
+    source: str,
+    *,
+    allow_leading_bom: bool,
+) -> str:
     text = source
-    if text.startswith("\ufeff"):
+    if allow_leading_bom and text.startswith("\ufeff"):
         text = text[1:]
+    if "\ufeff" in text:
+        raise YamlSubsetError("YAML block contains a misplaced byte-order mark.")
+    match = _DISALLOWED_YAML_CHAR_RE.search(text)
+    if match is not None:
+        code = ord(match.group(0))
+        if 0xD800 <= code <= 0xDFFF:
+            raise YamlSubsetError("YAML block contains an invalid Unicode surrogate character.")
+        if code in (0x0085, 0x2028, 0x2029):
+            raise YamlSubsetError(
+                "YAML block contains a non-standard Unicode line-break character."
+            )
+        raise YamlSubsetError("YAML block contains a disallowed control character.")
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text
@@ -109,6 +143,32 @@ class _SubsetEventParser:
             items.append(self.parse_value(item_event, depth))
 
 
+def _read_root_event(
+    events: Iterator[yaml.Event],
+    *,
+    require_mapping: bool,
+    syntax_error_returns_none: bool,
+) -> yaml.Event | None:
+    first = next(events)
+    if not isinstance(first, yaml.StreamStartEvent):
+        return None
+    doc_start = next(events)
+    if isinstance(doc_start, yaml.StreamEndEvent) or not isinstance(
+        doc_start, yaml.DocumentStartEvent
+    ):
+        return None
+    if doc_start.version is not None or doc_start.tags:
+        raise YamlSubsetError("YAML directives are not allowed.")
+    root_event = next(events)
+    if isinstance(root_event, yaml.DocumentEndEvent):
+        return None
+    if require_mapping and not isinstance(root_event, yaml.MappingStartEvent):
+        if syntax_error_returns_none:
+            return None
+        raise YamlSubsetError("YAML block must be a key-value mapping.")
+    return root_event
+
+
 def _parse_single_document(
     source: str,
     *,
@@ -117,33 +177,28 @@ def _parse_single_document(
     max_nodes: int,
     require_mapping: bool,
     syntax_error_returns_none: bool,
+    allow_leading_bom: bool,
 ) -> tuple[bool, Any]:
     if not isinstance(source, str):
         raise YamlSubsetError("YAML input must be a string.")
-    encoded_size = len(source.encode("utf-8"))
-    if encoded_size > max_bytes:
+    if utf8_byte_length(source) > max_bytes:
         raise YamlSubsetError(
             f"YAML block exceeds the maximum size of {max_bytes} bytes."
         )
 
-    normalized = _normalize_yaml_source(source)
+    normalized = _validate_and_normalize_yaml_source(
+        source,
+        allow_leading_bom=allow_leading_bom,
+    )
     try:
         events = iter(yaml.parse(normalized, Loader=yaml.BaseLoader))
-        first = next(events)
-        if not isinstance(first, yaml.StreamStartEvent):
+        root_event = _read_root_event(
+            events,
+            require_mapping=require_mapping,
+            syntax_error_returns_none=syntax_error_returns_none,
+        )
+        if root_event is None:
             return (False, None)
-        doc_start = next(events)
-        if isinstance(doc_start, yaml.StreamEndEvent):
-            return (False, None)
-        if not isinstance(doc_start, yaml.DocumentStartEvent):
-            return (False, None)
-        root_event = next(events)
-        if isinstance(root_event, yaml.DocumentEndEvent):
-            return (False, None)
-        if require_mapping and not isinstance(root_event, yaml.MappingStartEvent):
-            if syntax_error_returns_none:
-                return (False, None)
-            raise YamlSubsetError("YAML block must be a key-value mapping.")
 
         parser = _SubsetEventParser(
             events,
@@ -172,12 +227,14 @@ def parse_yaml_subset(
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = DEFAULT_MAX_NODES,
     require_mapping: bool = True,
+    allow_leading_bom: bool = True,
 ) -> Any:
     """Parse ``source`` under the pinned failsafe YAML subset.
 
     Raises ``YamlSubsetError`` on syntax errors, empty input, non-mapping roots
-    (when ``require_mapping=True``), anchors, aliases, tags, duplicate keys,
-    or exceeded size/depth/node limits.
+    (when ``require_mapping=True``), anchors, aliases, tags, directives,
+    duplicate keys, disallowed control/line-break characters, or exceeded
+    size/depth/node limits.
     """
     ok, value = _parse_single_document(
         source,
@@ -186,6 +243,7 @@ def parse_yaml_subset(
         max_nodes=max_nodes,
         require_mapping=require_mapping,
         syntax_error_returns_none=False,
+        allow_leading_bom=allow_leading_bom,
     )
     if not ok:
         raise YamlSubsetError("YAML block must be a non-empty mapping.")
@@ -198,6 +256,7 @@ def parse_yaml_mapping_or_none(
     max_bytes: int = DEFAULT_MAX_BYTES,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = DEFAULT_MAX_NODES,
+    allow_leading_bom: bool = False,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Parse a potential front-matter block as a failsafe YAML mapping.
 
@@ -205,9 +264,10 @@ def parse_yaml_mapping_or_none(
     or is ordinary text that does not parse as a YAML mapping (for example a
     page opening with a horizontal rule ``---``).
 
-    Raises ``YamlSubsetError`` when the root IS a YAML mapping that uses
-    forbidden features (anchors, aliases, tags, duplicate keys, multiple
-    documents, or exceeded bounds).
+    Raises ``YamlSubsetError`` when the block contains disallowed characters or
+    when the root IS a YAML mapping that uses forbidden features (anchors,
+    aliases, tags, directives, duplicate keys, multiple documents, or exceeded
+    bounds).
     """
     ok, value = _parse_single_document(
         source,
@@ -216,6 +276,7 @@ def parse_yaml_mapping_or_none(
         max_nodes=max_nodes,
         require_mapping=True,
         syntax_error_returns_none=True,
+        allow_leading_bom=allow_leading_bom,
     )
     if not ok:
         return (False, None)

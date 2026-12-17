@@ -18,14 +18,43 @@ from visual_language import (
     render_cover_svg,
     validate_component,
 )
+from visual_language.components import _mulberry32
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VL_DIR = REPO_ROOT / "visual_language"
 COMPONENTS_FIXTURE = VL_DIR / "fixtures" / "components.json"
+COVERS_FIXTURE = VL_DIR / "fixtures" / "covers.json"
 
 
 def _load_component_fixtures() -> dict:
     return json.loads(COMPONENTS_FIXTURE.read_text(encoding="utf-8"))
+
+
+def _load_cover_fixtures() -> dict:
+    return json.loads(COVERS_FIXTURE.read_text(encoding="utf-8"))
+
+
+def _parse_css_declarations(block_body: str) -> dict[str, str]:
+    decls: dict[str, str] = {}
+    for raw in block_body.split(";"):
+        entry = raw.strip()
+        if not entry or ":" not in entry:
+            continue
+        prop, value = entry.split(":", 1)
+        prop_clean = prop.strip()
+        if prop_clean.startswith("--"):
+            decls[prop_clean] = " ".join(value.split())
+    return decls
+
+
+def _extract_css_block(css: str, selector_substring: str) -> dict[str, str]:
+    idx = css.find(selector_substring)
+    assert idx != -1, f"Selector not found in visual_language.css: {selector_substring}"
+    brace_open = css.find("{", idx)
+    assert brace_open != -1
+    brace_close = css.find("}", brace_open)
+    assert brace_close != -1
+    return _parse_css_declarations(css[brace_open + 1 : brace_close])
 
 
 def test_registry_completeness_and_cross_references() -> None:
@@ -46,6 +75,10 @@ def test_registry_completeness_and_cross_references() -> None:
         assert len(style["light"]) == 2
         assert len(style["dark"]) == 2
 
+    # C22: Figure description documents the practical knowledge-page body limit.
+    fig_desc = registry["components"]["figure"]["description"]
+    assert "page body limit" in fig_desc.lower()
+
 
 def test_bundled_fonts_licenses_and_stylesheet_have_no_external_urls() -> None:
     registry = load_registry()
@@ -61,24 +94,100 @@ def test_bundled_fonts_licenses_and_stylesheet_have_no_external_urls() -> None:
         assert font_path.stat().st_size > 1000
         assert f'./fonts/{font["file"]}' in css
 
-    for family in ("Inter", "Fraunces", "Newsreader", "JetBrains Mono", "Instrument Serif", "Space Grotesk"):
+    for family in (
+        "Inter",
+        "Fraunces",
+        "Newsreader",
+        "JetBrains Mono",
+        "Instrument Serif",
+        "Space Grotesk",
+    ):
         assert family.lower().replace(" ", "-") in licenses.lower()
 
-    for style_id in registry["styles"]:
-        assert f'[data-vl-style="{style_id}"]' in css
-        assert f'[data-color-mode="dark"] [data-vl-style="{style_id}"]' in css
-    for accent_id in registry["accents"]:
-        assert f'[data-vl-accent="{accent_id}"]' in css
     for type_id in registry["types"]:
         assert f'[data-vl-type="{type_id}"]' in css
     for layout_id in registry["layouts"]:
         assert f'[data-vl-layout="{layout_id}"]' in css
     for comp_id in registry["components"]:
         assert f'[data-vl-component="{comp_id}"]' in css
-    assert ":root[data-vl-style]" in css
     assert '[data-vl-contrast="high"]' in css
     assert "@media (prefers-contrast: more)" in css
     assert "@media (prefers-color-scheme: dark)" in css
+
+
+def test_stylesheet_colors_swatches_dark_parity_and_site_mapping() -> None:
+    """Verify CSS tokens match registry.json and site/system dark rules stay in sync (C17, C21)."""
+    registry = load_registry()
+    css = (VL_DIR / "visual_language.css").read_text(encoding="utf-8")
+
+    # C17: Generated site mapping beats :root[data-color-mode="dark"] and maps warn/verify tokens.
+    site_map = _extract_css_block(css, 'html:root[data-color-mode="dark"][data-vl-style] {')
+    assert "--warn" in site_map
+    assert "--warn-bg" in site_map
+    assert "--verify-bg" in site_map
+
+    site_common = _extract_css_block(css, "html:root[data-vl-style],")
+    for token in (
+        "--paper",
+        "--panel",
+        "--panel-soft",
+        "--panel-strong",
+        "--ink",
+        "--muted",
+        "--line",
+        "--accent",
+        "--accent-strong",
+        "--accent-mid",
+        "--warn",
+        "--warn-bg",
+        "--verify-bg",
+    ):
+        assert token in site_common, f"Missing site mapping token: {token}"
+
+    # C17: Zero-specificity fallback derives component tokens from host page variables.
+    fallback = _extract_css_block(css, ":where(:root) {")
+    assert "--panel" in fallback["--vl-surface"]
+    assert "--ink" in fallback["--vl-ink"]
+    assert "--line" in fallback["--vl-rule"]
+    assert "--accent" in fallback["--vl-acc"]
+
+    # Base [data-vl-style] defaults must not carry :root[data-vl-style] (would out-weigh
+    # [data-vl-style="<name>"] on <html> in light mode).
+    assert "[data-vl-style],\n:root[data-vl-style]" not in css
+
+    # C21: Accent hex and on_accent match registry.json exactly.
+    for accent_id, accent_cfg in registry["accents"].items():
+        decls = _extract_css_block(css, f'[data-vl-accent="{accent_id}"]')
+        assert decls["--vl-acc"].lower() == accent_cfg["hex"].lower(), accent_id
+        assert decls["--vl-on-acc"].lower() == accent_cfg["on_accent"].lower(), accent_id
+
+    # C21: Style light/dark swatches match --vl-bg/--vl-ink, and dark vs system-dark match identically.
+    for style_id, style_cfg in registry["styles"].items():
+        light_decls = _extract_css_block(css, f'[data-vl-style="{style_id}"] {{')
+        dark_decls = _extract_css_block(
+            css,
+            f':is([data-color-mode="dark"] [data-vl-style="{style_id}"], [data-color-mode="dark"][data-vl-style="{style_id}"])',
+        )
+        system_dark_decls = _extract_css_block(
+            css,
+            f':is([data-color-mode="system"] [data-vl-style="{style_id}"], [data-color-mode="system"][data-vl-style="{style_id}"])',
+        )
+        assert light_decls["--vl-bg"].lower() == style_cfg["light"][0].lower(), style_id
+        assert light_decls["--vl-ink"].lower() == style_cfg["light"][1].lower(), style_id
+        assert dark_decls["--vl-bg"].lower() == style_cfg["dark"][0].lower(), style_id
+        assert dark_decls["--vl-ink"].lower() == style_cfg["dark"][1].lower(), style_id
+        assert dark_decls == system_dark_decls, f"Dark vs system-dark drift in style {style_id}"
+
+    # C21: High-contrast dark rule exists for both dark and system modes with identical tokens.
+    hc_dark = _extract_css_block(
+        css,
+        ':is([data-color-mode="dark"][data-vl-contrast="high"] [data-vl-style],',
+    )
+    hc_system_dark = _extract_css_block(
+        css,
+        ':is([data-color-mode="system"][data-vl-contrast="high"] [data-vl-style],',
+    )
+    assert hc_dark == hc_system_dark
 
 
 @pytest.mark.parametrize(
@@ -106,12 +215,25 @@ def test_component_valid_fixtures(case: dict) -> None:
 
 @pytest.mark.parametrize(
     "case",
+    _load_component_fixtures()["data_trim_cases"],
+    ids=lambda c: c["id"],
+)
+def test_component_ascii_trim_fixtures(case: dict) -> None:
+    normalized = validate_component(case["kind"], case["data"])
+    assert normalized == case["expected_data"]
+
+
+@pytest.mark.parametrize(
+    "case",
     _load_component_fixtures()["refused_cases"],
     ids=lambda c: c["id"],
 )
 def test_component_refused_fixtures(case: dict) -> None:
     with pytest.raises(ComponentValidationError) as exc_info:
-        parse_component_yaml(case["kind"], case["source"])
+        if "source" in case:
+            parse_component_yaml(case["kind"], case["source"])
+        else:
+            validate_component(case["kind"], case["data"])
     assert case["expect_error"] in str(exc_info.value)
 
 
@@ -169,8 +291,23 @@ def test_safe_link_href_parity() -> None:
         "/\\evil.example/x",
         "\\evil.example/x",
         "https://example.org/\x00bad",
+        "\ufeffjavascript:alert(1)",
+        "\u00a0https://example.org",
+        "\u0085/docs",
+        "\u001f/docs",
     ):
         assert not is_safe_link_href(bad), bad
+
+
+@pytest.mark.parametrize(
+    "case",
+    _load_cover_fixtures()["prng_cases"],
+    ids=lambda c: c["seed"] or "<empty>",
+)
+def test_cover_prng_matches_shared_demo_fixture(case: dict) -> None:
+    rand = _mulberry32(case["seed"])
+    actual = [rand() for _ in case["values"]]
+    assert actual == case["values"]
 
 
 def test_cover_svg_generation_is_deterministic_and_local_only() -> None:

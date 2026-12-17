@@ -76,9 +76,31 @@
   font-display: swap;
 }
 
+/* ---------------- Fallback tokens when no [data-vl-style] is set (C17) ---------------- */
+/* Zero-specificity :where(:root) yields to every style block and derives light/dark
+   component surfaces from the host page's variables (generated site or /knowledge). */
+:where(:root) {
+  --vl-ui: var(--kb-font-sans, "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+  --vl-mono: var(--kb-font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace);
+  --vl-f-display: var(--kb-font-sans, "Inter", system-ui, sans-serif);
+  --vl-f-body: var(--kb-font-sans, "Inter", system-ui, sans-serif);
+  --vl-bg: var(--paper, var(--kb-bg, #fbfaf7));
+  --vl-surface: var(--panel, var(--kb-surface, #ffffff));
+  --vl-ink: var(--ink, var(--kb-ink, #1b1a17));
+  --vl-muted: var(--muted, var(--kb-ink-muted, #625e55));
+  --vl-rule: var(--line, var(--kb-border, #e4e0d6));
+  --vl-rule-strong: var(--line, var(--kb-border-strong, #c9c3b5));
+  --vl-red: var(--kb-danger, #c2410c);
+  --vl-code-bg: var(--panel-soft, var(--kb-code-bg, #f3f1eb));
+  --vl-code-ink: var(--vl-ink);
+  --vl-acc: var(--accent, var(--kb-accent, #5b5bd6));
+  --vl-on-acc: #ffffff;
+  --vl-link: var(--accent-strong, var(--kb-accent, var(--vl-acc)));
+  --vl-radius: 12px;
+}
+
 /* ---------------- Base visual-language defaults ---------------- */
-[data-vl-style],
-:root[data-vl-style] {
+[data-vl-style] {
   --vl-ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --vl-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --vl-f-display: "Fraunces", Georgia, serif;
@@ -588,6 +610,20 @@
   --vl-link: #7cc4ff;
   --vl-canvas-pattern: none;
 }
+@media (prefers-color-scheme: dark) {
+  :is([data-color-mode="system"][data-vl-contrast="high"] [data-vl-style],
+      [data-color-mode="system"] [data-vl-contrast="high"][data-vl-style],
+      [data-color-mode="system"][data-vl-contrast="high"][data-vl-style]) {
+    --vl-bg: #000000;
+    --vl-surface: #0a0a0a;
+    --vl-ink: #ffffff;
+    --vl-muted: #e5e7eb;
+    --vl-rule: #ffffff;
+    --vl-rule-strong: #ffffff;
+    --vl-link: #7cc4ff;
+    --vl-canvas-pattern: none;
+  }
+}
 @media (prefers-contrast: more) {
   [data-vl-style] {
     --vl-rule: var(--vl-rule-strong);
@@ -596,11 +632,15 @@
 }
 
 /* ============================================================================
-   GENERATED SITE INTEGRATION (C10)
+   GENERATED SITE INTEGRATION (C10, C17)
    Maps visual-language tokens onto single_page_site_tools template variables so
    existing panels, cards, tables, and headers adopt the chosen style cleanly.
+   Uses html:root[...] specificity so the mapping beats the template's inline
+   :root[data-color-mode="dark"] rule regardless of link order.
    ============================================================================ */
-:root[data-vl-style] {
+html:root[data-vl-style],
+html:root[data-color-mode="light"][data-vl-style],
+html:root[data-color-mode="dark"][data-vl-style] {
   --paper: var(--vl-bg);
   --panel: var(--vl-surface);
   --panel-soft: color-mix(in oklab, var(--vl-surface) 88%, var(--vl-bg));
@@ -611,7 +651,15 @@
   --accent: var(--vl-acc);
   --accent-strong: var(--vl-link);
   --accent-mid: var(--vl-acc);
+  --warn: #9a5b13;
+  --warn-bg: color-mix(in oklab, #d18b0b 14%, var(--vl-surface));
+  --verify-bg: color-mix(in oklab, #1f9d55 14%, var(--vl-surface));
   --shadow: 0 18px 50px -24px rgba(0, 0, 0, 0.2);
+}
+html:root[data-color-mode="dark"][data-vl-style] {
+  --warn: #e6b86e;
+  --warn-bg: color-mix(in oklab, #e6b86e 18%, var(--vl-surface));
+  --verify-bg: color-mix(in oklab, #6fd396 18%, var(--vl-surface));
 }
 html[data-vl-style] {
   background-color: var(--vl-bg);

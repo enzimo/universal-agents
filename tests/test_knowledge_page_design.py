@@ -44,7 +44,14 @@ def test_front_matter_parse_fixtures(case: dict) -> None:
 
     parsed = parse_front_matter(case["source"])
     assert parsed.has_front_matter is case["has_front_matter"]
-    assert parsed.data == case["expected_data"]
+
+    if "unreadable_error" in case:
+        assert parsed.unreadable_reason is not None
+        assert case["unreadable_error"] in parsed.unreadable_reason
+        assert parsed.data == {}
+    else:
+        assert parsed.unreadable_reason is None
+        assert parsed.data == case["expected_data"]
 
     design = validate_page_design(case["source"])
     if case["expected_design"] is None:
@@ -55,6 +62,12 @@ def test_front_matter_parse_fixtures(case: dict) -> None:
 
     assert strip_front_matter(case["source"]) == case["expected_stripped_body"]
 
+    if "expected_export_blocks" in case:
+        exported = merge_front_matter({"title": "Exported", "slug": "page"}, case["source"])
+        assert exported.startswith("---\n")
+        assert exported.count("\n---\n") == case["expected_export_blocks"]
+        assert case["expected_stripped_body"] in exported
+
 
 @pytest.mark.parametrize(
     "case",
@@ -62,8 +75,43 @@ def test_front_matter_parse_fixtures(case: dict) -> None:
     ids=lambda c: c["id"],
 )
 def test_front_matter_rewrite_fixtures(case: dict) -> None:
+    if "expect_error" in case:
+        with pytest.raises(DesignValidationError) as exc_info:
+            rewrite_design_front_matter(case["source"], case["new_design"])
+        assert case["expect_error"] in str(exc_info.value)
+        return
+
     rewritten = rewrite_design_front_matter(case["source"], case["new_design"])
     assert rewritten == case["expected"]
+
+
+def test_lone_surrogate_in_front_matter_refused_plainly_without_unicode_encode_error() -> None:
+    # Unpaired surrogate without design: does not raise UnicodeEncodeError,
+    # accepted on write, hidden on strip, single block on export.
+    no_design = "---\ntitle: bad\ud800value\n---\n\nBody.\n"
+    parsed = parse_front_matter(no_design)
+    assert parsed.has_front_matter
+    assert parsed.unreadable_reason is not None
+    assert "surrogate" in parsed.unreadable_reason
+    assert validate_page_design(no_design) is None
+    assert strip_front_matter(no_design) == "Body.\n"
+    exported = merge_front_matter({"title": "T"}, no_design)
+    assert exported.count("\n---\n") == 1
+
+    # Unpaired surrogate with design: refused plainly as DesignValidationError.
+    with_design = "---\ndesign:\n  style: studio\ntitle: bad\ud800value\n---\n\nBody.\n"
+    with pytest.raises(DesignValidationError, match="surrogate"):
+        validate_page_design(with_design)
+
+
+def test_rewrite_refuses_8kb_overflow_and_unreadable_front_matter() -> None:
+    near_limit = f"---\nnote: {'a' * 8160}\n---\nBody.\n"
+    with pytest.raises(DesignValidationError, match="Design panel cannot change safely"):
+        rewrite_design_front_matter(near_limit, {"style": "studio"})
+
+    unreadable = "---\ntags: &t [a, b]\naliases: *t\n---\nBody.\n"
+    with pytest.raises(DesignValidationError, match="Design panel cannot change safely"):
+        rewrite_design_front_matter(unreadable, {"style": "studio"})
 
 
 def test_all_registry_styles_accents_covers_types_layouts_validate() -> None:
@@ -188,3 +236,6 @@ def test_yaml_subset_guards() -> None:
 
     with pytest.raises(YamlSubsetError, match="mapping keys must be strings"):
         parse_yaml_subset("? [a, b]\n: val\n")
+
+    with pytest.raises(YamlSubsetError, match="directives"):
+        parse_yaml_subset("%YAML 1.2\n---\na: 1\n")
