@@ -19,18 +19,15 @@ The bundled server runs strictly in NATS operator mode (decisions 88, 100, 106):
 
 from __future__ import annotations
 
-import http.client
-import io
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import shutil
-import socket
 import subprocess
 import time
-from typing import Mapping, MutableMapping, NamedTuple
+from typing import MutableMapping
 
 from custom_messages.wire.partitions import account_mappings, mapping_line
 from custom_transport.protocol1.nats_operator import (
@@ -45,37 +42,23 @@ from custom_transport.protocol1.nats_operator import (
 from custom_transport.protocol1.private_files import write_private_file as _write_private_bytes
 from env_secrets import PROCESS_NATS, environment_for
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.nats_service_config import (
+    BUNDLED_NATS_STORE_DIR_ENV,
+    INTERNAL_NATS_HOST,
+    INTERNAL_NATS_MONITOR_PORT,
+    INTERNAL_NATS_PORT,
+    NATS_LISTENING_MARKER,
+    NATS_PORT_TAKEN_RE,
+    NATS_READY_MARKER,
+    NATS_SERVERS_ENV,
+    NATS_URL_ENV,
+    local_nats_url,
+    read_nats_startup_output,
+    resolve_nats_service_root,
+)
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 
 
-INTERNAL_NATS_HOST = "127.0.0.1"
-INTERNAL_NATS_PORT = 4222
-INTERNAL_NATS_MONITOR_PORT = 8222
-# How long reading the bundled server's monitoring endpoint (bundled_running_room) may take in all:
-# connecting, asking and the whole reply, under one deadline. It is on the same machine, so an
-# answer takes milliseconds. This is the only bound on that wait: the Status page runs its storage
-# check in a worker thread with no time limit of its own.
-MONITOR_TIMEOUT_SECONDS = 2.0
-# The longest reply read from that endpoint, headers included. The bundled server's /varz reply is
-# a few kilobytes; a longer one is not that server answering, and is refused unread.
-MONITOR_REPLY_LIMIT_BYTES = 1 << 20
-LOCAL_NATS_ENABLED_ENV = "TEAM_LOCAL_NATS_ENABLED"
-NATS_URL_ENV = "NATS_URL"
-NATS_SERVERS_ENV = "NATS_SERVERS"
-# The bundled server's JetStream store folder (its ``-sd``), which ``start_local_nats``, and
-# nothing else, sets in the environment it is given, the one the runtime's processes get. The
-# bundled server sets no max_file_store, so at each start it takes three quarters of the free
-# space on that folder's disk, plus three quarters of what its streams already store there, as
-# its room, and the Status page measures that disk (``assistant_gateway.storage_capacity``). A hand-off to child processes, not a setting: both
-# launchers call ``start_local_nats`` (docker/launch_headless.py, and the bundle's
-# docker/run_bundle.py, which then hands the headless launcher TEAM_LOCAL_NATS_ENABLED=false),
-# so it is the one place that knows the server is the bundled one and where its store is. A
-# value from team.env, or from the bundle container's own environment, is dropped
-# (``drop_supplied_bundled_store_dir``). A headless launcher started directly cannot tell a
-# value its container set from one the bundle handed it, so ``bundled_nats_store_dir`` accepts
-# one only beside the bundled server's address; its own start of the server replaces any value.
-# The ``_DIR`` ending keeps it clear of the secret-name check.
-BUNDLED_NATS_STORE_DIR_ENV = "TEAM_BUNDLED_NATS_STORE_DIR"
 _AUTH_DIR_NAME = "auth"
 # FULL resolver JWT directory under the service root (persists operator-signed account updates).
 _JWT_DIR_NAME = "jwt"
@@ -87,24 +70,6 @@ CONTRACT_TRANSPORT_PATH = Path(__file__).resolve().parents[1] / "contracts" / "m
 _OPERATOR_JWT_FILE_NAME = "operator.jwt"
 _SERVER_CONFIG_FILE_NAME = "nats-server.conf"
 _LEGACY_CREDENTIALS_FILE_NAME = "credentials.json"
-
-
-def local_nats_url(host: str = INTERNAL_NATS_HOST, port: int = INTERNAL_NATS_PORT) -> str:
-    return f"nats://{host}:{port}"
-
-
-def env_bool(env: Mapping[str, str], key: str, default: bool) -> bool:
-    raw = str(env.get(key, "")).strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
-
-
-def local_nats_enabled_from_env(env: Mapping[str, str] | None = None, *, default: bool = True) -> bool:
-    values = os.environ if env is None else env
-    if LOCAL_NATS_ENABLED_ENV in values:
-        return env_bool(values, LOCAL_NATS_ENABLED_ENV, default)
-    return default
 
 
 def apply_local_nats_env(env: dict[str, str]) -> None:
@@ -132,144 +97,6 @@ def drop_supplied_bundled_store_dir(values: MutableMapping[str, str], *, source:
         )
 
 
-def bundled_nats_store_dir(env: Mapping[str, str], *, logger: logging.Logger | None = None) -> Path | None:
-    """The bundled NATS server's store folder when this process uses that server; None otherwise.
-
-    The folder counts only beside the bundled server's own address in both NATS_URL and
-    NATS_SERVERS, which both launchers set when they start that server. A folder beside any
-    other address, or one that is not an absolute path, is ignored with a warning, so the
-    Status page never measures a folder the server it uses does not keep its store in. The
-    addresses are not logged: an operator's address can carry a password. Absent, it gives
-    None without a log line; the caller says once that the room is not checked.
-    """
-
-    raw = str(env.get(BUNDLED_NATS_STORE_DIR_ENV) or "").strip()
-    if not raw:
-        return None
-    folder = Path(raw)
-    local = local_nats_url()
-    url = str(env.get(NATS_URL_ENV) or "").strip()
-    servers = [item.strip() for item in str(env.get(NATS_SERVERS_ENV) or "").split(",") if item.strip()]
-    bundled_address = url == local and servers == [local]
-    if bundled_address and folder.is_absolute():
-        return folder
-    (logger or logging.getLogger(__name__)).warning(
-        "Ignoring %s: this process does not use the bundled NATS server at %s, or the folder is not an "
-        "absolute path, so the Status page does not check the message server's room. "
-        "event=bundled_nats_marker_ignored folder=%s bundled_address=%s absolute=%s",
-        BUNDLED_NATS_STORE_DIR_ENV,
-        local,
-        raw,
-        bundled_address,
-        folder.is_absolute(),
-    )
-    return None
-
-
-class RunningRoom(NamedTuple):
-    """The bundled server's room as it runs and what its streams store, from one ``/varz`` reply.
-
-    Both from the same reply, so whether the server already refuses new messages compares two
-    figures taken at the same moment (``assistant_gateway.storage_capacity``).
-    """
-
-    room: int  # jetstream.config.max_storage: the room it took when it last started
-    stored: int  # jetstream.stats.storage: what its file streams store now, counted as NATS counts it
-
-
-def bundled_running_room(port: int | None = None, *, timeout: float = MONITOR_TIMEOUT_SECONDS) -> RunningRoom:
-    """The bundled server's room as it runs and what its streams store, from its ``/varz``.
-
-    The server takes its room once, when it starts (three quarters of the free space on its
-    store's disk plus three quarters of what its streams store, since its configuration sets no
-    max_file_store), and checks every new or changed stream against it until it starts again,
-    whatever the disk shows meanwhile; it refuses every new message once its streams store more
-    than that room. So these figures, not the disk, tell whether it refuses new streams or new
-    messages now (Status page, ``assistant_gateway.storage_capacity``). They come from the
-    loopback monitoring port ``start_local_nats`` always opens (``port`` for a test's own server),
-    read as ``_monitor_get`` reads it. Raises ``OSError`` when the endpoint does not answer in
-    time, answers other than 200 (a redirect included, which is not followed), answers at more than
-    ``MONITOR_REPLY_LIMIT_BYTES`` or with a reply that is not valid HTTP, and ``ValueError`` when the
-    reply is not JSON or lacks either figure as a whole number of 0 or more.
-    """
-
-    reply = json.loads(_monitor_get(INTERNAL_NATS_MONITOR_PORT if port is None else port, "/varz", timeout=timeout))
-    jetstream = reply.get("jetstream") if isinstance(reply, dict) else None
-    return RunningRoom(room=_varz_bytes(jetstream, "config", "max_storage"), stored=_varz_bytes(jetstream, "stats", "storage"))
-
-
-def _varz_bytes(jetstream: object, part: str, key: str) -> int:
-    """The byte figure ``jetstream.<part>.<key>`` of a ``/varz`` reply; ``ValueError`` when it is not a whole number of 0 or more."""
-
-    section = jetstream.get(part) if isinstance(jetstream, dict) else None
-    value = section.get(key) if isinstance(section, dict) else None
-    if type(value) is not int or value < 0:  # a JSON true is refused too
-        raise ValueError(f"the monitoring endpoint reports no jetstream.{part}.{key} (got {value!r})")
-    return value
-
-
-class _ReadReply:
-    """A reply already read in full, in the shape ``http.client.HTTPResponse`` reads from."""
-
-    def __init__(self, raw: bytes) -> None:
-        self._raw = raw
-
-    def makefile(self, *_args: object, **_kwargs: object) -> io.BytesIO:
-        return io.BytesIO(self._raw)
-
-
-def _monitor_get(port: int, path: str, *, timeout: float) -> bytes:
-    """The body of a GET of ``path`` on the loopback monitoring port, read within ``timeout`` in all.
-
-    The whole reply is read first, under one monotonic deadline and at most
-    ``MONITOR_REPLY_LIMIT_BYTES``, and only then parsed by ``http.client``. Its own connection
-    reads would wait up to the socket timeout at every step, so a reply sent a few bytes at a
-    time could hold the storage check far longer than the timeout. Nothing is followed (a
-    redirect is a reply that is not 200), and no HTTP proxy the environment names is used.
-    """
-
-    deadline = time.monotonic() + timeout
-    raw = bytearray()
-    with socket.create_connection((INTERNAL_NATS_HOST, port), timeout=timeout) as connection:
-        connection.settimeout(_time_left(deadline))
-        connection.sendall(
-            f"GET {path} HTTP/1.1\r\nHost: {INTERNAL_NATS_HOST}:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
-        )
-        while True:
-            connection.settimeout(_time_left(deadline))
-            chunk = connection.recv(65536)
-            if not chunk:  # the endpoint closed the connection: the reply is complete
-                break
-            raw += chunk
-            if len(raw) > MONITOR_REPLY_LIMIT_BYTES:
-                raise OSError(f"the monitoring endpoint's reply is longer than {MONITOR_REPLY_LIMIT_BYTES} bytes")
-    response = http.client.HTTPResponse(_ReadReply(bytes(raw)), method="GET")  # type: ignore[arg-type]
-    try:
-        response.begin()
-        body = response.read()
-    except http.client.HTTPException as exc:
-        # A reply cut off (a server stopping), or one that is not HTTP: the endpoint did not answer
-        # properly, so callers treat it as not answering.
-        raise OSError(f"the monitoring endpoint's reply is not valid HTTP: {type(exc).__name__}: {exc}") from exc
-    if response.status != 200:
-        raise OSError(f"the monitoring endpoint answered {response.status} {response.reason}")
-    return body
-
-
-def _time_left(deadline: float) -> float:
-    """The seconds left before ``deadline``; ``TimeoutError`` when none are."""
-
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise TimeoutError("the monitoring endpoint did not finish its reply in time")
-    return left
-
-
-def resolve_nats_service_root(env: Mapping[str, str] | None = None) -> Path:
-    values = dict(env or os.environ)
-    return Path(values.get("TEAM_NATS_SERVICE_ROOT") or "/data/services/nats").expanduser().resolve()
-
-
 def nats_log_tail(service_root: Path, *, max_files: int = 3, max_lines_per_file: int = 80) -> str:
     log_dir = service_root / "log"
     if not log_dir.exists():
@@ -288,29 +115,6 @@ def nats_log_tail(service_root: Path, *, max_files: int = 3, max_lines_per_file:
             rendered = "\n".join(lines[-max_lines_per_file:])
         sections.append(f"--- NATS log tail: {path} ---\n{rendered}")
     return "\n".join(sections)
-
-
-_LISTENING = "Listening for client connections on"
-_READY = "Server is ready"
-_PORT_TAKEN = re.compile(r"listen tcp (\S+): bind: address already in use")
-
-
-def _startup_output(startup_log_path: Path, offset: int, pid: int) -> str:
-    """The lines the server of this start wrote to the startup log every start appends to.
-
-    The offset drops what earlier starts wrote. A start of the same instance that overlaps
-    this one appends to the file at the same time, so its server's ready or "address
-    already in use" lines can follow the offset too. nats-server begins every log line
-    with ``[<pid>] ``, so only the lines of this start's server count. Lines without the
-    prefix (an error printed before the server's logger starts) matter only once the
-    server has exited, and that message carries the whole log tail.
-    """
-
-    prefix = f"[{pid}] "
-    with startup_log_path.open("rb") as log:
-        log.seek(offset)
-        text = log.read().decode("utf-8", errors="replace")
-    return "\n".join(line for line in text.splitlines() if line.startswith(prefix))
 
 
 def _port_taken_message(address: str, store_dir: Path) -> str:
@@ -359,15 +163,15 @@ def _wait_for_nats_ready(
     deadline = time.time() + timeout_seconds
     while True:
         code = process.poll()
-        output = _startup_output(startup_log_path, offset, process.pid)
+        output = read_nats_startup_output(startup_log_path, offset, process.pid)
         if code is not None:
-            taken = _PORT_TAKEN.search(output)
+            taken = NATS_PORT_TAKEN_RE.search(output)
             if taken is not None:
                 raise RuntimeError(_port_taken_message(taken.group(1), service_root / _STORE_DIR_NAME))
             raise RuntimeError(
                 f"NATS process exited before becoming ready with code {code}.\n{nats_log_tail(service_root)}"
             )
-        if _LISTENING in output and _READY in output and process.poll() is None:
+        if NATS_LISTENING_MARKER in output and NATS_READY_MARKER in output and process.poll() is None:
             return
         if time.time() >= deadline:
             logger.warning(

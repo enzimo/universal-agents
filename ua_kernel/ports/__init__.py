@@ -45,6 +45,14 @@ from ua_kernel.ports.team_transfer import (
     TeamTransferBrokerPort,
     TransferSectionSummary,
 )
+from ua_kernel.ports.upgrades import (
+    UPGRADE_PHASE_ORDER,
+    UpgradePhase,
+    UpgradeRegistryPort,
+    UpgradeStep,
+    UpgradeStepContext,
+    UpgradeStepResult,
+)
 
 __all__ = [
     "AccessCatalogPort",
@@ -75,5 +83,11 @@ __all__ = [
     "TeamImportGuardPort",
     "TeamTransferBrokerPort",
     "TransferSectionSummary",
+    "UPGRADE_PHASE_ORDER",
     "UnwiredPortError",
+    "UpgradePhase",
+    "UpgradeRegistryPort",
+    "UpgradeStep",
+    "UpgradeStepContext",
+    "UpgradeStepResult",
 ]

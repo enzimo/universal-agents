@@ -71,9 +71,7 @@ from custom_agents.otel_runtime import start_runtime_span
 from ua_kernel.provider_errors import (
     ProviderConnectivityError,
     ProviderTimeoutError,
-    is_provider_connectivity_error,
-    is_provider_overload_error,
-    is_provider_timeout_error,
+    classify_provider_error,
 )
 from custom_agents.reasoning_summary_recovery import (
     ReasoningSummaryRepair,
@@ -674,7 +672,7 @@ def _provider_overload_error_summary(
 
 
 def _provider_timeout_failure(error: BaseException) -> Optional[ProviderTimeoutError]:
-    if not is_provider_timeout_error(error):
+    if not classify_provider_error(error).timeout:
         return None
     return ProviderTimeoutError()
 
@@ -1447,10 +1445,10 @@ class LLMTurnExecutor:
         return any(marker in text for marker in markers)
 
     def _is_provider_overload_error(self, error: BaseException) -> bool:
-        return is_provider_overload_error(error)
+        return classify_provider_error(error).overload
 
     def _is_provider_connectivity_error(self, error: BaseException) -> bool:
-        return is_provider_connectivity_error(error)
+        return classify_provider_error(error).connectivity
 
     def _configured_provider_endpoint_host(self) -> Optional[str]:
         if str(self.settings.model_provider or "").strip().lower() != "litellm":
@@ -2331,7 +2329,8 @@ class LLMTurnExecutor:
             ):
                 # The task owner records and reports this classified failure once.
                 raise
-            if self._is_provider_connectivity_error(e):
+            classified = classify_provider_error(e)
+            if classified.connectivity:
                 connectivity_error = self._provider_connectivity_failure(e)
                 self.logger.error(
                     "[%s] event=model_provider_connectivity_failure task_id=%s provider=%s model_id=%s endpoint_host=%s error_type=%s",
@@ -2352,7 +2351,7 @@ class LLMTurnExecutor:
                 else None
             )
             if (
-                self._is_provider_overload_error(e)
+                classified.overload
                 and task_info is not None
                 and isinstance(turn.msg_content, Task)
                 and turn.msg_content.parent_task_id
@@ -2362,7 +2361,7 @@ class LLMTurnExecutor:
                 # (custom_agents.provider_limits).
                 await self.effects.handle_delegated_provider_limit(task_info=task_info, error=e)
             if (
-                self._is_provider_overload_error(e)
+                classified.overload
                 and task_info is not None
                 and self.effects.runtime_budget_trigger_enabled(trigger)
                 and (

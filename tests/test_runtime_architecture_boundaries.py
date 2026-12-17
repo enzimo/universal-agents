@@ -1323,9 +1323,9 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
 MAX_TOP_LEVEL_PKG_SCC = 6
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 3
-MAX_ALL_IMPORT_PKG_SCC = 9
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 8
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 2
+MAX_ALL_IMPORT_PKG_SCC = 6
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 5
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2130,6 +2130,13 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "is_openai_codex_provider": "ua_kernel.model_request_options",
     "ModelKeyError": "ua_kernel.provider_errors",
     "classify_provider_error": "ua_kernel.provider_errors",
+    "RunningRoom": "ua_kernel.nats_service_config",
+    "bundled_running_room": "ua_kernel.nats_service_config",
+    "bundled_nats_store_dir": "ua_kernel.nats_service_config",
+    "local_nats_enabled_from_env": "ua_kernel.nats_service_config",
+    "resolve_nats_service_root": "ua_kernel.nats_service_config",
+    "BUNDLED_NATS_STORE_DIR_ENV": "ua_kernel.nats_service_config",
+    "LOCAL_NATS_ENABLED_ENV": "ua_kernel.nats_service_config",
     "atomic_write_bytes": "ua_kernel.atomic_io",
     "sha256_bytes": "ua_kernel.atomic_io",
     "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",

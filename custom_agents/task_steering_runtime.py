@@ -97,7 +97,7 @@ from custom_agents.requester_waits import (
 from custom_agents.conversation_runtime import record_turn_attachments
 from ua_kernel.provider_errors import (
     ProviderTimeoutError,
-    is_provider_timeout_error,
+    classify_provider_error,
 )
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
 from custom_agents.sdk.strands.turn import late_guidance_instruction
@@ -1007,7 +1007,7 @@ def _as_provider_timeout(error: Exception) -> Exception:
     backup job that timed out" read as a model timeout).
     """
 
-    if isinstance(error, (ProviderTimeoutError, TurnActionRefused)) or not is_provider_timeout_error(error):
+    if isinstance(error, (ProviderTimeoutError, TurnActionRefused)) or not classify_provider_error(error).timeout:
         return error
     timeout = ProviderTimeoutError()
     timeout.__cause__ = error

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import docker.run_bundle as run_bundle_module
 from runtime_settings.instance_config import GatewayInstanceConfig
 from storage.postgres_connection import BUNDLED_POSTGRES_ADDRESS_ENV
-from docker.nats_service import (
+from ua_kernel.nats_service_config import (
     BUNDLED_NATS_STORE_DIR_ENV,
     INTERNAL_NATS_HOST,
     INTERNAL_NATS_PORT,

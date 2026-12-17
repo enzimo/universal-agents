@@ -28,9 +28,11 @@ from default_values import TRANSPORT_DEFAULTS
 from docker.nats_service import (
     apply_local_nats_env,
     drop_supplied_bundled_store_dir,
+    start_local_nats,
+)
+from ua_kernel.nats_service_config import (
     local_nats_enabled_from_env,
     local_nats_url,
-    start_local_nats,
 )
 from docker.python_entrypoints import resolve_python_entrypoint
 from docker.launch_headless import (

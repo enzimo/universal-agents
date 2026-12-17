@@ -138,7 +138,7 @@ def _nats_notices(
     """At most two fixed lines about NATS, each pointing to the guide; names only, as an address may hold a login."""
 
     from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES, uses_local_nats_endpoint
-    from docker.nats_service import LOCAL_NATS_ENABLED_ENV
+    from ua_kernel.nats_service_config import LOCAL_NATS_ENABLED_ENV
 
     del values
     instance_local = uses_local_nats_endpoint(config, environment)

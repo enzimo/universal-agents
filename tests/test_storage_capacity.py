@@ -91,7 +91,10 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.nats_adapter import JetStreamAccountUsage, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, request_account_info
-from docker.nats_service import RunningRoom, bundled_running_room
+from ua_kernel.nats_service_config import (
+    RunningRoom,
+    bundled_running_room,
+)
 from tests.own_nats_server import own_nats_server
 
 START = datetime(2026, 10, 27, 12, 0, tzinfo=timezone.utc)
@@ -1228,7 +1231,10 @@ def test_the_gateway_checks_the_room_only_where_the_launcher_named_the_bundled_s
     tmp_path: Path, caplog
 ) -> None:
     from assistant_gateway.storage_usage import readable_bytes
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, local_nats_url
+    from ua_kernel.nats_service_config import (
+        BUNDLED_NATS_STORE_DIR_ENV,
+        local_nats_url,
+    )
 
     config = _config(tmp_path)
     store = tmp_path / "nats" / "data"

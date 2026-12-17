@@ -31,7 +31,7 @@ from functools import partial
 from typing import Any, Optional
 
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
-from ua_kernel.provider_errors import provider_error_status_code
+from ua_kernel.provider_errors import classify_provider_error
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import (
@@ -94,7 +94,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     settings = current_worker_pool_settings(agent).provider_limit
     task_id = task_info.task.task_id
     run = agent.task_manager.operations_runtime.run
-    status_code = provider_error_status_code(error)
+    status_code = classify_provider_error(error).status_code
     try:
         await run(partial(_record_event, agent, task_id=task_id, status_code=status_code))
     except Exception:

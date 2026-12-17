@@ -31,7 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
@@ -45,13 +44,10 @@ from strands.types.exceptions import (
 )
 
 from custom_agents.governance.authorized_operations import canonical_json_sha256
-from ua_kernel.provider_errors import ModelKeyError
 from custom_agents.pending_work_runtime import AgentStopping
 from ua_kernel.provider_errors import (
-    is_provider_connectivity_error,
-    is_provider_key_rejected_error,
-    is_provider_overload_error,
-    is_provider_timeout_error,
+    ModelKeyError,
+    classify_provider_error,
     iter_exception_chain,
 )
 from custom_agents.skill_repository import SkillTreeManifest, build_skill_tree_manifest
@@ -347,12 +343,12 @@ _FAILURE_TYPES: tuple[tuple[tuple[type[BaseException], ...], AssessmentReason], 
     ((StructuredOutputException, ValidationError), AssessmentReason.MODEL_OUTPUT_INVALID),
     ((ModelThrottledException,), AssessmentReason.MODEL_BUSY),
 )
-# Provider failures recognised by the classifiers the turn's failover uses.
-_FAILURE_CLASSIFIERS: tuple[tuple[Callable[[BaseException], bool], AssessmentReason], ...] = (
-    (is_provider_key_rejected_error, AssessmentReason.MODEL_KEY_REJECTED),
-    (is_provider_timeout_error, AssessmentReason.MODEL_TIMED_OUT),
-    (is_provider_connectivity_error, AssessmentReason.MODEL_UNREACHABLE),
-    (is_provider_overload_error, AssessmentReason.MODEL_BUSY),
+# Provider failures recognised by the single-pass classifier, in review-reason precedence order.
+_FAILURE_FLAG_REASONS: tuple[tuple[str, AssessmentReason], ...] = (
+    ("key_rejected", AssessmentReason.MODEL_KEY_REJECTED),
+    ("timeout", AssessmentReason.MODEL_TIMED_OUT),
+    ("connectivity", AssessmentReason.MODEL_UNREACHABLE),
+    ("overload", AssessmentReason.MODEL_BUSY),
 )
 
 
@@ -373,8 +369,9 @@ def _classify_failure(error: Exception) -> tuple[AssessmentReason, str, str]:
         if matched is not None:
             return _matched_failure(reason, matched)
     root_cause = type(chain[-1]).__name__
-    for classifier, reason in _FAILURE_CLASSIFIERS:
-        if classifier(error):
+    classified = classify_provider_error(error)
+    for flag, reason in _FAILURE_FLAG_REASONS:
+        if getattr(classified, flag):
             return reason, "", root_cause
     return AssessmentReason.MODEL_CALL_FAILED, "", root_cause
 

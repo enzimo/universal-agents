@@ -167,11 +167,13 @@ from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_MODE,
 )
 from docker.nats_service import (
-    LOCAL_NATS_ENABLED_ENV,
     apply_local_nats_env,
     drop_supplied_bundled_store_dir,
-    local_nats_enabled_from_env,
     start_local_nats,
+)
+from ua_kernel.nats_service_config import (
+    LOCAL_NATS_ENABLED_ENV,
+    local_nats_enabled_from_env,
 )
 from docker.settings_environment import SettingsEnvironment, environment_overrides, write_environment_overrides
 from docker.python_entrypoints import resolve_python_entrypoint
@@ -2109,21 +2111,23 @@ def build_adapter_host_files_task(
     ``state/uploads`` and the attachment records.
     """
 
-    if config.layout.adapter_host_files_upgrade_path.is_file():
-        return None
-    return (
-        "upgrade step for adapter-host files",
-        [
-            python_executable or sys.executable,
-            "-u",
-            str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-            "upgrade",
-            "adapter-host-files",
-            "--config",
-            str(config_path),
-        ],
-        env,
+    from instance_upgrades.registry import default_upgrade_registry
+    from ua_kernel.ports.upgrades import UpgradeStepContext
+
+    step = default_upgrade_registry().step_by_id("adapter_host_files")
+    result = step.run(
+        UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            gateway_env=env,
+            python_executable=python_executable,
+        )
     )
+    if result.child_command is None or result.child_label is None or result.child_env is None:
+        return None
+    command = list(result.child_command)
+    command[2] = str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py"))
+    return (result.child_label, command, result.child_env)
 
 
 def build_first_start_tasks(
@@ -3302,16 +3306,18 @@ def main() -> int:
             env_path=env_path,
             allow_legacy_signing_keys=not authority_upgrade_complete,
         )
-        from instance_upgrades.telemetry_credentials import (
-            ensure_agent_query_token_for_launch,
-        )
+        from instance_upgrades.registry import default_upgrade_registry
+        from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
 
-        ensure_agent_query_token_for_launch(
-            config,
-            env_path,
-            inherited_env,
+        post_env_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            env_path=env_path,
+            inherited_env=inherited_env,
             logger=LOGGER,
         )
+        for upgrade_step in default_upgrade_registry().steps_for_phase(UpgradePhase.POST_ENV_PREFLIGHT):
+            upgrade_step.run(post_env_context)
         authority_tokens_after_authority = prepare_authority_tokens_for_launch(
             config,
             config_path,

@@ -39,7 +39,7 @@ from custom_transport.protocol1.nats_operator import (
     account_signing_keys_path,
     bundled_operator_keys_path,
 )
-from docker.nats_service import (
+from ua_kernel.nats_service_config import (
     LOCAL_NATS_ENABLED_ENV,
     NATS_SERVERS_ENV,
     NATS_URL_ENV,

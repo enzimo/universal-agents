@@ -23,7 +23,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from docker.nats_service import MONITOR_REPLY_LIMIT_BYTES, RunningRoom, bundled_running_room
+from ua_kernel.nats_service_config import (
+    MONITOR_REPLY_LIMIT_BYTES,
+    RunningRoom,
+    bundled_running_room,
+)
 
 
 @contextmanager

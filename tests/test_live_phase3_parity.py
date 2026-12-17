@@ -218,10 +218,10 @@ from custom_transport.protocol1.nats_operator import (
 from custom_transport.protocol1.state_records import StateRecords
 from docker import message_hosts
 from docker.nats_service import (
-    BUNDLED_NATS_STORE_DIR_ENV,
     contract_server_settings,
     write_local_nats_server_config,
 )
+from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV
 from installation_authority.revocation import AccountBaseClaims, OperatorModeRevoker
 from installation_authority.service import InstallationAuthority
 from instance_upgrades.authority_tokens import (

@@ -28,7 +28,11 @@ from docker.launch_headless import (
     build_process_env,
     scoped_environment,
 )
-from docker.nats_service import INTERNAL_NATS_HOST, INTERNAL_NATS_PORT, apply_local_nats_env
+from docker.nats_service import apply_local_nats_env
+from ua_kernel.nats_service_config import (
+    INTERNAL_NATS_HOST,
+    INTERNAL_NATS_PORT,
+)
 from docker.run_bundle import INTERNAL_POSTGRES_HOST, INTERNAL_POSTGRES_PORT, build_bundle_runtime_env
 from docker.settings_environment import SettingsEnvironment
 from env_secrets import LISTED_VARIABLES, PROCESS_GATEWAY, PROCESS_MANAGER

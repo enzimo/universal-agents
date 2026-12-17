@@ -1,18 +1,16 @@
-"""Pure provider-error exception types and multi-flag classifier shared across layers (P34).
+"""Pure provider-error exception types and single-pass multi-flag classifier (P34, C02, C23).
 
-Every boolean classification flag on ``ProviderErrorClassification`` is evaluated
-independently with exact non-exclusive parity (C02) so a failure carrying both
-connectivity and timeout markers (or both overload and timeout markers) keeps
-both flags set rather than losing information through mutually-exclusive buckets.
-``kind`` provides a deterministic summary classification when callers only need
-one label.
+Every boolean flag on ``ProviderErrorClassification`` is evaluated independently
+in one pass over ``iter_exception_chain(error)`` with exact non-exclusive parity
+(C02) so failures matching multiple markers (e.g., connectivity + timeout or
+overload + timeout) preserve every applicable flag and callers read flags in
+their own precedence order.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
-from enum import StrEnum
 from typing import Optional
 
 
@@ -86,21 +84,9 @@ class ModelStreamTimeoutError(TimeoutError):
         super().__init__(_MODEL_STREAM_TIMEOUT_MESSAGES[limit])
 
 
-class ProviderErrorKind(StrEnum):
-    """Primary summary bucket derived from ``ProviderErrorClassification`` flags."""
-
-    MODEL_KEY = "model_key"
-    CONNECTIVITY = "connectivity"
-    OVERLOAD = "overload"
-    TIMEOUT = "timeout"
-    KEY_REJECTED = "key_rejected"
-    FAILOVER_OTHER = "failover_other"
-    OTHER = "other"
-
-
 @dataclass(frozen=True)
 class ProviderErrorClassification:
-    """Independent non-exclusive provider-error classification flags plus summary ``kind`` (C02)."""
+    """Independent non-exclusive provider-error classification flags (C02, C23)."""
 
     model_key: bool
     connectivity: bool
@@ -109,7 +95,6 @@ class ProviderErrorClassification:
     key_rejected: bool
     failover_eligible: bool
     status_code: int | None
-    kind: ProviderErrorKind
 
 
 _OVERLOAD_MARKERS = (
@@ -206,16 +191,14 @@ def iter_exception_chain(error: BaseException) -> Iterator[BaseException]:
 
 
 def _matches_chain(
-    chain: tuple[BaseException, ...],
+    entries: tuple[tuple[str, str], ...],
     *,
     text_markers: tuple[str, ...],
     type_markers: tuple[str, ...] = (),
 ) -> bool:
-    for current in chain:
-        error_type = type(current).__name__.lower()
+    for error_type, text in entries:
         if error_type in type_markers:
             return True
-        text = str(current).lower()
         if any(marker in text for marker in text_markers):
             return True
     return False
@@ -232,7 +215,10 @@ def _status_code_from_chain(chain: tuple[BaseException, ...]) -> int | None:
     return None
 
 
-def _timeout_from_chain(chain: tuple[BaseException, ...]) -> bool:
+def _timeout_from_chain(
+    chain: tuple[BaseException, ...],
+    entries: tuple[tuple[str, str], ...],
+) -> bool:
     for current in chain:
         if isinstance(current, ModelStreamTimeoutError):
             return True
@@ -242,42 +228,17 @@ def _timeout_from_chain(chain: tuple[BaseException, ...]) -> bool:
         if status_code == 504 or response_status_code == 504:
             return True
     return _matches_chain(
-        chain,
+        entries,
         text_markers=_TIMEOUT_TEXT_MARKERS,
         type_markers=_TIMEOUT_TYPE_MARKERS,
     )
 
 
-def _derive_kind(
-    *,
-    model_key: bool,
-    connectivity: bool,
-    overload: bool,
-    timeout: bool,
-    key_rejected: bool,
-    failover_eligible: bool,
-) -> ProviderErrorKind:
-    if model_key:
-        return ProviderErrorKind.MODEL_KEY
-    if connectivity:
-        return ProviderErrorKind.CONNECTIVITY
-    if overload:
-        return ProviderErrorKind.OVERLOAD
-    if timeout:
-        return ProviderErrorKind.TIMEOUT
-    if key_rejected:
-        return ProviderErrorKind.KEY_REJECTED
-    if failover_eligible:
-        return ProviderErrorKind.FAILOVER_OTHER
-    return ProviderErrorKind.OTHER
-
-
 def classify_provider_error(error: BaseException) -> ProviderErrorClassification:
-    """Classify a provider error chain into independent boolean flags and a summary ``kind`` (C02)."""
+    """Classify a provider error chain into independent boolean flags in a single pass (C02, C23)."""
 
     chain = tuple(iter_exception_chain(error))
-    model_key = any(isinstance(current, ModelKeyError) for current in chain)
-    if model_key:
+    if any(isinstance(current, ModelKeyError) for current in chain):
         return ProviderErrorClassification(
             model_key=True,
             connectivity=False,
@@ -286,19 +247,19 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
             key_rejected=False,
             failover_eligible=False,
             status_code=None,
-            kind=ProviderErrorKind.MODEL_KEY,
         )
 
+    entries = tuple((type(current).__name__.lower(), str(current).lower()) for current in chain)
     status_code = _status_code_from_chain(chain)
     connectivity = _matches_chain(
-        chain,
+        entries,
         text_markers=_CONNECTIVITY_TEXT_MARKERS,
         type_markers=_CONNECTIVITY_TYPE_MARKERS,
     )
-    overload = (not connectivity) and _matches_chain(chain, text_markers=_OVERLOAD_MARKERS)
-    timeout = _timeout_from_chain(chain)
+    overload = (not connectivity) and _matches_chain(entries, text_markers=_OVERLOAD_MARKERS)
+    timeout = _timeout_from_chain(chain, entries)
     key_rejected = status_code == 401 or _matches_chain(
-        chain,
+        entries,
         text_markers=_KEY_REJECTED_TEXT_MARKERS,
         type_markers=_KEY_REJECTED_TYPE_MARKERS,
     )
@@ -306,7 +267,7 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         overload
         or connectivity
         or timeout
-        or _matches_chain(chain, text_markers=_FAILOVER_ONLY_MARKERS)
+        or _matches_chain(entries, text_markers=_FAILOVER_ONLY_MARKERS)
     )
     return ProviderErrorClassification(
         model_key=False,
@@ -316,57 +277,7 @@ def classify_provider_error(error: BaseException) -> ProviderErrorClassification
         key_rejected=key_rejected,
         failover_eligible=failover_eligible,
         status_code=status_code,
-        kind=_derive_kind(
-            model_key=False,
-            connectivity=connectivity,
-            overload=overload,
-            timeout=timeout,
-            key_rejected=key_rejected,
-            failover_eligible=failover_eligible,
-        ),
     )
-
-
-def is_model_key_error(error: BaseException) -> bool:
-    """Whether this chain contains a local model-key failure, even under an SDK wrapper."""
-
-    return classify_provider_error(error).model_key
-
-
-def is_provider_connectivity_error(error: BaseException) -> bool:
-    """Return whether the failure represents endpoint connection establishment."""
-
-    return classify_provider_error(error).connectivity
-
-
-def is_provider_overload_error(error: BaseException) -> bool:
-    """Return whether the provider explicitly reported overload or throttling."""
-
-    return classify_provider_error(error).overload
-
-
-def is_provider_timeout_error(error: BaseException) -> bool:
-    """Return whether the provider request ended in an explicit timeout."""
-
-    return classify_provider_error(error).timeout
-
-
-def provider_error_status_code(error: BaseException) -> int | None:
-    """The HTTP status a provider answered with, from the first error in the chain that has one."""
-
-    return classify_provider_error(error).status_code
-
-
-def is_provider_key_rejected_error(error: BaseException) -> bool:
-    """Whether the provider refused the key itself (HTTP 401, an authentication error, or its wording)."""
-
-    return classify_provider_error(error).key_rejected
-
-
-def is_provider_failover_eligible_error(error: BaseException) -> bool:
-    """Return whether retrying through another configured model may succeed."""
-
-    return classify_provider_error(error).failover_eligible
 
 
 __all__ = [
@@ -378,15 +289,7 @@ __all__ = [
     "ModelStreamTimeoutError",
     "ProviderConnectivityError",
     "ProviderErrorClassification",
-    "ProviderErrorKind",
     "ProviderTimeoutError",
     "classify_provider_error",
-    "is_model_key_error",
-    "is_provider_connectivity_error",
-    "is_provider_failover_eligible_error",
-    "is_provider_key_rejected_error",
-    "is_provider_overload_error",
-    "is_provider_timeout_error",
     "iter_exception_chain",
-    "provider_error_status_code",
 ]

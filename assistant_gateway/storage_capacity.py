@@ -154,7 +154,7 @@ from storage.config import StorageSettings
 
 if TYPE_CHECKING:
     # Only for its type: the launcher's module is imported when the bundled server is checked.
-    from docker.nats_service import RunningRoom
+    from ua_kernel.nats_service_config import RunningRoom
 
 logger = logging.getLogger(__name__)
 
@@ -904,7 +904,7 @@ class StorageCapacity:
 def _bundled_running_room() -> RunningRoom:
     # Imported here: the gateway needs the launcher's module only on an instance that runs the
     # bundled server, as team_transfer does.
-    from docker.nats_service import bundled_running_room
+    from ua_kernel.nats_service_config import bundled_running_room
 
     return bundled_running_room()
 
@@ -1487,7 +1487,7 @@ def _bundled_message_store(config: Any, env: Mapping[str, str]) -> BundledMessag
     """
 
     # Imported here: the launcher's module is needed only to read its hand-off.
-    from docker.nats_service import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir
+    from ua_kernel.nats_service_config import BUNDLED_NATS_STORE_DIR_ENV, bundled_nats_store_dir
 
     folder = bundled_nats_store_dir(env, logger=logger)
     if folder is None:

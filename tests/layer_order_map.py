@@ -1016,7 +1016,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
 
 # Shrink-only exact baseline of upward cross-package runtime edges (target: empty).
 FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('assistant_gateway.storage_capacity', 'docker.nats_service'),
     ('assistant_gateway.team_view_tasks', 'team_services.team_view'),
     ('custom_agents.access_runtime', 'custom_tools.runtime_context'),
     ('custom_agents.access_runtime', 'custom_tools.tool_script_context'),
@@ -1107,14 +1106,10 @@ FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.turn_registry', 'custom_tools.tool_stop'),
     ('custom_agents.work_ledger', 'team_services.team_view'),
     ('custom_agents.worker_steering_hold', 'custom_tools.runtime_context'),
-    ('instance_upgrades.gateway_work', 'docker.nats_service'),
-    ('instance_upgrades.nats_auth_cleanup', 'docker.nats_service'),
-    ('team_transfer.operator_secrets', 'docker.nats_service'),
 })
 
 # Shrink-only exact baseline of upward TYPE_CHECKING edges outside ua_kernel (target: empty).
 FROZEN_UPWARD_TYPE_CHECKING_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('assistant_gateway.storage_capacity', 'docker.nats_service'),
     ('custom_agents.access_request_runtime', 'custom_agents.protocol1_control_work'),
     ('custom_agents.agent_runtime_state', 'custom_agents.agent_host'),
     ('custom_agents.agent_runtime_state', 'custom_agents.agent_state_store'),
