@@ -622,9 +622,9 @@ class ToolCatalog:
     def load_mcp_connections(self, instance_root: Path) -> None:
         """Active MCP connections, each one team tool in the ``mcp_servers`` set (``mcp_tool_definition``)."""
 
-        from access_catalog._ports import MCP_REGISTRY_PORT
+        from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
 
-        for record, levels in MCP_REGISTRY_PORT.require().iter_active_connections(instance_root):
+        for record, levels in MCP_ACTIVE_CONNECTIONS_PORT.require().iter_active_connections(instance_root):
             self.add_mcp_tool(record, levels)
 
     def add_mcp_tool(self, record: Any, levels: Mapping[str, Any] | None = None) -> ToolDefinitionV1:
@@ -1029,14 +1029,14 @@ def builtin_tool_ids() -> frozenset[str]:
 def _instance_paths(instance_root: Path) -> tuple[Path, ...]:
     """Folders whose files change the catalog: team-added tools, MCP records and levels."""
 
-    from access_catalog._ports import MCP_REGISTRY_PORT
+    from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
 
     layout = InstanceLayout.at(instance_root)
-    mcp_registry = MCP_REGISTRY_PORT.require()
+    mcp_connections = MCP_ACTIVE_CONNECTIONS_PORT.require()
     return (
         layout.instance_tools_dir,
-        mcp_registry.records_dir(layout.root),
-        mcp_registry.operation_levels_dir(layout.root),
+        mcp_connections.records_dir(layout.root),
+        mcp_connections.operation_levels_dir(layout.root),
     )
 
 

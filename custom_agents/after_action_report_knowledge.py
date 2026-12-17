@@ -38,7 +38,11 @@ from typing import Any
 
 from custom_agents.access_runtime import decide_call, refusal_text
 from custom_messages.records.reviews import AfterActionReportReviewRecord
-from custom_tools.call_arg_rules import KnowledgeLesson, aar_review_matches_person, lesson_problem
+from access_control.call_arg_rules.knowledge_aar import (
+    KnowledgeLesson,
+    aar_review_matches_person,
+    lesson_problem,
+)
 from custom_tools.providers.knowledge import knowledge_service, knowledge_actor, knowledge_write
 from custom_messages.records.knowledge import (
     KnowledgeError,

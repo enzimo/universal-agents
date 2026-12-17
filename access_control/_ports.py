@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.errors import ProcessKind
-from ua_kernel.ports.mcp_registry import McpRegistryPort
+from ua_kernel.ports.mcp_registry import McpRecordValidationPort
 
-MCP_REGISTRY_PORT: PortSlot[McpRegistryPort] = PortSlot(
-    "access_control.mcp_registry",
+MCP_RECORD_VALIDATION_PORT: PortSlot[McpRecordValidationPort] = PortSlot(
+    "access_control.mcp_record_validation",
     required_for=frozenset(
         {
             ProcessKind.ADAPTER_HOST,

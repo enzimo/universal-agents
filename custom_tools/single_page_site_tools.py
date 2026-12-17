@@ -50,7 +50,10 @@ from strands import tool
 
 from ua_kernel.safe_open import UnsafePath
 from custom_tools import file_access
-from custom_tools.call_arg_rules import is_report_site_kind, normalize_site_kind
+from access_control.call_arg_rules.knowledge_aar import (
+    is_report_site_kind,
+    normalize_site_kind,
+)
 from custom_tools.path_policy import PathPolicyError
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from custom_tools.work_report import render_work_report_page, validate_stats

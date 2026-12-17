@@ -26,12 +26,12 @@ from typing import Any, Callable, Dict, List, Literal, Tuple, Union
 from strands import tool
 from strands.types.tools import ToolContext
 
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.common import parse_bool_arg
+from access_control.call_arg_rules.shell import (
     BLOCKED_CREDENTIAL_COMMANDS,
     blocked_credential_command as _contains_blocked_credential_command,
     loopback_target as _contains_loopback_target,
     normalize_shell_commands as _normalize_commands,
-    parse_bool_arg,
     validate_shell_command as _validate_command,
 )
 from custom_tools.path_policy import PathPolicyError

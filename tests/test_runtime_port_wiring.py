@@ -136,7 +136,7 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
     with pytest.raises(UnwiredPortError, match="runtime_settings.access_catalog"):
         check_tool_names("allowed_tools", ["read_file"])
 
-    with pytest.raises(UnwiredPortError, match="runtime_settings.mcp_registry"):
+    with pytest.raises(UnwiredPortError, match="runtime_settings.mcp_record_paths"):
         old_approval_records(tmp_path)
 
     with pytest.raises(UnwiredPortError, match="storage.authority_verifier"):
@@ -151,16 +151,16 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
         resolve_team_composition_startup_agents(dummy_cfg)
 
     # CP1c consumer slots also fail closed when cleared.
-    from access_catalog._ports import MCP_REGISTRY_PORT as CATALOG_MCP_PORT
-    from access_control._ports import MCP_REGISTRY_PORT as CONTROL_MCP_PORT
+    from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
+    from access_control._ports import MCP_RECORD_VALIDATION_PORT
     from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
     from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
     from secure_tool_broker._ports import CODE_SANDBOX_PORT, TEAM_TRANSFER_BROKER_PORT
     from secure_tools._ports import INSTALLED_CLI_RUNNER_PORT
 
     for slot, expected_name in (
-        (CATALOG_MCP_PORT, "access_catalog.mcp_registry"),
-        (CONTROL_MCP_PORT, "access_control.mcp_registry"),
+        (MCP_ACTIVE_CONNECTIONS_PORT, "access_catalog.mcp_active_connections"),
+        (MCP_RECORD_VALIDATION_PORT, "access_control.mcp_record_validation"),
         (INSTANCE_AGENT_CATALOG_PORT, "installation_authority.instance_agent_catalog"),
         (BROKER_CREDENTIAL_RESOLUTION_PORT, "runtime_hosting.broker_credential_resolution"),
         (INSTALLED_CLI_RUNNER_PORT, "secure_tools.installed_cli_runner"),
@@ -368,3 +368,50 @@ def test_default_values_reuse_ua_kernel_storage_and_schedule_constants() -> None
     assert AGENT_DEFAULTS.worker_pools.value["default_max_workers_per_type"] == DEFAULT_MAX_WORKERS_PER_TYPE
     assert AGENT_DEFAULTS.worker_pools.value["max_total_workers_per_team"] == DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM
     assert AGENT_DEFAULTS.worker_pools.value["max_launches_per_type_per_hour"] == DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR
+
+
+def test_script_reachability_guard_catches_transitive_helper_script_slot_leak(
+    tmp_path: Path,
+) -> None:
+    """Allowlisted script -> helper script -> PortSlot module leak is detected (C20)."""
+    from tests.test_runtime_architecture_boundaries import (
+        _find_allowlisted_main_slot_leaks,
+        _graph_with_scripts,
+    )
+
+    allowlisted_script = tmp_path / "export_example.py"
+    allowlisted_script.write_text(
+        "from scripts.helper_mod import load_helper\n",
+        encoding="utf-8",
+    )
+    helper_script = tmp_path / "helper_mod.py"
+    helper_script.write_text(
+        "from runtime_settings.instance_config import GatewayInstanceConfig\n",
+        encoding="utf-8",
+    )
+    fake_prod = tmp_path / "instance_config.py"
+    fake_prod.write_text("", encoding="utf-8")
+
+    graph = _graph_with_scripts(
+        modules={
+            "runtime_settings.instance_config": fake_prod,
+            "runtime_settings._ports": fake_prod,
+        },
+        script_modules={
+            "scripts.export_example": allowlisted_script,
+            "scripts.helper_mod": helper_script,
+        },
+        runtime_graph={
+            "runtime_settings.instance_config": {"runtime_settings._ports"},
+            "runtime_settings._ports": set(),
+        },
+    )
+    assert "scripts.helper_mod" in graph["scripts.export_example"]
+    leaks = _find_allowlisted_main_slot_leaks(
+        graph,
+        ("scripts.export_example",),
+        {"runtime_settings._ports"},
+    )
+    assert leaks == [
+        "scripts.export_example transitively reaches PortSlot module(s): ['runtime_settings._ports']"
+    ]

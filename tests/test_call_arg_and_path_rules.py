@@ -1,4 +1,4 @@
-"""Unit tests for shared cycle-free argument and path rules (custom_tools.call_arg_rules, custom_tools.path_rules)."""
+"""Unit tests for shared cycle-free argument and path rules (access_control.call_arg_rules, custom_tools.path_rules)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,11 @@ from access_control.decisions import FolderCheck
 from access_control.folders import DataFolder
 from custom_messages.contracts.access_v2 import AccessLevel
 from custom_messages.enums import AfterActionReportReviewStatus
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.common import (
+    parse_bool_arg,
+    parse_json_string_list,
+)
+from access_control.call_arg_rules.knowledge_aar import (
     KnowledgeLesson,
     aar_review_matches_person,
     is_report_site_kind,
@@ -20,10 +24,8 @@ from custom_tools.call_arg_rules import (
     lookup_pending_aar_review_for_lesson,
     normalize_site_kind,
     parse_after_action_report_review_status,
-    parse_bool_arg,
-    parse_json_string_list,
-    resolve_python_env_slug,
 )
+from access_control.call_arg_rules.python_env import resolve_python_env_slug
 from custom_tools.path_rules import (
     PERSON_WORKSPACE_DENIED,
     SENSITIVE_PATH_DENIED,

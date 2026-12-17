@@ -18,7 +18,7 @@ from custom_agents.conversation_compaction.synopsis import build_manual_epoch_su
 from custom_agents.output_retention import SavedOutputRetention, with_deleted_outputs_marked
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.knowledge_aar import (
     lookup_pending_aar_review_for_lesson,
     parse_after_action_report_review_status,
 )

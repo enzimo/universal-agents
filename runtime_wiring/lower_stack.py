@@ -7,14 +7,14 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from access_catalog._ports import MCP_REGISTRY_PORT as ACCESS_CATALOG_MCP_REGISTRY_PORT
-from access_control._ports import MCP_REGISTRY_PORT as ACCESS_CONTROL_MCP_REGISTRY_PORT
+from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
+from access_control._ports import MCP_RECORD_VALIDATION_PORT
 from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
 from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
 from runtime_settings._ports import (
     ACCESS_CATALOG_PORT,
     INTERACTIVE_APPS_CATALOG_PORT,
-    MCP_REGISTRY_PORT,
+    MCP_RECORD_PATHS_PORT,
     TEAM_COMPOSITION_PORT,
     TEAM_IMPORT_GUARD_PORT,
 )
@@ -30,6 +30,10 @@ from ua_kernel.ports.config_providers import (
     StartupAgentsSnapshot,
 )
 from ua_kernel.ports.identity import AuthorityTokenVerifierProtocol
+from ua_kernel.ports.mcp_registry import (
+    McpConnectionDescriptorProtocol,
+    McpConnectionRecordProtocol,
+)
 from ua_kernel.ports.sandbox import SandboxedCommandProtocol
 from ua_kernel.ports.team_transfer import TransferSectionSummary
 
@@ -144,19 +148,13 @@ class _TeamTransferBrokerAdapter:
         )
 
 
-class _McpRegistryAdapter:
-    """Lazy-delegating DPc adapter for P35b ``McpRegistryPort``."""
+class _McpRecordPathsAdapter:
+    """Lazy-delegating DPc adapter for P35b ``McpRecordPathsPort``."""
 
     def records_dir(self, instance_root: Path) -> Path:
         from mcp_control.registry import resolve_mcp_connection_paths
 
         return resolve_mcp_connection_paths(instance_root).records
-
-    def operation_levels_dir(self, instance_root: Path) -> Path:
-        from mcp_control.operation_levels import operation_levels_dir
-        from mcp_control.registry import resolve_mcp_connection_paths
-
-        return operation_levels_dir(resolve_mcp_connection_paths(instance_root))
 
     def rebuild_connection_record_json(self, payload: Mapping[str, Any]) -> str:
         from mcp_control.registry import MCPConnectionRecordV1
@@ -172,10 +170,25 @@ class _McpRegistryAdapter:
             + "\n"
         )
 
+
+class _McpActiveConnectionsAdapter:
+    """Lazy-delegating DPc adapter for P35b ``McpActiveConnectionsPort``."""
+
+    def records_dir(self, instance_root: Path) -> Path:
+        from mcp_control.registry import resolve_mcp_connection_paths
+
+        return resolve_mcp_connection_paths(instance_root).records
+
+    def operation_levels_dir(self, instance_root: Path) -> Path:
+        from mcp_control.operation_levels import operation_levels_dir
+        from mcp_control.registry import resolve_mcp_connection_paths
+
+        return operation_levels_dir(resolve_mcp_connection_paths(instance_root))
+
     def iter_active_connections(
         self,
         instance_root: Path,
-    ) -> tuple[tuple[Any, Mapping[str, Any]], ...]:
+    ) -> tuple[tuple[McpConnectionRecordProtocol, Mapping[str, Any]], ...]:
         from mcp_control.operation_levels import load_operation_levels
         from mcp_control.registry import MCPConnectionRecordV1, resolve_mcp_connection_paths
 
@@ -183,7 +196,7 @@ class _McpRegistryAdapter:
         records_dir = paths.records
         if not records_dir.is_dir():
             return ()
-        active: list[tuple[Any, Mapping[str, Any]]] = []
+        active: list[tuple[McpConnectionRecordProtocol, Mapping[str, Any]]] = []
         for record_path in sorted(records_dir.glob("mcp_conn_*.json")):
             record = MCPConnectionRecordV1.model_validate_json(
                 record_path.read_text(encoding="utf-8")
@@ -194,12 +207,18 @@ class _McpRegistryAdapter:
             active.append((record, levels))
         return tuple(active)
 
-    def validate_descriptor_endpoint(self, descriptor: Any) -> None:
-        from mcp_control.registry import validate_mcp_descriptor_endpoint
 
-        validate_mcp_descriptor_endpoint(descriptor)
+class _McpRecordValidationAdapter:
+    """Lazy-delegating DPc adapter for P35b ``McpRecordValidationPort``."""
 
-    def validate_connection_record(self, raw: Mapping[str, Any]) -> Any:
+    def validate_descriptor_endpoint(self, descriptor: McpConnectionDescriptorProtocol) -> None:
+        from typing import cast
+
+        from mcp_control.registry import MCPConnectionDescriptorV1, validate_mcp_descriptor_endpoint
+
+        validate_mcp_descriptor_endpoint(cast(MCPConnectionDescriptorV1, descriptor))
+
+    def validate_connection_record(self, raw: Mapping[str, Any]) -> McpConnectionRecordProtocol:
         from mcp_control.registry import MCPConnectionRecordV1
 
         return MCPConnectionRecordV1.model_validate(raw)
@@ -299,7 +318,9 @@ _INTERACTIVE_APPS_CATALOG_ADAPTER = _InteractiveAppsCatalogAdapter()
 _TEAM_COMPOSITION_ADAPTER = _TeamCompositionAdapter()
 _TEAM_IMPORT_GUARD_ADAPTER = _TeamImportGuardAdapter()
 _TEAM_TRANSFER_BROKER_ADAPTER = _TeamTransferBrokerAdapter()
-_MCP_REGISTRY_ADAPTER = _McpRegistryAdapter()
+_MCP_RECORD_PATHS_ADAPTER = _McpRecordPathsAdapter()
+_MCP_ACTIVE_CONNECTIONS_ADAPTER = _McpActiveConnectionsAdapter()
+_MCP_RECORD_VALIDATION_ADAPTER = _McpRecordValidationAdapter()
 _BROKER_CREDENTIAL_RESOLUTION_ADAPTER = _BrokerCredentialResolutionAdapter()
 _INSTALLED_CLI_RUNNER_ADAPTER = _InstalledCliRunnerAdapter()
 _CODE_SANDBOX_ADAPTER = _CodeSandboxAdapter()
@@ -312,9 +333,9 @@ LOWER_STACK_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     TEAM_COMPOSITION_PORT,
     TEAM_IMPORT_GUARD_PORT,
     TEAM_TRANSFER_BROKER_PORT,
-    MCP_REGISTRY_PORT,
-    ACCESS_CATALOG_MCP_REGISTRY_PORT,
-    ACCESS_CONTROL_MCP_REGISTRY_PORT,
+    MCP_RECORD_PATHS_PORT,
+    MCP_ACTIVE_CONNECTIONS_PORT,
+    MCP_RECORD_VALIDATION_PORT,
     BROKER_CREDENTIAL_RESOLUTION_PORT,
     INSTALLED_CLI_RUNNER_PORT,
     CODE_SANDBOX_PORT,
@@ -330,9 +351,9 @@ def wire_lower_stack_ports() -> None:
     TEAM_COMPOSITION_PORT.bind(_TEAM_COMPOSITION_ADAPTER)
     TEAM_IMPORT_GUARD_PORT.bind(_TEAM_IMPORT_GUARD_ADAPTER)
     TEAM_TRANSFER_BROKER_PORT.bind(_TEAM_TRANSFER_BROKER_ADAPTER)
-    MCP_REGISTRY_PORT.bind(_MCP_REGISTRY_ADAPTER)
-    ACCESS_CATALOG_MCP_REGISTRY_PORT.bind(_MCP_REGISTRY_ADAPTER)
-    ACCESS_CONTROL_MCP_REGISTRY_PORT.bind(_MCP_REGISTRY_ADAPTER)
+    MCP_RECORD_PATHS_PORT.bind(_MCP_RECORD_PATHS_ADAPTER)
+    MCP_ACTIVE_CONNECTIONS_PORT.bind(_MCP_ACTIVE_CONNECTIONS_ADAPTER)
+    MCP_RECORD_VALIDATION_PORT.bind(_MCP_RECORD_VALIDATION_ADAPTER)
     BROKER_CREDENTIAL_RESOLUTION_PORT.bind(_BROKER_CREDENTIAL_RESOLUTION_ADAPTER)
     INSTALLED_CLI_RUNNER_PORT.bind(_INSTALLED_CLI_RUNNER_ADAPTER)
     CODE_SANDBOX_PORT.bind(_CODE_SANDBOX_ADAPTER)

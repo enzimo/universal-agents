@@ -39,7 +39,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from runtime_settings._ports import MCP_REGISTRY_PORT
+from runtime_settings._ports import MCP_RECORD_PATHS_PORT
 from ua_kernel.mcp_contracts import (
     MCP_CONNECTION_RECORD_SCHEMA_VERSION,
     OPERATOR_CONFIGURATION_APPROVER,
@@ -92,7 +92,7 @@ def old_approval_records(
         from storage.schedule_worker_repository import old_schedule_worker_bindings
 
         found.schedule_worker_bindings = list(old_schedule_worker_bindings(storage_settings))
-    records_dir = MCP_REGISTRY_PORT.require().records_dir(layout.root)
+    records_dir = MCP_RECORD_PATHS_PORT.require().records_dir(layout.root)
     found.mcp_connections = [path for path in sorted(records_dir.glob("mcp_conn_*.json")) if _old_mcp(_load(path))]
     return found
 
@@ -160,7 +160,7 @@ def _reapproved_mcp(path: Path, person_id: str, now: datetime) -> str:
         payload.pop("approval", None)
     else:
         payload["approval"] = approval
-    return MCP_REGISTRY_PORT.require().rebuild_connection_record_json(payload)
+    return MCP_RECORD_PATHS_PORT.require().rebuild_connection_record_json(payload)
 
 
 def reapprove(found: OldApprovalRecords, *, person_id: str, now: datetime) -> list[str]:

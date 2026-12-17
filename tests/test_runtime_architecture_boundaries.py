@@ -4657,17 +4657,11 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     stale = sorted(registered_names - set(declared_slots))
     assert not stale, f"Stale PortSlot(s) in runtime_wiring.bootstrap.ALL_PORT_SLOTS: {stale}"
 
-    # Reachability check (C09, C16): any process kind whose transitive import closure reaches a
+    # Reachability check (C09, C16, C20): any process kind whose transitive import closure reaches a
     # slot-declaring module must appear in that slot's required_for (or explicit allowlist).
     modules = _production_module_map()
     script_modules = _script_module_map()
-    graph = _runtime_module_graph()
-    graph_with_scripts = dict(graph)
-    for smod, spath in script_modules.items():
-        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
-        graph_with_scripts[smod] = {
-            target for imp in imps if (target := _resolve_known_module(imp, modules))
-        }
+    graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
     reachability_gaps: list[str] = []
     used_allowlist: set[tuple[str, str]] = set()
     for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
@@ -4695,6 +4689,37 @@ def _script_module_map() -> dict[str, Path]:
         for path in _project_python_files()
         if path.parent == scripts_dir and path.name != "__init__.py"
     }
+
+
+def _graph_with_scripts(
+    modules: dict[str, Path],
+    script_modules: dict[str, Path],
+    runtime_graph: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    """Extend ``runtime_graph`` with ``scripts.*`` nodes, preserving script-to-script edges (C20)."""
+    all_modules = {**modules, **script_modules}
+    combined = dict(runtime_graph)
+    for smod, spath in script_modules.items():
+        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        combined[smod] = {
+            target for imp in imps if (target := _resolve_known_module(imp, all_modules))
+        }
+    return combined
+
+
+def _find_allowlisted_main_slot_leaks(
+    graph: dict[str, set[str]],
+    allowlisted: tuple[str, ...],
+    slot_modules: set[str],
+) -> list[str]:
+    """Return any allowlisted __main__ module or script whose transitive closure reaches a PortSlot module."""
+    leaks: list[str] = []
+    for mod in sorted(allowlisted):
+        closure = _transitive_closure(graph, (mod,))
+        reached = sorted(closure & slot_modules)
+        if reached:
+            leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
+    return leaks
 
 
 def test_process_entry_points_wire_ports_before_serving() -> None:
@@ -4819,20 +4844,12 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     stale_scripts = sorted(set(_STANDALONE_SCRIPT_MAIN_ALLOWLIST) - script_main_modules)
     assert not stale_scripts, f"Stale _STANDALONE_SCRIPT_MAIN_ALLOWLIST entries — remove: {stale_scripts}"
 
-    graph = _runtime_module_graph()
-    graph_with_scripts = dict(graph)
-    for smod, spath in script_modules.items():
-        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
-        graph_with_scripts[smod] = {
-            target for imp in imps if (target := _resolve_known_module(imp, modules))
-        }
-
-    slot_leaks: list[str] = []
-    for mod in sorted((*_STANDALONE_MAIN_MODULE_ALLOWLIST, *_STANDALONE_SCRIPT_MAIN_ALLOWLIST)):
-        closure = _transitive_closure(graph_with_scripts, (mod,))
-        reached = sorted(closure & slot_modules)
-        if reached:
-            slot_leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
+    graph_with_scripts = _graph_with_scripts(modules, script_modules, _runtime_module_graph())
+    slot_leaks = _find_allowlisted_main_slot_leaks(
+        graph_with_scripts,
+        (*_STANDALONE_MAIN_MODULE_ALLOWLIST, *_STANDALONE_SCRIPT_MAIN_ALLOWLIST),
+        slot_modules,
+    )
     assert not slot_leaks, (
         "Allowlisted standalone __main__ / operator script reaches PortSlot module(s) without wiring:\n"
         + "\n".join(slot_leaks)

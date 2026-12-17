@@ -59,7 +59,7 @@ from custom_tools.broker_execution_ssh import (
     ExecutionSSHBrokerError,
     call_execution_ssh_broker,
 )
-from custom_tools.call_arg_rules import parse_json_string_list
+from access_control.call_arg_rules.common import parse_json_string_list
 from custom_tools.file_access import (
     FILE_TOO_LARGE,
     NOT_A_FOLDER,

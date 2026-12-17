@@ -1386,7 +1386,11 @@ def test_web_research_and_tool_setup_broker_gate_forgery_replay_and_fresh_cedar(
     from access_control.standard_grants import INTERNET_SET, TEAM_LEAD_RUNTIME_SET
     from custom_messages.contracts.access_v2 import GrantKind, GrantLifetime
     from custom_tools.broker_web_requests import WEB_REQUEST_ACTION, WEB_REQUEST_PROVIDER
-    from custom_tools.call_arg_rules import BRAVE_WEB_SEARCH_URL, EXA_CONTENTS_URL, EXA_SEARCH_URL
+    from access_control.call_arg_rules.web_research import (
+        BRAVE_WEB_SEARCH_URL,
+        EXA_CONTENTS_URL,
+        EXA_SEARCH_URL,
+    )
     from tests.broker_access_support import signed_task_token
 
     if not BINARY.is_file():
@@ -1550,7 +1554,7 @@ def test_person_one_time_grant_broker_claim_once_and_agent_binding_across_web_se
     from access_control.standard_grants import INTERNET_SET, TEAM_LEAD_RUNTIME_SET
     from custom_messages.contracts.access_v2 import GrantLifetime
     from custom_tools.broker_web_requests import WEB_REQUEST_ACTION, WEB_REQUEST_PROVIDER
-    from custom_tools.call_arg_rules import EXA_SEARCH_URL
+    from access_control.call_arg_rules.web_research import EXA_SEARCH_URL
 
     member = PersonPrincipal(MEMBER_ID, TEST_TEAM, ("member",))
     with _BrokerGateEnv(

@@ -33,12 +33,14 @@ from access_control.decisions import FolderCheck
 from access_control.folders import DataFolder, FolderIdError, FolderRoots, folder_chain
 from access_control.sensitive_paths import SENSITIVE_PATH_DENIED, sensitive_reason
 from custom_messages.contracts.access_v2 import AccessLevel
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.python_env import (
     RISKY_ATTR_CALLS,
     RISKY_CALL_NAMES,
     RISKY_IMPORTS,
-    SAFE_SHELL_DEVICE_PATHS,
     SECRET_LITERAL_PATTERNS,
+)
+from access_control.call_arg_rules.shell import (
+    SAFE_SHELL_DEVICE_PATHS,
     looks_like_shell_path_token,
     strip_redirection_prefix,
 )

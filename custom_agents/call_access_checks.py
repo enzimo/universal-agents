@@ -63,7 +63,7 @@ the pre-tool hook runs:
 
 All path resolution and ``FolderCheck`` construction delegate to
 ``custom_tools.path_rules``, and all argument normalization/input-validation
-guards delegate to ``custom_tools.call_arg_rules``, keeping one source of truth
+guards delegate to ``access_control.call_arg_rules``, keeping one source of truth
 with the tools while leaving the runtime import graph strictly acyclic.
 
 When a tool accesses a dynamic subtree beneath a predicted folder (for example
@@ -119,43 +119,53 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
 from custom_messages.enums import AfterActionReportReviewStatus
-from custom_tools.call_arg_rules import (
-    BRAVE_LLM_CONTEXT_URL,
-    BRAVE_WEB_SEARCH_URL,
-    CRAWL4AI_CRAWL_PATH,
-    DEFAULT_PYTHON_CODE_PATH,
-    EXA_CONTENTS_URL,
-    EXA_SEARCH_URL,
-    PYTHON_ENV_ACTIONS,
-    PYTHON_ENV_UNCONFINED_ACTIONS,
-    TOOL_SETUP_BROKER_ACTION,
-    TOOL_SETUP_BROKER_PROVIDER,
-    TOOL_SETUP_MAX_TOOLS,
+from access_control.call_arg_rules.common import (
+    parse_bool_arg,
+    parse_json_string_list,
+)
+from access_control.call_arg_rules.knowledge_aar import (
     KnowledgeLesson,
     aar_review_matches_person,
-    blocked_credential_command,
-    brave_llm_context_reaches_broker,
-    brave_web_search_reaches_broker,
-    exa_search_input_error,
     is_report_site_kind,
     lesson_problem,
     lookup_pending_aar_review_for_lesson,
-    loopback_target,
-    normalize_exa_urls,
+    parse_after_action_report_review_status,
+)
+from access_control.call_arg_rules.python_env import (
+    DEFAULT_PYTHON_CODE_PATH,
+    PYTHON_ENV_ACTIONS,
+    PYTHON_ENV_UNCONFINED_ACTIONS,
     normalize_python_env_action,
     normalize_python_env_args,
     normalize_python_env_packages,
-    normalize_shell_commands,
-    normalize_tool_setup_ids,
-    parse_after_action_report_review_status,
-    parse_bool_arg,
-    parse_json_string_list,
     parse_python_env_command,
-    parse_tool_setup_level,
     resolve_python_env_slug,
     safe_python_env_slug,
-    screenshot_reaches_broker,
+)
+from access_control.call_arg_rules.shell import (
+    blocked_credential_command,
+    loopback_target,
+    normalize_shell_commands,
     validate_shell_command,
+)
+from access_control.call_arg_rules.tool_setup import (
+    TOOL_SETUP_BROKER_ACTION,
+    TOOL_SETUP_BROKER_PROVIDER,
+    TOOL_SETUP_MAX_TOOLS,
+    normalize_tool_setup_ids,
+    parse_tool_setup_level,
+)
+from access_control.call_arg_rules.web_research import (
+    BRAVE_LLM_CONTEXT_URL,
+    BRAVE_WEB_SEARCH_URL,
+    CRAWL4AI_CRAWL_PATH,
+    EXA_CONTENTS_URL,
+    EXA_SEARCH_URL,
+    brave_llm_context_reaches_broker,
+    brave_web_search_reaches_broker,
+    exa_search_input_error,
+    normalize_exa_urls,
+    screenshot_reaches_broker,
 )
 from custom_tools.path_rules import (
     PlannedFolderChecks,

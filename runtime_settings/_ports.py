@@ -6,7 +6,7 @@ from ua_kernel.port_slot import PortSlot
 from ua_kernel.ports.catalog import AccessCatalogPort
 from ua_kernel.ports.config_providers import InteractiveAppsCatalogPort, TeamCompositionPort
 from ua_kernel.ports.errors import ProcessKind
-from ua_kernel.ports.mcp_registry import McpRegistryPort
+from ua_kernel.ports.mcp_registry import McpRecordPathsPort
 from ua_kernel.ports.team_transfer import TeamImportGuardPort
 
 ACCESS_CATALOG_PORT: PortSlot[AccessCatalogPort] = PortSlot(
@@ -93,8 +93,8 @@ TEAM_IMPORT_GUARD_PORT: PortSlot[TeamImportGuardPort] = PortSlot(
     ),
 )
 
-MCP_REGISTRY_PORT: PortSlot[McpRegistryPort] = PortSlot(
-    "runtime_settings.mcp_registry",
+MCP_RECORD_PATHS_PORT: PortSlot[McpRecordPathsPort] = PortSlot(
+    "runtime_settings.mcp_record_paths",
     required_for=frozenset(
         {
             ProcessKind.ADAPTER_HOST,

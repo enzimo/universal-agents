@@ -54,7 +54,7 @@ from custom_messages.contracts.credentials_v1 import (
     TOOL_SETUP_TEAM_SIGN_IN_APP,
 )
 from access_control.tool_setup_states import SOURCE_SETUP_CHECK, STEP_ACCESS, ToolSetupStates, safely
-from custom_tools.call_arg_rules import (
+from access_control.call_arg_rules.tool_setup import (
     TOOL_SETUP_BROKER_ACTION,
     TOOL_SETUP_BROKER_PROVIDER,
     TOOL_SETUP_MAX_TOOLS,

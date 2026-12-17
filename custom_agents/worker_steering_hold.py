@@ -391,7 +391,7 @@ def is_custody_window_held_tool(
             return action not in _CUSTODY_WINDOW_ALLOWED_TASK_QUEUE_ACTIONS
         return True
     if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
-        from custom_tools.call_arg_rules import parse_bool_arg
+        from access_control.call_arg_rules.common import parse_bool_arg
         from runtime_settings.security import security_layer_mode as _security_layer_mode
         from runtime_settings.security import SECURITY_LAYER_MODE_OPENSHELL
 

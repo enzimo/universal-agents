@@ -3129,7 +3129,7 @@ every required check into one `AccessService.decide_all` call through
 `custom_agents/call_access_checks.py` (using Strands'
 `selected_tool._metadata.validate_input` — logging
 `event=backing_check_input_unvalidated` when a non-`None` tool lacks it — and
-shared `custom_tools/call_arg_rules.py`, `assistant_gateway/attachments.py`, and
+shared `access_control/call_arg_rules/`, `assistant_gateway/attachments.py`, and
 `custom_tools/path_rules.py` helpers so `code:unconfined`, `fn:knowledge`, and
 `broker_claimable=True` backing broker checks are added only after the same
 cheap input and state checks the tool runs first, running the real

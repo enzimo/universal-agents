@@ -5207,11 +5207,11 @@ def test_f2_f4_shared_backing_definitions_and_malformed_ipv6_screenshot_url(
     )
     from config_loader import Config
     from custom_tools import web_service_tools
-    from custom_tools.call_arg_rules import (
+    from access_control.call_arg_rules.tool_setup import (
         TOOL_SETUP_BROKER_ACTION,
         TOOL_SETUP_BROKER_PROVIDER,
-        screenshot_reaches_broker,
     )
+    from access_control.call_arg_rules.web_research import screenshot_reaches_broker
     from runtime_settings.services import configured_crawl4ai_base_url
     from secure_tool_broker import access_gate as gate_mod
 

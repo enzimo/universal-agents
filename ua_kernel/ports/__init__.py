@@ -28,7 +28,16 @@ from ua_kernel.ports.identity import (
     IdentityRejected,
 )
 from ua_kernel.ports.installed_cli import InstalledCliRunnerPort
-from ua_kernel.ports.mcp_registry import McpConnectionStoreProtocol, McpRegistryPort
+from ua_kernel.ports.mcp_registry import (
+    McpActiveConnectionsPort,
+    McpApprovalRecordProtocol,
+    McpConnectionDescriptorProtocol,
+    McpConnectionRecordProtocol,
+    McpConnectionStoreProtocol,
+    McpCredentialInjectionProtocol,
+    McpRecordPathsPort,
+    McpRecordValidationPort,
+)
 from ua_kernel.ports.sandbox import CodeSandboxPort, SandboxedCommandProtocol
 from ua_kernel.ports.team_transfer import (
     TeamImportGuardPort,
@@ -47,8 +56,14 @@ __all__ = [
     "InstalledCliRunnerPort",
     "InstanceAgentCatalogPort",
     "InteractiveAppsCatalogPort",
+    "McpActiveConnectionsPort",
+    "McpApprovalRecordProtocol",
+    "McpConnectionDescriptorProtocol",
+    "McpConnectionRecordProtocol",
     "McpConnectionStoreProtocol",
-    "McpRegistryPort",
+    "McpCredentialInjectionProtocol",
+    "McpRecordPathsPort",
+    "McpRecordValidationPort",
     "ProcessKind",
     "REFUSAL_BAD_AUTHORITY",
     "SandboxedCommandProtocol",
