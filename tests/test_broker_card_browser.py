@@ -1,8 +1,8 @@
 """Broker pages inside the real Web Chat page, in headless Chromium (A2, A6, C02, C23; review fixes F2, F8, A3).
 
 A real broker (in this process) opens credential collection forms, and the
-preview server shows them as broker cards in the real chat page
-(``scripts/run_onboarding_aesthetic_preview.py``). The chat is always reached
+Web Chat test fixture shows them as broker cards in the real chat page
+(``tests/web_chat_browser_fixture.py``). The chat is always reached
 through a small proxy that adds the gateway's own Content-Security-Policy
 (``web_chat_csp``) to ``/webchat``, so the cards load under the real policy
 (review finding F8a). It runs in both deployments:
@@ -48,7 +48,6 @@ import subprocess
 import threading
 import urllib.request
 from collections.abc import Callable
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -57,12 +56,12 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import unused_port
 
 from assistant_gateway.interactive_apps.website_support import web_chat_csp
-from scripts.run_onboarding_aesthetic_preview import DEFAULT_ASSET_ROOT, build_handler, preview_broker_page
 from secure_tool_broker.service import SecureToolBrokerService
 from secure_tools.broker_pages import BROKER_PAGE_PREFIXES
 from secure_tools.providers import ToolResult
 from tests.broker_access_support import BROKER_ROOT, TEST_TEAM, gateway_headers, open_gate
 from tests.browser_probe import requires_chromium
+from tests.web_chat_browser_fixture import preview_broker_page, start_web_chat_fixture
 
 RUNNER = Path(__file__).with_name("broker_card_browser_runner.cjs")
 TYPED = "ptr_probe_value_7731"
@@ -160,6 +159,7 @@ def _open_bitwarden_form(broker: str) -> str:
 
 
 @requires_chromium
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("deployment", ["own_port", "path_routed"])
 def test_broker_cards_in_the_real_chat_page(deployment: str, monkeypatch: pytest.MonkeyPatch) -> None:
     stored: list[dict[str, str]] = []
@@ -178,12 +178,11 @@ def test_broker_cards_in_the_real_chat_page(deployment: str, monkeypatch: pytest
     stops: list[Callable[[], None]] = []
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=open_gate(), web_chat_origin=origin)
     stops.append(_serve_in_thread(service.build_app(), broker_port))
-    preview = ThreadingHTTPServer(("127.0.0.1", chat_port), build_handler(DEFAULT_ASSET_ROOT))
-    threading.Thread(target=preview.serve_forever, daemon=True).start()
+    preview, preview_thread = start_web_chat_fixture(port=chat_port)
     try:
         pages = [f"{page_base}/{_open_form(broker)}" for _ in range(5)]
         secondary_page = f"{page_base}/{_open_bitwarden_form(broker)}"
-        preview.preview_broker_pages = [  # type: ignore[attr-defined]
+        preview.preview_broker_pages = [
             preview_broker_page(pages[0], 0),
             preview_broker_page(pages[1], 1),
             preview_broker_page(pages[2], 2, seconds=EXPIRING_SECONDS),
@@ -206,8 +205,11 @@ def test_broker_cards_in_the_real_chat_page(deployment: str, monkeypatch: pytest
     finally:
         preview.shutdown()
         preview.server_close()
+        preview_thread.join(timeout=5)
         for stop in reversed(stops):
             stop()
+
+    assert preview.unhandled_requests == [], f"Unexpected unhandled fixture routes: {preview.unhandled_requests}"
 
     assert stored == [{"api_token": TYPED}], "the typed value reached the broker, once, from the sandboxed frame"
     assert checked == [
@@ -258,6 +260,7 @@ def _open_sign_in(broker: str) -> str:
 
 
 @requires_chromium
+@pytest.mark.timeout(120)
 @pytest.mark.parametrize("deployment", ["own_port", "path_routed"])
 def test_a_sign_in_card_polls_its_status_and_shrinks_when_done(
     deployment: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -279,10 +282,9 @@ def test_a_sign_in_card_polls_its_status_and_shrinks_when_done(
     stops: list[Callable[[], None]] = []
     service = SecureToolBrokerService(token=BROKER_ROOT, access_gate=open_gate(), web_chat_origin=origin)
     stops.append(_serve_in_thread(service.build_app(), broker_port))
-    preview = ThreadingHTTPServer(("127.0.0.1", chat_port), build_handler(DEFAULT_ASSET_ROOT))
-    threading.Thread(target=preview.serve_forever, daemon=True).start()
+    preview, preview_thread = start_web_chat_fixture(port=chat_port)
     try:
-        preview.preview_broker_pages = [preview_broker_page(f"{page_base}/{_open_sign_in(broker)}", 0)]  # type: ignore[attr-defined]
+        preview.preview_broker_pages = [preview_broker_page(f"{page_base}/{_open_sign_in(broker)}", 0)]
         stops.append(_serve_in_thread(
             _proxy_app(chat, broker if deployment == "path_routed" else None, web_chat_csp(page_base)), proxy_port
         ))
@@ -304,8 +306,11 @@ def test_a_sign_in_card_polls_its_status_and_shrinks_when_done(
                 session.process.kill()
         preview.shutdown()
         preview.server_close()
+        preview_thread.join(timeout=5)
         for stop in reversed(stops):
             stop()
+
+    assert preview.unhandled_requests == [], f"Unexpected unhandled fixture routes: {preview.unhandled_requests}"
 
     assert runner.returncode == 0, out + err
     assert json.loads(out.strip().splitlines()[-1]) == [

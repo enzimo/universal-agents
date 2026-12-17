@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import socket
 import subprocess
 import time
 from typing import Any
@@ -20,22 +19,17 @@ import pytest
 
 from runtime_hosting.artifacts import FilesystemArtifactStore
 from runtime_hosting.authorization import (
-    ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
     SSHCallerContext,
 )
 from custom_messages.contracts.execution_v1 import (
-    EnrolledSSHTargetV1,
     ExecutionActivationKind,
     InteractiveSessionStatus,
     InteractiveSessionV1,
-    OwnerScopeKind,
     OwnerScopeV1,
     SSHDelegationBoundsV1,
     SSHSecretRecipe,
-    SSHTargetLifecycle,
     SSHTargetPlatform,
-    ssh_interaction_resource_digest,
     ssh_public_key_sha256_fingerprint,
 )
 from runtime_hosting.ssh import (
@@ -50,350 +44,35 @@ from runtime_hosting.ssh_network import SSHNetworkPolicy, SSHNetworkPolicyError
 from runtime_hosting.ssh_operations import build_tar_gz_bundle
 from storage.execution_control_repository import SqliteExecutionControlRepository
 from tests.execution_access_support import activation as build_activation
-
-_AGREEMENT_GUARD = ExecutionAccessGuard(authorization_enabled=False)
-_USER_OWNER = OwnerScopeV1(scope_kind=OwnerScopeKind.USER, owner_id="user_alice", team_id="team_alpha")
-_LEAD_CALLER = SSHCallerContext(agent_type="TeamArchitect", task_id="req_1", person_id="user_alice")
-_WORKER_CALLER = SSHCallerContext(agent_type="CodeWritingAgent", task_id="req_1", person_id="user_alice")
-_OTHER_WORKER = SSHCallerContext(agent_type="WebResearchAgent", task_id="req_1", person_id="user_alice")
-
-
-def _generate_ed25519_keypair(
-    directory: Path,
-    *,
-    name: str = "id_ed25519",
-    passphrase: str = "",
-) -> tuple[Path, str, str]:
-    directory.mkdir(parents=True, exist_ok=True)
-    key_path = directory / name
-    subprocess.run(
-        ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-f", str(key_path)],
-        check=True,
-        capture_output=True,
-    )
-    private_pem = key_path.read_text(encoding="utf-8")
-    public_line = key_path.with_suffix(".pub").read_text(encoding="utf-8").strip()
-    return key_path, private_pem, public_line
-
-
-def _make_enrolled_target(
-    *,
-    target_id: str,
-    host: str,
-    port: int,
-    username: str,
-    platform: SSHTargetPlatform,
-    host_pub: str,
-    credential_key: str,
-    credential_pub: str,
-    bootstrap_credential_key: str | None = None,
-) -> EnrolledSSHTargetV1:
-    host_algo, host_fp = ssh_public_key_sha256_fingerprint(host_pub)
-    _cred_algo, cred_fp = ssh_public_key_sha256_fingerprint(credential_pub)
-    expires = datetime.now(timezone.utc) + timedelta(hours=2)
-    from custom_messages.contracts.execution_v1 import enrolled_ssh_target_digest
-
-    digest = enrolled_ssh_target_digest(
-        target_id=target_id,
-        owner=_USER_OWNER,
-        host=host,
-        port=port,
-        username=username,
-        platform=platform,
-        host_key_algorithm=host_algo,
-        host_key_fingerprint=host_fp,
-        host_key_public_key=host_pub,
-        credential_key=credential_key,
-        credential_owner_scope=_USER_OWNER,
-        credential_public_key_fingerprint=cred_fp,
-        bootstrap_credential_key=bootstrap_credential_key,
-        bootstrap_credential_owner_scope=_USER_OWNER if bootstrap_credential_key else None,
-        lifecycle=SSHTargetLifecycle.TEMPORARY,
-        expires_at_utc=expires,
-        reason="Test target enrollment",
-    )
-    return EnrolledSSHTargetV1(
-        target_id=target_id,
-        owner=_USER_OWNER,
-        host=host,
-        port=port,
-        username=username,
-        platform=platform,
-        host_key_algorithm=host_algo,
-        host_key_fingerprint=host_fp,
-        host_key_public_key=host_pub,
-        credential_key=credential_key,
-        credential_owner_scope=_USER_OWNER,
-        credential_public_key_fingerprint=cred_fp,
-        bootstrap_credential_key=bootstrap_credential_key,
-        bootstrap_credential_owner_scope=_USER_OWNER if bootstrap_credential_key else None,
-        lifecycle=SSHTargetLifecycle.TEMPORARY,
-        expires_at_utc=expires,
-        reason="Test target enrollment",
-        activation=build_activation(
-            ExecutionActivationKind.SSH_TARGET_ENROLL,
-            resource_id=target_id,
-            resource_digest=digest,
-            owner_scope=_USER_OWNER,
-            function="change:execution_ssh_target_enroll",
-            expires_at=expires,
-        ),
-    )
-
-
-def _create_session_and_delegation(
-    repository: SqliteExecutionControlRepository,
-    target: EnrolledSSHTargetV1,
-    bounds: SSHDelegationBoundsV1,
-    *,
-    session_id: str,
-    expires_in_seconds: int = 600,
-) -> InteractiveSessionV1:
-    conn_target = target.to_connection_target()
-    conn_digest = conn_target.calculate_digest()
-    session = InteractiveSessionV1(
-        session_id=session_id,
-        owner=_USER_OWNER,
-        target=conn_target,
-        target_digest=conn_digest,
-        connect_activation=build_activation(
-            ExecutionActivationKind.SSH_CONNECT,
-            resource_id=session_id,
-            resource_digest=conn_digest,
-            owner_scope=_USER_OWNER,
-            function="create_execution_ssh_session",
-            expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
-        ),
-    )
-    repository.create_interactive_session(session)
-    interaction_act = build_activation(
-        ExecutionActivationKind.SSH_INTERACT,
-        resource_id=session_id,
-        resource_digest=ssh_interaction_resource_digest(target_digest=conn_digest, bounds=bounds),
-        owner_scope=_USER_OWNER,
-        function="change:execution_ssh_interaction",
-        expires_at=datetime.now(timezone.utc) + timedelta(seconds=expires_in_seconds),
-    )
-    repository.put_ssh_interaction(interaction_act, bounds=bounds)
-    return session
-
-
-def _write_fake_ssh_exec(directory: Path, *, mode: str = "exec", state_dir: Path | None = None) -> Path:
-    """Create a fake ``ssh`` executable that runs the trailing remote command locally."""
-
-    directory.mkdir(parents=True, exist_ok=True)
-    script = directory / f"fake-ssh-{mode}"
-    state_root = str(state_dir or directory)
-    if mode == "exec":
-        # Parse ssh argv: extract trailing remote command after '-- user@host'.
-        # When invoked with -tt and no remote command (interactive PTY), echo typed lines.
-        script.write_text(
-            "#!/usr/bin/env python3\n"
-            "import os, subprocess, sys\n"
-            "args = sys.argv[1:]\n"
-            "idx = args.index('--')\n"
-            "tail = args[idx + 1:]\n"
-            "if len(tail) <= 1:\n"
-            "    line = sys.stdin.readline()\n"
-            "    sys.stdout.write('remote:' + line)\n"
-            "    sys.stdout.flush()\n"
-            "    import time; time.sleep(5)\n"
-            "    sys.exit(0)\n"
-            "cmd = ' '.join(tail[1:])\n"
-            "env = dict(os.environ)\n"
-            f"env['HOME'] = {state_root!r}\n"
-            "res = subprocess.run(['sh', '-c', cmd], env=env, start_new_session=True)\n"
-            "sys.exit(res.returncode)\n",
-            encoding="utf-8",
-        )
-    elif mode == "bootstrap":
-        # Simulates a host whose authorized_keys starts empty:
-        # - PasswordAuthentication=yes invokes SSH_ASKPASS and verifies password == expected
-        # - PubkeyAuthentication=yes succeeds ONLY after the key has been installed in HOME/.ssh/authorized_keys
-        script.write_text(
-            "#!/usr/bin/env python3\n"
-            "import os, pathlib, subprocess, sys\n"
-            "args = sys.argv[1:]\n"
-            f"home = pathlib.Path({state_root!r})\n"
-            "home.mkdir(parents=True, exist_ok=True)\n"
-            "idx = args.index('--')\n"
-            "tail = args[idx + 1:]\n"
-            "cmd = ' '.join(tail[1:]) if len(tail) > 1 else ''\n"
-            "if 'PasswordAuthentication=yes' in args:\n"
-            "    askpass = os.environ.get('SSH_ASKPASS')\n"
-            "    if not askpass:\n"
-            "        sys.stderr.write('missing SSH_ASKPASS\\n')\n"
-            "        sys.exit(255)\n"
-            "    pw_proc = subprocess.run([askpass, 'password:'], capture_output=True, text=True)\n"
-            "    pw = pw_proc.stdout.strip()\n"
-            "    expected = (home / 'expected_password').read_text(encoding='utf-8').strip()\n"
-            "    if pw != expected:\n"
-            "        sys.stderr.write(f'Permission denied for password {pw}\\n')\n"
-            "        sys.exit(255)\n"
-            "    env = dict(os.environ)\n"
-            "    env['HOME'] = str(home)\n"
-            "    res = subprocess.run(['sh', '-c', cmd], env=env)\n"
-            "    sys.exit(res.returncode)\n"
-            "auth_keys = home / '.ssh' / 'authorized_keys'\n"
-            "if not auth_keys.is_file() or not auth_keys.read_text(encoding='utf-8').strip():\n"
-            "    sys.stderr.write('Permission denied (publickey).\\n')\n"
-            "    sys.exit(255)\n"
-            "if not cmd:\n"
-            "    line = sys.stdin.readline()\n"
-            "    sys.stdout.write('opened:' + line)\n"
-            "    sys.stdout.flush()\n"
-            "    import time; time.sleep(5)\n"
-            "    sys.exit(0)\n"
-            "env = dict(os.environ)\n"
-            "env['HOME'] = str(home)\n"
-            "res = subprocess.run(['sh', '-c', cmd], env=env)\n"
-            "sys.exit(res.returncode)\n",
-            encoding="utf-8",
-        )
-    script.chmod(0o755)
-    return script
-
-
-def _write_fake_sudo(
-    directory: Path,
-    *,
-    behavior: str,
-    expected_password: str = "SuperAdminPass!99",
-    calls_log: Path | None = None,
-    isolate_child_session: bool = True,
-) -> Path:
-    """Create a realistic fake sudo binary matching real sudo's -k, TS_PPID, and process-group isolation.
-
-    - ``-k`` paired with ``-v`` validates the password but NEVER writes a timestamp
-      (matching real sudo's ``MODE_IGNORE_TICKET``).
-    - Without a TTY, timestamps are keyed strictly on ``os.getppid()`` (matching real
-      sudo's ``TS_PPID``), so ``exec sudo`` from the outer shell fails with
-      ``a password is required``.
-    - When ``isolate_child_session`` is True, runs the target command with
-      ``start_new_session=True`` so the calling non-root shell's own process-group
-      ``kill -TERM 0`` cannot reach the child (matching root ownership / ``use_pty``).
-    """
-
-    directory.mkdir(parents=True, exist_ok=True)
-    stamp_dir = directory / f"sudo_stamps_{behavior}"
-    stamp_dir.mkdir(parents=True, exist_ok=True)
-    binary = directory / f"fake-sudo-{behavior}"
-    calls_log_str = str(calls_log) if calls_log is not None else ""
-    binary.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, os, pathlib, subprocess, sys\n"
-        f"behavior = {behavior!r}\n"
-        f"expected = {expected_password!r}\n"
-        f"stamp_dir = pathlib.Path({str(stamp_dir)!r})\n"
-        f"calls_log = pathlib.Path({calls_log_str!r}) if {bool(calls_log_str)!r} else None\n"
-        f"isolate_session = {isolate_child_session!r}\n"
-        "stamp = stamp_dir / f'ppid_{os.getppid()}'\n"
-        "args = sys.argv[1:]\n"
-        "if calls_log is not None:\n"
-        "    with calls_log.open('a', encoding='utf-8') as fh:\n"
-        "        fh.write(json.dumps(args) + '\\n')\n"
-        "if args == ['-k']:\n"
-        "    stamp.unlink(missing_ok=True)\n"
-        "    sys.exit(0)\n"
-        "if '-v' in args and '-S' in args:\n"
-        "    pw = sys.stdin.readline().rstrip('\\r\\n')\n"
-        "    if pw != expected:\n"
-        "        sys.stderr.write('Sorry, try again.\\n')\n"
-        "        sys.exit(1)\n"
-        "    # Real sudo with -k (MODE_IGNORE_TICKET) never updates cached credentials.\n"
-        "    if behavior != 'no_timestamp' and '-k' not in args:\n"
-        "        stamp.write_text('ok', encoding='utf-8')\n"
-        "    sys.exit(0)\n"
-        "if '-n' in args and 'true' in args and '--' not in args:\n"
-        "    if behavior == 'nopasswd' or stamp.is_file():\n"
-        "        sys.exit(0)\n"
-        "    sys.stderr.write('sudo: a password is required\\n')\n"
-        "    sys.exit(1)\n"
-        "if '--' in args:\n"
-        "    if behavior != 'nopasswd' and not stamp.is_file():\n"
-        "        sys.stderr.write('sudo: a password is required\\n')\n"
-        "        sys.exit(1)\n"
-        "    cmd = args[args.index('--') + 1:]\n"
-        "    res = subprocess.run(cmd, start_new_session=isolate_session)\n"
-        "    sys.exit(res.returncode)\n"
-        "sys.exit(2)\n",
-        encoding="utf-8",
-    )
-    binary.chmod(0o755)
-    return binary
+from tests.ssh_test_support import (
+    AGREEMENT_GUARD as _AGREEMENT_GUARD,
+    LEAD_CALLER as _LEAD_CALLER,
+    OTHER_WORKER as _OTHER_WORKER,
+    USER_OWNER as _USER_OWNER,
+    WORKER_CALLER as _WORKER_CALLER,
+    create_session_and_delegation as _create_session_and_delegation,
+    generate_ed25519_keypair as _generate_ed25519_keypair,
+    local_sshd_policy,
+    make_catalog_broker as _catalog_broker,
+    make_enrolled_target as _make_enrolled_target,
+    running_local_sshd,
+    sshd_binary as _sshd_binary,
+    write_fake_ssh_exec as _write_fake_ssh_exec,
+    write_fake_sudo as _write_fake_sudo,
+    write_fake_tailscale as _shared_write_fake_tailscale,
+)
 
 
 def _write_fake_tailscale(directory: Path, record_file: Path) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    binary = directory / "fake-tailscale"
-    binary.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, pathlib, stat, sys\n"
-        f"record = pathlib.Path({str(record_file)!r})\n"
-        "args = sys.argv[1:]\n"
-        "key_value = ''\n"
-        "key_mode = None\n"
-        "key_path = ''\n"
-        "for item in args:\n"
-        "    if item.startswith('--auth-key=file:'):\n"
-        "        key_path = item.split('file:', 1)[1]\n"
-        "        p = pathlib.Path(key_path)\n"
-        "        key_mode = oct(stat.S_IMODE(p.lstat().st_mode))\n"
-        "        key_value = p.read_text(encoding='utf-8').strip()\n"
-        "record.write_text(json.dumps({'args': args, 'key_path': key_path, 'key_mode': key_mode, 'key_value': key_value}), encoding='utf-8')\n"
-        "print(f'tailscale connected with {key_value}')\n"
-        "sys.exit(0)\n",
-        encoding="utf-8",
-    )
-    binary.chmod(0o755)
-    return binary
+    return _shared_write_fake_tailscale(directory, record_file, output_mode="echo_key")
 
 
-def _catalog_broker(
-    tmp_path: Path,
-    repository: SqliteExecutionControlRepository,
-    *,
-    secrets_map: dict[tuple[str, str], str],
-    ssh_executable: Path,
-    network_policy: SSHNetworkPolicy | None = None,
-    resolver: Any = None,
-    local_address_checker: Any = None,
-    allow_password_bootstrap: bool = False,
-    sudo_search_paths: tuple[str, ...] | None = None,
-    tailscale_search_paths: tuple[str, ...] | None = None,
-    revocation_poll_interval_seconds: float = 0.05,
-) -> SSHSessionBroker:
-    def _resolve(key: str, field_name: str, _owner: OwnerScopeV1) -> str | None:
-        return secrets_map.get((key, field_name))
-
-    catalog_provider = CatalogSSHCredentialMaterialProvider(
-        ephemeral_base_dir=tmp_path / "ssh-ephemeral",
-        secret_resolver=_resolve,
-    )
-    composite = CompositeSSHCredentialMaterialProvider(
-        configured_provider=ConfiguredSSHCredentialMaterialProvider({}),
-        catalog_provider=catalog_provider,
-    )
-    kwargs: dict[str, Any] = {}
-    if sudo_search_paths is not None:
-        kwargs["sudo_search_paths"] = sudo_search_paths
-    if tailscale_search_paths is not None:
-        kwargs["tailscale_search_paths"] = tailscale_search_paths
-    return SSHSessionBroker(
-        repository=repository,
-        authorization_guard=_AGREEMENT_GUARD,
-        material_provider=composite,
-        artifact_store=FilesystemArtifactStore(tmp_path / "artifacts"),
-        team_id="team_alpha",
-        broker_id="ssh-broker-ops-test",
-        ssh_executable=str(ssh_executable),
-        network_policy=network_policy or SSHNetworkPolicy.default(),
-        resolver=resolver or (lambda host, _port: (host,)),
-        local_address_checker=local_address_checker or (lambda _ip: False),
-        allow_password_bootstrap=allow_password_bootstrap,
-        revocation_poll_interval_seconds=revocation_poll_interval_seconds,
-        **kwargs,
-    )
+async def _wait_for_files(*paths: Path, timeout: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not all(p.is_file() for p in paths):
+        await asyncio.sleep(0.05)
+    for p in paths:
+        assert p.is_file()
 
 
 # -- 1. Host key probing -------------------------------------------------------
@@ -1318,16 +997,6 @@ async def test_live_revocation_and_db_revocation_immediately_terminate_pty_and_c
 # -- 7. Real local unprivileged sshd integration tests (C14) -------------------
 
 
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _sshd_binary() -> str | None:
-    return shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").is_file() else None)
-
-
 @pytest.mark.skipif(
     _sshd_binary() is None or shutil.which("ssh") is None or shutil.which("ssh-keyscan") is None,
     reason="Real OpenSSH sshd/ssh/ssh-keyscan binaries are required for local sshd integration test.",
@@ -1338,63 +1007,14 @@ async def test_real_local_sshd_probe_pinned_ip_passphrase_agent_command_bundle_a
 ) -> None:
     """C14: Real OpenSSH probe, pinned-IP non-default port HostKeyAlias, passphrase agent, commands, upload, revoke."""
 
-    sshd_bin = _sshd_binary()
-    assert sshd_bin is not None
-    sshd_dir = tmp_path / "sshd"
-    sshd_dir.mkdir(mode=0o700)
-    host_key_path, _, host_pub = _generate_ed25519_keypair(sshd_dir, name="ssh_host_ed25519_key")
-    host_key_path.chmod(0o600)
     passphrase = "RealSSHDKeyPassphrase!91"
     _, client_priv, client_pub = _generate_ed25519_keypair(
         tmp_path / "client_key", name="id_ed25519", passphrase=passphrase
     )
-    auth_keys = sshd_dir / "authorized_keys"
-    auth_keys.write_text(f"{client_pub}\n", encoding="utf-8")
-    auth_keys.chmod(0o600)
-    port = _free_tcp_port()
-    current_user = os.environ.get("USER") or subprocess.check_output(["id", "-un"], text=True).strip()
-    sshd_config = sshd_dir / "sshd_config"
-    sshd_config.write_text(
-        f"Port {port}\n"
-        "ListenAddress 127.0.0.1\n"
-        f"HostKey {host_key_path}\n"
-        f"AuthorizedKeysFile {auth_keys}\n"
-        "PasswordAuthentication no\n"
-        "KbdInteractiveAuthentication no\n"
-        "PubkeyAuthentication yes\n"
-        "UsePAM no\n"
-        "StrictModes no\n"
-        "Subsystem sftp internal-sftp\n"
-        f"PidFile {sshd_dir / 'sshd.pid'}\n",
-        encoding="utf-8",
-    )
-    sshd_proc = subprocess.Popen(
-        [sshd_bin, "-D", "-e", "-f", str(sshd_config)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        # Wait until local sshd accepts connections.
-        ready = False
-        for _ in range(50):
-            if sshd_proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                    ready = True
-                    break
-            except OSError:
-                time.sleep(0.05)
-        if not ready:
-            stderr_text = (sshd_proc.stderr.read() if sshd_proc.stderr else b"").decode("utf-8", errors="replace")
-            pytest.skip(f"Local unprivileged sshd could not bind/start in this environment: {stderr_text}")
-
-        # Policy explicitly allows 127.0.0.1/32 for this test and resolves hostname 'localtest.example' -> 127.0.0.1.
-        local_policy = SSHNetworkPolicy(
-            allowed_cidrs=(ipaddress.ip_network("127.0.0.1/32"),),
-            allowed_domains=("localtest.example",),
-            denied_cidrs=(),
-        )
+    with running_local_sshd(
+        tmp_path, authorized_pub_keys=client_pub, subdir="sshd", extra_config="Subsystem sftp internal-sftp\n"
+    ) as (port, host_pub, current_user):
+        local_policy = local_sshd_policy()
         repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
         broker = _catalog_broker(
             tmp_path,
@@ -1530,10 +1150,7 @@ async def test_real_local_sshd_probe_pinned_ip_passphrase_agent_command_bundle_a
             wait_seconds=0.4,
         )
         assert exp_cmd.status == SSHCommandStatus.RUNNING
-        wait_exp = time.monotonic() + 3.0
-        while time.monotonic() < wait_exp and not pid_file_exp.is_file():
-            await asyncio.sleep(0.05)
-        assert pid_file_exp.is_file()
+        await _wait_for_files(pid_file_exp)
         remote_pid_exp = int(pid_file_exp.read_text(encoding="utf-8").strip())
         exp_after = await broker.get_command(
             session_id=session_exp.session_id,
@@ -1546,14 +1163,6 @@ async def test_real_local_sshd_probe_pinned_ip_passphrase_agent_command_bundle_a
         with pytest.raises(ProcessLookupError):
             os.kill(remote_pid_exp, 0)
         await broker.shutdown()
-    finally:
-        if sshd_proc.poll() is None:
-            sshd_proc.terminate()
-            try:
-                sshd_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                sshd_proc.kill()
-                sshd_proc.wait(timeout=3)
 
 
 # -- 8. C54-C60 regression coverage: scalability, cancellation, restart, static targets, edge cases --
@@ -2196,56 +1805,13 @@ async def test_c62_and_c65_real_sshd_background_jobs_sigint_and_termination_note
 ) -> None:
     """C62 & C65(a,c): Real sshd cleans up leftover background jobs, preserves SIGINT, and words notes accurately."""
 
-    sshd_bin = _sshd_binary()
-    assert sshd_bin is not None
-    sshd_dir = tmp_path / "sshd_c62"
-    sshd_dir.mkdir(mode=0o700)
-    host_key_path, _, host_pub = _generate_ed25519_keypair(sshd_dir, name="ssh_host_ed25519_key")
-    host_key_path.chmod(0o600)
     _, client_priv, client_pub = _generate_ed25519_keypair(tmp_path / "client_c62", name="id_ed25519")
-    auth_keys = sshd_dir / "authorized_keys"
-    auth_keys.write_text(f"{client_pub}\n", encoding="utf-8")
-    auth_keys.chmod(0o600)
-    port = _free_tcp_port()
-    current_user = os.environ.get("USER") or subprocess.check_output(["id", "-un"], text=True).strip()
-    sshd_config = sshd_dir / "sshd_config"
-    sshd_config.write_text(
-        f"Port {port}\n"
-        "ListenAddress 127.0.0.1\n"
-        f"HostKey {host_key_path}\n"
-        f"AuthorizedKeysFile {auth_keys}\n"
-        "PasswordAuthentication no\n"
-        "KbdInteractiveAuthentication no\n"
-        "PubkeyAuthentication yes\n"
-        "UsePAM no\n"
-        "StrictModes no\n"
-        f"PidFile {sshd_dir / 'sshd.pid'}\n",
-        encoding="utf-8",
-    )
-    sshd_proc = subprocess.Popen(
-        [sshd_bin, "-D", "-e", "-f", str(sshd_config)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    try:
-        ready = False
-        for _ in range(50):
-            if sshd_proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                    ready = True
-                    break
-            except OSError:
-                time.sleep(0.05)
-        if not ready:
-            pytest.skip("Local unprivileged sshd could not bind/start.")
-
-        local_policy = SSHNetworkPolicy(
-            allowed_cidrs=(ipaddress.ip_network("127.0.0.1/32"),),
-            allowed_domains=("localtest.example",),
-            denied_cidrs=(),
-        )
+    with running_local_sshd(tmp_path, authorized_pub_keys=client_pub, subdir="sshd_c62") as (
+        port,
+        host_pub,
+        current_user,
+    ):
+        local_policy = local_sshd_policy()
         repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
         broker = _catalog_broker(
             tmp_path,
@@ -2368,14 +1934,6 @@ async def test_c62_and_c65_real_sshd_background_jobs_sigint_and_termination_note
                 await win_broker.shutdown()
         finally:
             await broker.shutdown()
-    finally:
-        if sshd_proc.poll() is None:
-            sshd_proc.terminate()
-            try:
-                sshd_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                sshd_proc.kill()
-                sshd_proc.wait(timeout=3)
 
 
 @pytest.mark.asyncio
@@ -2937,56 +2495,15 @@ async def test_c67_real_sshd_output_helper_pipeline_flushes_on_normal_exit(
 ) -> None:
     """C67 & C70(b): Real sshd with a bash process-substitution output helper preserves trailing output and log lines."""
 
-    sshd_bin = _sshd_binary()
     bash_bin = shutil.which("bash")
-    assert sshd_bin is not None and bash_bin is not None
-    sshd_dir = tmp_path / "sshd_c67"
-    sshd_dir.mkdir(mode=0o700)
-    host_key_path, _, host_pub = _generate_ed25519_keypair(sshd_dir, name="ssh_host_ed25519_key")
-    host_key_path.chmod(0o600)
+    assert bash_bin is not None
     _, client_priv, client_pub = _generate_ed25519_keypair(tmp_path / "client_c67", name="id_ed25519")
-    auth_keys = sshd_dir / "authorized_keys"
-    auth_keys.write_text(f"{client_pub}\n", encoding="utf-8")
-    auth_keys.chmod(0o600)
-    port = _free_tcp_port()
-    current_user = os.environ.get("USER") or subprocess.check_output(["id", "-un"], text=True).strip()
-    sshd_config = sshd_dir / "sshd_config"
-    sshd_config.write_text(
-        f"Port {port}\n"
-        "ListenAddress 127.0.0.1\n"
-        f"HostKey {host_key_path}\n"
-        f"AuthorizedKeysFile {auth_keys}\n"
-        f"PidFile {sshd_dir / 'sshd.pid'}\n"
-        "PubkeyAuthentication yes\n"
-        "PasswordAuthentication no\n"
-        "KbdInteractiveAuthentication no\n"
-        "ChallengeResponseAuthentication no\n"
-        "UsePAM no\n"
-        "StrictModes no\n"
-        "PermitRootLogin yes\n"
-        "LogLevel ERROR\n",
-        encoding="utf-8",
-    )
-    sshd_proc = subprocess.Popen(
-        [str(sshd_bin), "-D", "-e", "-f", str(sshd_config)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        ready = False
-        for _ in range(50):
-            if sshd_proc.poll() is not None:
-                break
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                    ready = True
-                    break
-            except OSError:
-                time.sleep(0.05)
-        if not ready:
-            pytest.skip("Local unprivileged sshd could not bind/start.")
-
+    with running_local_sshd(
+        tmp_path,
+        authorized_pub_keys=client_pub,
+        subdir="sshd_c67",
+        extra_config="ChallengeResponseAuthentication no\nPermitRootLogin yes\nLogLevel ERROR\n",
+    ) as (port, host_pub, current_user):
         repository = SqliteExecutionControlRepository(str(tmp_path / "execution.db"))
         target = _make_enrolled_target(
             target_id="c67_helper_host",
@@ -3001,11 +2518,6 @@ async def test_c67_real_sshd_output_helper_pipeline_flushes_on_normal_exit(
         repository.put_ssh_target(target)
         bounds = SSHDelegationBoundsV1(allow_commands=True)
         session = _create_session_and_delegation(repository, target, bounds, session_id="ssh_sess_c67")
-        loopback_policy = SSHNetworkPolicy(
-            allowed_cidrs=(ipaddress.ip_network("127.0.0.1/32"),),
-            allowed_domains=("localtest.example",),
-            denied_cidrs=(),
-        )
         broker = _catalog_broker(
             tmp_path,
             repository,
@@ -3014,7 +2526,7 @@ async def test_c67_real_sshd_output_helper_pipeline_flushes_on_normal_exit(
                 ("real_key", "ssh_public_key"): client_pub,
             },
             ssh_executable=shutil.which("ssh") or "ssh",
-            network_policy=loopback_policy,
+            network_policy=local_sshd_policy(),
         )
         try:
             for run_idx in range(3):
@@ -3042,13 +2554,6 @@ async def test_c67_real_sshd_output_helper_pipeline_flushes_on_normal_exit(
                     assert f"step {step_num}" in log_text
         finally:
             await broker.shutdown()
-    finally:
-        sshd_proc.terminate()
-        try:
-            sshd_proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            sshd_proc.kill()
-            sshd_proc.wait(timeout=2.0)
 
 
 def test_f3_windows_bundle_extract_rejects_unicode_single_quotes_and_uses_base64() -> None:

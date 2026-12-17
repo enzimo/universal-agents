@@ -11,7 +11,7 @@ const OPEN_LINK = ".broker-card-open";
 const MESSAGE_BOX = "#message-input";
 const DONE = "Done. This secure page is closed.";
 // The preview conversation that holds the broker cards. The thread list also has sample threads
-// (scripts/preview_web_chat_threads.py) and opens the first of them, so the probe picks this row
+// (tests/web_chat_browser_fixture.py) and opens the first of them, so the probe picks this row
 // by its session key.
 const PREVIEW_THREAD_ROW = '.thread-row[data-session-key="website:web-chat:dev"] .thread-button';
 
@@ -189,6 +189,7 @@ async function focusedInFrame(page, card) {
 // One access proposal waiting in the Inbox panel; approving it opens one credential form (F2).
 function inboxRoutes(page, followUp) {
   let decided = false;
+  let decidedReview = null;
   const review = {
     request_id: "req-proposal", title: "TeamLead proposes adding Portainer", agent_type: "TeamLead",
     recipient: "TeamLead", target: "http:portainer", target_name: "Portainer", level: "read",
@@ -205,17 +206,21 @@ function inboxRoutes(page, followUp) {
         notices_all_total: 0, unread_notices: 0,
       }});
     }
+    if (url.pathname.endsWith("/requests/req-proposal") && route.request().method() === "GET") {
+      return route.fulfill({json: {status: "ok", review: decidedReview || review}});
+    }
     if (url.pathname.endsWith("/requests/req-proposal/decision")) {
       decided = true;
       const frameUrl = new URL(followUp);
       frameUrl.searchParams.set("view", "card");
-      return route.fulfill({json: {status: "ok", review: {
+      decidedReview = {
         ...review, status: "granted", can_decide: false, choices: [],
         follow_up_links: [{
           label: "Choose the credential for Portainer", url: followUp, frame_url: frameUrl.href,
           expires_at_utc: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
         }],
-      }}});
+      };
+      return route.fulfill({json: {status: "ok", review: decidedReview}});
     }
     return route.continue();
   });

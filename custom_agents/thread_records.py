@@ -372,7 +372,9 @@ def build_thread_record_from_protocol1_request(
 
     requester_role = verified_sender_role_from_frame(verified)
     sender_id = str(
-        getattr(verified.frame.issuer, "agent", None) or verified.frame.issuer.runtime or "-"
+        wire_optional(getattr(verified.frame.issuer, "agent", None))
+        or wire_optional(verified.frame.issuer.runtime)
+        or "-"
     )
     topology = _resolve_request_topology(
         work,

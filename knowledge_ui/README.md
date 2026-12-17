@@ -42,10 +42,12 @@ compiled output under `assistant_gateway/onboarding_web/assets/knowledge_app/`.
   ```bash
   .venv/bin/pytest tests/test_gateway_knowledge_workspace.py -q
   ```
-- Run the real Chromium browser probe against the preview server (requires Node
-  Playwright and Chromium reachable via `NODE_PATH` or installed locally):
+- Run the real Chromium browser probe (requires Node Playwright and Chromium
+  reachable via `NODE_PATH` or installed locally). Pytest serves the committed
+  bundle from the test-only fixture `tests/knowledge_browser_fixture.py` and runs
+  `tests/knowledge_workspace_browser_probe.mjs` against it:
   ```bash
-  node tests/knowledge_workspace_browser_probe.mjs
+  RUN_CHROMIUM_TESTS=1 .venv/bin/pytest tests/test_knowledge_workspace_browser.py -q
   ```
 - Run the personal-details scan before committing:
   ```bash

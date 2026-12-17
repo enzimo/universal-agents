@@ -96,7 +96,7 @@ _KNOWLEDGE_RAW_PATH_FORBIDDEN = ("..", "\\", "%2e", "%2f", "%5c", "%00")
 
 
 def knowledge_shell_headers() -> dict[str, str]:
-    """Security headers shared by the gateway and preview server for ``/knowledge``."""
+    """Security headers shared by the gateway and the browser-test fixture for ``/knowledge``."""
 
     return {
         "Cache-Control": "no-store",
@@ -108,7 +108,7 @@ def knowledge_shell_headers() -> dict[str, str]:
 
 
 def knowledge_asset_headers(content_type: str) -> dict[str, str]:
-    """Response headers shared by the gateway and preview server for ``/knowledge-assets/*``."""
+    """Response headers shared by the gateway and the browser-test fixture for ``/knowledge-assets/*``."""
 
     return {
         "Content-Type": content_type,

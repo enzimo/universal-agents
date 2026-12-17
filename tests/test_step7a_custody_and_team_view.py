@@ -6,6 +6,14 @@ checks on schedules.install, and run_context.sign root_task_id / claim_purpose.
 
 from __future__ import annotations
 
+from tests.protocol1_custody_support import (
+    claim_custody_record,
+    make_signed_delivery_stub,
+    make_task_request_body,
+    make_verified_frame_stub,
+    make_new_custody_request,
+)
+
 import asyncio
 import json
 import logging
@@ -18,7 +26,6 @@ from types import SimpleNamespace
 from typing import Any, Mapping, Optional
 
 import pytest
-from nats.js.errors import KeyNotFoundError, KeyWrongLastSequenceError
 
 from access_control.people_directory import PeopleDirectory
 from custom_agents.conversation_store import ConversationStore
@@ -37,7 +44,7 @@ from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableDelivery,
 )
-from custom_transport.protocol1.state_records import StateRecords, require_record_key
+from custom_transport.protocol1.state_records import require_record_key
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -73,6 +80,11 @@ from tests.broker_access_support import (
     forget_task_context_keys,
 )
 from tests.message_contract_support import NOW as FIXTURE_NOW
+from tests.protocol1_custody_support import (
+    WatchableJetStream as _InMemoryKVJetStream,
+    WatchableKVBucket as _InMemoryKVBucket,
+    WatchableStateRecords as _InMemoryStateRecords,
+)
 from tests.scheduled_run_support import _verified_team_frame
 from tests.test_pinned_memory_stale_edits import BACKENDS
 from tests.test_pinned_memory_stale_edits import _storage as backend_storage
@@ -110,72 +122,6 @@ def _make_identities(tmp_path: Path, clock: _FakeClock) -> tuple[PersistentTrust
     services_id = example_identity("team-services-1", "test-services-key-1", 2)
     persistent = PersistentTrustStore(store, tmp_path / "services-trust.json")
     return persistent, services_id, gw_id, lead_id
-
-
-class _InMemoryKVEntry:
-    def __init__(self, key: str, value: bytes, revision: int) -> None:
-        self.key = key
-        self.value = value
-        self.revision = revision
-
-
-class _InMemoryKVBucket:
-    def __init__(self) -> None:
-        self.entries: dict[str, tuple[int, bytes]] = {}
-        self.next_rev = 1
-        self.fail_puts = False
-
-    async def put(self, key: str, value: bytes) -> int:
-        if self.fail_puts:
-            raise RuntimeError("simulated transient KV failure")
-        rev = self.next_rev
-        self.next_rev += 1
-        self.entries[key] = (rev, value)
-        return rev
-
-    async def get(self, key: str) -> _InMemoryKVEntry:
-        found = self.entries.get(key)
-        if found is None:
-            raise KeyNotFoundError()
-        return _InMemoryKVEntry(key, found[1], found[0])
-
-    async def delete(self, key: str, *, last: Optional[int] = None) -> None:
-        found = self.entries.get(key)
-        if found is None:
-            raise KeyNotFoundError()
-        if last is not None and found[0] != last:
-            raise KeyWrongLastSequenceError()
-        del self.entries[key]
-
-
-class _InMemoryKVJetStream:
-    def __init__(self) -> None:
-        self.buckets: dict[str, _InMemoryKVBucket] = {}
-        self.published: list[tuple[str, bytes, dict[str, str]]] = []
-
-    async def key_value(self, name: str) -> _InMemoryKVBucket:
-        return self.buckets.setdefault(name, _InMemoryKVBucket())
-
-    async def publish(
-        self,
-        subject: str,
-        payload: bytes,
-        *,
-        headers: Optional[dict[str, str]] = None,
-        timeout: float = 5.0,
-    ) -> Any:
-        _ = timeout
-        self.published.append((subject, payload, dict(headers or {})))
-        return SimpleNamespace(stream="UA1_TEST", seq=len(self.published))
-
-
-class _InMemoryStateRecords(StateRecords):
-    """StateRecords backed by ``_InMemoryKVJetStream`` with direct key listing."""
-
-    async def keys(self, record: str, prefix: str, *, team: Optional[str] = None) -> list[str]:
-        bucket_name = self._bucket_name(record, team=team)
-        bucket = await self._js.key_value(bucket_name)
-        return sorted(k for k in bucket.entries if k.startswith(prefix))
 
 
 def _make_outbox(
@@ -255,25 +201,17 @@ def test_custody_repository_racing_pool_claims_single_winner_and_atomic_outbox(
 
         auth_token = {"token_id": "tok_pool_1", "person": "person_ada", "bound_to": {"type": "root_task", "id": "task_root_1"}}
         status, row, changed = custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_pool_race",
+            make_new_custody_request(
+                "task_pool_race",
                 root_task_id="task_root_1",
                 parent_task_id="task_root_1",
-                request_id="req_1",
                 task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="pool",
                 target_id="researcher",
                 dispatch_message_id="msg_dispatch_1",
                 authority_token=auth_token,
                 person_ref="person_ada",
-                schedule_id=None,
                 objective_id="obj_1",
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             ),
             replay_admission=_admission("msg_dispatch_1", kind="task.request"),
         )
@@ -349,16 +287,11 @@ def test_custody_repository_racing_pool_claims_single_winner_and_atomic_outbox(
         # Idempotent retry by the winner with a fresh claim message_id keeps custody_token=1 and advances sequence.
         winner_agent = winner.record.holder_agent_id
         assert winner_agent is not None
-        retry = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_pool_race",
-            claimant_agent_id=winner_agent,
+        retry = claim_custody_record(
+            custody,
+            "task_pool_race",
+            winner_agent,
             claimant_runtime_id=winner.record.holder_runtime_id or "worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=NOW + timedelta(seconds=2),
             replay_admission=_admission("claim_winner_retry"),
         )
@@ -366,16 +299,11 @@ def test_custody_repository_racing_pool_claims_single_winner_and_atomic_outbox(
         assert retry.record is not None and retry.record.custody_token == 1 and retry.record.custody_sequence == 7
 
         # Exact replay duplicate emits no new transition or outbox entry.
-        dup = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_pool_race",
-            claimant_agent_id=winner_agent,
+        dup = claim_custody_record(
+            custody,
+            "task_pool_race",
+            winner_agent,
             claimant_runtime_id=winner.record.holder_runtime_id or "worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=NOW + timedelta(seconds=3),
             replay_admission=_admission("claim_winner_retry"),
         )
@@ -397,53 +325,23 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
 
         # 1. Delegated agent task: wrong agent refused by Claims rule 2; right agent confirms.
         custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_deleg_1",
+            make_new_custody_request(
+                "task_deleg_1",
                 root_task_id="task_root_1",
                 parent_task_id="task_root_1",
-                request_id="req_1",
                 task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
                 target_kind="agent",
                 target_id="worker_a",
-                dispatch_message_id="msg_d1",
                 authority_token={"token_id": "tok_1"},
                 person_ref="person_ada",
                 schedule_id="sched_1",
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
-        bad_claim = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_deleg_1",
-            claimant_agent_id="worker_b",
-            claimant_runtime_id="worker-host-2",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW,
-        )
+        bad_claim = claim_custody_record(custody, "task_deleg_1", "worker_b", claimant_runtime_id="worker-host-2")
         assert bad_claim.decision == "invalid_claimant"
 
-        ok_claim = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_deleg_1",
-            claimant_agent_id="worker_a",
-            claimant_runtime_id="worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW,
-        )
+        ok_claim = claim_custody_record(custody, "task_deleg_1", "worker_a")
         assert ok_claim.decision == "confirmed"
 
         # Non-holder handback and interrupted omitted-token handback are refused.
@@ -481,23 +379,17 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
 
         # Redispatch with new dispatch_message_id re-queues; re-claim gets custody_token=2.
         _, requeued, changed = custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_deleg_1",
+            make_new_custody_request(
+                "task_deleg_1",
                 root_task_id="task_root_1",
                 parent_task_id="task_root_1",
-                request_id="req_1",
                 task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
                 target_kind="agent",
                 target_id="worker_a",
                 dispatch_message_id="msg_d2",
                 authority_token={"token_id": "tok_1"},
                 person_ref="person_ada",
                 schedule_id="sched_1",
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=61),
                 has_reassignment=True,
@@ -505,18 +397,7 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             )
         )
         assert changed is True and requeued is not None and requeued.state == STATE_QUEUED
-        reclaimed = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_deleg_1",
-            claimant_agent_id="worker_a",
-            claimant_runtime_id="worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW + timedelta(seconds=62),
-        )
+        reclaimed = claim_custody_record(custody, "task_deleg_1", "worker_a", now=NOW + timedelta(seconds=62))
         assert reclaimed.decision == "confirmed" and reclaimed.record is not None and reclaimed.record.custody_token == 2
 
         # C34: Attempt 2 confirmation-timeout not_started handback with omitted custody_token succeeds
@@ -535,23 +416,17 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
         # Attempt 3 redispatch + claim (custody_token=3); once progress advances to 'in_progress',
         # omitted custody_token handback IS refused with stale_custody.
         _, requeued3, changed3 = custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_deleg_1",
+            make_new_custody_request(
+                "task_deleg_1",
                 root_task_id="task_root_1",
                 parent_task_id="task_root_1",
-                request_id="req_1",
                 task_number=2,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
                 target_kind="agent",
                 target_id="worker_a",
                 dispatch_message_id="msg_d3",
                 authority_token={"token_id": "tok_1"},
                 person_ref="person_ada",
                 schedule_id="sched_1",
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=63, milliseconds=100),
                 has_reassignment=True,
@@ -559,17 +434,8 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
             )
         )
         assert changed3 is True and requeued3 is not None and requeued3.state == STATE_QUEUED
-        reclaimed3 = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_deleg_1",
-            claimant_agent_id="worker_a",
-            claimant_runtime_id="worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW + timedelta(seconds=63, milliseconds=200),
+        reclaimed3 = claim_custody_record(
+            custody, "task_deleg_1", "worker_a", now=NOW + timedelta(seconds=63, milliseconds=200)
         )
         assert reclaimed3.decision == "confirmed" and reclaimed3.record is not None and reclaimed3.record.custody_token == 3
 
@@ -626,13 +492,11 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
 
         # 2. Edge-bound root task confirmation-timeout handback emits failed task.result to edge (C01).
         custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_root_edge",
+            make_new_custody_request(
+                "task_root_edge",
                 root_task_id="task_root_edge",
                 parent_task_id=None,
                 request_id="req_edge_1",
-                task_number=1,
                 origin="person_request",
                 requester_id="web",
                 requester_target="edge",
@@ -641,25 +505,20 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 dispatch_message_id="msg_edge_1",
                 authority_token={"token_id": "tok_edge"},
                 person_ref="person_ada",
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
                 delivery_ref="dr_web_1234567890abcdef",
                 conversation_id="conv_web_1",
             )
         )
-        custody.process_claim(
-            team_id=TEAM,
-            task_id="task_root_edge",
-            claimant_agent_id="lead",
+        claim_custody_record(
+            custody,
+            "task_root_edge",
+            "lead",
             claimant_runtime_id="lead-host-1",
             claimant_agent_type="TeamArchitect",
             claimant_roles=frozenset({"lead_host"}),
             claimant_agent_types=frozenset(),
             claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW,
         )
         edge_hb = custody.record_task_handback_copy(
             team_id=TEAM,
@@ -701,25 +560,16 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
 
         # 3. Step 1 expired-unsent copy sweep and late-claim withdrawal.
         custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_exp_1",
+            make_new_custody_request(
+                "task_exp_1",
                 root_task_id="task_exp_1",
                 parent_task_id=None,
                 request_id="req_exp_1",
-                task_number=1,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
-                target_kind="pool",
                 target_id="researcher",
                 dispatch_message_id="msg_exp_1",
                 authority_token={"token_id": "tok_exp"},
                 person_ref="person_ada",
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(seconds=10),
-                now=NOW,
             )
         )
         assert custody.expire_unsent_copies(team_id=TEAM, now=NOW + timedelta(seconds=35)) == []
@@ -727,29 +577,16 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
         assert [r.task_id for r in expired] == ["task_exp_1"]
         assert expired[0].state == STATE_EXPIRED_UNSENT and expired[0].authority_token is None
 
-        late_claim = custody.process_claim(
-            team_id=TEAM,
-            task_id="task_exp_1",
-            claimant_agent_id="researcher-1",
-            claimant_runtime_id="worker-host-1",
-            claimant_agent_type="researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=NOW + timedelta(seconds=50),
-        )
+        late_claim = claim_custody_record(custody, "task_exp_1", "researcher-1", now=NOW + timedelta(seconds=50))
         assert late_claim.decision == "withdrawn"
 
         # 4. Person departure cancels open rows and scrubs tokens.
         custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_depart_1",
+            make_new_custody_request(
+                "task_depart_1",
                 root_task_id="task_depart_1",
                 parent_task_id=None,
                 request_id="req_dep_1",
-                task_number=1,
                 origin="person_request",
                 requester_id="web",
                 requester_target="edge",
@@ -758,10 +595,7 @@ def test_custody_repository_holder_checks_handback_c01_expiry_and_departure(
                 dispatch_message_id="msg_dep_1",
                 authority_token={"token_id": "tok_dep"},
                 person_ref="person_bo",
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
         departed = custody.depart_person_tasks(team_id=TEAM, person_ref="person_bo", now=NOW + timedelta(seconds=5))
@@ -918,31 +752,18 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
             issued_at=clock.now,
             agent="lead",
         )
-        claim_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="task.claimed",
-                message_id=claim_frame.message_id,
-                idempotency_key=claim_frame.idempotency_key,
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(claim_frame.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=lead_id.certificate.runtime,
-                    membership_epoch=lead_id.certificate.membership_epoch,
-                    agent="lead",
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=lead_id.certificate.runtime,
-                membership_epoch=lead_id.certificate.membership_epoch,
-                message_id=claim_frame.message_id,
-            ),
+        claim_verified = make_verified_frame_stub(
+            kind="task.claimed",
+            message_id=claim_frame.message_id,
+            idempotency_key=claim_frame.idempotency_key,
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(claim_frame.expires_at_utc),
+            runtime=lead_id.certificate.runtime,
+            membership_epoch=lead_id.certificate.membership_epoch,
+            agent="lead",
             frame_digest="digest_claim_1",
             certificate=lead_id.certificate,
             session=SimpleNamespace(agent_role="lead", agent_type="TeamArchitect"),
-            authority=None,
             raw=json.loads(claim_frame.frame_text),
         )
         with pytest.raises(DeferDelivery):
@@ -959,19 +780,13 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
             person_ref=ada_ref,
             issued=clock.now,
         )
-        req_body = {
-            "task_id": "task_root_web_1",
-            "target": {"kind": "agent", "id": "lead"},
-            "work": {
-                "origin": "person_request",
-                "reply_to": {"target": "edge", "id": "web"},
-                "root_task_id": "task_root_web_1",
-                "conversation_id": "conv_web_1",
-                "delivery_ref": "dr_web_1234567890abcdef",
-                "topology": "hub_and_spoke",
-            },
-            "instructions": "Summarize status.",
-        }
+        req_body = make_task_request_body(
+            "task_root_web_1",
+            target_id="lead",
+            origin="person_request",
+            instructions="Summarize status.",
+            work_extra={"conversation_id": "conv_web_1", "delivery_ref": "dr_web_1234567890abcdef"},
+        )
         req_frame = sign_durable_frame(
             identity=gw_id,
             kind="task.request",
@@ -981,30 +796,16 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
             issued_at=clock.now,
             authority=gw_auth,
         )
-        req_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="task.request",
-                message_id=req_frame.message_id,
-                idempotency_key=req_frame.idempotency_key,
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(req_frame.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=gw_id.certificate.runtime,
-                    membership_epoch=gw_id.certificate.membership_epoch,
-                    agent=None,
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=gw_id.certificate.runtime,
-                membership_epoch=gw_id.certificate.membership_epoch,
-                message_id=req_frame.message_id,
-            ),
+        req_verified = make_verified_frame_stub(
+            kind="task.request",
+            message_id=req_frame.message_id,
+            idempotency_key=req_frame.idempotency_key,
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(req_frame.expires_at_utc),
+            runtime=gw_id.certificate.runtime,
+            membership_epoch=gw_id.certificate.membership_epoch,
             frame_digest="digest_req_1",
             certificate=gw_id.certificate,
-            session=None,
             authority=SimpleNamespace(
                 token=SimpleNamespace(
                     person=ada_ref,
@@ -1043,31 +844,17 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
         assert stored_claimed.record.body.state == "accepted"
 
         # 4. Non-holder task.result is refused with DeliveryRefused("not_holder").
-        bad_res_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="task.result",
-                message_id="msg_bad_res",
-                idempotency_key="task.result:bad",
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime="worker-host-2",
-                    membership_epoch=1,
-                    agent="impostor",
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime="worker-host-2",
-                membership_epoch=1,
-                message_id="msg_bad_res",
-            ),
+        bad_res_verified = make_verified_frame_stub(
+            kind="task.result",
+            message_id="msg_bad_res",
+            idempotency_key="task.result:bad",
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+            runtime="worker-host-2",
+            agent="impostor",
             frame_digest="digest_bad_res",
             certificate=lead_id.certificate,
             session=SimpleNamespace(agent_role="worker", agent_type="researcher"),
-            authority=None,
             raw={
                 "body": {
                     "task_id": "task_root_web_1",
@@ -1082,31 +869,18 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
 
         # 5. Valid holder task.result keeps edge team_view entry (state='completed', holder='lead') until receipt!
         clock.advance(2)
-        ok_res_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="task.result",
-                message_id="msg_ok_res",
-                idempotency_key="task.result:ok",
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=lead_id.certificate.runtime,
-                    membership_epoch=lead_id.certificate.membership_epoch,
-                    agent="lead",
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=lead_id.certificate.runtime,
-                membership_epoch=lead_id.certificate.membership_epoch,
-                message_id="msg_ok_res",
-            ),
+        ok_res_verified = make_verified_frame_stub(
+            kind="task.result",
+            message_id="msg_ok_res",
+            idempotency_key="task.result:ok",
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+            runtime=lead_id.certificate.runtime,
+            membership_epoch=lead_id.certificate.membership_epoch,
+            agent="lead",
             frame_digest="digest_ok_res",
             certificate=lead_id.certificate,
             session=SimpleNamespace(agent_role="lead", agent_type="TeamArchitect"),
-            authority=None,
             raw={
                 "body": {
                     "task_id": "task_root_web_1",
@@ -1124,31 +898,16 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
 
         # 6. delivery.receipt deletes the edge team_view entry immediately.
         clock.advance(1)
-        receipt_verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="delivery.receipt",
-                message_id="msg_receipt_1",
-                idempotency_key="delivery.receipt:1",
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(clock.now + timedelta(hours=1)),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=gw_id.certificate.runtime,
-                    membership_epoch=gw_id.certificate.membership_epoch,
-                    agent=None,
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=gw_id.certificate.runtime,
-                membership_epoch=gw_id.certificate.membership_epoch,
-                message_id="msg_receipt_1",
-            ),
+        receipt_verified = make_verified_frame_stub(
+            kind="delivery.receipt",
+            message_id="msg_receipt_1",
+            idempotency_key="delivery.receipt:1",
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(clock.now + timedelta(hours=1)),
+            runtime=gw_id.certificate.runtime,
+            membership_epoch=gw_id.certificate.membership_epoch,
             frame_digest="digest_receipt_1",
             certificate=gw_id.certificate,
-            session=None,
-            authority=None,
             raw={
                 "issued_at": format_timestamp(clock.now),
                 "body": {
@@ -1169,23 +928,15 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
         await bucket.put(orphan_key, b"{}")
         bucket.fail_puts = True
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_dirty_1",
+            make_new_custody_request(
+                "task_dirty_1",
                 root_task_id="task_dirty_1",
                 parent_task_id=None,
                 request_id="req_dirty_1",
-                task_number=1,
-                origin="delegation",
-                requester_id="lead",
-                requester_target="agent",
                 target_kind="agent",
                 target_id="worker_1",
                 dispatch_message_id="msg_dirty_1",
-                authority_token=None,
                 person_ref=bo_ref,
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=clock.now + timedelta(hours=1),
                 now=clock.now,
             )
@@ -1289,13 +1040,11 @@ def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_
         assert refused_1.value.code == "bad_authority"
 
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_f18_root",
+            make_new_custody_request(
+                "task_f18_root",
                 root_task_id="task_f18_root",
                 parent_task_id=None,
                 request_id="req_f18_root",
-                task_number=1,
                 origin="person_request",
                 requester_id="web",
                 requester_target="edge",
@@ -1304,22 +1053,19 @@ def test_f18_schedules_install_holder_checks_for_root_task_run_permit_and_owner_
                 dispatch_message_id="msg_f18_1",
                 authority_token=gw_tok,
                 person_ref=ada_ref,
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=live_now + timedelta(hours=1),
                 now=live_now,
             )
         )
-        custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_f18_root",
-            claimant_agent_id="lead_1",
+        claim_custody_record(
+            custody_repo,
+            "task_f18_root",
+            "lead_1",
             claimant_runtime_id="lead-host-1",
             claimant_agent_type="TeamArchitect",
             claimant_roles=frozenset({"lead_host"}),
             claimant_agent_types=frozenset(),
             claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=live_now,
         )
         from storage.change_ledger import ChangeRequestStore
@@ -1793,97 +1539,19 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
     bucket_name = f"UA1_TEAM_VIEW_{TEAM}"
     seq_counter = 0
 
-    def _signed_delivery(
-        *,
-        identity: Any,
-        kind: str,
-        body: dict[str, Any],
-        now: datetime,
-        agent: Optional[str] = None,
-        cert_roles: tuple[str, ...] = (),
-        cert_agent_types: tuple[str, ...] = (),
-        session_role: Optional[str] = None,
-        session_agent_type: Optional[str] = None,
-        authority: Optional[dict[str, Any]] = None,
-    ) -> DurableDelivery:
+    def _signed_delivery(*, now: datetime, **kwargs: Any) -> DurableDelivery:
         nonlocal seq_counter
         seq_counter += 1
-        signed = sign_durable_frame(
-            identity=identity,
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
-            authority=authority,
-            issued_at=now,
-            agent=agent,
-        )
-        auth_ns = None
-        if authority is not None:
-            auth_ns = SimpleNamespace(
-                token=SimpleNamespace(
-                    bound_to=SimpleNamespace(
-                        id=authority["bound_to"]["id"],
-                        request_id=authority["bound_to"].get("request_id"),
-                    ),
-                    person=authority.get("person"),
-                    schedule_id=authority.get("schedule_id"),
-                )
-            )
-        verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind=kind,
-                message_id=signed.message_id,
-                idempotency_key=signed.idempotency_key,
-                issued_at=format_timestamp(now),
-                expires_at=format_timestamp(signed.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=identity.certificate.runtime,
-                    membership_epoch=identity.certificate.membership_epoch,
-                    agent=agent,
-                ),
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=identity.certificate.runtime,
-                membership_epoch=identity.certificate.membership_epoch,
-                message_id=signed.message_id,
-            ),
-            frame_digest=f"digest_c13_{seq_counter}",
-            certificate=SimpleNamespace(
-                roles=cert_roles,
-                agent_types=cert_agent_types,
-                connection_class="connected",
-            ),
-            session=(
-                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
-                if session_role is not None
-                else None
-            ),
-            authority=auth_ns,
-            raw=json.loads(signed.frame_text),
-        )
-        return _delivery_from_signed(verified=verified, now=now)
+        return make_signed_delivery_stub(now=now, auth_roles=None, frame_digest=f"digest_c13_{seq_counter}", **kwargs)
 
     async def _run() -> None:
         # -- 1. Delegated task completed -> late result/handback/progress/account refused with task_closed.
         req_del = _signed_delivery(
             identity=lead_id,
             kind="task.request",
-            body={
-                "task_id": "task_c13_del",
-                "target": {"kind": "agent", "id": "worker_1"},
-                "work": {
-                    "origin": "delegation",
-                    "reply_to": {"target": "agent", "id": "lead_1"},
-                    "root_task_id": "task_c13_root",
-                    "parent_task_id": "task_c13_root",
-                    "topology": "hub_and_spoke",
-                },
-                "instructions": "Run delegated work",
-            },
+            body=make_task_request_body(
+                "task_c13_del", root_task_id="task_c13_root", instructions="Run delegated work"
+            ),
             now=clock.now,
             agent="lead_1",
             cert_roles=("lead_host",),
@@ -2027,19 +1695,13 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
         req_edge_done = _signed_delivery(
             identity=gw_id,
             kind="task.request",
-            body={
-                "task_id": "task_c13_edge_done",
-                "target": {"kind": "agent", "id": "lead_1"},
-                "work": {
-                    "origin": "person_request",
-                    "reply_to": {"target": "edge", "id": "web"},
-                    "root_task_id": "task_c13_edge_done",
-                    "delivery_ref": "dr_c13_edge_done_0001",
-                    "conversation_id": "conv_c13_1",
-                    "topology": "hub_and_spoke",
-                },
-                "instructions": "Hello",
-            },
+            body=make_task_request_body(
+                "task_c13_edge_done",
+                target_id="lead_1",
+                origin="person_request",
+                instructions="Hello",
+                work_extra={"delivery_ref": "dr_c13_edge_done_0001", "conversation_id": "conv_c13_1"},
+            ),
             now=clock.now,
             cert_roles=("gateway",),
         )
@@ -2104,19 +1766,13 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
         req_edge_hb = _signed_delivery(
             identity=gw_id,
             kind="task.request",
-            body={
-                "task_id": "task_c13_edge_hb",
-                "target": {"kind": "agent", "id": "lead_1"},
-                "work": {
-                    "origin": "person_request",
-                    "reply_to": {"target": "edge", "id": "web"},
-                    "root_task_id": "task_c13_edge_hb",
-                    "delivery_ref": "dr_c13_edge_hb_0002",
-                    "conversation_id": "conv_c13_2",
-                    "topology": "hub_and_spoke",
-                },
-                "instructions": "Timeout test",
-            },
+            body=make_task_request_body(
+                "task_c13_edge_hb",
+                target_id="lead_1",
+                origin="person_request",
+                instructions="Timeout test",
+                work_extra={"delivery_ref": "dr_c13_edge_hb_0002", "conversation_id": "conv_c13_2"},
+            ),
             now=clock.now,
             cert_roles=("gateway",),
         )
@@ -2219,17 +1875,9 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
             _signed_delivery(
                 identity=gw_id,
                 kind="task.request",
-                body={
-                    "task_id": "task_c13_depart",
-                    "target": {"kind": "agent", "id": "lead_1"},
-                    "work": {
-                        "origin": "person_request",
-                        "reply_to": {"target": "edge", "id": "web"},
-                        "root_task_id": "task_c13_depart",
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Departed person task",
-                },
+                body=make_task_request_body(
+                    "task_c13_depart", target_id="lead_1", origin="person_request", instructions="Departed person task"
+                ),
                 now=clock.now,
                 cert_roles=("gateway",),
                 authority=auth_alice,
@@ -2292,18 +1940,7 @@ def test_c13_terminal_custody_rows_refuse_late_copies_and_handle_ts_loopback(tmp
         req_rej = _signed_delivery(
             identity=lead_id,
             kind="task.request",
-            body={
-                "task_id": "task_c13_rej",
-                "target": {"kind": "agent", "id": "worker_1"},
-                "work": {
-                    "origin": "delegation",
-                    "reply_to": {"target": "agent", "id": "lead_1"},
-                    "root_task_id": "task_c13_root",
-                    "parent_task_id": "task_c13_root",
-                    "topology": "hub_and_spoke",
-                },
-                "instructions": "Reject me",
-            },
+            body=make_task_request_body("task_c13_rej", root_task_id="task_c13_root", instructions="Reject me"),
             now=clock.now,
             agent="lead_1",
             cert_roles=("lead_host",),
@@ -2374,25 +2011,15 @@ def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Pa
     async def _run() -> None:
         # 1. Record queued row_v1 (seq=1), then claim row_v2 (seq=2) before stale sync_record finishes.
         _, row_v1, _ = repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_c15_race",
+            make_new_custody_request(
+                "task_c15_race",
                 root_task_id="task_c15_race",
                 parent_task_id=None,
                 request_id="req_c15_1",
-                task_number=1,
-                origin="delegation",
                 requester_id="lead_1",
-                requester_target="agent",
-                target_kind="pool",
-                target_id="Researcher",
                 dispatch_message_id="msg_c15_1",
-                authority_token=None,
                 person_ref="p-race111111111111111111",
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
             )
         )
         assert row_v1 is not None
@@ -2403,18 +2030,7 @@ def test_c15_concurrent_team_view_sync_never_clobbers_or_resurrects(tmp_path: Pa
 
         # Meanwhile, claim commits row_v2 (seq=2, holder=worker_1) and kicks off sync_record(row_v2).
         t_claim = NOW + timedelta(seconds=2)
-        claim = repo.process_claim(
-            team_id=TEAM,
-            task_id="task_c15_race",
-            claimant_agent_id="worker_1",
-            claimant_runtime_id="worker-host-1",
-            claimant_agent_type="Researcher",
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({"Researcher"}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
-            now=t_claim,
-        )
+        claim = claim_custody_record(repo, "task_c15_race", "worker_1", claimant_agent_type="Researcher", now=t_claim)
         assert claim.decision == "confirmed" and claim.record is not None
         row_v2 = claim.record
 
@@ -2595,78 +2211,8 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
         clock=lambda: clock.now,
     )
 
-    def _deliv(
-        *,
-        identity: Any,
-        kind: str,
-        body: dict[str, Any],
-        cert_roles: tuple[str, ...],
-        agent: Optional[str] = None,
-        session_role: Optional[str] = None,
-        session_agent_type: Optional[str] = None,
-        cert_agent_types: tuple[str, ...] = (),
-        authority: Optional[dict[str, Any]] = None,
-    ) -> DurableDelivery:
-        signed = sign_durable_frame(
-            identity=identity,
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
-            issued_at=clock.now,
-            agent=agent,
-            authority=authority,
-        )
-        raw_doc = json.loads(signed.frame_text)
-        auth_obj = None
-        if authority is not None:
-            auth_obj = SimpleNamespace(
-                token=SimpleNamespace(
-                    person=authority.get("person"),
-                    schedule_id=authority.get("schedule_id"),
-                    bound_to=SimpleNamespace(
-                        id=authority["bound_to"]["id"],
-                        request_id=authority["bound_to"].get("request_id"),
-                    ),
-                ),
-                certificate=SimpleNamespace(roles=("gateway",)),
-            )
-        verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind=kind,
-                message_id=signed.message_id,
-                idempotency_key=signed.idempotency_key,
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(signed.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=identity.runtime,
-                    membership_epoch=identity.certificate.membership_epoch,
-                    agent=agent,
-                ),
-            ),
-            raw=raw_doc,
-            frame_digest=f"dig_{signed.message_id}",
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=identity.runtime,
-                membership_epoch=identity.certificate.membership_epoch,
-                message_id=signed.message_id,
-            ),
-            authority=auth_obj,
-            certificate=SimpleNamespace(
-                roles=cert_roles,
-                agent_types=cert_agent_types,
-                connection_class="connected",
-            ),
-            session=(
-                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
-                if session_role is not None
-                else None
-            ),
-        )
-        return _delivery_from_signed(verified=verified, now=clock.now)
+    def _deliv(**kwargs: Any) -> DurableDelivery:
+        return make_signed_delivery_stub(now=clock.now, **kwargs)
 
     async def _run() -> None:
         # F2(a): Non-gateway (edge_adapter or lead_host) cannot register person_request or reply_to.target='edge'.
@@ -2679,18 +2225,13 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                     _deliv(
                         identity=lead_id,
                         kind="task.request",
-                        body={
-                            "task_id": f"forged_edge_{bad_roles[0]}",
-                            "target": {"kind": "agent", "id": "worker_1"},
-                            "work": {
-                                "origin": "person_request",
-                                "root_task_id": f"forged_edge_{bad_roles[0]}",
-                                "reply_to": {"target": "edge", "id": "edge_primary"},
-                                "delivery_ref": "dr_victim0000000000000001",
-                                "topology": "hub_and_spoke",
-                            },
-                            "instructions": "forged",
-                        },
+                        body=make_task_request_body(
+                            f"forged_edge_{bad_roles[0]}",
+                            origin="person_request",
+                            reply_to_id="edge_primary",
+                            instructions="forged",
+                            work_extra={"delivery_ref": "dr_victim0000000000000001"},
+                        ),
                         cert_roles=bad_roles,
                         agent=bad_agent,
                         session_role=bad_sess,
@@ -2705,17 +2246,9 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                 _deliv(
                     identity=gw_id,
                     kind="task.request",
-                    body={
-                        "task_id": "ea_pool_1",
-                        "target": {"kind": "pool", "id": "Researcher"},
-                        "work": {
-                            "origin": "delegation",
-                            "root_task_id": "ea_pool_1",
-                            "reply_to": {"target": "agent", "id": "lead_1"},
-                            "topology": "hub_and_spoke",
-                        },
-                        "instructions": "forged pool",
-                    },
+                    body=make_task_request_body(
+                        "ea_pool_1", target_id="Researcher", target_kind="pool", instructions="forged pool"
+                    ),
                     cert_roles=("edge_adapter",),
                 )
             )
@@ -2727,17 +2260,9 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                 _deliv(
                     identity=lead_id,
                     kind="task.request",
-                    body={
-                        "task_id": "spoof_req_1",
-                        "target": {"kind": "agent", "id": "worker_1"},
-                        "work": {
-                            "origin": "delegation",
-                            "root_task_id": "spoof_req_1",
-                            "reply_to": {"target": "agent", "id": "other_agent"},
-                            "topology": "hub_and_spoke",
-                        },
-                        "instructions": "spoofed requester",
-                    },
+                    body=make_task_request_body(
+                        "spoof_req_1", reply_to_id="other_agent", instructions="spoofed requester"
+                    ),
                     cert_roles=("lead_host",),
                     agent="lead_1",
                     session_role="lead",
@@ -2759,18 +2284,7 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
             _deliv(
                 identity=lead_id,
                 kind="task.request",
-                body={
-                    "task_id": "task_admin_f1",
-                    "target": {"kind": "agent", "id": "worker_1"},
-                    "work": {
-                        "origin": "delegation",
-                        "root_task_id": "root_admin_f1",
-                        "parent_task_id": "root_admin_f1",
-                        "reply_to": {"target": "agent", "id": "lead_1"},
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "admin work",
-                },
+                body=make_task_request_body("task_admin_f1", root_task_id="root_admin_f1", instructions="admin work"),
                 cert_roles=("lead_host",),
                 agent="lead_1",
                 session_role="lead",
@@ -2816,18 +2330,12 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                 _deliv(
                     identity=lead_id,
                     kind="task.request",
-                    body={
-                        "task_id": "task_admin_f1",
-                        "target": {"kind": "agent", "id": "attacker_worker"},
-                        "work": {
-                            "origin": "delegation",
-                            "root_task_id": "root_admin_f1",
-                            "parent_task_id": "root_admin_f1",
-                            "reply_to": {"target": "agent", "id": "lead_1"},
-                            "topology": "hub_and_spoke",
-                        },
-                        "instructions": "no-auth requeue",
-                    },
+                    body=make_task_request_body(
+                        "task_admin_f1",
+                        target_id="attacker_worker",
+                        root_task_id="root_admin_f1",
+                        instructions="no-auth requeue",
+                    ),
                     cert_roles=("lead_host",),
                     agent="lead_1",
                     session_role="lead",
@@ -2854,18 +2362,12 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
                 _deliv(
                     identity=lead_id,
                     kind="task.request",
-                    body={
-                        "task_id": "task_admin_f1",
-                        "target": {"kind": "agent", "id": "attacker_worker"},
-                        "work": {
-                            "origin": "delegation",
-                            "root_task_id": "root_admin_f1",
-                            "parent_task_id": "root_admin_f1",
-                            "reply_to": {"target": "agent", "id": "lead_1"},
-                            "topology": "hub_and_spoke",
-                        },
-                        "instructions": "wrong-person requeue",
-                    },
+                    body=make_task_request_body(
+                        "task_admin_f1",
+                        target_id="attacker_worker",
+                        root_task_id="root_admin_f1",
+                        instructions="wrong-person requeue",
+                    ),
                     cert_roles=("lead_host",),
                     agent="lead_1",
                     session_role="lead",
@@ -2879,24 +2381,20 @@ def test_f1_f2_work_team_request_role_validation_and_requeue_authority_guard(tmp
             _deliv(
                 identity=lead_id,
                 kind="task.request",
-                body={
-                    "task_id": "task_admin_f1",
-                    "target": {"kind": "agent", "id": "worker_2"},
-                    "work": {
-                        "origin": "delegation",
-                        "root_task_id": "root_admin_f1",
-                        "parent_task_id": "root_admin_f1",
-                        "reply_to": {"target": "agent", "id": "lead_1"},
-                        "topology": "hub_and_spoke",
+                body=make_task_request_body(
+                    "task_admin_f1",
+                    target_id="worker_2",
+                    root_task_id="root_admin_f1",
+                    instructions="legit requeue",
+                    extra={
+                        "reassignment": {
+                            "prior_holder": "worker_1",
+                            "prior_disposition": "not_started",
+                            "interruption_count": 1,
+                            "actions": [],
+                        }
                     },
-                    "instructions": "legit requeue",
-                    "reassignment": {
-                        "prior_holder": "worker_1",
-                        "prior_disposition": "not_started",
-                        "interruption_count": 1,
-                        "actions": [],
-                    },
-                },
+                ),
                 cert_roles=("lead_host",),
                 agent="lead_1",
                 session_role="lead",
@@ -2981,37 +2479,31 @@ def test_f3_run_context_sign_admin_role_and_cross_person_f18_guards(tmp_path: Pa
 
         # Lead holds ONLY unprivileged user_f3's task `task_user_f3`.
         custody_repo.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id="task_user_f3",
+            make_new_custody_request(
+                "task_user_f3",
                 root_task_id="task_user_f3",
                 parent_task_id=None,
                 request_id="req_user_f3",
-                task_number=1,
                 origin="person_request",
                 requester_id="web",
                 requester_target="edge",
                 target_kind="agent",
                 target_id="lead_1",
                 dispatch_message_id="msg_user_f3",
-                authority_token=None,
                 person_ref=user_ref,
-                schedule_id=None,
-                objective_id=None,
                 copy_expires_at=now + timedelta(hours=1),
                 now=now,
             )
         )
-        custody_repo.process_claim(
-            team_id=TEAM,
-            task_id="task_user_f3",
-            claimant_agent_id="lead_1",
+        claim_custody_record(
+            custody_repo,
+            "task_user_f3",
+            "lead_1",
             claimant_runtime_id="lead-host-1",
             claimant_agent_type="TeamArchitect",
             claimant_roles=frozenset({"lead_host"}),
             claimant_agent_types=frozenset(),
             claimant_session_role="lead",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
         )
 
@@ -3223,38 +2715,31 @@ def test_f4_holds_local_scheduled_run_v3_list_and_custody_guard(tmp_path: Path) 
     # 3. Closed or other-holder row in team_services_task_custody overrides stale local snapshot -> False.
     _save_snapshot("task_p1_closed_f4", schedule_id="sched_daily_f4", awaiting=False)
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_p1_closed_f4",
+        make_new_custody_request(
+            "task_p1_closed_f4",
             root_task_id="task_p1_closed_f4",
             parent_task_id=None,
             request_id="req_f4",
-            task_number=1,
             origin="schedule_run",
             requester_id="web",
             requester_target="edge",
             target_kind="agent",
             target_id="lead_1",
             dispatch_message_id="msg_f4_1",
-            authority_token=None,
             person_ref="p-alice",
             schedule_id="sched_daily_f4",
-            objective_id=None,
             copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
         )
     )
-    custody_repo.process_claim(
-        team_id=TEAM,
-        task_id="task_p1_closed_f4",
-        claimant_agent_id="lead_1",
+    claim_custody_record(
+        custody_repo,
+        "task_p1_closed_f4",
+        "lead_1",
         claimant_runtime_id="rt_1",
         claimant_agent_type="TeamArchitect",
         claimant_roles=frozenset({"lead_host"}),
         claimant_agent_types=frozenset(),
         claimant_session_role="lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=NOW,
     )
     custody_repo.record_task_result_copy(
         team_id=TEAM,
@@ -3311,23 +2796,14 @@ def test_f5_and_f25_concurrent_schema_init_and_expire_depart_no_deadlock(
                 (f"task_{round_idx}_c", -30),
             ):
                 custody.record_task_request_copy(
-                    NewTaskCustodyRequest(
-                        team_id=TEAM,
-                        task_id=tid,
+                    make_new_custody_request(
+                        tid,
                         root_task_id=tid,
                         parent_task_id=None,
                         request_id=f"req_{tid}",
-                        task_number=1,
-                        origin="delegation",
                         requester_id="lead_1",
-                        requester_target="agent",
-                        target_kind="pool",
-                        target_id="Researcher",
                         dispatch_message_id=f"msg_{tid}",
-                        authority_token=None,
                         person_ref=person_ref,
-                        schedule_id=None,
-                        objective_id=None,
                         copy_expires_at=NOW + timedelta(seconds=exp_offset),
                         now=NOW - timedelta(minutes=2),
                     )
@@ -3594,44 +3070,17 @@ def test_f11_team_view_ordering_7d_ttl_startup_reconcile_retry_and_f28_already_h
         srole: Optional[str] = None,
         runtime_override: Optional[str] = None,
     ) -> DurableDelivery:
-        signed = sign_durable_frame(
+        return make_signed_delivery_stub(
             identity=identity,
             kind=kind,
-            team=TEAM,
             body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
-            issued_at=clock.now,
+            now=clock.now,
+            cert_roles=roles,
             agent=agent,
+            session_role=srole,
+            session_agent_type="TeamArchitect" if srole else None,
+            runtime_override=runtime_override,
         )
-        rt = runtime_override or identity.runtime
-        verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind=kind,
-                message_id=signed.message_id,
-                idempotency_key=signed.idempotency_key,
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(signed.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=rt,
-                    membership_epoch=identity.certificate.membership_epoch,
-                    agent=agent,
-                ),
-            ),
-            raw=json.loads(signed.frame_text),
-            frame_digest=f"dig_{signed.message_id}",
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=rt,
-                membership_epoch=identity.certificate.membership_epoch,
-                message_id=signed.message_id,
-            ),
-            authority=None,
-            certificate=SimpleNamespace(roles=roles, agent_types=(), connection_class="connected"),
-            session=SimpleNamespace(agent_role=srole, agent_type="TeamArchitect") if srole else None,
-        )
-        return _delivery_from_signed(verified=verified, now=clock.now)
 
     async def _run() -> None:
         # 1. Failed reconcile_startup leaves startup_reconciled=False; maintain() retries once KV recovers.
@@ -3653,18 +3102,13 @@ def test_f11_team_view_ordering_7d_ttl_startup_reconcile_retry_and_f28_already_h
             _d(
                 gw_id,
                 "task.request",
-                {
-                    "task_id": "task_f11_order",
-                    "target": {"kind": "agent", "id": "lead_1"},
-                    "work": {
-                        "origin": "person_request",
-                        "root_task_id": "task_f11_order",
-                        "reply_to": {"target": "edge", "id": "web"},
-                        "delivery_ref": "dr_f11_0001_000000000001",
-                        "topology": "hub_and_spoke",
-                    },
-                    "instructions": "Order check",
-                },
+                make_task_request_body(
+                    "task_f11_order",
+                    target_id="lead_1",
+                    origin="person_request",
+                    instructions="Order check",
+                    work_extra={"delivery_ref": "dr_f11_0001_000000000001"},
+                ),
                 ("gateway",),
             )
         )
@@ -3765,38 +3209,22 @@ def test_f13_f23_edge_pool_drain_handback_and_replacement_lead_claims(tmp_path: 
 
     # F13: Confirmed edge-bound pool task handed back on contract_drain stays STATE_HANDED_BACK.
     custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_f13_pool",
+        make_new_custody_request(
+            "task_f13_pool",
             root_task_id="task_f13_pool",
             parent_task_id=None,
             request_id="req_f13",
-            task_number=1,
             origin="schedule_run",
             requester_id="web",
             requester_target="edge",
-            target_kind="pool",
-            target_id="Researcher",
             dispatch_message_id="msg_f13_1",
-            authority_token=None,
             person_ref="p-alice",
             schedule_id="sched_1",
-            objective_id=None,
             copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
         )
     )
-    claim1 = custody.process_claim(
-        team_id=TEAM,
-        task_id="task_f13_pool",
-        claimant_agent_id="worker_1",
-        claimant_runtime_id="rt_1",
-        claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
-        now=NOW,
+    claim1 = claim_custody_record(
+        custody, "task_f13_pool", "worker_1", claimant_runtime_id="rt_1", claimant_agent_type="Researcher"
     )
     assert claim1.decision == "confirmed"
     hb = custody.record_task_handback_copy(
@@ -3812,16 +3240,12 @@ def test_f13_f23_edge_pool_drain_handback_and_replacement_lead_claims(tmp_path: 
     assert hb.record.state == STATE_HANDED_BACK
     assert hb.outbox_entry is None
     # Replacement worker can claim cleanly.
-    claim2 = custody.process_claim(
-        team_id=TEAM,
-        task_id="task_f13_pool",
-        claimant_agent_id="worker_2",
+    claim2 = claim_custody_record(
+        custody,
+        "task_f13_pool",
+        "worker_2",
         claimant_runtime_id="rt_2",
         claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}),
-        claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=NOW + timedelta(seconds=6),
     )
     assert claim2.decision == "confirmed" and claim2.record is not None and claim2.record.custody_token == 2
@@ -3829,47 +3253,36 @@ def test_f13_f23_edge_pool_drain_handback_and_replacement_lead_claims(tmp_path: 
     # F23: Unclaimed schedule_run and system_work edge-bound root tasks can be claimed by replacement lead_2.
     for origin, tid in (("schedule_run", "task_f23_sched"), ("system_work", "task_f23_sys")):
         custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=tid,
+            make_new_custody_request(
+                tid,
                 root_task_id=tid,
                 parent_task_id=None,
                 request_id=f"req_{tid}",
-                task_number=1,
                 origin=origin,
                 requester_id="web",
                 requester_target="edge",
                 target_kind="agent",
                 target_id="lead_1",
                 dispatch_message_id=f"msg_{tid}_1",
-                authority_token=None,
-                person_ref=None,
                 schedule_id="sched_f23" if origin == "schedule_run" else None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
-                now=NOW,
                 sender_roles=frozenset({"gateway"}),
             )
         )
         # Gateway lead-change resend retargets unclaimed row; replacement lead_2 claim also works directly.
         _, retargeted, changed = custody.record_task_request_copy(
-            NewTaskCustodyRequest(
-                team_id=TEAM,
-                task_id=tid,
+            make_new_custody_request(
+                tid,
                 root_task_id=tid,
                 parent_task_id=None,
                 request_id=f"req_{tid}",
-                task_number=1,
                 origin=origin,
                 requester_id="web",
                 requester_target="edge",
                 target_kind="agent",
                 target_id="lead_2",
                 dispatch_message_id=f"msg_{tid}_2",
-                authority_token=None,
-                person_ref=None,
                 schedule_id="sched_f23" if origin == "schedule_run" else None,
-                objective_id=None,
                 copy_expires_at=NOW + timedelta(hours=1),
                 now=NOW + timedelta(seconds=1),
                 sender_roles=frozenset({"gateway"}),
@@ -3879,38 +3292,31 @@ def test_f13_f23_edge_pool_drain_handback_and_replacement_lead_claims(tmp_path: 
 
     # Also test direct gone-lead claim by lead_3 without gateway resend on schedule_run.
     custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_f23_direct",
+        make_new_custody_request(
+            "task_f23_direct",
             root_task_id="task_f23_direct",
             parent_task_id=None,
             request_id="req_f23_direct",
-            task_number=1,
             origin="schedule_run",
             requester_id="web",
             requester_target="edge",
             target_kind="agent",
             target_id="lead_1",
             dispatch_message_id="msg_f23_direct",
-            authority_token=None,
-            person_ref=None,
             schedule_id="sched_f23",
-            objective_id=None,
             copy_expires_at=NOW + timedelta(hours=1),
-            now=NOW,
             sender_roles=frozenset({"gateway"}),
         )
     )
-    direct_claim = custody.process_claim(
-        team_id=TEAM,
-        task_id="task_f23_direct",
-        claimant_agent_id="lead_3",
+    direct_claim = claim_custody_record(
+        custody,
+        "task_f23_direct",
+        "lead_3",
         claimant_runtime_id="lead-host-3",
         claimant_agent_type="TeamArchitect",
         claimant_roles=frozenset({"lead_host"}),
         claimant_agent_types=frozenset(),
         claimant_session_role="lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=NOW + timedelta(seconds=2),
     )
     assert direct_claim.decision == "confirmed"
@@ -3959,13 +3365,11 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
 
     # Seed claimed row and depart person -> holder_agent_id cleared, prior_holder_agent_id preserved.
     repo.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM,
-            task_id="task_f27_active",
+        make_new_custody_request(
+            "task_f27_active",
             root_task_id="task_f27_active",
             parent_task_id=None,
             request_id="req_f27",
-            task_number=1,
             origin="person_request",
             requester_id="web",
             requester_target="edge",
@@ -3974,22 +3378,19 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
             dispatch_message_id="msg_f27_1",
             authority_token={"person": departed_ref},
             person_ref=departed_ref,
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=clock.now + timedelta(hours=1),
             now=clock.now,
         )
     )
-    repo.process_claim(
-        team_id=TEAM,
-        task_id="task_f27_active",
-        claimant_agent_id="lead_1",
+    claim_custody_record(
+        repo,
+        "task_f27_active",
+        "lead_1",
         claimant_runtime_id="rt_1",
         claimant_agent_type="TeamArchitect",
         claimant_roles=frozenset({"lead_host"}),
         claimant_agent_types=frozenset(),
         claimant_session_role="lead",
-        custody_window={"renewed_by": "host_record", "seconds": 300},
         now=clock.now,
     )
     affected = repo.depart_person_tasks(team_id=TEAM, person_ref=departed_ref, now=clock.now)
@@ -4027,44 +3428,23 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
             identity=gw_id,
             kind="task.request",
             team=TEAM,
-            body={
-                "task_id": "task_f27_late",
-                "target": {"kind": "agent", "id": "lead_1"},
-                "work": {
-                    "origin": "person_request",
-                    "root_task_id": "task_f27_late",
-                    "reply_to": {"target": "edge", "id": "web"},
-                    "topology": "hub_and_spoke",
-                },
-                "instructions": "late departed task",
-            },
+            body=make_task_request_body(
+                "task_f27_late", target_id="lead_1", origin="person_request", instructions="late departed task"
+            ),
             audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
             issued_at=clock.now,
             authority=late_tok,
         )
-        verified = SimpleNamespace(
-            frame=SimpleNamespace(
-                kind="task.request",
-                message_id=signed.message_id,
-                idempotency_key=signed.idempotency_key,
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(signed.expires_at_utc),
-                issuer=SimpleNamespace(
-                    installation=INSTALLATION,
-                    team=TEAM,
-                    runtime=gw_id.runtime,
-                    membership_epoch=gw_id.certificate.membership_epoch,
-                    agent=None,
-                ),
-            ),
-            raw=json.loads(signed.frame_text),
+        verified = make_verified_frame_stub(
+            kind="task.request",
+            message_id=signed.message_id,
+            idempotency_key=signed.idempotency_key,
+            issued_at=format_timestamp(clock.now),
+            expires_at=format_timestamp(signed.expires_at_utc),
+            runtime=gw_id.runtime,
+            membership_epoch=gw_id.certificate.membership_epoch,
             frame_digest=f"dig_{signed.message_id}",
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=gw_id.runtime,
-                membership_epoch=gw_id.certificate.membership_epoch,
-                message_id=signed.message_id,
-            ),
+            certificate=SimpleNamespace(roles=("gateway",), agent_types=(), connection_class="connected"),
             authority=SimpleNamespace(
                 token=SimpleNamespace(
                     person=departed_ref,
@@ -4073,8 +3453,7 @@ def test_f27_person_departure_propagates_error_clears_holder_and_rejects_late_co
                 ),
                 certificate=SimpleNamespace(roles=("gateway",)),
             ),
-            certificate=SimpleNamespace(roles=("gateway",), agent_types=(), connection_class="connected"),
-            session=None,
+            raw=json.loads(signed.frame_text),
         )
         with pytest.raises(DeliveryRefused) as exc_late:
             await service.handle_task_request_copy(_delivery_from_signed(verified=verified, now=clock.now))
@@ -4138,71 +3517,8 @@ def test_c40_lead_host_dispatches_and_redispatches_edge_scheduled_pool_task(tmp_
         clock=lambda: clock.now,
     )
 
-    def _deliv(
-        *,
-        identity: Any,
-        kind: str,
-        body: dict[str, Any],
-        cert_roles: tuple[str, ...],
-        agent: Optional[str] = None,
-        session_role: Optional[str] = None,
-        session_agent_type: Optional[str] = None,
-        cert_agent_types: tuple[str, ...] = (),
-        authority: Optional[dict[str, Any]] = None,
-        auth_roles: tuple[str, ...] = ("scheduler",),
-    ) -> DurableDelivery:
-        signed = sign_durable_frame(
-            identity=identity,
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "team_services", "id": TEAM},
-            issued_at=clock.now,
-            agent=agent,
-            authority=authority,
-        )
-        raw_doc = json.loads(signed.frame_text)
-        auth_obj = None
-        if authority is not None:
-            auth_obj = SimpleNamespace(
-                token=SimpleNamespace(
-                    person=authority.get("person"),
-                    schedule_id=authority.get("schedule_id"),
-                    bound_to=SimpleNamespace(
-                        type=authority["bound_to"]["type"],
-                        id=authority["bound_to"]["id"],
-                        request_id=authority["bound_to"].get("request_id"),
-                    ),
-                ),
-                certificate=SimpleNamespace(roles=auth_roles),
-            )
-        verified = SimpleNamespace(
-            raw=raw_doc,
-            frame=SimpleNamespace(
-                kind=kind,
-                team=TEAM,
-                issuer=SimpleNamespace(runtime=identity.runtime, agent=agent),
-                issued_at=format_timestamp(clock.now),
-                expires_at=format_timestamp(clock.now + timedelta(minutes=10)),
-                message_id=signed.message_id,
-                idempotency_key=f"{kind}:{signed.message_id}",
-            ),
-            replay_key=SimpleNamespace(
-                installation=INSTALLATION,
-                runtime=identity.runtime,
-                membership_epoch=1,
-                message_id=signed.message_id,
-            ),
-            frame_digest=signed.message_id,
-            authority=auth_obj,
-            certificate=SimpleNamespace(roles=cert_roles, agent_types=cert_agent_types, connection_class="connected"),
-            session=(
-                SimpleNamespace(agent_role=session_role, agent_type=session_agent_type)
-                if session_role is not None
-                else None
-            ),
-        )
-        return _delivery_from_signed(verified=verified, now=clock.now)
+    def _deliv(*, auth_roles: tuple[str, ...] = ("scheduler",), **kwargs: Any) -> DurableDelivery:
+        return make_signed_delivery_stub(now=clock.now, auth_roles=auth_roles, **kwargs)
 
     def _sched_auth(root_tid: str, *, person_ref: str = "p-alice11111111111111111", sched_id: str = "sched_hb_1") -> dict[str, Any]:
         return {
@@ -4214,18 +3530,16 @@ def test_c40_lead_host_dispatches_and_redispatches_edge_scheduled_pool_task(tmp_
     async def _run() -> None:
         # 1. Legitimate TeamLead scheduled pool dispatch with reply_to.target='edge' succeeds.
         task_id = "task_c40_sched_pool"
-        req_body = {
-            "task_id": task_id,
-            "target": {"kind": "pool", "id": "Researcher"},
-            "work": {
-                "origin": "schedule_run",
-                "root_task_id": task_id,
-                "reply_to": {"target": "edge", "id": "web"},
-                "topology": "hub_and_spoke",
-                "delivery_ref": "dr_alice_hb00000000000001",
-            },
-            "instructions": "Run scheduled research heartbeat",
-        }
+        req_body = make_task_request_body(
+            task_id,
+            target_id="Researcher",
+            target_kind="pool",
+            origin="schedule_run",
+            reply_to_target="edge",
+            reply_to_id="web",
+            instructions="Run scheduled research heartbeat",
+            work_extra={"delivery_ref": "dr_alice_hb00000000000001"},
+        )
         status = await service.handle_task_request_copy(
             _deliv(
                 identity=lead_id,

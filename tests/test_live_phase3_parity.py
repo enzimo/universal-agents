@@ -258,6 +258,7 @@ from tests.test_authority_token_upgrade import (
     _schedule_dict,
     _task_record_dict,
 )
+from tests.gateway_test_support import SimpleIdGen
 from tests.test_live_delegation_custody import (
     ADMIN_ID,
     ADMIN_REF,
@@ -267,7 +268,6 @@ from tests.test_live_delegation_custody import (
     POOL_TYPE,
     WORKER1_AGENT_ID,
     WORKER2_AGENT_ID,
-    _SimpleIdGen,
     _admit_into_tm,
     _connect_worker2,
     _issue_live_trust,
@@ -1135,7 +1135,7 @@ async def _build_wiretap_harness(
             leftover_attempts=2,
             leftover_retry_seconds=0.01,
         ),
-        id_generator=cast(Any, _SimpleIdGen()),
+        id_generator=cast(Any, SimpleIdGen("7a")),
         logger=logging.getLogger("test.parity.gw"),
         on_unsolicited=_collect_gw_envelope,
     )

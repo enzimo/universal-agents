@@ -1,24 +1,39 @@
-"""Fake Knowledge page answers for the onboarding aesthetic preview.
+"""Test-only Knowledge workspace HTTP fixture for headless Chromium browser probes.
 
-``scripts/run_onboarding_aesthetic_preview.py`` serves Web Chat and the
-standalone ``/knowledge`` workspace without a gateway or manager; this module
-answers ``/api/web-chat/knowledge/*`` with rich sample pages, Wiki Health,
-open-format ZIP exports, and in-memory session mutations in the shapes the real
-gateway sends (``assistant_gateway.interactive_apps.website_handlers.knowledge``),
-so both views can be reviewed and the Playwright browser probe
-(``tests/knowledge_workspace_browser_probe.mjs``) can run. Nothing is written
-to disk; a body with an ``@`` answers with a review flag until Save anyway, to
-show that flow.
+Replaces the Knowledge parts of the retired ``scripts/preview_knowledge.py`` and
+``scripts/run_onboarding_aesthetic_preview.py``. It extends the Web Chat fixture
+(``tests/web_chat_browser_fixture.py``), so sign-in, ``/webchat`` and the classic
+``/webchat?view=knowledge`` page work unchanged, and adds only the routes the
+standalone ``/knowledge`` workspace needs:
+
+- ``/knowledge`` and ``/knowledge-assets/*`` served from the compiled bundle with
+  the gateway's own header and asset-path helpers
+  (``assistant_gateway.interactive_apps.website_support``);
+- ``/api/web-chat/knowledge/*`` reads, changes, Wiki Health and ZIP exports
+  answered from in-memory sample pages in the shapes the real gateway sends
+  (``assistant_gateway.interactive_apps.website_handlers.knowledge``).
+
+The fixture follows the gateway's rules that the probe and
+``tests/test_gateway_knowledge_workspace.py`` check: every read except ``/access``
+and every change needs a ``session_key`` (400 without one), changes need the
+permission CSRF header (403 without it), page names are slugified, and export
+failures answer with a structured refusal instead of dropping the connection.
+Nothing is written to disk; a body with an ``@`` answers with a review flag until
+it is saved anyway, to exercise that flow. Unknown routes fall through to the
+Web Chat fixture, which records them on ``server.unhandled_requests``.
 """
 
 from __future__ import annotations
 
 import copy
 from datetime import datetime, timezone
+from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 import re
 import threading
 from typing import Any
+from urllib import parse as urllib_parse
 
 from assistant_gateway.application.knowledge_health import (
     EXPORT_MAX_PAGES,
@@ -29,6 +44,15 @@ from assistant_gateway.interactive_apps.website_handlers.workspace_download impo
     build_content_disposition,
     download_security_headers,
 )
+from assistant_gateway.interactive_apps.website_support import (
+    KNOWLEDGE_APP_ASSET_ROOT,
+    KNOWLEDGE_ASSET_MAX_BYTES,
+    KNOWLEDGE_ASSETS_PREFIX,
+    KNOWLEDGE_WORKSPACE_ROUTE,
+    knowledge_asset_headers,
+    knowledge_shell_headers,
+    parse_knowledge_asset_request,
+)
 from custom_messages.contracts.control_v1 import KnowledgePageDetailPayload
 from knowledge_base.exporter import (
     ExportBundle,
@@ -36,11 +60,20 @@ from knowledge_base.exporter import (
     ExportNote,
     ExportOptions,
     ExportPage,
+    ExportSizeLimitError,
     ExportSpace,
+    KnowledgeExportError,
     build_export_zip_bytes,
     format_editor_label,
 )
 from knowledge_base.text import slugify
+from tests.web_chat_browser_fixture import (
+    DEFAULT_ASSET_ROOT,
+    WEB_CHAT_PREVIEW_CSRF_TOKEN,
+    WebChatFixtureHandler,
+    WebChatFixtureServer,
+)
+from ua_kernel import safe_open
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace, OPEN_NOTES_READ_LIMIT, PageStatus
 
 KNOWLEDGE_PREFIX = "/api/web-chat/knowledge"
@@ -264,8 +297,8 @@ def _parse_bool(raw: str | None, *, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
-class PreviewKnowledgeState:
-    """In-memory per-server preview state for Knowledge pages, history, health, and exports."""
+class KnowledgeFixtureState:
+    """In-memory per-server fixture state for Knowledge pages, history, health, and exports."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -840,45 +873,194 @@ def _approval(on: bool) -> dict[str, Any]:
     }
 
 
-_DEFAULT_STATE = PreviewKnowledgeState()
+def _approval(on: bool) -> dict[str, Any]:
+    """The Publishing without asking switch (assistant_gateway.knowledge_advance_approval)."""
+
+    return {
+        "available": True,
+        "on": on,
+        "yours": on,
+        "notice": "",
+        "description": "Pages agents write for you go straight onto the team's pages instead of waiting here. "
+        "Changes with private details still wait for you.",
+    }
 
 
-def answer_get(
-    route: str,
-    query: dict[str, list[str]],
-    *,
-    state: PreviewKnowledgeState | None = None,
-) -> dict[str, Any] | None:
-    """The JSON for a Knowledge GET, or None when nothing matches."""
-
-    return (state or _DEFAULT_STATE).answer_get(route, query)
+# Header names the Web Chat fixture's ``end_headers`` already sends.
+_FIXTURE_OWNED_HEADERS = frozenset({"cache-control"})
 
 
-def answer_export(
-    query: dict[str, list[str]],
-    *,
-    state: PreviewKnowledgeState | None = None,
-) -> tuple[bytes, dict[str, str]]:
-    """Build a Knowledge export ZIP archive and response headers for the preview server."""
+class KnowledgeFixtureServer(WebChatFixtureServer):
+    """Web Chat fixture server that also holds the Knowledge bundle folder and sample state."""
 
-    return (state or _DEFAULT_STATE).build_export(query)
-
-
-def answer_post(
-    route: str,
-    body: dict[str, Any],
-    *,
-    state: PreviewKnowledgeState | None = None,
-) -> tuple[HTTPStatus, dict[str, Any]] | None:
-    """The status and JSON for a Knowledge change, or None when nothing matches."""
-
-    return (state or _DEFAULT_STATE).answer_post(route, body)
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_class: type[KnowledgeFixtureHandler],
+        *,
+        knowledge_bundle_dir: Path,
+    ) -> None:
+        self.knowledge_bundle_dir = knowledge_bundle_dir
+        self.knowledge_state = KnowledgeFixtureState()
+        super().__init__(server_address, handler_class)
 
 
-__all__ = [
-    "KNOWLEDGE_PREFIX",
-    "PreviewKnowledgeState",
-    "answer_export",
-    "answer_get",
-    "answer_post",
-]
+class KnowledgeFixtureHandler(WebChatFixtureHandler):
+    """Adds the ``/knowledge`` workspace routes to the Web Chat fixture handler."""
+
+    server: KnowledgeFixtureServer  # type: ignore[assignment]
+
+    def do_GET(self) -> None:  # noqa: N802
+        route = urllib_parse.urlparse(self.path).path
+        if route in {KNOWLEDGE_WORKSPACE_ROUTE, KNOWLEDGE_WORKSPACE_ROUTE + "/"}:
+            self._serve_workspace_shell()
+            return
+        if route.startswith(KNOWLEDGE_ASSETS_PREFIX + "/"):
+            self._serve_workspace_asset(route)
+            return
+        if route == KNOWLEDGE_PREFIX + "/export":
+            self._write_knowledge_export()
+            return
+        if route.startswith(KNOWLEDGE_PREFIX + "/"):
+            self._write_knowledge_read(route)
+            return
+        super().do_GET()
+
+    def do_POST(self) -> None:  # noqa: N802
+        route = urllib_parse.urlparse(self.path).path
+        if route.startswith(KNOWLEDGE_PREFIX + "/"):
+            self._write_knowledge_change(route)
+            return
+        super().do_POST()
+
+    def _send_headers(self, headers: dict[str, str]) -> None:
+        for key, value in headers.items():
+            if key.lower() not in _FIXTURE_OWNED_HEADERS:
+                self.send_header(key, value)
+
+    def _write_error(self, status: HTTPStatus, message: str) -> None:
+        self._write_json({"status": "error", "message": message}, status=status)
+
+    def _require_session_key(self, raw_session_key: object) -> bool:
+        if str(raw_session_key or "").strip():
+            return True
+        self._write_error(HTTPStatus.BAD_REQUEST, "session_key is required.")
+        return False
+
+    def _serve_workspace_shell(self) -> None:
+        try:
+            body = safe_open.read_bytes(
+                self.server.knowledge_bundle_dir, ("index.html",), max_bytes=KNOWLEDGE_ASSET_MAX_BYTES
+            )
+        except safe_open.UnsafePath:
+            self._write_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "The compiled /knowledge bundle is missing; run `npm --prefix knowledge_ui run build`.",
+            )
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self._send_headers(knowledge_shell_headers())
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _serve_workspace_asset(self, route: str) -> None:
+        parsed = parse_knowledge_asset_request(self.path, route.removeprefix(KNOWLEDGE_ASSETS_PREFIX + "/"))
+        if parsed is None:
+            self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
+            return
+        parts, content_type = parsed
+        try:
+            data = safe_open.read_bytes(self.server.knowledge_bundle_dir, parts, max_bytes=KNOWLEDGE_ASSET_MAX_BYTES)
+        except safe_open.UnsafePath:
+            self.send_error(HTTPStatus.NOT_FOUND, "Asset not found.")
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Length", str(len(data)))
+        self._send_headers(knowledge_asset_headers(content_type))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _write_knowledge_export(self) -> None:
+        if not self._require_session():
+            return
+        query = urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query)
+        if not self._require_session_key((query.get("session_key") or [""])[0]):
+            return
+        try:
+            zip_bytes, headers = self.server.knowledge_state.build_export(query)
+        except ExportSizeLimitError as exc:
+            self._write_json(
+                {"status": "refused", "error": {"code": "export_too_large", "message": str(exc)}},
+                status=HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+            return
+        except KnowledgeExportError as exc:
+            self._write_json(
+                {"status": "refused", "error": {"code": "export_failed", "message": str(exc)}},
+                status=HTTPStatus.UNPROCESSABLE_ENTITY,
+            )
+            return
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Length", str(len(zip_bytes)))
+        self._send_headers(headers)
+        self.end_headers()
+        self.wfile.write(zip_bytes)
+
+    def _write_knowledge_read(self, route: str) -> None:
+        if not self._require_session():
+            return
+        query = urllib_parse.parse_qs(urllib_parse.urlparse(self.path).query)
+        if route != f"{KNOWLEDGE_PREFIX}/access" and not self._require_session_key(
+            (query.get("session_key") or [""])[0]
+        ):
+            return
+        payload = self.server.knowledge_state.answer_get(route, query)
+        if payload is None:
+            self._write_json(
+                {"status": "refused", "error": {"code": "not_found", "message": "There is no such page."}},
+                status=HTTPStatus.NOT_FOUND,
+            )
+            return
+        self._write_json(payload)
+
+    def _write_knowledge_change(self, route: str) -> None:
+        if not self._require_session():
+            return
+        if self.headers.get("X-UA-Permission-CSRF") != WEB_CHAT_PREVIEW_CSRF_TOKEN:
+            self._write_error(HTTPStatus.FORBIDDEN, "Missing or invalid permission CSRF token.")
+            return
+        body = self._read_json()
+        if body is None:
+            return
+        if not self._require_session_key(body.get("session_key")):
+            return
+        answered = self.server.knowledge_state.answer_post(route, body)
+        if answered is None:
+            self._write_error(HTTPStatus.NOT_FOUND, "There is no such change.")
+            return
+        status, payload = answered
+        self._write_json(payload, status=status)
+
+
+def start_knowledge_fixture(
+    port: int = 0,
+    asset_root: Path = DEFAULT_ASSET_ROOT,
+    knowledge_bundle_dir: Path = KNOWLEDGE_APP_ASSET_ROOT,
+) -> tuple[KnowledgeFixtureServer, threading.Thread]:
+    """Start a ``KnowledgeFixtureServer`` on localhost and return ``(server, thread)``.
+
+    ``knowledge_bundle_dir`` defaults to the committed ``/knowledge`` bundle, which
+    ``scripts/check_knowledge_bundle.py`` keeps in step with ``knowledge_ui/``.
+    """
+
+    server = KnowledgeFixtureServer(
+        ("127.0.0.1", port),
+        partial(KnowledgeFixtureHandler, directory=str(asset_root.resolve())),  # type: ignore[arg-type]
+        knowledge_bundle_dir=knowledge_bundle_dir.expanduser().resolve(),
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread

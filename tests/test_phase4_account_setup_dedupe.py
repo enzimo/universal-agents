@@ -129,6 +129,27 @@ class _ControllableBroker:
         return dict(self._statuses.get(session_id, {"session_id": session_id, "status": "pending"}))
 
 
+def _collection_req(
+    credential_request_id: str,
+    parent_task_id: str,
+    service_name: str,
+    credential_key: str,
+    purpose: str,
+    *,
+    continue_task: bool = True,
+    **extra: Any,
+) -> SecureCredentialCollectionRequest:
+    return SecureCredentialCollectionRequest(
+        credential_request_id=credential_request_id,
+        parent_task_id=parent_task_id,
+        service_name=service_name,
+        credential_key=credential_key,
+        purpose=purpose,
+        continue_task=continue_task,
+        **extra,
+    )
+
+
 def _pg_dsn() -> str:
     return (os.environ.get("LIVE_TEST_POSTGRES_DSN") or "").strip()
 
@@ -433,22 +454,8 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
 
     try:
         # 1. Personal dedupe: Alice sends two concurrent requests for "stripe_key" -> ONE broker form!
-        req_a1 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_a1",
-            parent_task_id="task_a1",
-            service_name="Stripe",
-            credential_key="stripe_key",
-            purpose="Store Stripe API key",
-            continue_task=True,
-        )
-        req_a2 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_a2",
-            parent_task_id="task_a2",
-            service_name="Stripe",
-            credential_key="stripe_key",
-            purpose="Also needs Stripe API key",
-            continue_task=True,
-        )
+        req_a1 = _collection_req("cred_a1", "task_a1", "Stripe", "stripe_key", "Store Stripe API key")
+        req_a2 = _collection_req("cred_a2", "task_a2", "Stripe", "stripe_key", "Also needs Stripe API key")
         broker.create_delay_seconds = 0.03
         resp_a1, resp_a2 = await asyncio.gather(
             gateway._credential_workflow.start_collection(
@@ -493,21 +500,15 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
 
         # 2. Team shared account (real catalog tool cli:huggingface via gateway's wired TeamAccountSharing):
         # 2. Same-person decline: primary gets credential_declined, waiter gets credential_unavailable (C07b, C67)!
-        req_dec_1 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_dec_1",
-            parent_task_id="task_dec_1",
-            service_name="Hugging Face",
-            credential_key="huggingface_token",
-            purpose="Store Alice's Hugging Face token",
-            continue_task=True,
+        req_dec_1 = _collection_req(
+            "cred_dec_1", "task_dec_1", "Hugging Face", "huggingface_token", "Store Alice's Hugging Face token"
         )
-        req_dec_2 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_dec_2",
-            parent_task_id="task_dec_2",
-            service_name="Hugging Face",
-            credential_key="huggingface_token",
-            purpose="Alice's second request for Hugging Face token",
-            continue_task=True,
+        req_dec_2 = _collection_req(
+            "cred_dec_2",
+            "task_dec_2",
+            "Hugging Face",
+            "huggingface_token",
+            "Alice's second request for Hugging Face token",
         )
         r_d1 = await gateway._credential_workflow.start_collection(
             request_content=req_dec_1,
@@ -531,13 +532,8 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         # opens a user-scoped broker form (no owner_scope_kind="team", stored in Alice's personal
         # catalog). Bob MUST open his own personal form and NEVER attach to Alice's personal form
         # or be falsely told credential_stored!
-        req_bob_hf = SecureCredentialCollectionRequest(
-            credential_request_id="cred_bob_hf",
-            parent_task_id="task_bob_hf",
-            service_name="Hugging Face",
-            credential_key="huggingface_token",
-            purpose="Bob needs his own Hugging Face token",
-            continue_task=True,
+        req_bob_hf = _collection_req(
+            "cred_bob_hf", "task_bob_hf", "Hugging Face", "huggingface_token", "Bob needs his own Hugging Face token"
         )
         r_bhf = await gateway._credential_workflow.start_collection(
             request_content=req_bob_hf,
@@ -621,21 +617,21 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert unavail["status"] == "credential_unavailable"
 
         # 3. Untrusted "team"-hinted key with no catalog tool stays strictly personal (C67)!
-        req_fake_a = SecureCredentialCollectionRequest(
-            credential_request_id="cred_fake_team_a",
-            parent_task_id="task_fake_a",
-            service_name="CustomService",
-            credential_key="team_custom_secret",
+        req_fake_a = _collection_req(
+            "cred_fake_team_a",
+            "task_fake_a",
+            "CustomService",
+            "team_custom_secret",
+            "Alice custom secret",
             store_target="team",
-            purpose="Alice custom secret",
         )
-        req_fake_b = SecureCredentialCollectionRequest(
-            credential_request_id="cred_fake_team_b",
-            parent_task_id="task_fake_b",
-            service_name="CustomService",
-            credential_key="team_custom_secret",
+        req_fake_b = _collection_req(
+            "cred_fake_team_b",
+            "task_fake_b",
+            "CustomService",
+            "team_custom_secret",
+            "Bob custom secret",
             store_target="team",
-            purpose="Bob custom secret",
         )
         r_fa = await gateway._credential_workflow.start_collection(
             request_content=req_fake_a,
@@ -656,20 +652,8 @@ async def test_deduplicated_personal_and_team_shared_forms_and_sign_in_isolation
         assert len(broker.created_sessions) == 5  # +2 distinct personal forms!
 
         # 4. SIGN_IN_TOOLS (GitHub) is ALWAYS personal: Alice and Bob each get their own form!
-        req_gh_a = SecureCredentialCollectionRequest(
-            credential_request_id="cred_gh_a",
-            parent_task_id="task_gh_a",
-            service_name="GitHub",
-            credential_key="github_token",
-            purpose="GitHub sign-in for Alice",
-        )
-        req_gh_b = SecureCredentialCollectionRequest(
-            credential_request_id="cred_gh_b",
-            parent_task_id="task_gh_b",
-            service_name="GitHub",
-            credential_key="github_token",
-            purpose="GitHub sign-in for Bob",
-        )
+        req_gh_a = _collection_req("cred_gh_a", "task_gh_a", "GitHub", "github_token", "GitHub sign-in for Alice")
+        req_gh_b = _collection_req("cred_gh_b", "task_gh_b", "GitHub", "github_token", "GitHub sign-in for Bob")
         r_gha = await gateway._credential_workflow.start_collection(
             request_content=req_gh_a,
             request_envelope=MessageEnvelope(msg_content=req_gh_a),
@@ -734,20 +718,8 @@ async def test_dedupe_lock_pruning_preserves_lock_while_waiter_is_queued(tmp_pat
             owner_canonical_user_id="alice",
         )
 
-    req1 = SecureCredentialCollectionRequest(
-        credential_request_id="cred_lock_1",
-        parent_task_id="task_lock_1",
-        service_name="OpenAI",
-        credential_key="openai_api_key",
-        purpose="First attempt",
-    )
-    req2 = SecureCredentialCollectionRequest(
-        credential_request_id="cred_lock_2",
-        parent_task_id="task_lock_2",
-        service_name="OpenAI",
-        credential_key="openai_api_key",
-        purpose="Second concurrent attempt",
-    )
+    req1 = _collection_req("cred_lock_1", "task_lock_1", "OpenAI", "openai_api_key", "First attempt")
+    req2 = _collection_req("cred_lock_2", "task_lock_2", "OpenAI", "openai_api_key", "Second concurrent attempt")
     try:
         t1 = asyncio.create_task(
             gateway._credential_workflow.start_collection(
@@ -817,22 +789,8 @@ async def test_waiter_own_deadline_expires_independently_without_double_delivery
         )
 
     try:
-        req1 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_primary_long",
-            parent_task_id="task_1",
-            service_name="Linear",
-            credential_key="linear_api_key",
-            purpose="Primary form",
-            continue_task=True,
-        )
-        req2 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_waiter_short",
-            parent_task_id="task_2",
-            service_name="Linear",
-            credential_key="linear_api_key",
-            purpose="Short-deadline waiter",
-            continue_task=True,
-        )
+        req1 = _collection_req("cred_primary_long", "task_1", "Linear", "linear_api_key", "Primary form")
+        req2 = _collection_req("cred_waiter_short", "task_2", "Linear", "linear_api_key", "Short-deadline waiter")
         await gateway._credential_workflow.start_collection(
             request_content=req1,
             request_envelope=MessageEnvelope(msg_content=req1),
@@ -910,21 +868,9 @@ async def test_b11_deduplicated_waiters_survive_gateway_restart_and_resume_toget
                 owner_canonical_user_id="usr_alice",
             )
 
-    req1 = SecureCredentialCollectionRequest(
-        credential_request_id="phase4_dedupe_b11_primary",
-        parent_task_id="task_b11_1",
-        service_name="Notion",
-        credential_key="notion_token",
-        purpose="Primary Notion form",
-        continue_task=True,
-    )
-    req2 = SecureCredentialCollectionRequest(
-        credential_request_id="phase4_dedupe_b11_waiter",
-        parent_task_id="task_b11_2",
-        service_name="Notion",
-        credential_key="notion_token",
-        purpose="Second request waiting on Notion form",
-        continue_task=True,
+    req1 = _collection_req("phase4_dedupe_b11_primary", "task_b11_1", "Notion", "notion_token", "Primary Notion form")
+    req2 = _collection_req(
+        "phase4_dedupe_b11_waiter", "task_b11_2", "Notion", "notion_token", "Second request waiting on Notion form"
     )
 
     try:
@@ -1014,22 +960,8 @@ async def test_primary_expiry_fans_out_and_orphan_waiter_recovers_on_restart(
 
     try:
         # 1. Primary form expires while waiter has a longer deadline -> BOTH receive credential_unavailable!
-        req1 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_exp_primary",
-            parent_task_id="task_exp_1",
-            service_name="Figma",
-            credential_key="figma_token",
-            purpose="Primary Figma form",
-            continue_task=True,
-        )
-        req2 = SecureCredentialCollectionRequest(
-            credential_request_id="cred_exp_waiter",
-            parent_task_id="task_exp_2",
-            service_name="Figma",
-            credential_key="figma_token",
-            purpose="Waiter with longer deadline",
-            continue_task=True,
-        )
+        req1 = _collection_req("cred_exp_primary", "task_exp_1", "Figma", "figma_token", "Primary Figma form")
+        req2 = _collection_req("cred_exp_waiter", "task_exp_2", "Figma", "figma_token", "Waiter with longer deadline")
         await gateway._credential_workflow.start_collection(
             request_content=req1,
             request_envelope=MessageEnvelope(msg_content=req1),
@@ -1361,13 +1293,8 @@ async def test_f16_recover_collections_settles_waiter_when_primary_session_missi
         # C74: Unrecoverable primary was removed from the store so a new request for Alice on
         # openai_api_key opens a fresh broker form instead of attaching to an unwatched stale row!
         assert store.credential_collection_repository.list_credential_collections() == []
-        fresh_req = SecureCredentialCollectionRequest(
-            credential_request_id="fresh_after_c74",
-            parent_task_id="task_fresh_c74",
-            service_name="OpenAI",
-            credential_key="openai_api_key",
-            purpose="Open fresh form after restart",
-            continue_task=True,
+        fresh_req = _collection_req(
+            "fresh_after_c74", "task_fresh_c74", "OpenAI", "openai_api_key", "Open fresh form after restart"
         )
         fresh_resp = await gateway._credential_workflow.start_collection(
             request_content=fresh_req,

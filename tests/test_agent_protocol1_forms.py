@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import threading
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -17,9 +19,6 @@ from assistant_gateway.protocol1_work import (
     build_tool_setup_result_body,
 )
 from custom_agents.protocol1_work import (
-    AgentProtocol1WorkBridge,
-    DecodedProtocol1CredentialFormResult,
-    DecodedProtocol1ToolSetupResult,
     build_credential_form_request_body,
     build_tool_setup_request_body,
     handle_agent_outbox_expired,
@@ -40,8 +39,11 @@ from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.dead_letters import DeadLetterSetter
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from storage.config import SqliteStorageSettings, StorageSettings
-from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
+from storage.protocol1_replay_ledger import ReplayAdmission
+from tests.gateway_test_support import (
+    InMemoryBlobStore as _InMemoryBlobStore,
+    build_agent_forms_bridge as _build_agent_bridge,
+)
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
@@ -50,113 +52,119 @@ from tests.test_protocol1_durable_receiver import (
     _FakeJetStreamMsg,
     _build_trust_and_hosts,
 )
-from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
 from tests.test_protocol1_trust_kernel import example_identity
-
-
-class _InMemoryBlobStore:
-    def __init__(self) -> None:
-        self._entries: dict[str, tuple[bytes, dict[str, str]]] = {}
-
-    async def put(
-        self,
-        data: bytes,
-        *,
-        media_type: str,
-        owner: BlobOwner,
-        name: str | None = None,
-    ) -> dict[str, Any]:
-        digest = sha256_unpadded(data)
-        headers: dict[str, str] = {}
-        if owner.request_id:
-            headers["UA-Blob-Request"] = owner.request_id
-        if owner.person_ref:
-            headers["UA-Blob-Person"] = owner.person_ref
-        self._entries[digest] = (bytes(data), headers)
-        ref: dict[str, Any] = {"sha256": digest, "size": len(data), "media_type": media_type}
-        if name:
-            ref["name"] = name
-        return ref
-
-    async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
-        _ = max_bytes
-        digest = str(ref["sha256"]) if isinstance(ref, dict) else str(ref.sha256)
-        return self._entries[digest][0]
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 DELIVERY_REF = "dr_Wm9vbVJvb21XZWJDaGF0"
 
 
-def _build_agent_bridge(
-    tmp_path: Path,
+def _alice_token(
+    env: dict[str, Any],
     clock: _FakeClock,
     *,
-    blob_store: Any = None,
+    root_task_id: str,
+    request_id: str,
+    **kwargs: Any,
 ) -> dict[str, Any]:
-    trust, gw_id, lead_id, _nc, gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
-    js = _BindOnlyFakeJetStream()
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js,
-        owner_scope=f"host:{TEAM}:{lead_id.runtime}",
-        identity_provider=lambda: lead_id,
-        clock=lambda: clock.now,
+    return root_task_token(
+        env["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id=root_task_id,
+        request_id=request_id,
+        issued=clock.now,
+        **kwargs,
     )
-    admitted_forms: list[DecodedProtocol1CredentialFormResult] = []
-    admitted_setups: list[DecodedProtocol1ToolSetupResult] = []
 
-    async def _on_task_request(_decoded: Any, _adm: ReplayAdmission) -> ReplayStatus:
-        return ReplayStatus.NEW
 
-    async def _on_form_result(
-        decoded: DecodedProtocol1CredentialFormResult,
-        adm: ReplayAdmission,
-    ) -> ReplayStatus:
-        status = replay_ledger.record_standalone(adm)
-        if status is ReplayStatus.NEW:
-            admitted_forms.append(decoded)
-        return status
-
-    async def _on_setup_result(
-        decoded: DecodedProtocol1ToolSetupResult,
-        adm: ReplayAdmission,
-    ) -> ReplayStatus:
-        status = replay_ledger.record_standalone(adm)
-        if status is ReplayStatus.NEW:
-            admitted_setups.append(decoded)
-        return status
-
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=_on_task_request,
-        on_credential_form_result=_on_form_result,
-        on_tool_setup_result=_on_setup_result,
-        blob_store=blob_store,
-        clock=lambda: clock.now,
+def _enqueue_edge_request(
+    outbox: Protocol1DurableOutbox,
+    *,
+    kind: str,
+    body: dict[str, Any],
+    authority: dict[str, Any],
+    correlation: dict[str, Any],
+) -> Any:
+    return outbox.enqueue(
+        kind=kind,
+        team=TEAM,
+        body=body,
+        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        agent="lead",
+        authority=authority,
+        correlation=correlation,
     )
-    return {
-        "trust": trust,
-        "gw_id": gw_id,
-        "lead_id": lead_id,
-        "gw_live": gw_live,
-        "lead_live": lead_live,
-        "settings": settings,
-        "outbox_repo": outbox_repo,
-        "outbox": outbox,
-        "replay_ledger": replay_ledger,
-        "js": js,
-        "bridge": bridge,
-        "admitted_forms": admitted_forms,
-        "admitted_setups": admitted_setups,
-    }
+
+
+@contextmanager
+def _background_event_loop() -> Iterator[asyncio.AbstractEventLoop]:
+    loop = asyncio.new_event_loop()
+    ready = threading.Event()
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        yield loop
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(timeout=5.0)
+        loop.close()
+
+
+def _make_p1_wire_envelope_parts(to_routing_path: str) -> tuple[Any, Any]:
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.enums import RequesterType
+
+    return (
+        MessageHeader(from_agent_id="gw_main", to_routing_path=to_routing_path),
+        MessageMeta(
+            from_agent_name="gw_main",
+            requester_type=RequesterType.USER_REQUESTER,
+            is_response_requested=False,
+            gateway_context=GatewayContext(delivery_mode="interactive"),
+        ),
+    )
+
+
+def _add_p1_user_task(
+    manager: Any,
+    task_id: str,
+    *,
+    problem_statement: str = "Store secret",
+    correlation_id: str | None = None,
+    conversation_id: str = "conv_c06",
+    user_id: str = "user-1",
+    with_signed_token: bool = True,
+) -> None:
+    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
+    from custom_messages.contracts.task_v1 import Task
+    from custom_messages.enums import MessageMetaType, RequesterType
+    from tests.broker_access_support import signed_task_token
+
+    gw_ctx = GatewayContext(
+        delivery_ref=DELIVERY_REF,
+        delivery_mode="interactive",
+        canonical_user_id=user_id,
+        task_context=signed_task_token(user_id, team_id=TEAM) if with_signed_token else None,
+    )
+    manager.add_task(
+        Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=problem_statement),
+        MessageHeader(from_agent_id="gw_main", response_routing_key="edge:web"),
+        MessageMeta(
+            from_agent_name="user",
+            msg_correlation_id=correlation_id or f"corr_{task_id}",
+            conversation_id=conversation_id,
+            requester_type=RequesterType.USER_REQUESTER,
+            gateway_context=gw_ctx,
+        ),
+        owner_person_id=user_id,
+    )
 
 
 def test_build_credential_form_request_body_handles_flows_defaults_and_safety_guards() -> None:
@@ -272,14 +280,7 @@ async def test_agent_bridge_sends_valid_credential_form_and_tool_setup_requests(
     blob_store = _InMemoryBlobStore()
     env = _build_agent_bridge(tmp_path, clock, blob_store=blob_store)
     bridge = env["bridge"]
-    authority = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_1",
-        request_id="req_root_1",
-        issued=clock.now,
-    )
+    authority = _alice_token(env, clock, root_task_id="task_root_1", request_id="req_root_1")
 
     form_req = SecureCredentialCollectionRequest(
         credential_request_id="form_send_1",
@@ -544,14 +545,7 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
     clock = _FakeClock()
     env = _build_agent_bridge(tmp_path, clock)
     outbox = env["outbox"]
-    authority = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_exp_1",
-        request_id="req_exp_1",
-        issued=clock.now,
-    )
+    authority = _alice_token(env, clock, root_task_id="task_exp_1", request_id="req_exp_1")
 
     notes: list[tuple[str, str, dict[str, Any]]] = []
     applied_results: list[ToolSetupResultV1] = []
@@ -577,9 +571,9 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
     monkeypatch.setattr(setup_rt, "apply_page_result", _fake_apply)
     monkeypatch.setattr(setup_rt, "continue_after_page_result", _fake_continue)
 
-    form_entry = outbox.enqueue(
+    form_entry = _enqueue_edge_request(
+        outbox,
         kind="credential.form.request",
-        team=TEAM,
         body=build_credential_form_request_body(
             request=SecureCredentialCollectionRequest(
                 credential_request_id="form_exp_1",
@@ -592,14 +586,12 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
             root_task_id="task_exp_1",
             delivery_ref=DELIVERY_REF,
         ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
         authority=authority,
         correlation={"form_id": "form_exp_1", "task_id": "task_exp_1", "agent_id": "lead", "reply_edge": "web"},
     )
-    setup_entry = outbox.enqueue(
+    setup_entry = _enqueue_edge_request(
+        outbox,
         kind="tool.setup.request",
-        team=TEAM,
         body=build_tool_setup_request_body(
             request=ToolSetupRequestV1(
                 setup_request_id="setup_exp_1",
@@ -613,8 +605,6 @@ async def test_handle_agent_outbox_expired_covers_form_and_setup_requests(
             root_task_id="task_exp_1",
             delivery_ref=DELIVERY_REF,
         ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
         authority=authority,
         correlation={"setup_request_id": "setup_exp_1", "task_id": "task_exp_1", "agent_id": "lead", "reply_edge": "web"},
     )
@@ -657,35 +647,12 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
 ) -> None:
     """C09: _fail_expired_tool_setup_run_piece runs apply/get_task_info/continue on owner_agent._runtime_loop."""
 
-    import threading
-
     caplog.set_level(logging.WARNING)
     clock = _FakeClock()
     env = _build_agent_bridge(tmp_path, clock)
     outbox = env["outbox"]
-    authority = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_loop_1",
-        request_id="req_loop_1",
-        issued=clock.now,
-    )
-
-    agent_loop = asyncio.new_event_loop()
-    loop_ready = threading.Event()
-
-    def _run_agent_loop() -> None:
-        asyncio.set_event_loop(agent_loop)
-        loop_ready.set()
-        agent_loop.run_forever()
-
-    worker_thread = threading.Thread(target=_run_agent_loop, daemon=True)
-    worker_thread.start()
-    assert loop_ready.wait(timeout=5.0)
+    authority = _alice_token(env, clock, root_task_id="task_loop_1", request_id="req_loop_1")
     caller_loop = asyncio.get_running_loop()
-    assert agent_loop is not caller_loop
-
     observed_loops: dict[str, asyncio.AbstractEventLoop] = {}
 
     class _FakeOpsRuntime:
@@ -702,8 +669,6 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
         def log_agent_note(self, _task_id: str, _note: str, *, details: dict[str, Any]) -> None:
             del details
 
-    fake_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=_FakeTaskManager())
-
     import custom_agents.tool_setup_run_runtime as setup_rt
 
     async def _fake_apply(_agent: Any, result: ToolSetupResultV1) -> Any:
@@ -718,9 +683,9 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
     monkeypatch.setattr(setup_rt, "apply_page_result", _fake_apply)
     monkeypatch.setattr(setup_rt, "continue_after_page_result", _fake_continue)
 
-    setup_entry = outbox.enqueue(
+    setup_entry = _enqueue_edge_request(
+        outbox,
         kind="tool.setup.request",
-        team=TEAM,
         body=build_tool_setup_request_body(
             request=ToolSetupRequestV1(
                 setup_request_id="setup_loop_1",
@@ -734,12 +699,12 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
             root_task_id="task_loop_1",
             delivery_ref=DELIVERY_REF,
         ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
         authority=authority,
         correlation={"setup_request_id": "setup_loop_1", "task_id": "task_loop_1", "agent_id": "lead", "reply_edge": "web"},
     )
-    try:
+    with _background_event_loop() as agent_loop:
+        assert agent_loop is not caller_loop
+        fake_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=_FakeTaskManager())
         await handle_agent_outbox_expired(
             setup_entry,
             team_id=TEAM,
@@ -751,10 +716,6 @@ async def test_handle_agent_outbox_expired_marshals_setup_run_onto_agent_runtime
             "ops_run": agent_loop,
             "continue": agent_loop,
         }
-    finally:
-        agent_loop.call_soon_threadsafe(agent_loop.stop)
-        worker_thread.join(timeout=5.0)
-        agent_loop.close()
 
     # Stopped/closed agent loop raises retryable RuntimeError (never marks expired entry reported or runs on wrong loop).
     observed_loops.clear()
@@ -779,10 +740,8 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
 
     from custom_agents import task_message_runtime
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-    from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+    from custom_messages.enums import ProgressState
+    from tests.broker_access_support import use_broker_authority_verifier
     from tests.protocol1_work_support import attach_agent_protocol1_work
 
     use_broker_authority_verifier()
@@ -814,34 +773,10 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
     )
     p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
 
-    p1_wire_header = MessageHeader(from_agent_id="gw_main", to_routing_path="lead_c06")
-    p1_wire_meta = MessageMeta(
-        from_agent_name="gw_main",
-        requester_type=RequesterType.USER_REQUESTER,
-        is_response_requested=False,
-        gateway_context=GatewayContext(delivery_mode="interactive"),
-    )
+    p1_wire_header, p1_wire_meta = _make_p1_wire_envelope_parts("lead_c06")
 
     def _add_p1_task(task_id: str) -> None:
-        token = signed_task_token("user-1", team_id=TEAM)
-        meta = MessageMeta(
-            from_agent_name="user",
-            msg_correlation_id=f"corr_{task_id}",
-            conversation_id="conv_c06",
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(
-                delivery_ref=DELIVERY_REF,
-                delivery_mode="interactive",
-                canonical_user_id="user-1",
-                task_context=token,
-            ),
-        )
-        manager.add_task(
-            Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement="Store secret"),
-            MessageHeader(from_agent_id="gw_main", response_routing_key="edge:web"),
-            meta,
-            owner_person_id="user-1",
-        )
+        _add_p1_user_task(manager, task_id)
 
     # 1. continue_task=True duplicate does not double-resume.
     _add_p1_task("task_c06_active")
@@ -942,10 +877,8 @@ async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_miss
 
     from custom_agents import tool_setup_runtime
     from custom_agents.task_manager import TaskManager
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-    from tests.broker_access_support import signed_task_token, use_broker_authority_verifier
+    from custom_messages.enums import ProgressState
+    from tests.broker_access_support import use_broker_authority_verifier
     from tests.protocol1_work_support import attach_agent_protocol1_work
 
     use_broker_authority_verifier()
@@ -966,31 +899,15 @@ async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_miss
     )
     p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
 
-    p1_wire_header = MessageHeader(from_agent_id="gw_main", to_routing_path="lead_setup")
-    p1_wire_meta = MessageMeta(
-        from_agent_name="gw_main",
-        requester_type=RequesterType.USER_REQUESTER,
-        is_response_requested=False,
-        gateway_context=GatewayContext(delivery_mode="interactive"),
-    )
+    p1_wire_header, p1_wire_meta = _make_p1_wire_envelope_parts("lead_setup")
 
     # Terminal in-memory task closes cleanly via stored edge:web + delivery_ref.
-    manager.add_task(
-        Task(task_id="task_setup_term", task_type=MessageMetaType.REQUEST, problem_statement="Link account"),
-        MessageHeader(from_agent_id="gw_main", response_routing_key="edge:web"),
-        MessageMeta(
-            from_agent_name="user",
-            msg_correlation_id="corr_term",
-            conversation_id="conv_term",
-            requester_type=RequesterType.USER_REQUESTER,
-            gateway_context=GatewayContext(
-                delivery_ref=DELIVERY_REF,
-                delivery_mode="interactive",
-                canonical_user_id="user-1",
-                task_context=signed_task_token("user-1", team_id=TEAM),
-            ),
-        ),
-        owner_person_id="user-1",
+    _add_p1_user_task(
+        manager,
+        "task_setup_term",
+        problem_statement="Link account",
+        correlation_id="corr_term",
+        conversation_id="conv_term",
     )
     manager.update_main_task_state("task_setup_term", ProgressState.CANCELLED, "2026-11-30T12:00:00+00:00")
     await tool_setup_runtime.handle_tool_setup_result(
@@ -1489,20 +1406,27 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     clock = _FakeClock()
     env = _build_agent_bridge(tmp_path, clock)
     outbox_repo = env["outbox_repo"]
-    authority = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_f7_1",
-        request_id="req_f7_1",
-        issued=clock.now,
-        lifetime_seconds=300,
-    )
+    authority = _alice_token(env, clock, root_task_id="task_f7_1", request_id="req_f7_1", lifetime_seconds=300)
+
+    def _make_f7_outbox(suffix: str, agent_obj: Any) -> Protocol1DurableOutbox:
+        outbox_box: list[Protocol1DurableOutbox] = []
+        ob = Protocol1DurableOutbox(
+            outbox_repo,
+            js=env["js"],
+            owner_scope=f"host:{TEAM}:f7_{suffix}",
+            identity_provider=lambda: env["lead_id"],
+            on_expired=lambda e: handle_agent_outbox_expired(
+                e, team_id=TEAM, outbox_provider=lambda: outbox_box[0], agent_lookup=lambda _aid: agent_obj
+            ),
+            clock=clock,
+        )
+        outbox_box.append(ob)
+        return ob
 
     def _enqueue_setup(outbox: Protocol1DurableOutbox, setup_id: str) -> Any:
-        return outbox.enqueue(
+        return _enqueue_edge_request(
+            outbox,
             kind="tool.setup.request",
-            team=TEAM,
             body=build_tool_setup_request_body(
                 request=ToolSetupRequestV1(
                     setup_request_id=setup_id,
@@ -1515,8 +1439,6 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
                 root_task_id="task_f7_1",
                 delivery_ref=DELIVERY_REF,
             ),
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="lead",
             authority=authority,
             correlation={"setup_request_id": setup_id, "task_id": "task_f7_1", "agent_id": "lead", "reply_edge": "web"},
         )
@@ -1530,16 +1452,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
         with pytest.raises(RuntimeError, match="not registered"):
             agent_p1_work._resolve_expired_tool_setup_handler()
         unreg_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
-        outbox_unreg = Protocol1DurableOutbox(
-            outbox_repo,
-            js=env["js"],
-            owner_scope=f"host:{TEAM}:f7_unreg",
-            identity_provider=lambda: env["lead_id"],
-            on_expired=lambda e: handle_agent_outbox_expired(
-                e, team_id=TEAM, outbox_provider=lambda: outbox_unreg, agent_lookup=lambda _aid: unreg_agent
-            ),
-            clock=clock,
-        )
+        outbox_unreg = _make_f7_outbox("unreg", unreg_agent)
         entry_unreg = _enqueue_setup(outbox_unreg, "setup_f7_unreg")
         clock.advance(4000)
         res_unreg = await outbox_unreg.publish_entry(entry_unreg.message_id)
@@ -1561,16 +1474,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _spy_handler)
     none_loop_agent = SimpleNamespace(id="lead", _runtime_loop=None, task_manager=None)
-    outbox_none = Protocol1DurableOutbox(
-        outbox_repo,
-        js=env["js"],
-        owner_scope=f"host:{TEAM}:f7_none",
-        identity_provider=lambda: env["lead_id"],
-        on_expired=lambda e: handle_agent_outbox_expired(
-            e, team_id=TEAM, outbox_provider=lambda: outbox_none, agent_lookup=lambda _aid: none_loop_agent
-        ),
-        clock=clock,
-    )
+    outbox_none = _make_f7_outbox("none", none_loop_agent)
     entry_none = _enqueue_setup(outbox_none, "setup_f7_none")
     clock.advance(4000)
     res_none = await outbox_none.publish_entry(entry_none.message_id)
@@ -1585,16 +1489,7 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _failing_handler)
     live_agent = SimpleNamespace(id="lead", _runtime_loop=asyncio.get_running_loop(), task_manager=None)
-    outbox_fail = Protocol1DurableOutbox(
-        outbox_repo,
-        js=env["js"],
-        owner_scope=f"host:{TEAM}:f7_fail",
-        identity_provider=lambda: env["lead_id"],
-        on_expired=lambda e: handle_agent_outbox_expired(
-            e, team_id=TEAM, outbox_provider=lambda: outbox_fail, agent_lookup=lambda _aid: live_agent
-        ),
-        clock=clock,
-    )
+    outbox_fail = _make_f7_outbox("fail", live_agent)
     entry_fail = _enqueue_setup(outbox_fail, "setup_f7_fail")
     clock.advance(4000)
     res_fail = await outbox_fail.publish_entry(entry_fail.message_id)
@@ -1603,51 +1498,27 @@ async def test_f7_expired_tool_setup_lazy_registration_retryable_errors_remote_c
     assert res_fail.entry.report_attempt_count == 1
 
     # 4. Remote agent_loop cancellation does NOT escape drain_once as CancelledError (CON-2).
-    agent_loop = asyncio.new_event_loop()
-    loop_ready = threading.Event()
     entered = threading.Event()
-
-    def _run_loop() -> None:
-        asyncio.set_event_loop(agent_loop)
-        loop_ready.set()
-        agent_loop.run_forever()
-
-    thread = threading.Thread(target=_run_loop, daemon=True)
-    thread.start()
-    assert loop_ready.wait(timeout=5.0)
 
     async def _slow_handler(*_args: Any) -> None:
         entered.set()
         await asyncio.sleep(30)
 
     monkeypatch.setattr(agent_p1_work, "_EXPIRED_TOOL_SETUP_HANDLER", _slow_handler)
-    remote_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=None)
-    outbox_cancel = Protocol1DurableOutbox(
-        outbox_repo,
-        js=env["js"],
-        owner_scope=f"host:{TEAM}:f7_cancel",
-        identity_provider=lambda: env["lead_id"],
-        on_expired=lambda e: handle_agent_outbox_expired(
-            e, team_id=TEAM, outbox_provider=lambda: outbox_cancel, agent_lookup=lambda _aid: remote_agent
-        ),
-        clock=clock,
-    )
-    entry_cancel = _enqueue_setup(outbox_cancel, "setup_f7_cancel")
-    clock.advance(4000)
+    with _background_event_loop() as agent_loop:
+        remote_agent = SimpleNamespace(id="lead", _runtime_loop=agent_loop, task_manager=None)
+        outbox_cancel = _make_f7_outbox("cancel", remote_agent)
+        entry_cancel = _enqueue_setup(outbox_cancel, "setup_f7_cancel")
+        clock.advance(4000)
 
-    def _cancel_remote() -> None:
-        if entered.wait(timeout=5.0):
-            agent_loop.call_soon_threadsafe(lambda: [t.cancel() for t in asyncio.all_tasks(agent_loop)])
+        def _cancel_remote() -> None:
+            if entered.wait(timeout=5.0):
+                agent_loop.call_soon_threadsafe(lambda: [t.cancel() for t in asyncio.all_tasks(agent_loop)])
 
-    canceller = threading.Thread(target=_cancel_remote, daemon=True)
-    canceller.start()
-    try:
+        canceller = threading.Thread(target=_cancel_remote, daemon=True)
+        canceller.start()
         handled = await outbox_cancel.drain_once()
         assert handled == 1
-    finally:
-        agent_loop.call_soon_threadsafe(agent_loop.stop)
-        thread.join(timeout=5.0)
-        agent_loop.close()
 
     reloaded_cancel = outbox_repo.get(entry_cancel.message_id)
     assert reloaded_cancel is not None
@@ -1709,14 +1580,7 @@ async def test_f18_send_credential_form_request_validates_body_and_identity_befo
 
     env = _build_agent_bridge(tmp_path, clock, blob_store=_CountingBlobStore())
     bridge = env["bridge"]
-    authority = root_task_token(
-        env["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_f18_1",
-        request_id="req_f18_1",
-        issued=clock.now,
-    )
+    authority = _alice_token(env, clock, root_task_id="task_f18_1", request_id="req_f18_1")
     variant = CredentialTemplateVariant(
         template_id="tpl_f18",
         template={"fields": [{"name": "username", "kind": "username", "visibility": "metadata_visible"}]},

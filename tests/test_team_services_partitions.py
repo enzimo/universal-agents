@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -14,6 +15,7 @@ from typing import Any, AsyncIterator, Mapping, Optional
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from nats.errors import TimeoutError as NatsTimeoutError
 from nats.js.errors import KeyWrongLastSequenceError
 
 from custom_messages.contracts.runtime_v1 import MANAGER_AGENT_TYPE
@@ -21,11 +23,13 @@ from custom_messages.wire.encoding import b64url, format_timestamp
 from custom_messages.wire.kinds import CLOCK_SKEW_SECONDS, CONTRACT_SHA256, PROTOCOL
 from custom_messages.wire.models import SessionsOpenReplyAdapter
 from custom_messages.wire.partitions import OWNED, RELEASED, agent_partition, partition_owner_key
+from custom_messages.wire.permissions import HostPlacement
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import sign_state
 from custom_transport.protocol1.bootstrap import BootstrapBundle
 from custom_transport.protocol1.host_keys import AuthorityKeys, HostKeys
 from custom_transport.protocol1.identity import HostIdentity
+from custom_transport.protocol1.nats_jwt import user_credential_bytes
 from custom_transport.protocol1.nats_revocations_signal import write_nats_revocations_signal
 from custom_transport.protocol1.state_records import StateRecords, StoredRecord, require_record_key, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
@@ -509,25 +513,100 @@ class _ClusterFixture:
                 result[p] = (str(stored.record.body.state), str(stored.record.body.host))
         return result
 
+    def add_host(
+        self,
+        runtime: str,
+        *,
+        roles: tuple[str, ...] = ("worker_host",),
+        agent_types: tuple[str, ...] = ("researcher",),
+        live: bool = True,
+        ttl_seconds: int = 30,
+        **kwargs: Any,
+    ) -> HostIdentity:
+        ident = self.issue_host(runtime, roles=roles, agent_types=agent_types, **kwargs)
+        if live:
+            self.write_liveness(runtime, ttl_seconds=ttl_seconds)
+        return ident
+
+    def add_workers(self, *runtimes: str, **kwargs: Any) -> None:
+        for rt in runtimes:
+            self.add_host(rt, **kwargs)
+
+    def add_leads(self, *runtimes: str, roles: tuple[str, ...] = ("lead_host", "worker_host"),
+                  agent_types: tuple[str, ...] = (MANAGER_AGENT_TYPE, "researcher"), **kwargs: Any) -> None:
+        for rt in runtimes:
+            self.add_host(rt, roles=roles, agent_types=agent_types, **kwargs)
+
+    def heartbeat(self, *runtimes: str, advance: float = 0.0, **kwargs: Any) -> None:
+        if advance:
+            self.advance(advance)
+        for rt in runtimes:
+            self.write_liveness(rt, **kwargs)
+
+    async def parts_of(self, host: str, *, state: Optional[str] = None) -> list[int]:
+        return sorted(
+            p for p, (st, h) in (await self.owners()).items() if h == host and (state is None or st == state)
+        )
+
+    def renew_worker_key(
+        self,
+        runtime: str,
+        *,
+        roles: tuple[str, ...] = ("worker_host",),
+        agent_types: tuple[str, ...] = ("researcher",),
+        revoke_old: bool = False,
+        **kwargs: Any,
+    ) -> str:
+        old_key = self.host_keys[runtime].nats_public_key
+        self.issue_host(runtime, roles=roles, agent_types=agent_types, new_nats_key=True, **kwargs)
+        if revoke_old:
+            self.confirm_nats_revocation(old_key)
+        return self.host_keys[runtime].nats_public_key
+
+    def corrupt_host(self, runtime: str, payload: bytes = b'{"record": "host", "bad": true}') -> None:
+        self.records._rev += 1
+        self.records._bucket("host")[runtime] = _Entry(self.records._rev, payload)
+
+    async def seed_partition_owner(
+        self, partition: int, host: str, *, epoch: int = 1, state: str = OWNED, reason: str = "initial"
+    ) -> None:
+        key = partition_owner_key(TEAM, partition)
+        doc = self.records.signed(
+            PARTITION_OWNER,
+            key,
+            {
+                "team": TEAM,
+                "partition": partition,
+                "state": state,
+                "host": host,
+                "host_epoch": epoch,
+                "assigned_at": format_timestamp(self.now),
+                "reason": reason,
+            },
+            sequence=1,
+            issued_at=self.now,
+        )
+        await self.records.put(PARTITION_OWNER, key, doc)
+
+
+def _refuse_component(partition: int) -> list[dict[str, str]]:
+    return [{"component": f"partition-{partition}", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}]
+
 
 @pytest.mark.asyncio
 async def test_balanced_initial_assignment_ignores_non_owning_roles_and_persists_across_renewals(tmp_path: Path) -> None:
     """A1: assigns 0..N-1 balanced across live lead/worker hosts, ignores gateways, persists across renewals."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("lead-host", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("gateway", roles=("gateway",), agent_types=(), session_limit=0)
-    cluster.write_liveness("lead-host")
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("gateway")
+    cluster.add_leads("lead-host")
+    cluster.add_workers("worker-1")
+    cluster.add_host("gateway", roles=("gateway",), agent_types=(), session_limit=0)
 
     _sessions, partitions = cluster.make_services()
     await partitions.reconcile()
 
     owners = await cluster.owners()
-    assert set(owners) == set(range(PARTITIONS))
-    assert all(state == OWNED for state, _host in owners.values())
+    assert set(owners) == set(range(PARTITIONS)) and all(state == OWNED for state, _host in owners.values())
     assert sum(1 for _s, h in owners.values() if h == "lead-host") == PARTITIONS // 2
     assert sum(1 for _s, h in owners.values() if h == "worker-1") == PARTITIONS // 2
     assert all(h != "gateway" for _s, h in owners.values())
@@ -536,8 +615,7 @@ async def test_balanced_initial_assignment_ignores_non_owning_roles_and_persists
     before = dict(owners)
     cluster.advance(10)
     cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("lead-host")
-    cluster.write_liveness("worker-1")
+    cluster.heartbeat("lead-host", "worker-1")
     await partitions.reconcile()
     assert await cluster.owners() == before
 
@@ -547,13 +625,9 @@ async def test_credential_fit_check_limits_partitions_assigned_to_host(tmp_path:
     """A1: PartitionService verifies credential fit via fits_credential_limit before writing owned."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-tight", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-tight")
+    cluster.add_workers("worker-tight")
 
-    # Compute exact credential size with 2 partitions so a 3rd partition would not fit.
-    from custom_messages.wire.permissions import HostPlacement
-    from custom_transport.protocol1.nats_jwt import user_credential_bytes
-
+    # Compute exact credential size with 2 partitions so a 3rd partition would not fit; remaining 6 stay unowned.
     cert = cluster.trust.store.host_certificate(INSTALLATION, "worker-tight", 1)
     assert cert is not None
     size_for_2 = user_credential_bytes(
@@ -571,9 +645,7 @@ async def test_credential_fit_check_limits_partitions_assigned_to_host(tmp_path:
     await partitions.reconcile()
 
     owners = await cluster.owners()
-    # Exactly 2 partitions fit; the remaining 6 stay unowned rather than exceeding the credential limit.
-    assert len(owners) == 2
-    assert all(state == OWNED and host == "worker-tight" for state, host in owners.values())
+    assert len(owners) == 2 and all(state == OWNED and host == "worker-tight" for state, host in owners.values())
 
 
 @pytest.mark.asyncio
@@ -581,8 +653,7 @@ async def test_rebalancing_moves_only_empty_partitions_and_never_silently_moves_
     """A1: newly joined host gets empty partitions balanced; partitions holding placed agents never move silently."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), session_limit=16)
-    cluster.write_liveness("worker-1")
+    cluster.add_workers("worker-1", session_limit=16)
 
     sessions, partitions = cluster.make_services()
     await partitions.reconcile()
@@ -591,21 +662,17 @@ async def test_rebalancing_moves_only_empty_partitions_and_never_silently_moves_
     # Place an agent in partitions 0..5 (leaving only 6 and 7 empty).
     for p in range(6):
         agent_id = cluster.agent_in_partition(p, prefix=f"res{p}")
-        reply = await sessions.open(cluster.open_frame("worker-1", agent_id))
-        assert reply["outcome"] == "ok"
+        assert (await sessions.open(cluster.open_frame("worker-1", agent_id)))["outcome"] == "ok"
 
     # Second host joins. Only empty partitions (6 and 7) may be rebalanced; 0..5 stay on worker-1.
     cluster.advance(5)
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",), session_limit=16)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-2", session_limit=16)
+    cluster.heartbeat("worker-1")
     await partitions.reconcile()
 
     owners = await cluster.owners()
-    for p in range(6):
-        assert owners[p] == (OWNED, "worker-1")
-    assert owners[6] == (OWNED, "worker-2")
-    assert owners[7] == (OWNED, "worker-2")
+    assert all(owners[p] == (OWNED, "worker-1") for p in range(6))
+    assert owners[6] == (OWNED, "worker-2") and owners[7] == (OWNED, "worker-2")
 
 
 @pytest.mark.asyncio
@@ -613,19 +680,14 @@ async def test_shared_lock_serializes_concurrent_release_and_sessions_open_cr2(t
     """A2 / CR-2: PartitionService.release_partition and SessionService.open share the exact same lock."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     sessions, partitions = cluster.make_services(credentials_enforced=True)
     await partitions.reconcile()
-    owners = await cluster.owners()
-    p_w1 = next(p for p, (_s, h) in owners.items() if h == "worker-1")
+    p_w1 = (await cluster.parts_of("worker-1"))[0]
     agent_id = cluster.agent_in_partition(p_w1)
 
-    release_writing = asyncio.Event()
-    allow_finish = asyncio.Event()
+    release_writing, allow_finish = asyncio.Event(), asyncio.Event()
 
     async def pause_on_release(record: str, key: str, document: Mapping[str, Any]) -> None:
         if record == PARTITION_OWNER and document["body"]["state"] == RELEASED:
@@ -636,7 +698,7 @@ async def test_shared_lock_serializes_concurrent_release_and_sessions_open_cr2(t
     release_task = asyncio.create_task(partitions.release_partition(p_w1, reason="operator", target_host="worker-2"))
     await release_writing.wait()
 
-    # sessions.open starts while release_partition holds the shared lock mid-write.
+    # sessions.open starts while release_partition holds the shared lock mid-write; placement must not be written.
     open_task = asyncio.create_task(sessions.open(cluster.open_frame("worker-1", agent_id)))
     await asyncio.sleep(0.02)
     assert not open_task.done()
@@ -645,9 +707,7 @@ async def test_shared_lock_serializes_concurrent_release_and_sessions_open_cr2(t
     assert await release_task is True
     reply = await open_task
     SessionsOpenReplyAdapter.validate_python(reply)
-    assert reply["outcome"] == "partition_not_owned"
-    assert reply["partition"] == p_w1
-    # Placement must not exist in UA1_PLACEMENT.
+    assert reply["outcome"] == "partition_not_owned" and reply["partition"] == p_w1
     assert await cluster.records.raw(PLACEMENT, placement_key(TEAM, agent_id)) is None
 
 
@@ -656,20 +716,13 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     """A4: connected handover enforces no overlapping release, waits for step-3 new NATS key + revocation, moves agents as a group."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
-    cluster.issue_host("lead-2", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.add_leads("lead-1", "lead-2")
 
     sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=3600,
-        instant_revocation=True,
+        credentials_enforced=True, credential_lifetime_seconds=3600, instant_revocation=True
     )
     await partitions.reconcile()
-    owners = await cluster.owners()
-    lead1_parts = sorted(p for p, (_s, h) in owners.items() if h == "lead-1")
-    p_move, p_second = lead1_parts[0], lead1_parts[1]
+    p_move, p_second = (await cluster.parts_of("lead-1"))[:2]
 
     # Place BOTH a lead agent and a worker agent in p_move on lead-1.
     lead_agent = cluster.agent_in_partition(p_move, prefix="lead")
@@ -685,9 +738,7 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     assert (await cluster.owners())[p_move] == (RELEASED, "lead-1")
 
     # Before step 3 renewal, reconcile keeps p_move in released state.
-    cluster.advance(5)
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.heartbeat("lead-1", "lead-2", advance=5)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "lead-1")
 
@@ -697,9 +748,10 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
 
     # Step 3: lead-1 renews with a new NATS key, but revocation not confirmed yet -> still waiting!
     cluster.advance(5)
-    cluster.issue_host("lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"), new_nats_key=True)
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.renew_worker_key(
+        "lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher")
+    )
+    cluster.heartbeat("lead-1", "lead-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "lead-1")
 
@@ -711,10 +763,8 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
     # Both agents in p_move moved as a group to lead-2 with handed_over=True so orphan cleanup preserves them.
     for ag in (lead_agent, worker_agent):
         pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
-        assert pl is not None
-        assert pl.record.body.host == "lead-2"
-        assert pl.record.body.previous_host == "lead-1"
-        assert pl.record.body.handed_over is True
+        assert pl is not None and pl.record.body.host == "lead-2"
+        assert pl.record.body.previous_host == "lead-1" and pl.record.body.handed_over is True
 
     # Running SessionService.maintain must NOT delete the moved placements as orphans!
     await sessions.maintain(TEAM)
@@ -722,8 +772,7 @@ async def test_four_step_connected_handover_with_instant_revocation_and_group_mo
 
     # And lead-2 can immediately open the moved lead agent's session (old lead session on lead-1 was ended in step 4)!
     reopened_lead = await sessions.open(cluster.open_frame("lead-2", lead_agent, MANAGER_AGENT_TYPE))
-    assert reopened_lead["outcome"] == "ok"
-    assert reopened_lead["session"]["body"]["agent_role"] == "lead"
+    assert reopened_lead["outcome"] == "ok" and reopened_lead["session"]["body"]["agent_role"] == "lead"
 
 
 @pytest.mark.asyncio
@@ -731,40 +780,31 @@ async def test_external_server_lifetime_wait_fallback_waits_for_lifetime_plus_cl
     """A4 / A7: without instant revocation, step 4 waits credential_lifetime_seconds + CLOCK_SKEW_SECONDS after step 3."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     lifetime = 120
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=lifetime,
-        instant_revocation=False,  # external server: no operator revocation
+        credentials_enforced=True, credential_lifetime_seconds=lifetime, instant_revocation=False
     )
     await partitions.reconcile()
-    p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    p_move = (await cluster.parts_of("worker-1"))[0]
+    # Release p_move; step 4 waits for credential_lifetime_seconds + CLOCK_SKEW_SECONDS after step-3 renewal.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 renewal with new NATS key at t0 + 10s.
     cluster.advance(10)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.renew_worker_key("worker-1")
+    cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "worker-1")
 
     # 1 second before lifetime + CLOCK_SKEW_SECONDS -> still released!
-    cluster.advance(lifetime + CLOCK_SKEW_SECONDS - 1)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-1", "worker-2", advance=lifetime + CLOCK_SKEW_SECONDS - 1)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "worker-1")
 
     # At lifetime + CLOCK_SKEW_SECONDS -> reassigned to worker-2!
-    cluster.advance(1)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-1", "worker-2", advance=1)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (OWNED, "worker-2")
 
@@ -774,32 +814,23 @@ async def test_shared_login_handover_waits_for_handed_over_or_deadline_and_recov
     """A4: under shared NATS login, step 4 waits for handed_over closes (or handover_seconds) and survives restart."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     sessions, partitions = cluster.make_services(credentials_enforced=False, handover_seconds=60)
     await partitions.reconcile()
-    p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    p_move = (await cluster.parts_of("worker-1"))[0]
     ag = cluster.agent_in_partition(p_move)
-    opened = await sessions.open(cluster.open_frame("worker-1", ag))
-    assert opened["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("worker-1", ag)))["outcome"] == "ok"
 
+    # Still not handed over -> stays released; after handover_seconds elapses, restarted service finishes step 4.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
-    # Still not handed over -> stays released.
-    cluster.advance(10)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-1", "worker-2", advance=10)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "worker-1")
 
     # Simulate team services restart (brand new PartitionService with empty in-memory _planned_targets).
     _sessions2, partitions_restarted = cluster.make_services(credentials_enforced=False, handover_seconds=60)
-    # After handover_seconds elapses (even without handed_over close), restarted service finishes step 4!
-    cluster.advance(50)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-1", "worker-2", advance=50)
     await partitions_restarted.reconcile()
     assert (await cluster.owners())[p_move] == (OWNED, "worker-2")
     pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
@@ -811,58 +842,43 @@ async def test_cut_off_and_retired_hosts_release_all_partitions_while_intermitte
     """A4: cut-off connected hosts and retired hosts release all partitions at once; intermittent hosts do not."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-conn", roles=("worker_host",), agent_types=("researcher",), connection_class="connected")
-    cluster.issue_host("worker-edge", roles=("worker_host",), agent_types=("researcher",), connection_class="intermittent")
-    cluster.issue_host("worker-live", roles=("worker_host",), agent_types=("researcher",), connection_class="connected")
-    cluster.write_liveness("worker-conn")
-    cluster.write_liveness("worker-edge")
-    cluster.write_liveness("worker-live")
+    cluster.add_workers("worker-conn", "worker-live", connection_class="connected")
+    cluster.add_workers("worker-edge", connection_class="intermittent")
 
-    _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        instant_revocation=True,
-    )
+    _sessions, partitions = cluster.make_services(credentials_enforced=True, instant_revocation=True)
     await partitions.reconcile()
-    initial = await cluster.owners()
-    conn_parts = sorted(p for p, (_s, h) in initial.items() if h == "worker-conn")
-    edge_parts = sorted(p for p, (_s, h) in initial.items() if h == "worker-edge")
+    conn_parts = await cluster.parts_of("worker-conn")
+    edge_parts = await cluster.parts_of("worker-edge")
     assert len(conn_parts) >= 2 and len(edge_parts) >= 2
     conn_k1 = cluster.host_keys["worker-conn"].nats_public_key
 
     # Both worker-conn and worker-edge go offline (liveness expires past TTL + clock skew).
     cluster.remove_liveness("worker-conn")
     cluster.remove_liveness("worker-edge")
-    cluster.advance(30 + CLOCK_SKEW_SECONDS + 2)
-    cluster.write_liveness("worker-live")
+    cluster.heartbeat("worker-live", advance=30 + CLOCK_SKEW_SECONDS + 2)
     await partitions.reconcile()
 
+    # worker-conn (connected) had ALL partitions released; worker-edge (intermittent) kept ALL owned.
     after_drop = await cluster.owners()
-    # worker-conn (connected) had ALL its partitions released at once!
-    for p in conn_parts:
-        assert after_drop[p] == (RELEASED, "worker-conn")
-    # worker-edge (intermittent) kept ALL its partitions owned!
-    for p in edge_parts:
-        assert after_drop[p] == (OWNED, "worker-edge")
+    assert all(after_drop[p] == (RELEASED, "worker-conn") for p in conn_parts)
+    assert all(after_drop[p] == (OWNED, "worker-edge") for p in edge_parts)
 
     # Fast recovery: worker-conn's old key K1 is revoked AND worker-conn immediately rejoins with fresh K2
     # within 2 seconds (< CLOCK_SKEW_SECONDS). Step 4 must NOT stall waiting for K2!
     cluster.confirm_nats_revocation(conn_k1)
     cluster.advance(2)
-    cluster.issue_host("worker-conn", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.write_liveness("worker-live")
+    cluster.renew_worker_key("worker-conn")
+    cluster.heartbeat("worker-live")
     await partitions.reconcile()
     after_revoke = await cluster.owners()
-    for p in conn_parts:
-        assert after_revoke[p] == (OWNED, "worker-live")
+    assert all(after_revoke[p] == (OWNED, "worker-live") for p in conn_parts)
 
     # Retiring worker-edge (revoking its certificate) releases ALL its partitions immediately even though intermittent.
     cluster.revoke_host("worker-edge")
-    cluster.advance(1)
-    cluster.write_liveness("worker-live")
+    cluster.heartbeat("worker-live", advance=1)
     await partitions.reconcile()
     after_retire = await cluster.owners()
-    for p in edge_parts:
-        assert after_retire[p] == (RELEASED, "worker-edge")
+    assert all(after_retire[p] == (RELEASED, "worker-edge") for p in edge_parts)
 
 
 @pytest.mark.asyncio
@@ -870,42 +886,25 @@ async def test_credential_too_large_refusal_recovery_reassigns_or_leaves_unowned
     """A4 / CR-4: host reporting partition-<p> credential_too_large triggers reassignment (preferring previous_host) or unowned."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    p_w1 = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    p_w1 = (await cluster.parts_of("worker-1"))[0]
 
     # Move p_w1 to worker-2 so previous_host is worker-1.
     assert await partitions.release_partition(p_w1, reason="operator", target_host="worker-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p_w1] == (OWNED, "worker-2")
 
-    # worker-2 reports unhealthy partition-<p_w1> with code=partition_credential_too_large.
-    cluster.advance(2)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness(
-        "worker-2",
-        components=[
-            {
-                "component": f"partition-{p_w1}",
-                "state": "unhealthy",
-                "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE,
-            }
-        ],
-    )
+    # worker-2 reports unhealthy partition-<p_w1> with code=partition_credential_too_large -> returns to worker-1.
+    cluster.heartbeat("worker-1", advance=2)
+    cluster.write_liveness("worker-2", components=_refuse_component(p_w1))
     await partitions.reconcile()
-    # Recovered back to previous_host (worker-1)!
     assert (await cluster.owners())[p_w1] == (OWNED, "worker-1")
 
     # Now BOTH hosts report refusing p_w1 -> no host can fit it, so team services leave p_w1 unowned!
-    cluster.advance(2)
-    refuse = [{"component": f"partition-{p_w1}", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}]
-    cluster.write_liveness("worker-1", components=refuse)
-    cluster.write_liveness("worker-2", components=refuse)
+    cluster.heartbeat("worker-1", "worker-2", advance=2, components=_refuse_component(p_w1))
     await partitions.reconcile()
     assert p_w1 not in await cluster.owners()
 
@@ -917,14 +916,11 @@ async def test_draining_and_other_contract_host_releases_partitions_and_maintain
     """A4 / README: draining or other-contract host gives up partitions; maintain re-signs under renewed team_services cert."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    w1_parts = await cluster.parts_of("worker-1")
     assert w1_parts
 
     # worker-1 switches to another contract -> team services drain its partitions to worker-2.
@@ -941,8 +937,7 @@ async def test_draining_and_other_contract_host_releases_partitions_and_maintain
     await partitions.maintain()
     for p in range(PARTITIONS):
         rec = await cluster.records.read_report(PARTITION_OWNER, partition_owner_key(TEAM, p, PARTITIONS), now=cluster.now)
-        assert rec is not None and rec.record.signer is not None
-        assert rec.record.signer.membership_epoch == 2
+        assert rec is not None and rec.record.signer is not None and rec.record.signer.membership_epoch == 2
 
 
 @pytest.mark.asyncio
@@ -950,25 +945,19 @@ async def test_stranded_placements_after_step4_crash_or_cas_failure_reconcile_on
     """C18: a crash or placement CAS failure after writing owned never permanently strands agents on old_host."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("lead-1", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
-    cluster.issue_host("lead-2", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE, "researcher"))
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.add_leads("lead-1", "lead-2")
 
     sessions, partitions = cluster.make_services(credentials_enforced=False, handover_seconds=30)
     await partitions.reconcile()
-    p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "lead-1")
+    p_move = (await cluster.parts_of("lead-1"))[0]
 
     lead_agent = cluster.agent_in_partition(p_move, prefix="lead")
     worker_agent = cluster.agent_in_partition(p_move, prefix="wrk")
-    lead_open = await sessions.open(cluster.open_frame("lead-1", lead_agent, MANAGER_AGENT_TYPE))
-    worker_open = await sessions.open(cluster.open_frame("lead-1", worker_agent, "researcher"))
-    assert lead_open["outcome"] == "ok" and worker_open["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("lead-1", lead_agent, MANAGER_AGENT_TYPE)))["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("lead-1", worker_agent, "researcher")))["outcome"] == "ok"
 
     assert await partitions.release_partition(p_move, reason="operator", target_host="lead-2") is True
-    cluster.advance(31)
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.heartbeat("lead-1", "lead-2", advance=31)
 
     # Simulate crash right after writing partition_owner=owned for lead-2, before moving any placement.
     async def fail_on_placement_move(record: str, key: str, document: Mapping[str, Any]) -> None:
@@ -1001,19 +990,16 @@ async def test_stranded_placements_after_step4_crash_or_cas_failure_reconcile_on
     cluster.records.before_put_hook = None
     assert first_cas_failed
 
-    # One agent moved, the conflicted one is still stranded; next reconcile moves the remaining agent too.
+    # One agent moved, the conflicted one is still stranded; next reconcile moves the remaining agent and ends
+    # lead-1's session.
     await partitions_restarted.reconcile()
     for ag in (lead_agent, worker_agent):
         pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, ag), now=cluster.now)
-        assert pl is not None
-        assert pl.record.body.host == "lead-2"
-        assert pl.record.body.previous_host == "lead-1"
-        assert pl.record.body.handed_over is True
+        assert pl is not None and pl.record.body.host == "lead-2"
+        assert pl.record.body.previous_host == "lead-1" and pl.record.body.handed_over is True
 
-    # Lead session on lead-1 was ended, so lead-2 can immediately reopen the team lead.
     reopened = await sessions.open(cluster.open_frame("lead-2", lead_agent, MANAGER_AGENT_TYPE))
-    assert reopened["outcome"] == "ok"
-    assert reopened["session"]["body"]["agent_role"] == "lead"
+    assert reopened["outcome"] == "ok" and reopened["session"]["body"]["agent_role"] == "lead"
 
 
 @pytest.mark.asyncio
@@ -1021,27 +1007,21 @@ async def test_maintain_resigning_released_record_preserves_handover_and_lifetim
     """C19 (1): maintain() re-signing a released record must not shift deadlines or sweep step-3 renewal into old_certs."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     lifetime = 120
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=lifetime,
-        handover_seconds=600,
-        instant_revocation=False,
+        credentials_enforced=True, credential_lifetime_seconds=lifetime, handover_seconds=600, instant_revocation=False
     )
     await partitions.reconcile()
-    p_move = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    p_move = (await cluster.parts_of("worker-1"))[0]
+    # Release p_move; step 4 waits for credential_lifetime_seconds + CLOCK_SKEW_SECONDS after step-3 renewal.
     assert await partitions.release_partition(p_move, reason="operator", target_host="worker-2") is True
 
     # Step 3 completes at t0 + 10s.
     cluster.advance(10)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.renew_worker_key("worker-1")
+    cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (RELEASED, "worker-1")
 
@@ -1050,10 +1030,8 @@ async def test_maintain_resigning_released_record_preserves_handover_and_lifetim
     cluster.issue_host("team-services", roles=("team_services",), agent_types=(), session_limit=0)
     await partitions.maintain()
 
-    # Advance to t0 + 10s + lifetime + CLOCK_SKEW_SECONDS: step 4 completes cleanly (not delayed or escalated to host_lost).
-    cluster.advance(lifetime + CLOCK_SKEW_SECONDS - 40)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    # Advance to t0 + 10s + lifetime + CLOCK_SKEW_SECONDS: step 4 completes cleanly.
+    cluster.heartbeat("worker-1", "worker-2", advance=lifetime + CLOCK_SKEW_SECONDS - 40)
     await partitions.reconcile()
     assert (await cluster.owners())[p_move] == (OWNED, "worker-2")
 
@@ -1063,41 +1041,24 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
     """C19 (2, 3): authority clock skew cannot let a pre-release cert satisfy step 3, and UA1_CERTS listing fails closed."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), cert_lifetime_days=1)
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",), cert_lifetime_days=30)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", cert_lifetime_days=1)
+    cluster.add_workers("worker-2", cert_lifetime_days=30)
 
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=3600,
-        instant_revocation=True,
+        credentials_enforced=True, credential_lifetime_seconds=3600, instant_revocation=True
     )
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
-    p1, p2 = w1_parts[0], w1_parts[1]
-    k1 = cluster.host_keys["worker-1"].nats_public_key
+    p1, p2 = (await cluster.parts_of("worker-1"))[:2]
 
     # Hand over p1: worker-1 renews to epoch 2 (K2) with authority clock 3s ahead of team services (within CLOCK_SKEW_SECONDS).
     assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
-    cluster.issue_host(
-        "worker-1",
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        new_nats_key=True,
-        cert_lifetime_days=30,
-        issued_at_offset_seconds=3.0,
-    )
-    k2 = cluster.host_keys["worker-1"].nats_public_key
-    cluster.confirm_nats_revocation(k1)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.renew_worker_key("worker-1", revoke_old=True, cert_lifetime_days=30, issued_at_offset_seconds=3.0)
+    cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
-    assert (await cluster.owners())[p1] == (OWNED, "worker-2")
-    # p2 still carries host_epoch=1 from initial assignment while worker-1's active cert is epoch 2 (K2, issued_at > now).
-    assert (await cluster.owners())[p2] == (OWNED, "worker-1")
+    assert (await cluster.owners())[p1] == (OWNED, "worker-2") and (await cluster.owners())[p2] == (OWNED, "worker-1")
 
-    # Release p2 while K2 is still live and unrevoked (and issued_at is 10s ahead of team services' clock).
+    # p2 still carries host_epoch=1 while active cert is epoch 2 (K2, issued_at > now); release p2 while K2 is
+    # unrevoked.
     assert await partitions.release_partition(p2, reason="operator", target_host="worker-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
@@ -1115,10 +1076,8 @@ async def test_clock_skew_pre_release_renewal_cannot_satisfy_step3_and_certs_lis
 
     # Genuine step 3 renewal to epoch 3 (K3) + revoking K2 completes step 4 cleanly.
     cluster.advance(15)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.confirm_nats_revocation(k2)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.renew_worker_key("worker-1", revoke_old=True)
+    cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p2] == (OWNED, "worker-2")
 
@@ -1128,55 +1087,42 @@ async def test_unowned_occupied_partition_from_cr4_refusal_checks_requirements_a
     """C20: an occupied partition left unowned by CR-4 refusal recovery is only assigned to a compatible host and moves placements."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("lead-1", roles=("lead_host",), agent_types=(MANAGER_AGENT_TYPE,), session_limit=4)
-    cluster.issue_host("lead-2", roles=("lead_host",), agent_types=(MANAGER_AGENT_TYPE,), session_limit=4)
-    cluster.write_liveness("lead-1")
-    cluster.write_liveness("lead-2")
+    cluster.add_leads("lead-1", "lead-2", roles=("lead_host",), agent_types=(MANAGER_AGENT_TYPE,), session_limit=4)
 
     sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    p_lead = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "lead-1")
+    p_lead = (await cluster.parts_of("lead-1"))[0]
     lead_agent = cluster.agent_in_partition(p_lead, prefix="lead")
     opened = await sessions.open(cluster.open_frame("lead-1", lead_agent, MANAGER_AGENT_TYPE))
     assert opened["outcome"] == "ok"
 
-    # Hand over p_lead from lead-1 to lead-2 -> lead_agent placement is now on lead-2 with handed_over=True.
-    closed = await sessions.close(cluster.close_frame("lead-1", opened["session"]["body"]["session"], "handed_over"))
-    assert closed["outcome"] == "ok"
+    assert (await sessions.close(cluster.close_frame("lead-1", opened["session"]["body"]["session"], "handed_over")))[
+        "outcome"
+    ] == "ok"
     assert await partitions.release_partition(p_lead, reason="operator", target_host="lead-2") is True
     await partitions.reconcile()
     assert (await cluster.owners())[p_lead] == (OWNED, "lead-2")
 
-    # lead-1 leaves (liveness expires past TTL + clock skew); worker-only (lacks lead_host and MANAGER_AGENT_TYPE) joins; lead-2 refuses p_lead as credential_too_large.
+    # lead-1 leaves (TTL+skew); worker-only (lacks lead_host/MANAGER_AGENT_TYPE) joins; lead-2 refuses p_lead.
+    # p_lead MUST remain unowned (not assigned as an empty partition to worker-only).
     cluster.advance(30 + CLOCK_SKEW_SECONDS + 2)
     cluster.remove_liveness("lead-1")
-    cluster.issue_host("worker-only", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
-    cluster.write_liveness("worker-only")
-    cluster.write_liveness(
-        "lead-2",
-        components=[{"component": f"partition-{p_lead}", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}],
-    )
+    cluster.add_workers("worker-only", session_limit=8)
+    cluster.write_liveness("lead-2", components=_refuse_component(p_lead))
     await partitions.reconcile()
-
-    # p_lead MUST remain unowned (not assigned as an empty partition to worker-only!).
     assert p_lead not in await cluster.owners()
 
-    # Now a compatible lead-3 joins -> p_lead is assigned to lead-3 and lead_agent's placement moves to lead-3!
+    # Compatible lead-3 joins -> p_lead assigned to lead-3 and lead_agent's placement moves!
     cluster.advance(5)
-    cluster.issue_host("lead-3", roles=("lead_host",), agent_types=(MANAGER_AGENT_TYPE,), session_limit=4)
-    cluster.write_liveness("worker-only")
-    cluster.write_liveness(
-        "lead-2",
-        components=[{"component": f"partition-{p_lead}", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}],
-    )
-    cluster.write_liveness("lead-3")
+    cluster.add_leads("lead-3", roles=("lead_host",), agent_types=(MANAGER_AGENT_TYPE,), session_limit=4)
+    cluster.heartbeat("worker-only")
+    cluster.write_liveness("lead-2", components=_refuse_component(p_lead))
     await partitions.reconcile()
 
     assert (await cluster.owners())[p_lead] == (OWNED, "lead-3")
     pl = await cluster.records.read_report(PLACEMENT, placement_key(TEAM, lead_agent), now=cluster.now)
     assert pl is not None and pl.record.body.host == "lead-3" and pl.record.body.handed_over is True
-    reopened = await sessions.open(cluster.open_frame("lead-3", lead_agent, MANAGER_AGENT_TYPE))
-    assert reopened["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("lead-3", lead_agent, MANAGER_AGENT_TYPE)))["outcome"] == "ok"
 
 
 @pytest.mark.asyncio
@@ -1184,14 +1130,12 @@ async def test_revocations_bucket_refresh_and_watch_releases_retired_intermitten
     """C21: PartitionService watches revocations.<installation> and refreshes it on reconcile so retired hosts release immediately."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-edge", roles=("worker_host",), agent_types=("researcher",), connection_class="intermittent")
-    cluster.issue_host("worker-live", roles=("worker_host",), agent_types=("researcher",), connection_class="connected")
-    cluster.write_liveness("worker-edge")
-    cluster.write_liveness("worker-live")
+    cluster.add_workers("worker-edge", connection_class="intermittent")
+    cluster.add_workers("worker-live", connection_class="connected")
 
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    edge_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-edge")
+    edge_parts = await cluster.parts_of("worker-edge")
     assert edge_parts
 
     # Verify PartitionService.run() watches revocations.<installation> even when credentials_enforced=False.
@@ -1203,16 +1147,14 @@ async def test_revocations_bucket_refresh_and_watch_releases_retired_intermitten
     assert ("revocations", f"revocations.{INSTALLATION}") in cluster.records.watched
 
     # Authority writes a new revocations record ONLY to the KV bucket (not pushed into team services' trust store directly).
-    cluster.advance(2)
     cluster.remove_liveness("worker-edge")
-    cluster.write_liveness("worker-live")
+    cluster.heartbeat("worker-live", advance=2)
     cluster.revoke_host("worker-edge", add_to_trust=False)
 
     # Next reconcile refreshes revocations.<installation> and immediately reassigns worker-edge's partitions to worker-live.
     await partitions.reconcile()
     owners = await cluster.owners()
-    for p in edge_parts:
-        assert owners[p] == (OWNED, "worker-live")
+    assert all(owners[p] == (OWNED, "worker-live") for p in edge_parts)
 
 
 @pytest.mark.asyncio
@@ -1220,47 +1162,36 @@ async def test_host_lost_escalation_does_not_reassign_back_to_unrecovered_stalle
     """C22: host_lost escalation never reassigns back to an unrecovered host at its old epoch and prefers healthy peers."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        handover_seconds=60,
-        instant_revocation=True,
+        credentials_enforced=True, handover_seconds=60, instant_revocation=True
     )
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
+    w1_parts = await cluster.parts_of("worker-1")
     p_stall = w1_parts[0]
     k1 = cluster.host_keys["worker-1"].nats_public_key
 
     # Start connected handover on p_stall; worker-1 stalls past handover_seconds while still writing liveness at epoch 1.
     assert await partitions.release_partition(p_stall, reason="operator", target_host="worker-2") is True
-    cluster.advance(65)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-1", "worker-2", advance=65)
     await partitions.reconcile()
-    # All of worker-1's partitions are escalated to host_lost.
-    for p in w1_parts:
-        assert (await cluster.owners())[p] == (RELEASED, "worker-1")
+    owners_esc = await cluster.owners()
+    assert all(owners_esc[p] == (RELEASED, "worker-1") for p in w1_parts)
 
-    # Authority revokes K1; worker-1 is still writing liveness at epoch 1 with owned_count=0.
-    # Even with worker-2 offline (liveness expired past TTL + clock skew), worker-1 must NOT get
-    # partitions back while still at epoch 1!
+    # Authority revokes K1; even with worker-2 offline, worker-1 must NOT get partitions back while still at epoch 1!
     cluster.confirm_nats_revocation(k1)
     cluster.remove_liveness("worker-2")
-    cluster.advance(30 + CLOCK_SKEW_SECONDS + 2)
-    cluster.write_liveness("worker-1")
+    cluster.heartbeat("worker-1", advance=30 + CLOCK_SKEW_SECONDS + 2)
     await partitions.reconcile()
-    for p in w1_parts:
-        assert (await cluster.owners())[p] == (RELEASED, "worker-1")
+    owners_still = await cluster.owners()
+    assert all(owners_still[p] == (RELEASED, "worker-1") for p in w1_parts)
 
     # When worker-2 is healthy again, all of worker-1's partitions go to worker-2 (never back to stalled worker-1).
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
-    for p in w1_parts:
-        assert (await cluster.owners())[p] == (OWNED, "worker-2")
+    owners_done = await cluster.owners()
+    assert all(owners_done[p] == (OWNED, "worker-2") for p in w1_parts)
 
 
 @pytest.mark.asyncio
@@ -1268,14 +1199,9 @@ async def test_watch_hosts_ignores_steady_state_heartbeats_and_draining_moves_al
     """C23: _watch_hosts ignores non-team/non-owning hosts and unchanged heartbeats; draining moves all empty partitions in one pass."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("gateway", roles=("gateway",), agent_types=(), session_limit=0)
-    cluster.issue_host("other-team-worker", roles=("worker_host",), teams=("team_beta",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
-    cluster.write_liveness("gateway")
-    cluster.write_liveness("other-team-worker")
+    cluster.add_workers("worker-1", "worker-2")
+    cluster.add_host("gateway", roles=("gateway",), agent_types=(), session_limit=0)
+    cluster.add_host("other-team-worker", teams=("team_beta",))
 
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
@@ -1285,18 +1211,15 @@ async def test_watch_hosts_ignores_steady_state_heartbeats_and_draining_moves_al
     other_raw = (await cluster.records.raw("host", "other-team-worker"))[1]  # type: ignore[index]
     w1_raw = (await cluster.records.raw("host", "worker-1"))[1]  # type: ignore[index]
 
-    # Gateway and other-team worker heartbeats are ignored completely.
+    # Gateway & other-team heartbeats ignored; first worker-1 heartbeat wakes; steady-state repeat does NOT wake.
     assert partitions._host_watch_event_relevant("gateway", gw_raw, seen) is False
     assert partitions._host_watch_event_relevant("other-team-worker", other_raw, seen) is False
-
-    # First heartbeat for worker-1 wakes; repeated steady-state heartbeat does NOT wake.
     assert partitions._host_watch_event_relevant("worker-1", w1_raw, seen) is True
-    cluster.advance(10)
-    cluster.write_liveness("worker-1", state="accepting")
+    cluster.heartbeat("worker-1", advance=10, state="accepting")
     w1_hb2 = (await cluster.records.raw("host", "worker-1"))[1]  # type: ignore[index]
     assert partitions._host_watch_event_relevant("worker-1", w1_hb2, seen) is False
 
-    # Transitioning worker-1 to draining DOES wake, and one reconcile() moves ALL empty partitions of worker-1 to worker-2!
+    # Transitioning worker-1 to draining DOES wake, and one reconcile() moves ALL empty partitions to worker-2.
     cluster.advance(2)
     cluster.write_liveness("worker-1", state="draining")
     cluster.write_liveness("worker-2", state="accepting")
@@ -1312,73 +1235,41 @@ async def test_post_restart_host_lost_fallback_handles_clock_skew_pre_release_re
     """C24: after a team-services restart, host_lost fails closed for pre-release renewals issued within CLOCK_SKEW_SECONDS."""
 
     cluster = _ClusterFixture(tmp_path)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
 
-    _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=3600,
-        cut_off_grace_seconds=1.0,
-        instant_revocation=True,
+    svc_kw = dict(
+        credentials_enforced=True, credential_lifetime_seconds=3600, cut_off_grace_seconds=1.0, instant_revocation=True
     )
+    _sessions, partitions = cluster.make_services(**svc_kw)
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
-    p1, p2 = w1_parts[0], w1_parts[1]
-    k1 = cluster.host_keys["worker-1"].nats_public_key
+    p1, p2 = (await cluster.parts_of("worker-1"))[:2]
 
-    # Hand over p1: worker-1 renews to epoch 2 (K2, still holding p2) with authority clock 5s ahead of team services
-    # (within CLOCK_SKEW_SECONDS) while K1 is revoked.
+    # Hand over p1: worker-1 renews to epoch 2 (K2, still holding p2) with authority clock 5s ahead (within skew);
+    # short 1s liveness TTL ensures liveness expires before K2's skewed issued_at.
     assert await partitions.release_partition(p1, reason="operator", target_host="worker-2") is True
-    cluster.issue_host(
-        "worker-1",
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        new_nats_key=True,
-        issued_at_offset_seconds=5.0,
-    )
-    k2 = cluster.host_keys["worker-1"].nats_public_key
-    cluster.confirm_nats_revocation(k1)
-    # Give worker-1 a short 1s liveness TTL so its liveness genuinely expires before K2's skewed issued_at (t0+5s).
+    k2 = cluster.renew_worker_key("worker-1", revoke_old=True, issued_at_offset_seconds=5.0)
     cluster.write_liveness("worker-1", ttl_seconds=1)
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
-    assert (await cluster.owners())[p1] == (OWNED, "worker-2")
-    assert (await cluster.owners())[p2] == (OWNED, "worker-1")
+    assert (await cluster.owners())[p1] == (OWNED, "worker-2") and (await cluster.owners())[p2] == (OWNED, "worker-1")
 
-    # worker-1 goes host_lost at t0 + 10s (after its 1s liveness + 8s skew genuinely expires); issue a skewed
-    # pre-release epoch 3 cert at t0 + 13s (within released_at + skew) to test post-restart fail-closed!
+    # worker-1 goes host_lost at t0 + 10s; issue skewed pre-release epoch 3 cert at t0 + 13s (<= released_at + skew).
     cluster.remove_liveness("worker-1")
     cluster.advance(10)
-    cluster.issue_host(
-        "worker-1",
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        new_nats_key=True,
-        issued_at_offset_seconds=3.0,
-    )
-    k3 = cluster.host_keys["worker-1"].nats_public_key
+    k3 = cluster.renew_worker_key("worker-1", issued_at_offset_seconds=3.0)
     cluster.write_liveness("worker-2")
-    await partitions.reconcile()  # releases p2 as host_lost at t0 + 10s
+    await partitions.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
-    # Team services RESTART (losing in-memory _release_pre_epochs) while K3 is STILL unrevoked!
+    # Team services RESTART (losing _release_pre_epochs): must NOT reassign p2 while skewed K3 is unrevoked,
+    # nor fall back to worker-1 under credentials_enforced=True before credential_lifetime_seconds + skew elapses.
     cluster.confirm_nats_revocation(k2)
-    _sessions2, restarted = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=3600,
-        cut_off_grace_seconds=1.0,
-        instant_revocation=True,
-    )
+    _sessions2, restarted = cluster.make_services(**svc_kw)
     await restarted.reconcile()
-    # Must NOT reassign p2 while K3 (issued at t0+13s <= released_at + skew) is still unrevoked!
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
-    # Also verify _complete_release_locked post-restart does not fall back to worker-1's skewed pre-release epoch 3
-    # under credentials_enforced=True when worker-2 is absent before credential_lifetime_seconds + skew elapses.
     cluster.remove_liveness("worker-2")
-    cluster.write_liveness("worker-1")  # still at pre-release epoch 3 (issued_at <= released_at + skew)
+    cluster.write_liveness("worker-1")
     await restarted.reconcile()
     assert (await cluster.owners())[p2] == (RELEASED, "worker-1")
 
@@ -1396,30 +1287,22 @@ async def test_forged_host_liveness_record_cannot_immediately_evict_live_host_pa
     must not strip <victim>'s partitions while its last verified liveness record has not expired."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    w1_parts = {p for p, (state, h) in (await cluster.owners()).items() if state == OWNED and h == "worker-1"}
+    w1_parts = await cluster.parts_of("worker-1", state=OWNED)
     assert len(w1_parts) == 2
 
-    # Attacker overwrites worker-1's key in UA1_HOSTS with a forged/invalid record.
-    cluster.records._rev += 1
-    cluster.records._bucket("host")["worker-1"] = _Entry(cluster.records._rev, b'{"record": "host", "bad": true}')
+    # Attacker overwrites UA1_HOSTS/worker-1; cached liveness keeps worker-1's partitions until genuine expiry + skew.
+    cluster.corrupt_host("worker-1")
     await partitions.reconcile()
-    # worker-1's last verified liveness record has not expired yet, so it keeps its partitions.
     owners_after_forgery = await cluster.owners()
-    for p in w1_parts:
-        assert owners_after_forgery[p] == (OWNED, "worker-1")
+    assert all(owners_after_forgery[p] == (OWNED, "worker-1") for p in w1_parts)
 
     # Once worker-1's last verified liveness record genuinely expires past clock skew, it is treated as lost.
-    cluster.advance(100)
-    cluster.write_liveness("worker-2")
+    cluster.heartbeat("worker-2", advance=100)
     await partitions.reconcile()
-    owners_after_expiry = await cluster.owners()
-    assert all(state == OWNED and h == "worker-2" for state, h in owners_after_expiry.values())
+    assert all(state == OWNED and h == "worker-2" for state, h in (await cluster.owners()).values())
 
 
 @pytest.mark.asyncio
@@ -1431,22 +1314,16 @@ async def test_forged_expired_host_record_from_another_host_cannot_bypass_livene
     or the cached certificate is revoked."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host(
-        "worker-2",
-        roles=("worker_host",),
-        agent_types=("researcher",),
-        issued_at_offset_seconds=-(CLOCK_SKEW_SECONDS + 60),
-    )
-    cluster.write_liveness("worker-1", ttl_seconds=30)
-    cluster.write_liveness("worker-2", ttl_seconds=30)
+    cluster.add_workers("worker-1", ttl_seconds=30)
+    cluster.add_workers("worker-2", issued_at_offset_seconds=-(CLOCK_SKEW_SECONDS + 60), ttl_seconds=30)
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
-    w1_parts = {p for p, (state, h) in (await cluster.owners()).items() if state == OWNED and h == "worker-1"}
+    w1_parts = await cluster.parts_of("worker-1", state=OWNED)
     assert len(w1_parts) == 2
 
-    # worker-2 signs a host record for key "worker-1" with a past expires_at so TrustStore raises
-    # FrameRefused("expired") before checking document.key == signer.runtime.
+    # worker-2 signs a host record for key "worker-1" with past expires_at so TrustStore raises FrameRefused("expired")
+    # before checking document.key == signer.runtime; worker-1 keeps partitions until now == prev_expires +
+    # CLOCK_SKEW_SECONDS.
     w2_epoch = cluster.host_epochs["worker-2"]
     w2_cert = cluster.trust.store.host_certificate(INSTALLATION, "worker-2", w2_epoch)
     assert w2_cert is not None
@@ -1493,27 +1370,20 @@ async def test_forged_expired_host_record_from_another_host_cannot_bypass_livene
         },
         w2_keys.application_key,
     )
-    cluster.records._rev += 1
-    cluster.records._bucket("host")["worker-1"] = _Entry(cluster.records._rev, json.dumps(forged_expired).encode())
+    cluster.corrupt_host("worker-1", json.dumps(forged_expired).encode())
 
-    # Confirm the forged record indeed fails verification with code="expired".
     with pytest.raises(FrameRefused) as exc_info:
         await cluster.records.read_report("host", "worker-1", now=cluster.now)
     assert exc_info.value.code == "expired"
 
-    # Before worker-1's real expiry + clock skew, worker-1 keeps its partitions.
     await partitions.reconcile()
     owners_after_forgery = await cluster.owners()
-    for p in w1_parts:
-        assert owners_after_forgery[p] == (OWNED, "worker-1")
+    assert all(owners_after_forgery[p] == (OWNED, "worker-1") for p in w1_parts)
 
-    # At the exact TrustStore expiry boundary (now == prev_expires + CLOCK_SKEW_SECONDS),
-    # worker-1's cached liveness expires without delay and its partitions move to worker-2.
-    cluster.advance(30 + CLOCK_SKEW_SECONDS)
-    cluster.write_liveness("worker-2", ttl_seconds=30)
+    # At the exact TrustStore expiry boundary (now == prev_expires + CLOCK_SKEW_SECONDS), cached liveness drops cleanly.
+    cluster.heartbeat("worker-2", advance=30 + CLOCK_SKEW_SECONDS, ttl_seconds=30)
     await partitions.reconcile()
-    owners_at_boundary = await cluster.owners()
-    assert all(state == OWNED and h == "worker-2" for state, h in owners_at_boundary.values())
+    assert all(state == OWNED and h == "worker-2" for state, h in (await cluster.owners()).values())
     assert "worker-1" not in partitions._last_verified_hosts
 
 
@@ -1523,16 +1393,12 @@ async def test_revoked_host_is_not_retained_in_liveness_cache_on_refused_record(
     PartitionService drops the cached liveness entry immediately."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1", ttl_seconds=30)
-    cluster.write_liveness("worker-2", ttl_seconds=30)
+    cluster.add_workers("worker-1", "worker-2", ttl_seconds=30)
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
 
     cluster.revoke_host("worker-1")
-    cluster.records._rev += 1
-    cluster.records._bucket("host")["worker-1"] = _Entry(cluster.records._rev, b'{"record": "host", "bad": true}')
+    cluster.corrupt_host("worker-1")
     await partitions.reconcile()
     assert "worker-1" not in partitions._last_verified_hosts
     assert all(state == OWNED and h == "worker-2" for state, h in (await cluster.owners()).values())
@@ -1547,30 +1413,24 @@ async def test_other_contract_host_releases_empty_partitions_but_keeps_occupied_
     immediately but leaves occupied ones until its agents close."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
     sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
 
-    w1_parts = sorted(p for p, (state, h) in (await cluster.owners()).items() if state == OWNED and h == "worker-1")
-    assert len(w1_parts) == 2
-    occupied_p, empty_p = w1_parts[0], w1_parts[1]
+    occupied_p, empty_p = (await cluster.parts_of("worker-1", state=OWNED))[:2]
     aid = cluster.agent_in_partition(occupied_p)
     opened = await sessions.open(cluster.open_frame("worker-1", aid, "researcher"))
     assert opened["outcome"] == "ok"
 
-    # worker-1 switches to another contract digest (other_contract=True).
+    # worker-1 switches to another contract: empty partition moves immediately, occupied stays until session closes.
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     await partitions.reconcile()
     owners_draining = await cluster.owners()
-    assert owners_draining[empty_p] == (OWNED, "worker-2")
-    assert owners_draining[occupied_p] == (OWNED, "worker-1")
+    assert owners_draining[empty_p] == (OWNED, "worker-2") and owners_draining[occupied_p] == (OWNED, "worker-1")
 
-    # Once worker-1's agent finishes and closes its session, occupied_p becomes empty and moves to worker-2.
-    session_id = opened["session"]["body"]["session"]
-    closed = await sessions.close(cluster.close_frame("worker-1", session_id, reason="exited"))
+    closed = await sessions.close(
+        cluster.close_frame("worker-1", opened["session"]["body"]["session"], reason="exited")
+    )
     assert closed["outcome"] == "ok"
     await partitions.reconcile()
     assert (await cluster.owners())[occupied_p] == (OWNED, "worker-2")
@@ -1583,19 +1443,16 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     """F2/GEN-2/FA-2/DI-3: Single-host restarts (drained) and >38s liveness blips (host_lost) recover cleanly."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,))
-    cluster.write_liveness("lead")
+    cluster.add_leads("lead", agent_types=(MANAGER_AGENT_TYPE,))
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
     assert all(v == (OWNED, "lead") for v in (await cluster.owners()).values())
 
     # 1. Clean restart (<30s): lead writes state="drained" -> partition 0 released -> lead returns "accepting".
-    cluster.advance(2)
-    cluster.write_liveness("lead", state="drained")
+    cluster.heartbeat("lead", advance=2, state="drained")
     await partitions.reconcile()
     assert (await cluster.owners())[0] == (RELEASED, "lead")
-    cluster.advance(3)
-    cluster.write_liveness("lead", state="accepting")
+    cluster.heartbeat("lead", advance=3, state="accepting")
     await partitions.reconcile()
     assert all(v == (OWNED, "lead") for v in (await cluster.owners()).values())
 
@@ -1604,37 +1461,27 @@ async def test_f2_single_host_recovers_after_drained_restart_and_host_lost_under
     cluster.advance(45)
     await partitions.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
-    cluster.advance(2)
-    cluster.write_liveness("lead", state="accepting")
+    cluster.heartbeat("lead", advance=2, state="accepting")
     await partitions.reconcile()
     assert all(v == (OWNED, "lead") for v in (await cluster.owners()).values())
 
     # 3. Enforced credentials + team-services restart + rejoin within 8s recovers once lifetime+skew passes.
-    _s2, enforced = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=120,
-        instant_revocation=True,
-    )
+    enforced_kw = dict(credentials_enforced=True, credential_lifetime_seconds=120, instant_revocation=True)
+    _s2, enforced = cluster.make_services(**enforced_kw)
     await enforced.reconcile()
-    k1 = cluster.host_keys["lead"].nats_public_key
     cluster.remove_liveness("lead")
     cluster.advance(45)
     await enforced.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
-    cluster.confirm_nats_revocation(k1)
     cluster.advance(2)
-    cluster.issue_host("lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,), new_nats_key=True)
-    cluster.write_liveness("lead", state="accepting")
-    # Team services restarts (losing _release_pre_epochs) while lead rejoined within CLOCK_SKEW_SECONDS.
-    _s3, restarted = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=120,
-        instant_revocation=True,
+    cluster.renew_worker_key(
+        "lead", roles=("lead_host", "worker_host"), agent_types=(MANAGER_AGENT_TYPE,), revoke_old=True
     )
+    cluster.write_liveness("lead", state="accepting")
+    _s3, restarted = cluster.make_services(**enforced_kw)
     await restarted.reconcile()
     assert all(v == (RELEASED, "lead") for v in (await cluster.owners()).values())
-    cluster.advance(120 + CLOCK_SKEW_SECONDS + 1)
-    cluster.write_liveness("lead", state="accepting")
+    cluster.heartbeat("lead", advance=120 + CLOCK_SKEW_SECONDS + 1, state="accepting")
     await restarted.reconcile()
     assert all(v == (OWNED, "lead") for v in (await cluster.owners()).values())
 
@@ -1644,30 +1491,21 @@ async def test_f4_host_lost_waits_for_concurrent_pre_release_renewal_key(tmp_pat
     """F4/DI-2: Even when _release_pre_epochs is populated, host_lost waits for any cert issued <= released_at."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=900,
-        instant_revocation=True,
+        credentials_enforced=True, credential_lifetime_seconds=900, instant_revocation=True
     )
     await partitions.reconcile()
-    p0 = next(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
-    k1 = cluster.host_keys["worker-1"].nats_public_key
+    p0 = (await cluster.parts_of("worker-1"))[0]
 
-    # Release worker-1 as host_lost at t0 (populating _release_pre_epochs=1), then a concurrent epoch-2 cert
-    # with issued_at == t0 (K2 unrevoked) lands in UA1_CERTS while K1 is already revoked.
+    # Release worker-1 as host_lost (populating _release_pre_epochs=1), then concurrent epoch-2 cert (issued_at==t0)
+    # lands unrevoked while K1 is revoked; step 4 must wait until K2 is also revoked.
     await partitions.release_cut_off_host("worker-1", reason="host_lost")
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    k2 = cluster.host_keys["worker-1"].nats_public_key
-    cluster.confirm_nats_revocation(k1)
+    k2 = cluster.renew_worker_key("worker-1", revoke_old=True)
     cluster.write_liveness("worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[p0] == (RELEASED, "worker-1")
 
-    # Once K2 is confirmed revoked, step 4 completes immediately.
     cluster.confirm_nats_revocation(k2)
     await partitions.reconcile()
     assert (await cluster.owners())[p0] == (OWNED, "worker-2")
@@ -1681,43 +1519,31 @@ async def test_f6_cr4_enforced_routes_through_handover_stops_ping_pong_and_keeps
     refusal capacity to stop delete/reassign ping-pong, and preserves monotonic sequence across deletes."""
 
     cluster = _ClusterFixture(tmp_path, partitions=2)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
+    cluster.add_workers("worker-1")
     _sessions, partitions = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=900,
-        instant_revocation=True,
+        credentials_enforced=True, credential_lifetime_seconds=900, instant_revocation=True
     )
     await partitions.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
-    k1 = cluster.host_keys["worker-1"].nats_public_key
 
-    # worker-1 reports partition-1 credential_too_large: under enforced credentials, must enter RELEASED (NOT deleted).
-    cluster.advance(1)
-    cluster.write_liveness(
-        "worker-1",
-        components=[{"component": "partition-1", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}],
-    )
+    # CR-4 refusal under enforced credentials enters RELEASED (not deleted), rotates K1->K2 to delete partition 1,
+    # refuses ping-pong back to worker-1, and preserves strictly monotonic sequence when worker-2 joins same ms.
+    cluster.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await partitions.reconcile()
     assert (await cluster.owners())[1] == (RELEASED, "worker-1")
     key1 = partition_owner_key(TEAM, 1, 2)
     seq_before_delete = partitions._held_partition_owners[key1][0]
 
-    # worker-1 completes step 3 (rotates to K2) and K1 is revoked -> step 4 deletes partition-1 (no fitting peer).
     cluster.advance(1)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.confirm_nats_revocation(k1)
-    cluster.write_liveness("worker-1")  # refusal cleared after deletion (simulating HostPartitionTracker._prune_rejected)
+    cluster.renew_worker_key("worker-1", revoke_old=True)
+    cluster.write_liveness("worker-1")
     await partitions.reconcile()
     assert 1 not in await cluster.owners()
 
-    # Subsequent reconcile with healthy worker-1 must NOT ping-pong partition-1 back to worker-1!
     await partitions.reconcile()
     assert 1 not in await cluster.owners()
 
-    # When worker-2 joins at the EXACT same millisecond, recreated partition-1 has sequence > seq_before_delete!
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-2")
     await partitions.reconcile()
     assert (await cluster.owners())[1] == (OWNED, "worker-2")
     assert partitions._held_partition_owners[key1][0] > seq_before_delete
@@ -1731,18 +1557,15 @@ async def test_f11_other_contract_draining_host_not_escalated_while_draining_occ
     does not have empty partitions released early (which would fail step 3 with protocol_mismatch -> host_lost)."""
 
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
     sessions, partitions = cluster.make_services(credentials_enforced=True, handover_seconds=30)
     await partitions.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster.owners()).items() if h == "worker-1")
-    occ_p, empty_p = w1_parts[0], w1_parts[1]
+    occ_p, empty_p = (await cluster.parts_of("worker-1"))[:2]
     aid = cluster.agent_in_partition(occ_p)
-    opened = await sessions.open(cluster.open_frame("worker-1", aid, "researcher"))
-    assert opened["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("worker-1", aid, "researcher")))["outcome"] == "ok"
 
+    # Under credentials_enforced=True, other-contract worker-1 keeps empty_p while occupied partitions drain
+    # (releasing empty_p early would fail step 3 with protocol_mismatch and escalate to host_lost).
     cluster.write_liveness("worker-1", contract_sha256="2" * 64)
     await partitions.reconcile()
     assert (await cluster.owners())[occ_p] == (OWNED, "worker-1")
@@ -1764,16 +1587,12 @@ async def test_f13_partition_owner_replay_rejected_and_ua1_hosts_delete_retained
     deleting UA1_HOSTS.<runtime> under shared login does not evict a live host before its expiry + skew."""
 
     cluster = _ClusterFixture(tmp_path, partitions=2)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-1", "worker-2")
     sessions, partitions = cluster.make_services(credentials_enforced=False)
-    # Share held_partition_owners as team_services/process.py does.
     partitions._held_partition_owners = sessions.held_partition_owners
     await partitions.reconcile()
 
-    # Snapshot older owned(worker-1) bytes for partition 0, move partition 0 to worker-2, then replay old bytes.
+    # Snapshot owned(worker-1) bytes, move partition 0 to worker-2, then replay old bytes (must be rejected).
     key0 = partition_owner_key(TEAM, 0, 2)
     old_entry = cluster.records._bucket(PARTITION_OWNER)[key0]
     assert await partitions.release_partition(0, reason="operator", target_host="worker-2") is True
@@ -1782,17 +1601,14 @@ async def test_f13_partition_owner_replay_rejected_and_ua1_hosts_delete_retained
 
     cluster.records._bucket(PARTITION_OWNER)[key0] = old_entry
     ownership_after_replay, _ = await partitions._read_ownership(cluster.now)
-    assert 0 not in ownership_after_replay
-    assert await sessions._partition_owner(TEAM, 0) is None
+    assert 0 not in ownership_after_replay and await sessions._partition_owner(TEAM, 0) is None
 
     # Deleting UA1_HOSTS/worker-2 while its verified liveness hasn't expired keeps worker-2 live until expiry + skew.
     cluster.remove_liveness("worker-2")
     cluster.advance(5)
-    live_after_delete = await partitions._read_live_hosts(cluster.now)
-    assert "worker-2" in live_after_delete
+    assert "worker-2" in await partitions._read_live_hosts(cluster.now)
     cluster.advance(30 + CLOCK_SKEW_SECONDS)
-    live_after_expiry = await partitions._read_live_hosts(cluster.now)
-    assert "worker-2" not in live_after_expiry
+    assert "worker-2" not in await partitions._read_live_hosts(cluster.now)
 
 
 @pytest.mark.asyncio
@@ -1803,118 +1619,75 @@ async def test_c33_post_restart_fast_step3_not_escalated_and_dekker_swept_epoch_
        or escalated to host_lost; it safely falls back to the credential lifetime + skew wait (both under
        LifetimeWaitRevoker and OperatorModeRevoker), while issued_at > released_at + skew still completes instantly."""
 
+    svc_kw = dict(
+        credentials_enforced=True, credential_lifetime_seconds=300, handover_seconds=60, instant_revocation=True
+    )
+
     # --- Part 1: Dekker sweep persists swept host_epoch across team_services restart ---
     cluster1 = _ClusterFixture(tmp_path / "sweep", partitions=2)
-    cluster1.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster1.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster1.write_liveness("worker-1")
-    cluster1.write_liveness("worker-2")
-    _s1, parts1 = cluster1.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        handover_seconds=60,
-        instant_revocation=True,
-    )
+    cluster1.add_workers("worker-1", "worker-2")
+    _s1, parts1 = cluster1.make_services(**svc_kw)
     await parts1.reconcile()
-    p0 = next(p for p, (_s, h) in (await cluster1.owners()).items() if h == "worker-1")
+    p0 = (await cluster1.parts_of("worker-1"))[0]
     k1 = cluster1.host_keys["worker-1"].nats_public_key
 
-    # Simulate a pre-release rotating renewal landing right as RELEASED(host_epoch=1) is written!
+    # Simulate a pre-release rotating renewal landing right as RELEASED(host_epoch=1) is written;
+    # RELEASED.host_epoch is CAS-updated to 2 durably so post-restart epoch 2 cannot pose as step 3.
     injected = False
 
     async def inject_concurrent_cert(record: str, _key: str, document: Mapping[str, Any]) -> None:
         nonlocal injected
         if record == PARTITION_OWNER and document["body"]["state"] == RELEASED and not injected:
             injected = True
-            cluster1.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
+            cluster1.renew_worker_key("worker-1")
 
     cluster1.records.before_put_hook = inject_concurrent_cert
     assert await parts1.release_partition(p0, reason="operator", target_host="worker-2") is True
     cluster1.records.before_put_hook = None
     assert injected is True
 
-    # The RELEASED record's durable host_epoch was CAS-updated to 2!
-    rec_after = await cluster1.records.read_report(
-        PARTITION_OWNER, partition_owner_key(TEAM, p0, 2), now=cluster1.now
-    )
+    rec_after = await cluster1.records.read_report(PARTITION_OWNER, partition_owner_key(TEAM, p0, 2), now=cluster1.now)
     assert rec_after is not None and int(rec_after.record.body.host_epoch) == 2
 
-    # Even after team_services restarts, epoch 2 is durable in rec.host_epoch so epoch 2 cannot pose as step 3.
-    k2 = cluster1.host_keys["worker-1"].nats_public_key
     cluster1.confirm_nats_revocation(k1)
-    _s1b, restarted1 = cluster1.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        handover_seconds=60,
-        instant_revocation=True,
-    )
-    cluster1.advance(10)
-    cluster1.write_liveness("worker-1")
-    cluster1.write_liveness("worker-2")
+    _s1b, restarted1 = cluster1.make_services(**svc_kw)
+    cluster1.heartbeat("worker-1", "worker-2", advance=10)
     await restarted1.reconcile()
     assert (await cluster1.owners())[p0] == (RELEASED, "worker-1")
 
     # Genuine step-3 renewal to epoch 3 (> released_at + skew) + K2 revoked completes immediately after restart.
-    cluster1.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster1.confirm_nats_revocation(k2)
-    cluster1.write_liveness("worker-1")
-    cluster1.write_liveness("worker-2")
+    cluster1.renew_worker_key("worker-1", revoke_old=True)
+    cluster1.heartbeat("worker-1", "worker-2")
     await restarted1.reconcile()
     assert (await cluster1.owners())[p0] == (OWNED, "worker-2")
 
     # --- Part 2: Fast step-3 renewal (50ms) + team_services restart must NOT escalate to host_lost ---
     cluster2 = _ClusterFixture(tmp_path / "fast-step3", partitions=4)
-    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster2.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster2.write_liveness("worker-1")
-    cluster2.write_liveness("worker-2")
-    lifetime = 300
-    _s2, parts2 = cluster2.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=lifetime,
-        handover_seconds=60,
-        instant_revocation=True,
-    )
+    cluster2.add_workers("worker-1", "worker-2")
+    _s2, parts2 = cluster2.make_services(**svc_kw)
     await parts2.reconcile()
-    w1_parts = sorted(p for p, (_s, h) in (await cluster2.owners()).items() if h == "worker-1")
-    p_move, p_keep = w1_parts[0], w1_parts[1]
-    k1_2 = cluster2.host_keys["worker-1"].nats_public_key
+    p_move, p_keep = (await cluster2.parts_of("worker-1"))[:2]
 
+    # Fast step-3 renewal within 1s (<= CLOCK_SKEW_SECONDS); team_services restarts 70s later (> handover_seconds=60s).
+    # Must NOT take instant fast path AND must NOT escalate worker-1 to host_lost; completes after lifetime + skew.
     assert await parts2.release_partition(p_move, reason="operator", target_host="worker-2") is True
-    # Fast step-3 renewal within 1 second (<= CLOCK_SKEW_SECONDS) and old key revoked.
     cluster2.advance(1)
-    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster2.confirm_nats_revocation(k1_2)
+    cluster2.renew_worker_key("worker-1", revoke_old=True)
 
-    # Team services restarts 70s later (> handover_seconds=60s!) under OperatorModeRevoker.
-    cluster2.advance(70)
-    cluster2.write_liveness("worker-1")
-    cluster2.write_liveness("worker-2")
-    _s2b, restarted2 = cluster2.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=lifetime,
-        handover_seconds=60,
-        instant_revocation=True,
-    )
+    cluster2.heartbeat("worker-1", "worker-2", advance=70)
+    _s2b, restarted2 = cluster2.make_services(**svc_kw)
     await restarted2.reconcile()
-    # Must NOT take instant fast path (because recorded_epoch is None and issued_at <= released_at + skew),
-    # AND must NOT escalate worker-1 to host_lost (p_keep stays OWNED and p_move stays reason="operator")!
     owners_mid = await cluster2.owners()
-    assert owners_mid[p_move] == (RELEASED, "worker-1")
-    assert owners_mid[p_keep] == (OWNED, "worker-1")
+    assert owners_mid[p_move] == (RELEASED, "worker-1") and owners_mid[p_keep] == (OWNED, "worker-1")
     rec_mid = await cluster2.records.read_report(
         PARTITION_OWNER, partition_owner_key(TEAM, p_move, 4), now=cluster2.now
     )
     assert rec_mid is not None and rec_mid.record.body.reason == "operator"
 
-    # Once lifetime + CLOCK_SKEW_SECONDS elapses from step-3 issued_at, step 4 completes cleanly.
-    cluster2.advance(lifetime + CLOCK_SKEW_SECONDS - 70)
-    cluster2.write_liveness("worker-1")
-    cluster2.write_liveness("worker-2")
+    cluster2.heartbeat("worker-1", "worker-2", advance=300 + CLOCK_SKEW_SECONDS - 70)
     await restarted2.reconcile()
     owners_done = await cluster2.owners()
-    assert owners_done[p_move] == (OWNED, "worker-2")
-    assert owners_done[p_keep] == (OWNED, "worker-1")
+    assert owners_done[p_move] == (OWNED, "worker-2") and owners_done[p_keep] == (OWNED, "worker-1")
 
 
 @pytest.mark.asyncio
@@ -1923,108 +1696,61 @@ async def test_c34_cr4_refusal_release_recovers_after_team_services_restart(tmp_
     before step 4 (losing _refused_release_partitions while HostPartitionTracker._prune_rejected cleared
     refused_partitions), and unassignable rebalanced releases clear raw_revisions cleanly."""
 
-    from custom_messages.wire.permissions import HostPlacement
-    from custom_transport.protocol1.nats_jwt import user_credential_bytes
+    svc_kw = dict(credentials_enforced=True, credential_lifetime_seconds=300, instant_revocation=True)
 
-    # Case 1: CR-4 refusal under credentials_enforced=True where old_host genuinely cannot fit 2 partitions;
-    # team_services restarts before step 4 -> partition is deleted (unowned, NOT wedged in RELEASED).
+    # Case 1: CR-4 refusal where old_host genuinely cannot fit 2 partitions; restart deletes partition 1.
     cluster = _ClusterFixture(tmp_path / "cr4-restart", partitions=2)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    one_part_bytes = user_credential_bytes(
-        ("worker_host",),
-        HostPlacement(
-            runtime="worker-1",
-            teams=(TEAM,),
-            partitions={TEAM: (0,)},
-            pools={TEAM: ("researcher",)},
-            installation=INSTALLATION,
-        ),
-        partition_count=2,
-        user_public_key=cluster.host_keys["worker-1"].nats_public_key,
-    )
-    two_part_bytes = user_credential_bytes(
-        ("worker_host",),
-        HostPlacement(
-            runtime="worker-1",
-            teams=(TEAM,),
-            partitions={TEAM: (0, 1)},
-            pools={TEAM: ("researcher",)},
-            installation=INSTALLATION,
-        ),
-        partition_count=2,
-        user_public_key=cluster.host_keys["worker-1"].nats_public_key,
+    cluster.add_workers("worker-1")
+    one_part_bytes, two_part_bytes = (
+        user_credential_bytes(
+            ("worker_host",),
+            HostPlacement(
+                runtime="worker-1",
+                teams=(TEAM,),
+                partitions={TEAM: pts},
+                pools={TEAM: ("researcher",)},
+                installation=INSTALLATION,
+            ),
+            partition_count=2,
+            user_public_key=cluster.host_keys["worker-1"].nats_public_key,
+        )
+        for pts in ((0,), (0, 1))
     )
     tight_limit = (one_part_bytes + two_part_bytes) // 2
     assert one_part_bytes <= tight_limit < two_part_bytes
 
-    # Initially assign both partitions under a larger limit, then simulate tight limit & CR-4 refusal.
-    _s1, parts = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        instant_revocation=True,
-    )
+    _s1, parts = cluster.make_services(**svc_kw)
     await parts.reconcile()
     assert (await cluster.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
-    k1 = cluster.host_keys["worker-1"].nats_public_key
 
-    cluster.advance(1)
-    cluster.write_liveness(
-        "worker-1",
-        components=[{"component": "partition-1", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}],
-    )
+    # CR-4 refusal under enforced credentials leaves partition 1 RELEASED (not deleted) before the restart.
+    cluster.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await parts.reconcile()
     assert (await cluster.owners())[1] == (RELEASED, "worker-1")
 
-    # worker-1 clears refused_partitions on seeing RELEASED (_prune_rejected) and finishes step 3 past skew.
+    # worker-1 clears refused_partitions on seeing RELEASED and finishes step 3 past skew; restart deletes partition 1.
     cluster.advance(CLOCK_SKEW_SECONDS + 2)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.confirm_nats_revocation(k1)
-    cluster.write_liveness("worker-1")  # No refused components!
-
-    # Team services restarts before step 4 (losing _refused_release_partitions and _refused_capacity).
-    _s2, restarted = cluster.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        instant_revocation=True,
-        max_credential_bytes=tight_limit,
-    )
+    cluster.renew_worker_key("worker-1", revoke_old=True)
+    cluster.write_liveness("worker-1")
+    _s2, restarted = cluster.make_services(**svc_kw, max_credential_bytes=tight_limit)
     await restarted.reconcile()
-    owners_after = await cluster.owners()
-    assert owners_after == {0: (OWNED, "worker-1")}  # Partition 1 deleted (unowned), NOT wedged in RELEASED!
+    assert await cluster.owners() == {0: (OWNED, "worker-1")}
 
-    # Case 2: Rebalanced release where target vanished before step 4 and old_host DOES fit -> deleted with
-    # raw_revisions[p] = 0 and immediately reassigned to old_host in the same reconcile() pass!
+    # Case 2: Rebalanced release where old_host DOES fit -> deleted and immediately reassigned in same pass!
     cluster2 = _ClusterFixture(tmp_path / "rebal-restart", partitions=2)
-    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster2.write_liveness("worker-1")
-    _s3, parts3 = cluster2.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        instant_revocation=True,
-    )
+    cluster2.add_workers("worker-1")
+    _s3, parts3 = cluster2.make_services(**svc_kw)
     await parts3.reconcile()
-    k1_2 = cluster2.host_keys["worker-1"].nats_public_key
-    cluster2.advance(1)
-    cluster2.write_liveness(
-        "worker-1",
-        components=[{"component": "partition-1", "state": "unhealthy", "code": PARTITION_CREDENTIAL_TOO_LARGE_CODE}],
-    )
+    cluster2.heartbeat("worker-1", advance=1, components=_refuse_component(1))
     await parts3.reconcile()
     assert (await cluster2.owners())[1] == (RELEASED, "worker-1")
 
     cluster2.advance(CLOCK_SKEW_SECONDS + 2)
-    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster2.confirm_nats_revocation(k1_2)
+    cluster2.renew_worker_key("worker-1", revoke_old=True)
     cluster2.write_liveness("worker-1")
-    _s4, restarted2 = cluster2.make_services(
-        credentials_enforced=True,
-        credential_lifetime_seconds=300,
-        instant_revocation=True,
-    )
+    _s4, restarted2 = cluster2.make_services(**svc_kw)
     await restarted2.reconcile()
-    # Deleted RELEASED with raw_revisions[1] = 0 and immediately assigned cleanly in the same reconcile!
-    assert (await cluster2.owners()) == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
+    assert await cluster2.owners() == {0: (OWNED, "worker-1"), 1: (OWNED, "worker-1")}
 
 
 @pytest.mark.asyncio
@@ -2062,33 +1788,27 @@ async def test_startup_settle_window_spreads_staggered_hosts_without_handovers_a
 
     # t=2: agent-a joins -> immediately gets 1 starter partition (0); remaining 11 stay unowned.
     cluster.advance(2)
-    cluster.issue_host("agent-a", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
-    cluster.write_liveness("agent-a")
+    cluster.add_workers("agent-a", session_limit=8)
     await partitions.reconcile()
     assert await cluster.owners() == {0: (OWNED, "agent-a")}
 
     # t=5: agent-z joins (extends quiet window to t=10) -> immediately gets 1 starter partition (1).
     cluster.advance(3)
-    cluster.issue_host("agent-z", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
-    cluster.write_liveness("agent-a")
-    cluster.write_liveness("agent-z")
+    cluster.add_workers("agent-z", session_limit=8)
+    cluster.heartbeat("agent-a")
     await partitions.reconcile()
     assert await cluster.owners() == {0: (OWNED, "agent-a"), 1: (OWNED, "agent-z")}
 
-    # t=6: agent-z (loses lexicographic tie against agent-a) opens a session in unowned partition 9.
-    # C01: ensure_partitions assigns ONLY partition 9, and assigns it to agent-z so sessions.open succeeds.
+    # t=6: agent-z opens a session in unowned partition 9 -> assigned ONLY partition 9 to agent-z.
     cluster.advance(1)
     agent_p9 = cluster.agent_in_partition(9, prefix="claimz")
-    reply = await sessions.open(cluster.open_frame("agent-z", agent_p9))
-    assert reply["outcome"] == "ok"
+    assert (await sessions.open(cluster.open_frame("agent-z", agent_p9)))["outcome"] == "ok"
     assert await cluster.owners() == {0: (OWNED, "agent-a"), 1: (OWNED, "agent-z"), 9: (OWNED, "agent-z")}
 
     # t=7: agent-m joins (extends quiet window to t=12) -> immediately gets 1 starter partition (2).
     cluster.advance(1)
-    cluster.issue_host("agent-m", roles=("worker_host",), agent_types=("researcher",), session_limit=8)
-    cluster.write_liveness("agent-a")
-    cluster.write_liveness("agent-m")
-    cluster.write_liveness("agent-z")
+    cluster.add_workers("agent-m", session_limit=8)
+    cluster.heartbeat("agent-a", "agent-z")
     await partitions.reconcile()
     assert await cluster.owners() == {
         0: (OWNED, "agent-a"),
@@ -2100,19 +1820,17 @@ async def test_startup_settle_window_spreads_staggered_hosts_without_handovers_a
     # t=11 (still inside quiet window): still settling, no rebalance handovers.
     cluster.advance(4)
     await partitions.reconcile()
-    assert len(await cluster.owners()) == 4
-    assert released_writes == []
+    assert len(await cluster.owners()) == 4 and released_writes == []
 
     # t=12 (quiet window expires): all remaining 8 partitions spread evenly in one pass -> 4 each, 0 handovers.
     cluster.advance(1)
     await partitions.reconcile()
     owners = await cluster.owners()
-    assert len(owners) == 12
-    assert all(state == OWNED for state, _host in owners.values())
-    counts = {h: sum(1 for _s, owner in owners.values() if owner == h) for h in ("agent-a", "agent-m", "agent-z")}
-    assert counts == {"agent-a": 4, "agent-m": 4, "agent-z": 4}
-    assert owners[9] == (OWNED, "agent-z")
-    assert released_writes == []
+    assert len(owners) == 12 and all(state == OWNED for state, _host in owners.values())
+    assert {h: sum(1 for _s, owner in owners.values() if owner == h) for h in ("agent-a", "agent-m", "agent-z")} == {
+        "agent-a": 4, "agent-m": 4, "agent-z": 4,
+    }
+    assert owners[9] == (OWNED, "agent-z") and released_writes == []
 
 
 @pytest.mark.asyncio
@@ -2125,46 +1843,33 @@ async def test_startup_settle_max_wait_cap_single_host_and_established_cluster_r
     # 1. Continuous staggered joins capped by max_wait=6s (settle=4s).
     cluster = _ClusterFixture(tmp_path / "maxwait", partitions=6)
     _s, partitions = cluster.make_services(
-        credentials_enforced=False,
-        initial_spread_settle_seconds=4.0,
-        initial_spread_max_wait_seconds=6.0,
+        credentials_enforced=False, initial_spread_settle_seconds=4.0, initial_spread_max_wait_seconds=6.0
     )
     for idx in range(3):
-        runtime = f"worker-{idx + 1}"
-        cluster.issue_host(runtime, roles=("worker_host",), agent_types=("researcher",))
-        cluster.write_liveness(runtime)
+        cluster.add_workers(f"worker-{idx + 1}")
         await partitions.reconcile()
         assert len(await cluster.owners()) == idx + 1
-        cluster.advance(2.5)  # total elapsed at loop end: 0, 2.5, 5.0 (then 7.5 > max_wait=6.0)
+        cluster.advance(2.5)
 
-    # At t=7.5 (> max_wait=6.0 despite last join at t=5.0 + settle=4.0 = 9.0), remaining partitions spread.
     await partitions.reconcile()
     owners = await cluster.owners()
     assert len(owners) == 6
     assert {h: sum(1 for _s, owner in owners.values() if owner == h) for h in ("worker-1", "worker-2", "worker-3")} == {
-        "worker-1": 2,
-        "worker-2": 2,
-        "worker-3": 2,
+        "worker-1": 2, "worker-2": 2, "worker-3": 2,
     }
 
     # 2. Restarting PartitionService on an already-owned cluster marks settled immediately.
     _s2, restarted = cluster.make_services(
-        credentials_enforced=False,
-        initial_spread_settle_seconds=5.0,
-        initial_spread_max_wait_seconds=30.0,
+        credentials_enforced=False, initial_spread_settle_seconds=5.0, initial_spread_max_wait_seconds=30.0
     )
     await restarted.reconcile()
-    assert restarted._spread_settled is True
-    assert restarted._active_spread_deadline() is None
+    assert restarted._spread_settled is True and restarted._active_spread_deadline() is None
 
     # 3. Single-host deployment with settle > 0 gets 1 starter partition immediately, then all on expiry.
     single = _ClusterFixture(tmp_path / "single", partitions=4)
-    single.issue_host("solo-1", roles=("worker_host",), agent_types=("researcher",))
-    single.write_liveness("solo-1")
+    single.add_workers("solo-1")
     _s3, solo_parts = single.make_services(
-        credentials_enforced=False,
-        initial_spread_settle_seconds=5.0,
-        initial_spread_max_wait_seconds=30.0,
+        credentials_enforced=False, initial_spread_settle_seconds=5.0, initial_spread_max_wait_seconds=30.0
     )
     await solo_parts.reconcile()
     assert await single.owners() == {0: (OWNED, "solo-1")}
@@ -2183,8 +1888,7 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     then release highest-downward strictly one connected handover at a time per host."""
 
     cluster = _ClusterFixture(tmp_path / "rev-rebalance", partitions=6)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
+    cluster.add_workers("worker-1")
     _s, partitions = cluster.make_services(
         credentials_enforced=True,
         instant_revocation=True,
@@ -2194,46 +1898,34 @@ async def test_reverse_empty_rebalance_recent_grace_and_no_overlapping_release_i
     await partitions.reconcile()
     assert await cluster.owners() == {p: (OWNED, "worker-1") for p in range(6)}
 
-    # Late joiner arrives 3s after initial assignment (< 10s grace) with 0 partitions:
-    # F2 guarantees zero-partition receivers immediately get the highest empty partition (5),
-    # strictly 1 connected release at a time, preserving partition 0 on worker-1.
+    # Late joiner arrives at t=3s (< 10s grace) with 0 partitions: F2 gives highest empty partition (5) immediately,
+    # strictly 1 connected release at a time, preserving partition 0 on worker-1; repeat reconcile starts no overlap.
     cluster.advance(3)
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.add_workers("worker-2")
+    cluster.heartbeat("worker-1")
     await partitions.reconcile()
     owners = await cluster.owners()
-    released = [p for p, (state, _host) in owners.items() if state == RELEASED]
-    assert released == [5]
-    assert owners[0] == (OWNED, "worker-1")
+    assert [p for p, (st, _h) in owners.items() if st == RELEASED] == [5] and owners[0] == (OWNED, "worker-1")
 
-    # Another reconcile while partition 5 is still RELEASED must NOT start a second overlapping release.
     await partitions.reconcile()
-    owners_still = await cluster.owners()
-    assert [p for p, (state, _host) in owners_still.items() if state == RELEASED] == [5]
+    assert [p for p, (st, _h) in (await cluster.owners()).items() if st == RELEASED] == [5]
 
-    # Complete step 3 for partition 5 at t=4s -> moves to worker-2!
-    # Now worker-2 owns 1 partition (no longer zero-owned), so remaining recent empty partitions (0..4)
-    # are deferred until t=10s grace expiry, and _rebalance_grace_wakeup_at schedules wakeup in ~6s (not 60s!).
-    old_key = cluster.host_keys["worker-1"].nats_public_key
+    # Once worker-2 owns 1 partition, remaining recent partitions (0..4) defer until t=10s grace with ~6s wakeup.
     cluster.advance(1)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",), new_nats_key=True)
-    cluster.confirm_nats_revocation(old_key)
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    cluster.renew_worker_key("worker-1", revoke_old=True)
+    cluster.heartbeat("worker-1", "worker-2")
     await partitions.reconcile()
     owners_after_first = await cluster.owners()
     assert owners_after_first[5] == (OWNED, "worker-2")
-    assert [p for p, (state, _host) in owners_after_first.items() if state == RELEASED] == []
-    assert partitions._rebalance_grace_wakeup_at is not None
-    assert 5.5 <= partitions._next_reconcile_timeout() <= 6.5
+    assert [p for p, (st, _h) in owners_after_first.items() if st == RELEASED] == []
+    assert partitions._rebalance_grace_wakeup_at is not None and 5.5 <= partitions._next_reconcile_timeout() <= 6.5
 
-    # Once grace expires (t=10s+): next rebalance starts partition 4 (highest remaining) and clears wakeup!
+    # Once grace expires (t=10s+): next rebalance starts partition 4 (highest remaining) and clears wakeup.
     cluster.advance(7)
     await partitions.reconcile()
     owners_after_grace = await cluster.owners()
     assert owners_after_grace[5] == (OWNED, "worker-2")
-    assert [p for p, (state, _host) in owners_after_grace.items() if state == RELEASED] == [4]
+    assert [p for p, (st, _h) in owners_after_grace.items() if st == RELEASED] == [4]
     assert partitions._rebalance_grace_wakeup_at is None
 
 
@@ -2242,20 +1934,18 @@ async def test_reconcile_loop_wakes_at_settle_deadline_and_stops_promptly(tmp_pa
     """C06 + Constraint: PartitionService.run wakes at the settle deadline even when reconcile_interval_seconds
     is 60s, and setting stop while settling exits immediately without waiting for either timer."""
 
+    def _wire_realtime_clock(cl: _ClusterFixture) -> None:
+        base_now = cl.now
+        base_mono = asyncio.get_running_loop().time()
+        cl.clock = lambda: base_now + timedelta(seconds=asyncio.get_running_loop().time() - base_mono)
+
     cluster = _ClusterFixture(tmp_path / "loop-wake", partitions=4)
-    base_now = cluster.now
-    base_mono = asyncio.get_running_loop().time()
-    cluster.clock = lambda: base_now + timedelta(seconds=asyncio.get_running_loop().time() - base_mono)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.issue_host("worker-2", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
-    cluster.write_liveness("worker-2")
+    _wire_realtime_clock(cluster)
+    cluster.add_workers("worker-1", "worker-2")
 
     _s, partitions = cluster.make_services(
-        credentials_enforced=False,
-        reconcile_interval_seconds=60.0,
-        initial_spread_settle_seconds=0.2,
-        initial_spread_max_wait_seconds=1.0,
+        credentials_enforced=False, reconcile_interval_seconds=60.0,
+        initial_spread_settle_seconds=0.2, initial_spread_max_wait_seconds=1.0,
     )
     stop = asyncio.Event()
     run_task = asyncio.create_task(partitions.run(stop))
@@ -2275,16 +1965,11 @@ async def test_reconcile_loop_wakes_at_settle_deadline_and_stops_promptly(tmp_pa
 
     # Verify stop exits immediately during an active long settle window (no stall on settle or reconcile_interval).
     cluster2 = _ClusterFixture(tmp_path / "loop-stop", partitions=4)
-    base_now2 = cluster2.now
-    base_mono2 = asyncio.get_running_loop().time()
-    cluster2.clock = lambda: base_now2 + timedelta(seconds=asyncio.get_running_loop().time() - base_mono2)
-    cluster2.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster2.write_liveness("worker-1")
+    _wire_realtime_clock(cluster2)
+    cluster2.add_workers("worker-1")
     _s2, partitions2 = cluster2.make_services(
-        credentials_enforced=False,
-        reconcile_interval_seconds=60.0,
-        initial_spread_settle_seconds=30.0,
-        initial_spread_max_wait_seconds=60.0,
+        credentials_enforced=False, reconcile_interval_seconds=60.0,
+        initial_spread_settle_seconds=30.0, initial_spread_max_wait_seconds=60.0,
     )
     stop2 = asyncio.Event()
     run_task2 = asyncio.create_task(partitions2.run(stop2))
@@ -2303,10 +1988,10 @@ async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_re
     never spins at 0.0."""
 
     cluster = _ClusterFixture(tmp_path / "c08-occupied", partitions=2)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
+    cluster.add_workers("worker-1")
 
-    # Seed an occupied placement in partition 1 requiring a lead_host/TeamArchitect that is not yet online.
+    # Seed occupied placement in partition 1 requiring offline lead_host; starter partition 0 assigns, then settle
+    # closes.
     lead_agent = cluster.agent_in_partition(1, prefix="leadc08")
     p_key = placement_key(TEAM, lead_agent)
     doc = cluster.records.signed(
@@ -2329,20 +2014,15 @@ async def test_c08_settle_window_closes_when_only_occupied_unowned_partitions_re
     await cluster.records.put(PLACEMENT, p_key, doc)
 
     _s, partitions = cluster.make_services(
-        credentials_enforced=False,
-        reconcile_interval_seconds=12.0,
-        initial_spread_settle_seconds=5.0,
-        initial_spread_max_wait_seconds=30.0,
+        credentials_enforced=False, reconcile_interval_seconds=12.0,
+        initial_spread_settle_seconds=5.0, initial_spread_max_wait_seconds=30.0,
     )
-    # First reconcile starts settle and assigns starter partition 0 (the only empty partition) to worker-1.
     await partitions.reconcile()
     assert await cluster.owners() == {0: (OWNED, "worker-1")}
 
-    # Next reconcile past the settle deadline: no empty unowned partitions remain, only occupied partition 1.
     cluster.advance(10.0)
     await partitions.reconcile()
-    assert partitions._spread_settled is True
-    assert partitions._active_spread_deadline() is None
+    assert partitions._spread_settled is True and partitions._active_spread_deadline() is None
     assert partitions._next_reconcile_timeout() == 12.0
 
 
@@ -2353,68 +2033,50 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
     """C01: _release_host_all_locked logs per-partition details at DEBUG and one summary WARNING per lost host
     with distinct host_epochs, including already-put partitions if a later cert reload raises."""
 
-    import logging
-
     cluster = _ClusterFixture(tmp_path / "c01-summary", partitions=4)
-    cluster.issue_host("worker-lost", roles=("worker_host",), agent_types=("researcher",))
-    # Seed partitions 0,1 at host_epoch=1 and partitions 2,3 at host_epoch=2 for worker-lost.
+    cluster.add_workers("worker-lost", live=False)
     for partition, epoch in ((0, 1), (1, 1), (2, 2), (3, 2)):
-        key = partition_owner_key(TEAM, partition)
-        doc = cluster.records.signed(
-            PARTITION_OWNER,
-            key,
-            {
-                "team": TEAM,
-                "partition": partition,
-                "state": OWNED,
-                "host": "worker-lost",
-                "host_epoch": epoch,
-                "assigned_at": format_timestamp(cluster.now),
-                "reason": "initial",
-            },
-            sequence=1,
-            issued_at=cluster.now,
-        )
-        await cluster.records.put(PARTITION_OWNER, key, doc)
+        await cluster.seed_partition_owner(partition, "worker-lost", epoch=epoch)
 
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
 
-    # Zero-partition host produces no summary warning.
     caplog.clear()
     with caplog.at_level(logging.DEBUG):
         assert await partitions.release_cut_off_host("worker-none", reason="host_lost") == []
     assert not [r for r in caplog.records if "partitions_released_host_lost" in r.getMessage()]
 
-    # Releasing 4 partitions emits 1 summary WARNING with count, partitions, and distinct host_epochs, plus 4 DEBUG lines.
     caplog.clear()
     with caplog.at_level(logging.DEBUG):
-        released = await partitions.release_cut_off_host("worker-lost", reason="host_lost")
-    assert released == [0, 1, 2, 3]
+        assert await partitions.release_cut_off_host("worker-lost", reason="host_lost") == [0, 1, 2, 3]
     summary_warnings = [
         r for r in caplog.records
         if r.levelno == logging.WARNING and "event=partitions_released_host_lost" in r.getMessage()
     ]
     assert len(summary_warnings) == 1
     summary_msg = summary_warnings[0].getMessage()
-    assert f"team={TEAM}" in summary_msg
-    assert "host=worker-lost" in summary_msg
-    assert "count=4" in summary_msg
-    assert "partitions=0,1,2,3" in summary_msg
-    assert "host_epochs=1,2" in summary_msg
-    assert "reason=host_lost" in summary_msg
-
-    per_partition_warnings = [
-        r for r in caplog.records
+    for token in (
+        f"team={TEAM}",
+        "host=worker-lost",
+        "count=4",
+        "partitions=0,1,2,3",
+        "host_epochs=1,2",
+        "reason=host_lost",
+    ):
+        assert token in summary_msg
+    assert not [
+        r
+        for r in caplog.records
         if r.levelno == logging.WARNING and "event=partition_released_host_lost" in r.getMessage()
     ]
-    assert per_partition_warnings == []
-    per_partition_debugs = [
-        r for r in caplog.records
-        if r.levelno == logging.DEBUG and "event=partition_released_host_lost" in r.getMessage()
-    ]
-    assert len(per_partition_debugs) == 4
+    assert (
+        sum(
+            1
+            for r in caplog.records
+            if r.levelno == logging.DEBUG and "event=partition_released_host_lost" in r.getMessage()
+        )
+        == 4
+    )
 
-    # Re-calling when already RELEASED emits no duplicate summary warning.
     caplog.clear()
     with caplog.at_level(logging.WARNING):
         assert await partitions.release_cut_off_host("worker-lost", reason="host_lost") == []
@@ -2423,25 +2085,9 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
     # Partial failure after records.put succeeds: _load_host_certificates raises post-put on partition 0,
     # and the finally block still logs the summary WARNING containing partition 0 and its host_epoch.
     cluster2 = _ClusterFixture(tmp_path / "c01-partial", partitions=2)
-    cluster2.issue_host("worker-partial", roles=("worker_host",), agent_types=("researcher",))
+    cluster2.add_workers("worker-partial", live=False)
     for partition in (0, 1):
-        key = partition_owner_key(TEAM, partition)
-        doc = cluster2.records.signed(
-            PARTITION_OWNER,
-            key,
-            {
-                "team": TEAM,
-                "partition": partition,
-                "state": OWNED,
-                "host": "worker-partial",
-                "host_epoch": 3,
-                "assigned_at": format_timestamp(cluster2.now),
-                "reason": "initial",
-            },
-            sequence=1,
-            issued_at=cluster2.now,
-        )
-        await cluster2.records.put(PARTITION_OWNER, key, doc)
+        await cluster2.seed_partition_owner(partition, "worker-partial", epoch=3)
 
     _s2, partitions2 = cluster2.make_services(credentials_enforced=False)
     real_load_certs = partitions2._load_host_certificates
@@ -2463,11 +2109,8 @@ async def test_host_lost_release_logs_one_summary_warning_per_host_and_handles_p
         if r.levelno == logging.WARNING and "event=partitions_released_host_lost" in r.getMessage()
     ]
     assert len(partial_warnings) == 1
-    partial_msg = partial_warnings[0].getMessage()
-    assert "host=worker-partial" in partial_msg
-    assert "count=1" in partial_msg
-    assert "partitions=0" in partial_msg
-    assert "host_epochs=3" in partial_msg
+    for token in ("host=worker-partial", "count=1", "partitions=0", "host_epochs=3"):
+        assert token in partial_warnings[0].getMessage()
     assert (await cluster2.owners())[0] == (RELEASED, "worker-partial")
 
 
@@ -2477,34 +2120,26 @@ async def test_partition_maintain_emits_debug_per_key_and_one_info_summary(
 ) -> None:
     """A2: PartitionService.maintain logs per-key at DEBUG, emits one INFO summary when count > 0 (also on partial failure), and zero INFO when count == 0."""
 
-    import logging
-
     cluster = _ClusterFixture(tmp_path, partitions=4)
-    cluster.issue_host("worker-1", roles=("worker_host",), agent_types=("researcher",))
-    cluster.write_liveness("worker-1")
+    cluster.add_workers("worker-1")
     _sessions, partitions = cluster.make_services(credentials_enforced=False)
     await partitions.reconcile()
 
-    # Renew team-services cert to epoch 2, then run maintain() -> 4 partition owners re-signed from epoch 1 -> 2.
     cluster.ts_identity = cluster.issue_host("team-services", roles=("team_services",), agent_types=(), session_limit=0)
     with caplog.at_level(logging.DEBUG, logger="team_services.partitions"):
         await partitions.maintain()
     info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
     assert len(info_msgs) == 1
-    assert "event=partition_owners_signed_again" in info_msgs[0]
-    assert "count=4" in info_msgs[0]
-    assert "previous_epochs=1" in info_msgs[0]
-    assert "membership_epoch=2" in info_msgs[0]
+    for token in ("event=partition_owners_signed_again", "count=4", "previous_epochs=1", "membership_epoch=2"):
+        assert token in info_msgs[0]
     assert sum(1 for m in debug_msgs if "event=partition_owner_signed_again" in m) == 4
 
-    # Running maintain() again at epoch 2 -> zero re-signs, zero INFO lines.
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger="team_services.partitions"):
         await partitions.maintain()
     assert [r for r in caplog.records if r.levelno == logging.INFO] == []
 
-    # Renew team-services cert to epoch 3, fail put on the 3rd partition -> finally still logs INFO summary with count=2.
     cluster.ts_identity = cluster.issue_host("team-services", roles=("team_services",), agent_types=(), session_limit=0)
     puts_seen = 0
 
@@ -2522,10 +2157,8 @@ async def test_partition_maintain_emits_debug_per_key_and_one_info_summary(
     cluster.records.before_put_hook = None
     partial_infos = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
     assert len(partial_infos) == 1
-    assert "event=partition_owners_signed_again" in partial_infos[0]
-    assert "count=2" in partial_infos[0]
-    assert "previous_epochs=2" in partial_infos[0]
-    assert "membership_epoch=3" in partial_infos[0]
+    for token in ("event=partition_owners_signed_again", "count=2", "previous_epochs=2", "membership_epoch=3"):
+        assert token in partial_infos[0]
 
 
 @pytest.mark.asyncio
@@ -2534,19 +2167,11 @@ async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalat
 ) -> None:
     """A3: _reconcile_loop logs a single transient timeout as WARNING without traceback, resets on success, and escalates consecutive timeouts (>= 2) or non-timeout errors to ERROR with traceback."""
 
-    import logging
-    from nats.errors import TimeoutError as NatsTimeoutError
-
     cluster = _ClusterFixture(tmp_path, partitions=2)
     _sessions, partitions = cluster.make_services(credentials_enforced=False, reconcile_interval_seconds=0.01)
 
     outcomes: list[Any] = [
-        NatsTimeoutError(),      # 1st failure (single transient timeout) -> concise WARNING, no traceback
-        None,                    # success -> resets consecutive_failures to 0
-        asyncio.TimeoutError(),  # 1st failure after reset -> concise WARNING, no traceback
-        NatsTimeoutError(),      # 2nd consecutive timeout -> ERROR with traceback
-        None,                    # success -> resets consecutive_failures to 0
-        RuntimeError("boom"),    # non-timeout error on 1st failure -> ERROR with traceback
+        NatsTimeoutError(), None, asyncio.TimeoutError(), NatsTimeoutError(), None, RuntimeError("boom"),
     ]
     stop = asyncio.Event()
     calls = 0
@@ -2572,16 +2197,12 @@ async def test_reconcile_loop_logs_single_timeout_as_concise_warning_and_escalat
     assert len(warn_records) == 2
     for rec in warn_records:
         assert "event=partition_reconcile_timeout" in rec.getMessage()
-        assert "consecutive_failures=1" in rec.getMessage()
-        assert rec.exc_info is None
+        assert "consecutive_failures=1" in rec.getMessage() and rec.exc_info is None
 
     assert len(err_records) == 2
-    assert "event=partition_reconcile_failed" in err_records[0].getMessage()
-    assert "consecutive_failures=2" in err_records[0].getMessage()
-    assert err_records[0].exc_info is not None
-    assert "event=partition_reconcile_failed" in err_records[1].getMessage()
-    assert "consecutive_failures=1" in err_records[1].getMessage()
-    assert err_records[1].exc_info is not None
+    for rec, expected_count in zip(err_records, ("2", "1")):
+        assert "event=partition_reconcile_failed" in rec.getMessage()
+        assert f"consecutive_failures={expected_count}" in rec.getMessage() and rec.exc_info is not None
 
     # C09: initial reconcile timeout in run() logs concise WARNING and carries count=1 into _reconcile_loop
     # so a consecutive loop timeout escalates immediately to ERROR with traceback (consecutive_failures=2).

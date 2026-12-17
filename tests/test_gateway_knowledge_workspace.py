@@ -1895,28 +1895,20 @@ async def test_committed_knowledge_bundle_served_by_gateway_and_licenses_complet
         )
 
 
-def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_errors(
+def test_knowledge_browser_fixture_enforces_slugify_session_csrf_and_export_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Preview server matches gateway rules for slugification, session_key, CSRF, export errors, and history (C101)."""
+    """The browser-probe fixture matches gateway rules for slugification, session_key, CSRF, export errors, and history (C101)."""
 
-    from http.server import ThreadingHTTPServer
     from urllib import error as urllib_error, request as urllib_request
 
-    from scripts import preview_knowledge, run_onboarding_aesthetic_preview as preview_srv
+    from tests import knowledge_browser_fixture, web_chat_browser_fixture
 
-    handler = preview_srv.build_handler(
-        asset_root=preview_srv.DEFAULT_ASSET_ROOT,
-        knowledge_bundle_dir=website_support.KNOWLEDGE_APP_ASSET_ROOT,
-    )
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{port}"
-    cookie = f"{preview_srv.WEB_CHAT_SESSION_COOKIE}={preview_srv.WEB_CHAT_PREVIEW_SESSION}"
-    csrf = preview_srv.WEB_CHAT_PREVIEW_CSRF_TOKEN
-    sk = preview_srv.WEB_CHAT_PREVIEW_SESSION_KEY
+    httpd, thread = knowledge_browser_fixture.start_knowledge_fixture()
+    base = f"http://127.0.0.1:{httpd.server_port}"
+    cookie = f"{web_chat_browser_fixture.WEB_CHAT_SESSION_COOKIE}={web_chat_browser_fixture.WEB_CHAT_PREVIEW_SESSION}"
+    csrf = web_chat_browser_fixture.WEB_CHAT_PREVIEW_CSRF_TOKEN
+    sk = web_chat_browser_fixture.WEB_CHAT_PREVIEW_SESSION_KEY
 
     def _req(
         path: str,
@@ -2001,7 +1993,7 @@ def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_error
         def _boom(*_args: object, **_kwargs: object) -> tuple[bytes, dict[str, str]]:
             raise KnowledgeExportError("Simulated export failure.")
 
-        monkeypatch.setattr(preview_knowledge, "answer_export", _boom)
+        monkeypatch.setattr(httpd.knowledge_state, "build_export", _boom)
         status_fail, body_fail = _req(
             f"/api/web-chat/knowledge/export?session_key={sk}&format=markdown&space=team"
         )
@@ -2012,6 +2004,8 @@ def test_preview_knowledge_server_enforces_slugify_session_csrf_and_export_error
     finally:
         httpd.shutdown()
         httpd.server_close()
+        thread.join(timeout=5)
+    assert httpd.unhandled_requests == []
 
 
 def test_knowledge_bundle_freshness_covers_external_imports_and_refuses_write_shortcut(

@@ -12,12 +12,15 @@ Enforces the Phase 5 transport rules:
 
 from __future__ import annotations
 
+import logging
 import ssl
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 from urllib.parse import urlsplit
 
 from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def require_tls_for_remote_nats_endpoints(
@@ -93,6 +96,12 @@ def prepare_nats_tls_options(
     if client_cert is not None or client_key is not None or not check_hostname:
         if (client_cert is None) != (client_key is None):
             raise ValueError("Both client_cert_path and client_key_path are required for mTLS.")
+        if not check_hostname:
+            _LOGGER.warning(
+                "NATS TLS hostname verification is disabled without a custom CA certificate; "
+                "any publicly trusted certificate will be accepted for any host. "
+                "event=nats_tls_hostname_check_disabled_without_ca"
+            )
         ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.check_hostname = bool(check_hostname)
