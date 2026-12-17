@@ -651,3 +651,153 @@ def test_knowledge_text_link_extraction_preserves_front_matter_links(tmp_path: P
     ]
     target_detail = service.read(alice, "team/release-process")
     assert [backlink.slug for backlink in target_detail.backlinks] == ["deploy-notes"]
+
+
+def test_knowledge_service_validates_ua_component_fences_across_write_paths(tmp_path: Path) -> None:
+    """C47: KnowledgeService refuses invalid or unknown added/changed ua-* blocks on write paths while keeping unchanged legacy fences editable."""
+    from custom_messages.records.knowledge import CODE_INVALID, KnowledgeError
+    from knowledge_base.service import DraftInput
+    from tests.knowledge_support import TEAM, agent as make_agent, person as make_person
+
+    service = _make_knowledge_service(tmp_path)
+    alice = make_person("person_alice")
+    lead = make_agent("agent_lead", person="person_alice", agent_type="TeamArchitect")
+
+    valid_body = (
+        "## Overview\n\n"
+        "```ua-callout\n"
+        "tone: note\n"
+        "title: Release freeze\n"
+        "body: Freeze starts Thursday at 18:00 UTC.\n"
+        "```\n"
+    )
+    created = service.write(alice, "team/release-notes", DraftInput(title="Release Notes", body=valid_body))
+    assert created.page is not None
+
+    # 1. Unknown component fence on create is refused with a plain message naming the block.
+    unknown_body = "```ua-infobx\ntitle: Typo\nrows:\n  - label: Owner\n    value: Ops\n```\n"
+    with pytest.raises(KnowledgeError) as exc_unknown:
+        service.write(alice, "team/bad-unknown", DraftInput(title="Bad Unknown", body=unknown_body))
+    assert exc_unknown.value.code == CODE_INVALID
+    assert "ua-infobx" in exc_unknown.value.message
+    assert "Unknown component" in exc_unknown.value.message
+
+    # 2. Invalid field / unknown tone on edit (person) is refused.
+    bad_tone_body = "```ua-callout\ntone: neon\nbody: Invalid tone.\n```\n"
+    with pytest.raises(KnowledgeError) as exc_tone:
+        service.write(
+            alice,
+            "team/release-notes",
+            DraftInput(body=bad_tone_body),
+            base_revision=created.page.revision,
+        )
+    assert exc_tone.value.code == CODE_INVALID
+    assert "ua-callout" in exc_tone.value.message
+
+    # 3. Unknown field on agent team proposal is refused before creating a contribution.
+    bad_field_body = "```ua-callout\ntone: note\nbody: Text\nextra_field: nope\n```\n"
+    with pytest.raises(KnowledgeError) as exc_agent:
+        service.write(
+            lead,
+            "team/release-notes",
+            DraftInput(body=bad_field_body),
+            base_revision=created.page.revision,
+        )
+    assert exc_agent.value.code == CODE_INVALID
+    assert "ua-callout" in exc_agent.value.message
+
+    # 4. Pre-upgrade page with an invalid ua-* block remains editable when that block is untouched (C07 + C47),
+    #    while modifying it or adding another bad ua-* block is refused.
+    from custom_messages.records.knowledge import PageChange, PageDraft, PageKey
+    from tests.knowledge_support import NOW
+    from ua_kernel.knowledge.vocabulary import ChangeKind, KnowledgeSpace, PageStatus
+
+    legacy_fence = "```ua-legacy\nbroken: true\n```"
+    legacy_body = f"Intro paragraph.\n\n{legacy_fence}\n"
+    legacy_page = service._repository.apply_page_change(
+        PageChange(
+            key=PageKey(TEAM, KnowledgeSpace.TEAM, "", "legacy-blocks"),
+            base_revision=0,
+            draft=PageDraft("Legacy Blocks", "reference", "", (), legacy_body),
+            status=PageStatus.ACTIVE,
+            change_kind=ChangeKind.CREATE,
+            change_summary="Pre-upgrade page",
+            actor=alice,
+            link_targets=(),
+            fingerprint="fp-legacy-blocks-1",
+        ),
+        limits=None,
+        now=NOW,
+    )
+
+    # Editing unrelated prose while leaving the legacy ua-legacy block intact succeeds.
+    edited_legacy = service.write(
+        alice,
+        "team/legacy-blocks",
+        DraftInput(body=f"Updated intro paragraph.\n\n{legacy_fence}\n"),
+        base_revision=legacy_page.revision,
+    )
+    assert edited_legacy.page is not None
+
+    # Editing the broken block itself is refused.
+    with pytest.raises(KnowledgeError) as exc_mod:
+        service.write(
+            alice,
+            "team/legacy-blocks",
+            DraftInput(body="Updated intro.\n\n```ua-legacy\nbroken: still_bad\n```\n"),
+            base_revision=edited_legacy.page.revision,
+        )
+    assert exc_mod.value.code == CODE_INVALID
+    assert "ua-legacy" in exc_mod.value.message
+
+    # Fixing the block removes it, and reverting back to revision 1 (which reintroduces ua-legacy) is refused.
+    fixed_legacy = service.write(
+        alice,
+        "team/legacy-blocks",
+        DraftInput(body="Cleaned up page without legacy block."),
+        base_revision=edited_legacy.page.revision,
+    )
+    assert fixed_legacy.page is not None
+    with pytest.raises(KnowledgeError) as exc_revert:
+        service.revert(
+            alice,
+            "team/legacy-blocks",
+            to_revision=1,
+            base_revision=fixed_legacy.page.revision,
+            reason="Check revert guard",
+        )
+    assert exc_revert.value.code == CODE_INVALID
+    assert "Revision 1" in exc_revert.value.message
+    assert "ua-legacy" in exc_revert.value.message
+
+    # 5. merge() introducing a new invalid ua-* block is refused.
+    source = service.write(alice, "team/merge-src", DraftInput(title="Merge Src", body="Source text.")).page
+    assert source is not None
+    with pytest.raises(KnowledgeError) as exc_merge:
+        service.merge(
+            alice,
+            "team/merge-src",
+            "team/release-notes",
+            DraftInput(body="Merged\n\n```ua-infobx\ntitle: Oops\n```\n"),
+            base_revision=created.page.revision,
+            source_revision=source.revision,
+        )
+    assert exc_merge.value.code == CODE_INVALID
+    assert "ua-infobx" in exc_merge.value.message
+
+
+def test_knowledge_write_and_team_lead_prompt_document_ua_component_fences() -> None:
+    """C47: Agents are told the ua-<component> fence format and all 10 component names."""
+    from custom_tools.providers.knowledge import knowledge_write
+
+    component_names = sorted(load_registry()["components"].keys())
+    doc = knowledge_write.__doc__ or ""
+    assert "ua-<component>" in doc
+    for name in component_names:
+        assert name in doc, f"Missing component '{name}' in knowledge_write docstring"
+
+    prompt_path = REPO_ROOT / "ua_definitions" / "agent_definitions" / "prompts" / "team_architect.md"
+    prompt_text = prompt_path.read_text(encoding="utf-8")
+    assert "ua-<component>" in prompt_text
+    for name in component_names:
+        assert name in prompt_text, f"Missing component '{name}' in team_architect.md"

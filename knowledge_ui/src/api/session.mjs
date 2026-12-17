@@ -43,6 +43,9 @@ export {
 export const KNOWLEDGE_API_BASE = "/api/web-chat/knowledge";
 export const SIGN_IN_REDIRECT_URL = "/webchat?view=knowledge";
 export const SESSION_RESTORE_TIMEOUT_MS = 5000;
+export const ASK_THREAD_BASE_TITLE = "Ask · Knowledge";
+export const ASK_SESSION_STORAGE_KEY = "ua.knowledge.ask.thread.v1";
+const MAX_ASK_RENAME_ATTEMPTS = 20;
 export const PERSON_CHANGED_MESSAGE =
   "A different person is now signed in in another tab. Reload to switch accounts.";
 export const NOT_REGISTERED_MESSAGE =
@@ -89,15 +92,35 @@ function buildSessionInfo(payload) {
   };
 }
 
+function resolveAskStorage(explicitStorage) {
+  if (explicitStorage !== undefined) return explicitStorage;
+  try {
+    return globalThis.sessionStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+function generateClientRequestId() {
+  if (typeof globalThis.crypto?.randomUUID === "function") {
+    return `kb-ask-${globalThis.crypto.randomUUID()}`;
+  }
+  return `kb-ask-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createKnowledgeApiClient({
   fetchImpl = globalThis.fetch?.bind(globalThis),
   onUnauthorized = null,
   onSessionRestored = null,
   restoreTimeoutMs = SESSION_RESTORE_TIMEOUT_MS,
+  askStorage = undefined,
+  eventSourceFactory = null,
 } = {}) {
   if (typeof fetchImpl !== "function") {
     throw new Error("A fetch implementation is required.");
   }
+
+  const resolvedAskStorage = resolveAskStorage(askStorage);
 
   let generation = 0;
   let csrfToken = "";
@@ -108,6 +131,56 @@ export function createKnowledgeApiClient({
   let lastUnauthorizedReason = "";
   let sessionKeyLookup = null;
   let sessionRefresh = null;
+  let askSessionKey = "";
+  let askThreadTitle = ASK_THREAD_BASE_TITLE;
+  let askSessionLookup = null;
+
+  function readStoredAskThread(expectedPersonId) {
+    if (!resolvedAskStorage || !expectedPersonId) return null;
+    try {
+      const raw = resolvedAskStorage.getItem(ASK_SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        String(parsed.personId || "") !== String(expectedPersonId)
+      ) {
+        return null;
+      }
+      const storedKey = String(parsed.sessionKey || "").trim();
+      if (!storedKey) return null;
+      const storedTitle = String(parsed.title || ASK_THREAD_BASE_TITLE).trim() || ASK_THREAD_BASE_TITLE;
+      return { sessionKey: storedKey, title: storedTitle };
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStoredAskThread(personId, key, title) {
+    if (!resolvedAskStorage || !personId || !key) return;
+    try {
+      resolvedAskStorage.setItem(
+        ASK_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          personId: String(personId),
+          sessionKey: String(key),
+          title: String(title || ASK_THREAD_BASE_TITLE),
+        }),
+      );
+    } catch {
+      // Ignore storage quota or private-mode restrictions.
+    }
+  }
+
+  function clearStoredAskThread() {
+    if (!resolvedAskStorage) return;
+    try {
+      resolvedAskStorage.removeItem(ASK_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore storage access restrictions.
+    }
+  }
 
   function assertGeneration(expectedGen) {
     if (expectedGen !== generation) {
@@ -121,13 +194,23 @@ export function createKnowledgeApiClient({
     }
   }
 
-  function clearAuthState({ keepBoundPerson = false, lockPersonChanged = false } = {}) {
+  function clearAuthState({
+    keepBoundPerson = false,
+    lockPersonChanged = false,
+    clearAskStorage = false,
+  } = {}) {
     generation += 1;
     csrfToken = "";
     sessionKey = "";
     sessionInfo = null;
     sessionKeyLookup = null;
     sessionRefresh = null;
+    askSessionKey = "";
+    askThreadTitle = ASK_THREAD_BASE_TITLE;
+    askSessionLookup = null;
+    if (lockPersonChanged || clearAskStorage) {
+      clearStoredAskThread();
+    }
     if (lockPersonChanged) {
       personChangedLocked = true;
     } else if (!keepBoundPerson) {
@@ -369,6 +452,352 @@ export function createKnowledgeApiClient({
     return lookup.promise;
   }
 
+  async function renameAskSession(key, activeGen) {
+    const candidates = [ASK_THREAD_BASE_TITLE];
+    for (let idx = 2; idx <= MAX_ASK_RENAME_ATTEMPTS; idx += 1) {
+      candidates.push(`${ASK_THREAD_BASE_TITLE} (${idx})`);
+    }
+    const shortSuffix = String(key).replace(/[^A-Za-z0-9]/g, "").slice(-6) || "thread";
+    candidates.push(`${ASK_THREAD_BASE_TITLE} · ${shortSuffix}`);
+
+    for (const candidate of candidates) {
+      const patchResp = await fetchImpl(
+        `/api/web-chat/sessions/${encodeURIComponent(key)}`,
+        {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_alias: candidate }),
+        },
+      );
+      assertGeneration(activeGen);
+      if (patchResp.status === 409) {
+        patchResp.body?.cancel?.().catch(() => {});
+        continue;
+      }
+      if (patchResp.ok) {
+        await parseGatewayResponse(patchResp, "Unable to name the Ask thread.", activeGen);
+        return candidate;
+      }
+      if (patchResp.status === 401) {
+        await parseGatewayResponse(patchResp, EXPIRED_SESSION_MESSAGE, activeGen);
+      }
+      // Non-conflict, non-auth rename error: keep the newly created thread usable.
+      patchResp.body?.cancel?.().catch(() => {});
+      return ASK_THREAD_BASE_TITLE;
+    }
+    return ASK_THREAD_BASE_TITLE;
+  }
+
+  /**
+   * Ensures a dedicated Web Chat thread for `/knowledge` Ask (never reusing the
+   * person's general first thread), titled `'Ask · Knowledge'` (with collision
+   * suffix handling) and remembered per tab in `sessionStorage` keyed by person.
+   */
+  async function ensureAskSessionKey({ forceNew = false, expectedGen = undefined } = {}) {
+    assertNotPersonChanged();
+    const activeGen = expectedGen === undefined ? generation : expectedGen;
+    assertGeneration(activeGen);
+    if (needsSessionVerification({ requireCsrf: false })) {
+      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    }
+    if (!forceNew && askSessionKey) {
+      return {
+        sessionKey: askSessionKey,
+        title: askThreadTitle || ASK_THREAD_BASE_TITLE,
+        created: false,
+      };
+    }
+    if (!forceNew && askSessionLookup && askSessionLookup.generation === activeGen) {
+      return askSessionLookup.promise;
+    }
+
+    const lookup = { generation: activeGen, promise: null };
+    lookup.promise = (async () => {
+      if (!forceNew) {
+        const stored = readStoredAskThread(boundPersonId);
+        if (stored && stored.sessionKey !== sessionKey) {
+          const checkResp = await fetchImpl(
+            `/api/web-chat/sessions/${encodeURIComponent(stored.sessionKey)}/messages?limit=1`,
+            { cache: "no-store", credentials: "same-origin" },
+          );
+          assertGeneration(activeGen);
+          if (checkResp.ok) {
+            await parseGatewayResponse(
+              checkResp,
+              "Unable to resume your Ask thread.",
+              activeGen,
+            );
+            askSessionKey = stored.sessionKey;
+            askThreadTitle = stored.title;
+            return { sessionKey: askSessionKey, title: askThreadTitle, created: false };
+          }
+          if (checkResp.status === 401) {
+            await parseGatewayResponse(checkResp, EXPIRED_SESSION_MESSAGE, activeGen);
+          }
+          checkResp.body?.cancel?.().catch(() => {});
+          if (checkResp.status === 404) {
+            const refreshed = await refreshSession();
+            if (!refreshed.ok) {
+              throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+            }
+            assertGeneration(activeGen);
+          }
+          clearStoredAskThread();
+        }
+      } else {
+        askSessionKey = "";
+        clearStoredAskThread();
+      }
+
+      const createResp = await fetchImpl("/api/web-chat/sessions", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      assertGeneration(activeGen);
+      const createdPayload = await parseGatewayResponse(
+        createResp,
+        "Unable to start an Ask thread.",
+        activeGen,
+      );
+      const createdKey = String(createdPayload?.session?.session_key || "").trim();
+      if (!createdKey) {
+        throw new Error("The gateway did not return a session key for Ask.");
+      }
+
+      const title = await renameAskSession(createdKey, activeGen);
+      assertGeneration(activeGen);
+      askSessionKey = createdKey;
+      askThreadTitle = title;
+      writeStoredAskThread(boundPersonId, createdKey, title);
+      return { sessionKey: createdKey, title, created: true };
+    })().finally(() => {
+      if (askSessionLookup === lookup) {
+        askSessionLookup = null;
+      }
+    });
+
+    askSessionLookup = lookup;
+    return lookup.promise;
+  }
+
+  async function sendAskMessage({
+    message,
+    clientRequestId = "",
+    knowledgeView = null,
+    signal,
+  } = {}) {
+    assertNotPersonChanged();
+    const requestId = String(clientRequestId || "").trim() || generateClientRequestId();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      assertNotPersonChanged();
+      const activeGen = generation;
+      if (needsSessionVerification({ requireCsrf: false })) {
+        await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+      }
+      const { sessionKey: askKey } = await ensureAskSessionKey({ expectedGen: activeGen });
+      assertGeneration(activeGen);
+
+      const body = {
+        message: String(message ?? ""),
+        session_key: askKey,
+        client_request_id: requestId,
+      };
+      if (knowledgeView && typeof knowledgeView === "object") {
+        body.knowledge_view = knowledgeView;
+      }
+      const headers = { "Content-Type": "application/json" };
+      if (csrfToken) headers[CSRF_HEADER] = csrfToken;
+      const fetchOpts = {
+        method: "POST",
+        credentials: "same-origin",
+        headers,
+        body: JSON.stringify(body),
+      };
+      if (signal) fetchOpts.signal = signal;
+
+      const response = await fetchImpl("/api/web-chat/chat", fetchOpts);
+      assertGeneration(activeGen);
+      try {
+        const data = await parseGatewayResponse(
+          response,
+          "Could not send your question.",
+          activeGen,
+        );
+        notifySessionRestored();
+        return data;
+      } catch (err) {
+        if (attempt === 0 && err?.status === 404 && !err.code) {
+          const refreshed = await refreshSession();
+          if (!refreshed.ok) {
+            throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+          }
+          askSessionKey = "";
+          askSessionLookup = null;
+          clearStoredAskThread();
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new Error("Could not send your question.");
+  }
+
+  async function getAskMessages({ limit = 50, before = "", signal } = {}) {
+    assertNotPersonChanged();
+    const activeGen = generation;
+    if (needsSessionVerification({ requireCsrf: false })) {
+      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    }
+    const { sessionKey: askKey } = await ensureAskSessionKey({ expectedGen: activeGen });
+    assertGeneration(activeGen);
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (before) qs.set("before", String(before));
+    const fetchOpts = { cache: "no-store", credentials: "same-origin" };
+    if (signal) fetchOpts.signal = signal;
+    const response = await fetchImpl(
+      `/api/web-chat/sessions/${encodeURIComponent(askKey)}/messages?${qs.toString()}`,
+      fetchOpts,
+    );
+    assertGeneration(activeGen);
+    try {
+      const data = await parseGatewayResponse(
+        response,
+        "Could not load Ask messages.",
+        activeGen,
+      );
+      notifySessionRestored();
+      return data;
+    } catch (err) {
+      if (err?.status === 404 && !err.code) {
+        const refreshed = await refreshSession();
+        if (!refreshed.ok) {
+          throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+        }
+        askSessionKey = "";
+        askSessionLookup = null;
+        clearStoredAskThread();
+      }
+      throw err;
+    }
+  }
+
+  async function getAskLiveProgress({ signal } = {}) {
+    assertNotPersonChanged();
+    const activeGen = generation;
+    if (needsSessionVerification({ requireCsrf: false })) {
+      await ensureVerifiedSession({ requireCsrf: false, expectedGen: activeGen });
+    }
+    const { sessionKey: askKey } = await ensureAskSessionKey({ expectedGen: activeGen });
+    assertGeneration(activeGen);
+    const fetchOpts = { cache: "no-store", credentials: "same-origin" };
+    if (signal) fetchOpts.signal = signal;
+    const response = await fetchImpl(
+      `/api/web-chat/sessions/${encodeURIComponent(askKey)}/live-progress`,
+      fetchOpts,
+    );
+    assertGeneration(activeGen);
+    try {
+      const data = await parseGatewayResponse(
+        response,
+        "Could not read live progress.",
+        activeGen,
+      );
+      notifySessionRestored();
+      return data;
+    } catch (err) {
+      if (err?.status === 404 && !err.code) {
+        const refreshed = await refreshSession();
+        if (!refreshed.ok) {
+          throw buildSessionError(refreshed.message, refreshed.status, refreshed.reason);
+        }
+        askSessionKey = "";
+        askSessionLookup = null;
+        clearStoredAskThread();
+      }
+      throw err;
+    }
+  }
+
+  function subscribeAskEvents({
+    afterCursor = "",
+    onPage = null,
+    onCursorReset = null,
+    onStatus = null,
+    onUnauthorizedEvent = null,
+  } = {}) {
+    const activeGen = generation;
+    const factory =
+      typeof eventSourceFactory === "function"
+        ? eventSourceFactory
+        : url =>
+            typeof globalThis.EventSource === "function"
+              ? new globalThis.EventSource(url)
+              : null;
+    const url = `/api/web-chat/events/stream?after=${encodeURIComponent(String(afterCursor || ""))}`;
+    let source = null;
+    try {
+      source = factory(url);
+    } catch {
+      source = null;
+    }
+    if (!source) {
+      onStatus?.("unsupported");
+      return { close() {} };
+    }
+
+    let closed = false;
+    const isCurrent = () => !closed && generation === activeGen;
+    onStatus?.("connecting");
+
+    source.onmessage = event => {
+      if (!isCurrent()) return;
+      try {
+        const payload = JSON.parse(String(event?.data || "{}"));
+        if (payload.status === "cursor_reset_required") {
+          onCursorReset?.(payload);
+          return;
+        }
+        if (payload.status === "ok" && Array.isArray(payload.messages)) {
+          onStatus?.("connected");
+          onPage?.(payload);
+        }
+      } catch {
+        onStatus?.("error");
+      }
+    };
+
+    source.onerror = () => {
+      if (!isCurrent()) return;
+      onStatus?.("reconnecting");
+    };
+
+    if (typeof source.addEventListener === "function") {
+      source.addEventListener("unauthorized", () => {
+        if (!isCurrent()) return;
+        closed = true;
+        try {
+          source.close?.();
+        } catch {
+          // Ignore close errors.
+        }
+        handleUnauthorizedResponse(activeGen, { status: 401 });
+        onUnauthorizedEvent?.();
+      });
+    }
+
+    return {
+      close() {
+        closed = true;
+        try {
+          source.close?.();
+        } catch {
+          // Ignore close errors.
+        }
+      },
+    };
+  }
+
   async function bootstrap() {
     clearAuthState({ keepBoundPerson: false });
     const activeGen = generation;
@@ -382,6 +811,7 @@ export function createKnowledgeApiClient({
 
     if (sessionResp.status === 401) {
       sessionResp.body?.cancel?.().catch(() => {});
+      clearStoredAskThread();
       return { status: "unauthenticated", redirectUrl: SIGN_IN_REDIRECT_URL };
     }
 
@@ -391,6 +821,7 @@ export function createKnowledgeApiClient({
       activeGen,
     );
     if (payload.permanent_token_required) {
+      clearStoredAskThread();
       return {
         status: "enrollment_required",
         redirectUrl: SIGN_IN_REDIRECT_URL,
@@ -400,6 +831,7 @@ export function createKnowledgeApiClient({
 
     const info = buildSessionInfo(payload);
     if (payload.user_bound === false) {
+      clearStoredAskThread();
       return {
         status: "not_registered",
         redirectUrl: SIGN_IN_REDIRECT_URL,
@@ -411,6 +843,9 @@ export function createKnowledgeApiClient({
     sessionInfo = info;
     boundPersonId = info.personId;
     lastUnauthorizedReason = "";
+    if (!readStoredAskThread(boundPersonId)) {
+      clearStoredAskThread();
+    }
 
     const accessResp = await fetchImpl(`${KNOWLEDGE_API_BASE}/access`, {
       cache: "no-store",
@@ -601,11 +1036,18 @@ export function createKnowledgeApiClient({
   return {
     bootstrap,
     ensureSessionKey,
+    ensureAskSessionKey,
     refreshSession,
-    reset: () => clearAuthState({ keepBoundPerson: false }),
+    reset: () => clearAuthState({ keepBoundPerson: false, clearAskStorage: true }),
     getSessionInfo: () => sessionInfo,
     getSessionKey: () => sessionKey,
+    getAskSessionKey: () => askSessionKey,
+    getAskThreadTitle: () => askThreadTitle,
     hasCsrfToken: () => Boolean(csrfToken),
+    sendAskMessage,
+    getAskMessages,
+    getAskLiveProgress,
+    subscribeAskEvents,
 
     listPages: ({ space = "team", status = "active", query = "", offset = 0, signal } = {}) =>
       getJson(

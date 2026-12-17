@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  ASK_SESSION_STORAGE_KEY,
+  ASK_THREAD_BASE_TITLE,
   CSRF_HEADER,
   EXPIRED_SESSION_MESSAGE,
   SIGN_IN_REDIRECT_URL,
@@ -840,4 +842,214 @@ test("cross-tab switch via enrollment or unbound session keeps bound person and 
     assert.equal(restoredCount, 0, `Expected onSessionRestored never to fire for ${seq.name}`);
     assert.equal(unauthorized[unauthorized.length - 1].reason, "person_changed");
   }
+});
+
+function createMemoryStorage() {
+  const map = new Map();
+  return {
+    getItem: key => (map.has(key) ? map.get(key) : null),
+    setItem: (key, value) => map.set(key, String(value)),
+    removeItem: key => map.delete(key),
+    _map: map,
+  };
+}
+
+test("Ask creates its own dedicated Web Chat thread with collision handling, sends knowledge_view, and never reuses the general thread", async () => {
+  const storage = createMemoryStorage();
+  const calls = [];
+  let renameAttempts = 0;
+
+  const client = createKnowledgeApiClient({
+    askStorage: storage,
+    fetchImpl: async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      calls.push({ url, method, body: opts.body ? JSON.parse(opts.body) : null });
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: "person_alice",
+          display_name: "Alice",
+          permission_csrf_token: "csrf-ask-1",
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions" && method === "GET") {
+        return jsonResponse({ sessions: [{ session_key: "web:general-1" }] });
+      }
+      if (url === "/api/web-chat/sessions" && method === "POST") {
+        return jsonResponse({ session: { session_key: "web:ask-dedicated-1" } }, 201);
+      }
+      if (url === "/api/web-chat/sessions/web%3Aask-dedicated-1" && method === "PATCH") {
+        renameAttempts += 1;
+        if (renameAttempts === 1) {
+          return {
+            ok: false,
+            status: 409,
+            headers: { get: () => "text/plain" },
+            async text() {
+              return "Thread name already exists: Ask · Knowledge";
+            },
+          };
+        }
+        return jsonResponse({
+          status: "ok",
+          session_key: "web:ask-dedicated-1",
+          session_alias: JSON.parse(opts.body).session_alias,
+        });
+      }
+      if (url === "/api/web-chat/chat" && method === "POST") {
+        return jsonResponse({
+          status: "ok",
+          session_key: "web:ask-dedicated-1",
+          conversation_id: "conv-ask-1",
+          messages: [{ message_id: "m1", role: "user", content: JSON.parse(opts.body).message }],
+        });
+      }
+      if (url.startsWith("/api/web-chat/sessions/web%3Aask-dedicated-1/messages")) {
+        return jsonResponse({ status: "ok", messages: [], event_cursor: "cur-10" });
+      }
+      if (url === "/api/web-chat/sessions/web%3Aask-dedicated-1/live-progress") {
+        return jsonResponse({ status: "ok", active: true, summary: "Reading team/release-process" });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    },
+  });
+
+  const boot = await client.bootstrap();
+  assert.equal(boot.status, "ready");
+  assert.equal(boot.sessionKey, "web:general-1");
+  assert.equal(client.getAskSessionKey(), "");
+
+  // Concurrent ensureAskSessionKey calls single-flight to one dedicated Ask session.
+  const [r1, r2] = await Promise.all([client.ensureAskSessionKey(), client.ensureAskSessionKey()]);
+  assert.equal(r1.sessionKey, "web:ask-dedicated-1");
+  assert.equal(r2.sessionKey, "web:ask-dedicated-1");
+  assert.notEqual(r1.sessionKey, boot.sessionKey);
+  assert.equal(r1.title, `${ASK_THREAD_BASE_TITLE} (2)`);
+  assert.equal(renameAttempts, 2);
+
+  // Stored in sessionStorage scoped by personId.
+  const saved = JSON.parse(storage.getItem(ASK_SESSION_STORAGE_KEY));
+  assert.equal(saved.personId, "person_alice");
+  assert.equal(saved.sessionKey, "web:ask-dedicated-1");
+
+  // Sending with knowledge_view targets the dedicated Ask thread.
+  const kv = { page: "team/release-process", revision: 7, section_slug: "rollback" };
+  await client.sendAskMessage({
+    message: "What triggers a rollback?",
+    clientRequestId: "req-1",
+    knowledgeView: kv,
+  });
+  const chatCall = calls.find(c => c.url === "/api/web-chat/chat");
+  assert.equal(chatCall.body.session_key, "web:ask-dedicated-1");
+  assert.deepEqual(chatCall.body.knowledge_view, kv);
+
+  // Sending without knowledge_view omits the field cleanly.
+  await client.sendAskMessage({ message: "Thanks!", clientRequestId: "req-2", knowledgeView: null });
+  const chatCalls = calls.filter(c => c.url === "/api/web-chat/chat");
+  assert.equal("knowledge_view" in chatCalls[1].body, false);
+
+  const msgs = await client.getAskMessages();
+  assert.equal(msgs.event_cursor, "cur-10");
+  const progress = await client.getAskLiveProgress();
+  assert.equal(progress.active, true);
+});
+
+test("Ask clears stored thread on person_changed and subscribes to SSE live events cleanly", async () => {
+  const storage = createMemoryStorage();
+  storage.setItem(
+    ASK_SESSION_STORAGE_KEY,
+    JSON.stringify({
+      personId: "person_alice",
+      sessionKey: "web:alice-ask-1",
+      title: ASK_THREAD_BASE_TITLE,
+    }),
+  );
+
+  let currentUser = "person_alice";
+  const unauthorized = [];
+  const sseSources = [];
+
+  const client = createKnowledgeApiClient({
+    askStorage: storage,
+    onUnauthorized: info => unauthorized.push(info),
+    eventSourceFactory: url => {
+      const listeners = new Map();
+      const src = {
+        url,
+        closed: false,
+        onmessage: null,
+        onerror: null,
+        addEventListener(type, fn) {
+          listeners.set(type, fn);
+        },
+        emit(type, evt) {
+          listeners.get(type)?.(evt);
+        },
+        close() {
+          this.closed = true;
+        },
+      };
+      sseSources.push(src);
+      return src;
+    },
+    fetchImpl: async url => {
+      if (url === "/api/web-chat/session") {
+        return jsonResponse({
+          canonical_user_id: currentUser,
+          display_name: currentUser === "person_alice" ? "Alice" : "Bob",
+          permission_csrf_token: `csrf-${currentUser}`,
+        });
+      }
+      if (url === "/api/web-chat/knowledge/access") {
+        return jsonResponse({ status: "ok", enabled: true });
+      }
+      if (url === "/api/web-chat/sessions") {
+        return jsonResponse({ sessions: [{ session_key: "web:general-alice" }] });
+      }
+      if (url.startsWith("/api/web-chat/sessions/web%3Aalice-ask-1/messages")) {
+        if (currentUser !== "person_alice") {
+          return {
+            ok: false,
+            status: 404,
+            headers: { get: () => "text/plain" },
+            async text() {
+              return "Thread not found.";
+            },
+          };
+        }
+        return jsonResponse({ status: "ok", messages: [], event_cursor: "cur-1" });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  await client.bootstrap();
+
+  // SSE subscription delivers messages and handles cursor_reset_required.
+  const pages = [];
+  const resets = [];
+  const sub = client.subscribeAskEvents({
+    afterCursor: "cur-1",
+    onPage: p => pages.push(p),
+    onCursorReset: p => resets.push(p),
+  });
+  assert.equal(sseSources.length, 1);
+  assert.equal(sseSources[0].url, "/api/web-chat/events/stream?after=cur-1");
+  sseSources[0].onmessage({ data: JSON.stringify({ status: "ok", messages: [{ session_key: "web:alice-ask-1", content: "Hi" }], next_cursor: "cur-2" }) });
+  assert.equal(pages.length, 1);
+  sseSources[0].onmessage({ data: JSON.stringify({ status: "cursor_reset_required", event_cursor: "cur-9" }) });
+  assert.equal(resets.length, 1);
+  sub.close();
+  assert.equal(sseSources[0].closed, true);
+
+  // Switch signed-in person in another tab -> ensureAskSessionKey detects person_changed and clears storage.
+  currentUser = "person_bob";
+  await assert.rejects(
+    () => client.ensureAskSessionKey(),
+    err => err.status === 403 && err.code === "person_changed",
+  );
+  assert.equal(storage.getItem(ASK_SESSION_STORAGE_KEY), null);
+  assert.equal(unauthorized[unauthorized.length - 1].reason, "person_changed");
 });

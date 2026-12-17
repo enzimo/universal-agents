@@ -71,10 +71,9 @@ export const ALLOWED_READER_DATA_ATTRS = Object.freeze([
   "data-vl-trend",
   "data-vl-checked",
   "data-vl-offline",
+  "data-vl-component-error",
   "data-kb-section",
-  "data-kb-section-title",
   "data-kb-block-id",
-  "data-kb-block-label",
   "aria-hidden",
 ]);
 
@@ -191,6 +190,11 @@ function sanitizeHtmlAttributesHook(node) {
   if (node.hasAttribute("data-vl-offline")) {
     const offline = node.getAttribute("data-vl-offline");
     if (offline !== "true" && offline !== "false") node.removeAttribute("data-vl-offline");
+  }
+  if (node.hasAttribute("data-vl-component-error")) {
+    if (node.getAttribute("data-vl-component-error") !== "true") {
+      node.removeAttribute("data-vl-component-error");
+    }
   }
   if (node.hasAttribute("aria-hidden")) {
     if (

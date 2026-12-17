@@ -91,8 +91,10 @@ from ua_kernel.knowledge.vocabulary import (
     PageType,
     WriteAction,
 )
+from knowledge_base.component_fences import validate_ua_component_fences
 from runtime_settings.knowledge import KnowledgeSettings
 from ua_kernel.knowledge.limits import KnowledgeWriteLimits
+from visual_language.components import ComponentValidationError
 from visual_language.design import DesignValidationError, validate_page_design
 
 if TYPE_CHECKING:
@@ -837,6 +839,9 @@ class KnowledgeService:
         if not summary:
             raise KnowledgeError(CODE_INVALID, "Say why the page is reverted.")
         _validate_revert_body_design(snapshot.revision, snapshot.body)
+        _validate_revert_body_components(
+            snapshot.revision, snapshot.body, existing_bodies=(page.body,)
+        )
         draft = PageDraft(snapshot.title, snapshot.page_type, snapshot.summary, snapshot.tags, snapshot.body)
         self._require_not_blocked(actor, (draft.title, draft.summary, draft.body, summary), page_id=page.page_id)
         # A review explanation may contain private facts. Team history records
@@ -901,7 +906,11 @@ class KnowledgeService:
                 )
         if not (draft.body or "").strip():
             raise KnowledgeError(CODE_INVALID, "Send the merged text of both pages as body.")
-        merged = self._draft(DraftInput(title=draft.title, body=draft.body, summary=draft.summary), target)
+        merged = self._draft(
+            DraftInput(title=draft.title, body=draft.body, summary=draft.summary),
+            target,
+            extra_existing_bodies=(source.body,),
+        )
         review = self._check_content(
             actor, target.key, _page_texts(target.key, merged), page_id=target.page_id, action=WriteAction.MERGE
         )
@@ -1173,7 +1182,13 @@ class KnowledgeService:
             )
         raise KnowledgeError(CODE_REVIEW_REQUIRED, message, {"review_kinds": list(review)})
 
-    def _draft(self, draft: DraftInput, current: Optional[KnowledgePage]) -> PageDraft:
+    def _draft(
+        self,
+        draft: DraftInput,
+        current: Optional[KnowledgePage],
+        *,
+        extra_existing_bodies: tuple[str, ...] = (),
+    ) -> PageDraft:
         limits = self._limits
         title = " ".join((draft.title or (current.title if current else "")).split())
         body_supplied = bool((draft.body or "").strip())
@@ -1187,6 +1202,8 @@ class KnowledgeService:
         _check_draft_field_lengths(title=title, summary=summary, body=body, limits=limits)
         if body_supplied:
             _validate_draft_body_design(body)
+            existing_bodies = ((current.body,) if current is not None else ()) + extra_existing_bodies
+            _validate_draft_body_components(body, existing_bodies=existing_bodies)
         raw_tags = draft.tags if draft.tags is not None else (list(current.tags) if current else [])
         tags = tuple(dict.fromkeys(tag for tag in (slugify(str(t)) for t in raw_tags) if tag))
         if len(tags) > limits.max_tags:
@@ -1299,6 +1316,15 @@ def _validate_draft_body_design(body: str) -> None:
         raise KnowledgeError(CODE_INVALID, str(exc)) from exc
 
 
+def _validate_draft_body_components(
+    body: str, *, existing_bodies: tuple[str, ...] = ()
+) -> None:
+    try:
+        validate_ua_component_fences(body, existing_bodies=existing_bodies)
+    except ComponentValidationError as exc:
+        raise KnowledgeError(CODE_INVALID, str(exc)) from exc
+
+
 def _validate_revert_body_design(revision: int, body: str) -> None:
     """Refuse reverting to an earlier revision whose ``design:`` block is invalid (C07, C28)."""
     try:
@@ -1308,6 +1334,20 @@ def _validate_revert_body_design(revision: int, body: str) -> None:
             CODE_INVALID,
             f"Revision {revision} has an invalid page design ({exc}). "
             "Edit the page instead to fix its design block.",
+        ) from exc
+
+
+def _validate_revert_body_components(
+    revision: int, body: str, *, existing_bodies: tuple[str, ...] = ()
+) -> None:
+    """Refuse reverting to an earlier revision that introduces an invalid ``ua-*`` block (C47)."""
+    try:
+        validate_ua_component_fences(body, existing_bodies=existing_bodies)
+    except ComponentValidationError as exc:
+        raise KnowledgeError(
+            CODE_INVALID,
+            f"Revision {revision} has an invalid visual block ({exc}). "
+            "Edit the page instead to fix the block.",
         ) from exc
 
 

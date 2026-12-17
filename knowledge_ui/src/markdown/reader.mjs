@@ -18,6 +18,11 @@ import {
   renderComponentHtml,
   stripFrontMatter,
 } from "../visual_language/index.mjs";
+import {
+  KNOWLEDGE_VIEW_LIMITS,
+  SECTION_SLUG_RE,
+  shortenSingleLine,
+} from "../workspace/knowledgeViewLimits.mjs";
 import { tokenizeMarkdown } from "./parser.mjs";
 import {
   MERMAID_CONFIG,
@@ -31,7 +36,7 @@ import { parseWikilinkParts } from "./wikilinks.mjs";
 
 const ALIGN_STYLE_RE = /text-align\s*:\s*(left|center|right)/i;
 const MATH_PLACEHOLDER_RE = /<(span|div) data-math-mode="(inline|block)" data-math-tex="(\d+)"><\/\1>/g;
-const MAX_BLOCK_LABEL_CHARS = 120;
+const PARAGRAPH_LABEL_MAX_CHARS = Math.min(56, KNOWLEDGE_VIEW_LIMITS.blockLabelMaxChars);
 
 const COMPONENT_LABEL_NAMES = Object.freeze({
   callout: "Callout",
@@ -47,31 +52,44 @@ const COMPONENT_LABEL_NAMES = Object.freeze({
 });
 
 function formatBlockLabel(raw) {
-  // Strip angle brackets and replace colons so DOMPurify's strict
-  // ALLOW_UNKNOWN_PROTOCOLS check never drops human-readable labels such as
-  // "Note: ..." or "Step 1: ...".
-  const cleaned = String(raw ?? "")
-    .replace(/[<>]/g, "")
-    .replace(/\s*:\s*/g, " — ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return "Block";
-  if (cleaned.length <= MAX_BLOCK_LABEL_CHARS) return cleaned;
-  return `${cleaned.slice(0, MAX_BLOCK_LABEL_CHARS - 1).trimEnd()}…`;
+  return shortenSingleLine(raw, KNOWLEDGE_VIEW_LIMITS.blockLabelMaxChars, "Block");
+}
+
+function formatSectionTitle(raw, fallback = "Overview") {
+  return shortenSingleLine(raw, KNOWLEDGE_VIEW_LIMITS.sectionHeadingMaxChars, fallback);
+}
+
+function formatSectionSlug(slug, fallbackIndex) {
+  const candidate = String(slug || "").trim().toLowerCase();
+  if (candidate && SECTION_SLUG_RE.test(candidate)) {
+    return candidate;
+  }
+  const trimmed = candidate
+    .slice(0, KNOWLEDGE_VIEW_LIMITS.sectionSlugMaxChars)
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (trimmed && SECTION_SLUG_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return fallbackIndex === 0 ? "overview" : `section-${fallbackIndex}`;
 }
 
 function componentBlockLabel(kind, data) {
   const base = COMPONENT_LABEL_NAMES[kind] || kind;
   const detail = data?.title || data?.caption || data?.quote || "";
   if (detail) return formatBlockLabel(`${base} — ${detail}`);
-  return base;
+  return formatBlockLabel(base);
 }
 
 function paragraphBlockLabel(inlineTok) {
   const text = inlineTok && inlineTok.type === "inline" ? inlineTokenPlainText(inlineTok) : "";
   if (!text) return "Paragraph";
-  const snippet = text.length > 56 ? `${text.slice(0, 55).trimEnd()}…` : text;
-  return formatBlockLabel(snippet);
+  return shortenSingleLine(text, PARAGRAPH_LABEL_MAX_CHARS, "Paragraph");
+}
+
+function formatRejectedComponentNotice(kind, error) {
+  const label = COMPONENT_LABEL_NAMES[kind] || (kind ? `ua-${kind}` : "ua-");
+  return `This ${label} block could not be shown: ${error}`;
 }
 
 function tryRenderVisualComponentFence(lang, code) {
@@ -79,7 +97,12 @@ function tryRenderVisualComponentFence(lang, code) {
   if (!lower.startsWith("ua-")) return null;
   const kind = lower.slice(3);
   if (!Object.prototype.hasOwnProperty.call(VISUAL_LANGUAGE_REGISTRY.components, kind)) {
-    return { ok: false, kind, error: `Unknown component '${kind}'.` };
+    const allowed = Object.keys(VISUAL_LANGUAGE_REGISTRY.components).sort().join(", ");
+    return {
+      ok: false,
+      kind,
+      error: `Unknown component '${kind}'. Choose one of: ${allowed}.`,
+    };
   }
   try {
     const validated = parseComponentYaml(kind, code);
@@ -273,18 +296,12 @@ function renderTokensToHtml(tokens, ctx) {
     if (currentSection !== null) {
       parts.push("</section>\n");
     }
-    const cleanSlug = String(slug || "overview").trim() || "overview";
-    const cleanTitle =
-      String(title || "Overview")
-        .replace(/[<>]/g, "")
-        .replace(/\s*:\s*/g, " — ")
-        .replace(/\s+/g, " ")
-        .trim() || "Overview";
+    const cleanSlug = formatSectionSlug(slug, ctx.sections.length);
+    const cleanTitle = formatSectionTitle(title, cleanSlug === "overview" ? "Overview" : "Section");
     currentSection = { slug: cleanSlug, title: cleanTitle };
     ctx.sections.push(currentSection);
-    parts.push(
-      `<section data-kb-section="${escapeHtml(cleanSlug)}" data-kb-section-title="${escapeHtml(cleanTitle)}">\n`,
-    );
+    ctx.sectionTitles[cleanSlug] = cleanTitle;
+    parts.push(`<section data-kb-section="${escapeHtml(cleanSlug)}">\n`);
   }
 
   function ensureSectionOpen() {
@@ -296,8 +313,8 @@ function renderTokensToHtml(tokens, ctx) {
   function allocateBlockAttrs(label) {
     blockSeq += 1;
     const id = `b-${blockSeq}`;
-    const safeLabel = formatBlockLabel(label);
-    return ` data-kb-block-id="${id}" data-kb-block-label="${escapeHtml(safeLabel)}"`;
+    ctx.blockLabels[id] = formatBlockLabel(label);
+    return ` data-kb-block-id="${id}"`;
   }
 
   let idx = 0;
@@ -476,13 +493,24 @@ function renderTokensToHtml(tokens, ctx) {
             } else {
               parts.push(`${componentResult.html}\n`);
             }
+          } else if (componentResult) {
+            const notice = formatRejectedComponentNotice(componentResult.kind, componentResult.error);
+            ctx.componentsRejected.push({
+              kind: componentResult.kind,
+              error: componentResult.error,
+              notice,
+            });
+            const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
+            const blockAttrs = isTopLevel
+              ? allocateBlockAttrs(lang ? `Code (${lang})` : "Code block")
+              : "";
+            parts.push(
+              `<div data-vl-component-error="true"${blockAttrs}>` +
+                `<p data-vl-part="notice">${escapeHtml(notice)}</p>` +
+                `<pre${langAttr}><code${langAttr}>${escapeHtml(code)}</code></pre>` +
+                `</div>\n`,
+            );
           } else {
-            if (componentResult) {
-              ctx.componentsRejected.push({
-                kind: componentResult.kind,
-                error: componentResult.error,
-              });
-            }
             const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
             const blockAttrs = isTopLevel
               ? allocateBlockAttrs(lang ? `Code (${lang})` : "Code block")
@@ -590,6 +618,8 @@ export function renderMarkdownToSafeHtml(
     mathItems: [],
     mermaidBlocks: [],
     sections: [],
+    sectionTitles: Object.create(null),
+    blockLabels: Object.create(null),
     componentsRendered: [],
     componentsRejected: [],
   };
@@ -610,6 +640,8 @@ export function renderMarkdownToSafeHtml(
     html: safeHtml,
     toc,
     sections: ctx.sections,
+    sectionTitles: { ...ctx.sectionTitles },
+    blockLabels: { ...ctx.blockLabels },
     wikilinks: ctx.wikilinks,
     mermaidBlocks: ctx.mermaidBlocks,
     mathBlocks: ctx.mathItems,

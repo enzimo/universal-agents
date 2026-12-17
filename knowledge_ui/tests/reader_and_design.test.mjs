@@ -89,10 +89,14 @@ test("reader strips leading design front matter, ignores unknown values lenientl
   const sections = Array.from(doc.querySelectorAll("section[data-kb-section]"));
   assert.equal(sections.length, 3);
   assert.equal(sections[0].getAttribute("data-kb-section"), "overview");
-  assert.equal(sections[0].getAttribute("data-kb-section-title"), "Overview");
+  assert.equal(sections[0].hasAttribute("data-kb-section-title"), false);
   assert.equal(sections[1].getAttribute("data-kb-section"), "release-checklist");
-  assert.equal(sections[1].getAttribute("data-kb-section-title"), "Release checklist");
   assert.equal(sections[2].getAttribute("data-kb-section"), "rollback");
+  assert.deepEqual(rendered.sectionTitles, {
+    overview: "Overview",
+    "release-checklist": "Release checklist",
+    rollback: "Rollback",
+  });
 
   const blocks = Array.from(doc.querySelectorAll("[data-kb-block-id]"));
   assert.equal(blocks.length, 3);
@@ -100,7 +104,37 @@ test("reader strips leading design front matter, ignores unknown values lenientl
     blocks.map(el => el.getAttribute("data-kb-block-id")),
     ["b-1", "b-2", "b-3"],
   );
-  assert.ok(blocks[0].getAttribute("data-kb-block-label").includes("Opening overview paragraph"));
+  assert.equal(blocks[0].hasAttribute("data-kb-block-label"), false);
+  assert.ok(rendered.blockLabels["b-1"].includes("Opening overview paragraph"));
+});
+
+test("reader keeps exact colons in section titles and block labels and caps both by Unicode code points (C46)", () => {
+  const longHeading = `Step 1: ${"🚀".repeat(260)}`;
+  const longCalloutTitle = `Alert: ${"🧭".repeat(75)}`;
+  const md = [
+    `## ${longHeading}`,
+    "",
+    "Step 1: Plan the release carefully.",
+    "",
+    "```ua-callout",
+    "tone: note",
+    `title: "${longCalloutTitle}"`,
+    'body: "Check every service."',
+    "```",
+  ].join("\n");
+
+  const rendered = renderMarkdownToSafeHtml(md, { dompurify });
+  const section = rendered.sections[0];
+  assert.ok(section.title.startsWith("Step 1: "), `Expected verbatim colon in section title, got: ${section.title}`);
+  assert.equal([...section.title].length, 240);
+  assert.ok(section.title.endsWith("…"));
+  assert.ok(!/[\ud800-\udfff]/.test(section.title.replace(/[\ud800-\udbff][\udc00-\udfff]/g, "")));
+
+  assert.equal(rendered.blockLabels["b-1"], "Step 1: Plan the release carefully.");
+  assert.ok(rendered.blockLabels["b-2"].startsWith("Callout — Alert: "));
+  assert.equal([...rendered.blockLabels["b-2"]].length, 80);
+  assert.ok(rendered.blockLabels["b-2"].endsWith("…"));
+  assert.ok(!/[\ud800-\udfff]/.test(rendered.blockLabels["b-2"].replace(/[\ud800-\udbff][\udc00-\udfff]/g, "")));
 });
 
 test("reader renders every valid shared component fixture identically through DOMPurify and refuses every invalid/hostile fixture safely (A3, C32)", () => {
@@ -152,7 +186,9 @@ test("reader renders every valid shared component fixture identically through DO
 
     const blockWrapper = compEl.closest("[data-kb-block-id]");
     assert.ok(blockWrapper, `Expected block id wrapper around '${fixture.id}'`);
-    assert.ok(blockWrapper.getAttribute("data-kb-block-label"));
+    const blockId = blockWrapper.getAttribute("data-kb-block-id");
+    assert.ok(rendered.blockLabels[blockId], `Expected plain-text block label for '${fixture.id}'`);
+    assert.ok([...rendered.blockLabels[blockId]].length <= 80);
   }
 
   assert.deepEqual(
@@ -175,15 +211,38 @@ test("reader renders every valid shared component fixture identically through DO
       1,
       `Expected rejected entry for '${fixture.id}'`,
     );
+    assert.ok(rendered.componentsRejected[0].notice.includes("could not be shown:"));
 
     const doc = new JSDOM(`<body>${rendered.html}</body>`).window.document;
     assert.equal(doc.querySelectorAll("[data-vl-component]").length, 0);
     assert.equal(doc.querySelectorAll("script, style, iframe, img, button, form, input, svg").length, 0);
-    assert.ok(doc.querySelector("pre > code"), `Expected escaped code fallback for '${fixture.id}'`);
+    const errorBox = doc.querySelector('[data-vl-component-error="true"]');
+    assert.ok(errorBox, `Expected inline error wrapper for '${fixture.id}'`);
+    const noticeEl = errorBox.querySelector('[data-vl-part="notice"]');
+    assert.ok(noticeEl && noticeEl.textContent.includes("could not be shown:"), `Expected inline notice for '${fixture.id}'`);
+    assert.ok(errorBox.querySelector("pre > code"), `Expected escaped code fallback for '${fixture.id}'`);
     for (const anchor of doc.querySelectorAll("a")) {
       assert.ok(!String(anchor.getAttribute("href") || "").toLowerCase().startsWith("javascript:"));
     }
   }
+
+  // Unknown component and invalid known component both show plain inline notices (C47).
+  const badMd = [
+    "```ua-infobx",
+    "title: Typo",
+    "```",
+    "",
+    "```ua-infobox",
+    "title: Missing rows",
+    "```",
+  ].join("\n");
+  const badRendered = renderMarkdownToSafeHtml(badMd, { dompurify });
+  assert.equal(badRendered.componentsRejected.length, 2);
+  const badDoc = new JSDOM(`<body>${badRendered.html}</body>`).window.document;
+  const notices = Array.from(badDoc.querySelectorAll('[data-vl-component-error="true"] > [data-vl-part="notice"]'));
+  assert.equal(notices.length, 2);
+  assert.ok(notices[0].textContent.startsWith("This ua-infobx block could not be shown:"));
+  assert.ok(notices[1].textContent.startsWith("This Info box block could not be shown:"));
 });
 
 test("all 11 styles define light and dark tokens and DesignPanel renders every registry choice and live YAML preview (A2)", async () => {
