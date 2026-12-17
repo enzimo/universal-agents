@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from runtime_hosting.turn_context import turn_scoped
 
@@ -33,7 +33,13 @@ if TYPE_CHECKING:
     from custom_agents.strands_parts import StrandsParts
     from custom_messages.contracts.routing_v1 import MessageMeta
     from custom_tools.tool_stop import ToolStop
-    from ua_kernel.agent_roles import AgentIdentity, AgentStoresHost
+
+
+class TaskManagerHolder(Protocol):
+    """Minimal agent view exposing the task manager consulted by active-task context helpers."""
+
+    @property
+    def task_manager(self) -> Any: ...
 
 
 _agent_ctx: ContextVar[UniversalAgent | None] = ContextVar("agent_ctx", default=None)
@@ -178,7 +184,7 @@ def bound_task_id() -> str | None:
 
 
 def active_task_context(
-    agent: UniversalAgent | AgentIdentity | AgentStoresHost,
+    agent: TaskManagerHolder,
 ) -> tuple[str | None, MessageMeta | None]:
     """Resolve the bound task id and its structured request metadata (module docstring).
 
@@ -198,7 +204,7 @@ def active_task_context(
 
 
 def active_signed_task_context(
-    agent: UniversalAgent | AgentIdentity | AgentStoresHost,
+    agent: TaskManagerHolder,
 ) -> dict[str, Any] | None:
     """The active task's protocol 1 authority token, as JSON for another process.
 
@@ -212,7 +218,7 @@ def active_signed_task_context(
 
 
 def active_schedule_run(
-    agent: UniversalAgent | AgentIdentity | AgentStoresHost,
+    agent: TaskManagerHolder,
 ) -> dict[str, Any] | None:
     """The active task's schedule run identity (a scheduler-signed permit token and the run's fields), as JSON.
 
@@ -226,7 +232,7 @@ def active_schedule_run(
 
 
 def active_task_identity(
-    agent: UniversalAgent | AgentIdentity | AgentStoresHost,
+    agent: TaskManagerHolder,
 ) -> dict[str, Any]:
     """What proves whom the active task works for, for a broker request: ``task_context`` or ``schedule_run``."""
 

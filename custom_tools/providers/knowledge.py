@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from ua_kernel.agent_roles import AgentIdentity, AgentStoresHost
+from ua_kernel.agent_roles import AgentStoresHost
 
 from strands import tool
 
@@ -84,7 +84,7 @@ def knowledge_service(agent: AgentStoresHost) -> KnowledgeService:
     )
 
 
-def knowledge_actor(agent: AgentIdentity) -> KnowledgeActor:
+def knowledge_actor(agent: AgentStoresHost) -> KnowledgeActor:
     """The acting agent and whom its task works for, from verified identity only.
 
     Without a valid signed context or schedule run identity the work counts as

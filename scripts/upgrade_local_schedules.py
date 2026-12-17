@@ -9,10 +9,12 @@ import json
 import logging
 import os
 import sys
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -25,6 +27,7 @@ from custom_agents.agent_runtime_state import (
     AgentStoreRegistry,
 )
 from custom_agents.local_schedule_upgrade import (
+    LocalScheduleUpgradeAgent,
     apply_local_schedule_upgrade,
     plan_local_schedule_upgrade,
 )
@@ -193,24 +196,48 @@ def apply_with_backup(
     )
 
 
+@dataclass(frozen=True)
+class _CatalogTeamRuntime:
+    """Offline catalog-only view matching the local_team_runtime methods upgrade helpers call."""
+
+    catalog: Mapping[str, Any]
+
+    def agent_types(self) -> tuple[str, ...]:
+        return tuple(self.catalog)
+
+    def resolve_definition(self, agent_type: str) -> Any:
+        return self.catalog.get(agent_type)
+
+
+@dataclass(frozen=True)
+class _UpgradeAgent:
+    """Typed offline stand-in conforming statically to LocalScheduleUpgradeAgent."""
+
+    team_id: str
+    stores: AgentStoreRegistry
+    logger: logging.Logger
+    schedule_workers: Mapping[str, Any]
+    protocol1: AgentProtocol1Collaborators
+
+
 def build_upgrade_agent(
     *,
     team_id: str,
     store: Any,
-    schedule_workers: dict[str, Any],
-    catalog: dict[str, Any],
-) -> SimpleNamespace:
+    schedule_workers: Mapping[str, Any],
+    catalog: Mapping[str, Any],
+) -> LocalScheduleUpgradeAgent:
     """Build the offline stand-in agent matching the local schedule upgrade contract."""
-    return SimpleNamespace(
+    # AgentProtocol1Collaborators.local_team_runtime is typed to the full live
+    # LocalAgentTeamRuntime, while offline planning/upgrade only consults
+    # agent_types() and resolve_definition().
+    catalog_runtime = cast(Any, _CatalogTeamRuntime(catalog))
+    return _UpgradeAgent(
         team_id=team_id,
         stores=AgentStoreRegistry(schedule_store=store),
         logger=LOGGER,
         schedule_workers=schedule_workers,
-        protocol1=AgentProtocol1Collaborators(
-            local_team_runtime=SimpleNamespace(
-                agent_types=lambda: tuple(catalog), resolve_definition=catalog.get
-            )
-        ),
+        protocol1=AgentProtocol1Collaborators(local_team_runtime=catalog_runtime),
     )
 
 

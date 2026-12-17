@@ -23,7 +23,7 @@ from custom_messages.contracts.schedule_worker_v1 import utc_now
 from ua_kernel.agent_roles import AgentStores, Protocol1Collaborators
 
 
-class _LocalScheduleUpgradeAgent(Protocol):
+class LocalScheduleUpgradeAgent(Protocol):
     """Minimal agent view required by local schedule upgrade planning and apply."""
 
     @property
@@ -38,7 +38,7 @@ class _LocalScheduleUpgradeAgent(Protocol):
     def protocol1(self) -> Protocol1Collaborators: ...
 
 
-def plan_local_schedule_upgrade(agent: _LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
+def plan_local_schedule_upgrade(agent: LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
     limits = current_worker_limits(agent)
     report = []
     for row in agent.stores.schedule_store.get_all():
@@ -78,7 +78,7 @@ def plan_local_schedule_upgrade(agent: _LocalScheduleUpgradeAgent) -> list[dict[
 
 
 def _upgrade_reason(
-    agent: _LocalScheduleUpgradeAgent,
+    agent: LocalScheduleUpgradeAgent,
     schedule: Any,
     row: dict[str, Any],
     target: str | None,
@@ -120,7 +120,7 @@ def _upgrade_reason(
     return None
 
 
-def apply_local_schedule_upgrade(agent: _LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
+def apply_local_schedule_upgrade(agent: LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
     report = plan_local_schedule_upgrade(agent)
     if any(item["reason"] == "active_schedule_claim" for item in report):
         raise ValueError("Wait for active schedule claims to finish before upgrading")
