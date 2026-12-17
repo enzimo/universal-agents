@@ -2104,3 +2104,57 @@ def test_f4_commit_incremental_task_adoption_cleans_retired_and_emptied_source_t
     assert old_threads.list_records() == []
     assert new_threads.get("t_adopt") is not None
 
+
+def test_thread_record_from_request_does_not_stringify_missing_issuer_agent() -> None:
+    """Host-only issuer frames (agent=MISSING) fall back to issuer.runtime in topology errors."""
+    from types import SimpleNamespace
+    from custom_agents.thread_records import (
+        DisallowedTopologyError,
+        build_thread_record_from_protocol1_request,
+    )
+    from custom_messages.wire.models import MISSING, TaskRequestBody
+
+    fake_frame = SimpleNamespace(
+        id="frame-host-only",
+        issuer=SimpleNamespace(agent=MISSING, runtime="rt_host_only"),
+    )
+    fake_body = TaskRequestBody.model_validate(
+        {
+            "task_id": "t-host-only",
+            "target": {"kind": "agent", "id": "worker_a"},
+            "instructions": "check topology",
+            "work": {
+                "origin": "delegation",
+                "reply_to": {"target": "agent", "id": "lead_a"},
+                "root_task_id": "t-host-only",
+                "topology": "all_peers",
+            },
+        }
+    )
+    fake_verified = SimpleNamespace(
+        frame=fake_frame,
+        body=fake_body,
+        authority=None,
+        session=None,
+        certificate=None,
+    )
+    fake_decoded = SimpleNamespace(
+        task_id="t-host-only",
+        root_task_id="t-host-only",
+        parent_task_id=None,
+        requester_id="rt_host_only",
+        requester_target="agent",
+        reply_target="agent",
+        reply_id="lead_a",
+        origin="delegation",
+    )
+    with pytest.raises(DisallowedTopologyError) as exc_info:
+        build_thread_record_from_protocol1_request(
+            fake_verified,
+            fake_decoded,
+            owner_agent_id="worker_a",
+            team_id="team_a",
+            allowed_topologies=("hub_and_spoke",),
+        )
+    assert exc_info.value.sender == "rt_host_only"
+
