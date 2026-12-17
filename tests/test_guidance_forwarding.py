@@ -22,6 +22,7 @@ from typing import Any, Optional
 import pytest
 
 import custom_agents.task_steering_runtime as task_steering_runtime
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.delegated_work_runtime import (
     current_holders,
     delegated_tasks,
@@ -89,6 +90,7 @@ def _lead(storage, *, directory: Optional[dict[str, str]] = None, asked_by_name:
         named_agent_type_queue_map={WORKER_TYPE: f"{TEAM}_{WORKER_TYPE}"},
         team_comms=comms,
         _protocol1_work_bridge=comms,
+        stores=AgentStoreRegistry(),
         logger=logging.getLogger("test.guidance.lead"),
     )
 

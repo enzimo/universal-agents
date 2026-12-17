@@ -2777,16 +2777,22 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("HasPrivate._hidden" in item for item in role_violations), role_violations
     assert not any("GoodRole" in item for item in role_violations), role_violations
 
-    # 19. Removed agent-context private-name guard (C01, C07, C08) catches attribute access,
+    # 19. Removed agent-context private-name guard (C01, C07, C08, C13) catches attribute access,
     #     string constants (tuples, dict keys, dotted patch targets, getattr/delattr/setattr),
-    #     fake-constructor/patch.multiple kwargs, exempts self/cls inside unrelated classes while
-    #     still flagging agent._logger in the same file, and keys allowlist by (rel, recv/kind, name).
+    #     call kwargs, limits self/cls exemption to generic names (_logger, _stop, _joined,
+    #     _started_at, _db_path) so fake agent classes defining self._schedule_store or
+    #     def _ensure_schedule_store are flagged, and keys allowlist by (rel, recv/kind, name).
     planted_removed = ast.parse(
         "TUPLE_REF = ('_protocol1_work_bridge',)\n"
         "DICT_REF = {'_should_exit': 1}\n"
         "class UnrelatedHelper:\n"
         "    def ok(self):\n"
         "        return self._logger\n"
+        "class _FakeAgent:\n"
+        "    def __init__(self):\n"
+        "        self._schedule_store = None\n"
+        "    def _ensure_schedule_store(self):\n"
+        "        return None\n"
         "class UniversalAgent:\n"
         "    def bad_self(self):\n"
         "        return self._logger\n"
@@ -2808,6 +2814,8 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
                 "_protocol1_work_bridge",
                 "_should_exit",
                 "_logger",
+                "_schedule_store",
+                "_ensure_schedule_store",
                 "_conversation_store",
                 "_agent_host",
                 "_configure_model",
@@ -2818,8 +2826,10 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ),
         allowed_entries=frozenset({("custom_agents/sneaky.py", "other_obj", "_allowed_unrelated")}),
     )
-    assert len(removed_hits) == 9, removed_hits
+    assert len(removed_hits) == 11, removed_hits
     assert not any("_allowed_unrelated" in item for item in removed_hits), removed_hits
+    assert any("self._schedule_store" in item for item in removed_hits), removed_hits
+    assert any("_ensure_schedule_store" in item for item in removed_hits), removed_hits
     assert any("UniversalAgent" in item or "self._logger" in item for item in removed_hits), removed_hits
     assert any("lead._logger" in item for item in removed_hits), removed_hits
     assert any("TUPLE_REF" in item or "_protocol1_work_bridge" in item for item in removed_hits), removed_hits
@@ -3634,6 +3644,11 @@ _FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset
     {
         ("assistant_gateway/gateway.py", "<str>", "_joined"),
         ("custom_agents/pending_report_runtime.py", "<str>", "_started_at"),
+        ("team_services/custody.py", "self", "_schedule_store"),
+        ("team_services/objectives.py", "self", "_schedule_store"),
+        ("team_services/person_standing.py", "self", "_schedule_store"),
+        ("team_services/tasks.py", "self", "_schedule_store"),
+        ("team_services/team_view.py", "self", "_schedule_store"),
         ("tests/live_protocol1_work_support.py", "handle", "_stop"),
         ("tests/test_gateway_authority_tokens.py", "gw_host", "_joined"),
         ("tests/test_gateway_authority_tokens.py", "host_wrapper", "_joined"),
@@ -3643,6 +3658,8 @@ _FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str, str]] = frozenset
         ("tests/test_phase4_foundation_defects.py", "<str>", "_joined"),
         ("tests/test_phase4_foundation_defects.py", "fake_message_host", "_joined"),
         ("tests/test_step7a_gateway_team_view.py", "mh", "_stop"),
+        ("tests/test_step7b_protocol1_handbacks_and_redispatch.py", "env['custody_svc']", "_schedule_store"),
+        ("tests/test_step7b_team_services_withdrawal_and_custody_decide.py", "ops", "_started_at"),
     }
 )
 
@@ -3654,6 +3671,19 @@ _PHASE3A_OWNING_AND_MIXIN_CLASSES: frozenset[str] = frozenset(
         "TaskManagerRuntimeControlMixin",
         "TaskManagerTerminalizationMixin",
         "TaskHumanInteractionBlockerHost",
+    }
+)
+
+# Only generic private names legitimately owned by unrelated classes qualify for the
+# self/cls exemption outside owning classes (C13). Agent-specific names are flagged on
+# self/cls and as method definitions in ANY class, including test fakes.
+_GENERIC_SELF_EXEMPT_PRIVATE_NAMES: frozenset[str] = frozenset(
+    {
+        "_logger",
+        "_stop",
+        "_joined",
+        "_started_at",
+        "_db_path",
     }
 )
 
@@ -3716,10 +3746,27 @@ def _find_removed_agent_context_private_name_violations(
         ):
             return
 
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                enclosing_class is not None
+                and node.name in removed_names
+                and not (
+                    node.name in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
+                    and enclosing_class not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
+                )
+            ):
+                _record(
+                    f"class:{enclosing_class}",
+                    node.name,
+                    node.lineno,
+                    f"class {enclosing_class} defines removed method {node.name}",
+                )
+
         if isinstance(node, ast.Attribute) and node.attr in removed_names:
             recv = ast.unparse(node.value)
             if (
                 recv in {"self", "cls"}
+                and node.attr in _GENERIC_SELF_EXEMPT_PRIVATE_NAMES
                 and enclosing_class is not None
                 and enclosing_class not in _PHASE3A_OWNING_AND_MIXIN_CLASSES
             ):

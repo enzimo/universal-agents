@@ -63,7 +63,7 @@ def make_host(sdk: Agent) -> Host:
         _execution_lanes=AgentExecutionLanes(),
         # Every turn here is ordinary work: the main lane.
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime(), lane_of=lambda _task_id: MAIN_LANE),
-        _logger=LOGGER,
+        logger=LOGGER,
         _refresh_self_agent_state=AsyncMock(),
         _strands_agent=sdk,
     )
@@ -232,7 +232,7 @@ async def test_a_stop_ends_a_command_of_a_turn_run_by_the_production_turn_execut
     assert production_kwargs["cancel_signal"] is stop.event
     assert production_kwargs["invocation_state"][TOOL_STOP_STATE_KEY] is stop
     assert [call.tool_name for call in stop.running()] == ["shell"]
-    host = TurnHost(id="independent", _logger=LOGGER)
+    host = TurnHost(id="independent", logger=LOGGER)
     register_turn(host, turn_task.task_id, running, stop)
     await _interrupt_active_execution(
         host, root_task_id=turn_task.task_id, graph_task_ids={turn_task.task_id}, reason=TASK_STOPPED_REASON

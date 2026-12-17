@@ -136,7 +136,22 @@ def lead(tmp_path, monkeypatch):
     use_broker_authority_verifier()
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect")
-    agent = SimpleNamespace(id="lead", name="lead", team_id="team", is_team_lead=True, instance_root=str(tmp_path / "instance"), instance_config_path=None, schedule_maintenance={}, task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), logger=logging.getLogger("stuck-tasks-test"), stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings), agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t"))))
+    agent = SimpleNamespace(
+        id="lead",
+        name="lead",
+        team_id="team",
+        is_team_lead=True,
+        instance_root=str(tmp_path / "instance"),
+        instance_config_path=None,
+        schedule_maintenance={},
+        task_manager=manager,
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        logger=logging.getLogger("stuck-tasks-test"),
+        stores=AgentStoreRegistry(
+            schedule_store=ScheduleStore(storage_settings=manager.storage_settings),
+            agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t")),
+        ),
+    )
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     yield agent
     forget_task_context_keys()

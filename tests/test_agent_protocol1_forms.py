@@ -751,9 +751,29 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
     resume_mock = AsyncMock()
     monkeypatch.setattr(task_message_runtime, "resume_task_with_directive", resume_mock)
 
-    agent = SimpleNamespace(id="lead_c06", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, is_team_lead=True, task_manager=manager, _agent_id_by_name={}, named_agent_type_queue_map={}, logger=logging.getLogger("test.c06"), team_comms=SimpleNamespace(send_message=AsyncMock()), _extract_team_id_from_routing_value=lambda _r: TEAM, _notify_context_after_turn=AsyncMock(), _complete_task_and_schedule_aar_review=AsyncMock(
+    agent = SimpleNamespace(
+        id="lead_c06",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=manager,
+        _agent_id_by_name={},
+        named_agent_type_queue_map={},
+        logger=logging.getLogger("test.c06"),
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _extract_team_id_from_routing_value=lambda _r: TEAM,
+        _notify_context_after_turn=AsyncMock(),
+        _complete_task_and_schedule_aar_review=AsyncMock(
             side_effect=lambda tid, ts: manager.complete_task(tid, ts)
-        ), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
+        ),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+    )
     p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
 
     p1_wire_header, p1_wire_meta = _make_p1_wire_envelope_parts("lead_c06")
@@ -1071,7 +1091,26 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
         async def _complete(task_id: str, ts: str) -> None:
             tm.complete_task(task_id, ts)
 
-        return SimpleNamespace(id=agent_id, name="TeamLead", team_id=team_id, named_agent_type="TeamArchitect", task_manager=tm, deferred_inbox=inbox, logger=logger, _agent_id_by_name={}, named_agent_type_queue_map={}, _notify_context_after_turn=AsyncMock(), _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete), _extract_team_id_from_routing_value=lambda _r: None, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
+        return SimpleNamespace(
+            id=agent_id,
+            name="TeamLead",
+            team_id=team_id,
+            named_agent_type="TeamArchitect",
+            task_manager=tm,
+            deferred_inbox=inbox,
+            logger=logger,
+            _agent_id_by_name={},
+            named_agent_type_queue_map={},
+            _notify_context_after_turn=AsyncMock(),
+            _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete),
+            _extract_team_id_from_routing_value=lambda _r: None,
+            stores=AgentStoreRegistry(
+                conversation_store=None,
+                conversation_compactor=None,
+                conversation_artifact_offloader=None,
+                conversation_summary_generator=None,
+            ),
+        )
 
     def _add_waiting(tm: TaskManager, task_id: str) -> None:
         tm.add_task(

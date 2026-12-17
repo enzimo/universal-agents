@@ -554,7 +554,18 @@ async def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_preven
 
     manager = TaskManager(storage_settings=settings)
     scheduled_pending_calls: list[str] = []
-    agent = SimpleNamespace(id="lead_b8", name="TeamLead", team_id=TEAM_ID, named_agent_type="TeamArchitect", task_manager=manager, logger=logging.getLogger("test_b8"), stores=AgentStoreRegistry(schedule_store=None, conversation_store=None))
+    agent = SimpleNamespace(
+        id="lead_b8",
+        name="TeamLead",
+        team_id=TEAM_ID,
+        named_agent_type="TeamArchitect",
+        task_manager=manager,
+        logger=logging.getLogger("test_b8"),
+        stores=AgentStoreRegistry(
+            schedule_store=None,
+            conversation_store=None,
+        ),
+    )
 
     async def _sign_ok(_agent: Any, _meta: Any, _signing: Any) -> bool:
         return True

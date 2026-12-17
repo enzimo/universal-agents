@@ -22,8 +22,11 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, TypeVar
+
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 from custom_tools.runtime_context import TaskWork, _task_work, task_work
 from custom_tools.runtime_context import set_agent_ref as _set_agent_ref
@@ -281,6 +284,10 @@ class TurnHost(SimpleNamespace):
     def __init__(self, **attributes: Any) -> None:
         attributes.setdefault("_running_turns", {})
         attributes.setdefault("_stop_reply_owner_counts", {})
+        attributes.setdefault("logger", logging.getLogger("tests.turn_host"))
+        attributes.setdefault("should_exit", asyncio.Event())
+        attributes.setdefault("started_at", datetime.now(timezone.utc))
+        attributes.setdefault("stores", AgentStoreRegistry())
         super().__init__(**attributes)
 
     from custom_agents.strands_agent import UniversalAgent as _Agent
@@ -322,6 +329,8 @@ def with_turn_bookkeeping(agent: A) -> A:
         "_running_turns": {},
         "logger": logging.getLogger("tests.turn_agent"),
         "should_exit": asyncio.Event(),
+        "started_at": datetime.now(timezone.utc),
+        "stores": AgentStoreRegistry(),
         "_owned_tasks": set(),
     }
     for name, value in defaults.items():

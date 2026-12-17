@@ -290,7 +290,24 @@ async def test_f2_all_five_run_fail_task_callers_skip_reply_for_already_terminal
     mgr = _make_manager(db, owner_id="agent_a")
 
     def _make_caller_agent() -> SimpleNamespace:
-        return SimpleNamespace(id="agent_a", name="agent_a", team_id=TEAM, named_agent_type=TEAM_ARCHITECT_AGENT_TYPE, task_manager=mgr, logger=mgr._logger, _finalize_conversation_turn=AsyncMock(), _notify_context_after_turn=AsyncMock(), _send_task_error_response=AsyncMock(), _recovery_retry_deadline_seconds=lambda: 60.0, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
+        return SimpleNamespace(
+            id="agent_a",
+            name="agent_a",
+            team_id=TEAM,
+            named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
+            task_manager=mgr,
+            logger=mgr._logger,
+            _finalize_conversation_turn=AsyncMock(),
+            _notify_context_after_turn=AsyncMock(),
+            _send_task_error_response=AsyncMock(),
+            _recovery_retry_deadline_seconds=lambda: 60.0,
+            stores=AgentStoreRegistry(
+                conversation_store=None,
+                conversation_compactor=None,
+                conversation_artifact_offloader=None,
+                conversation_summary_generator=None,
+            ),
+        )
 
     # 1. turn_failure_runtime.fail_task_after_turn_error (already cancelled & archived)
     _add_task(mgr, "t_turn_err", response_requested=True)
@@ -1124,7 +1141,22 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
             raise RuntimeError("transient NATS error")
         sent_tasks.append(task)
 
-    agent = SimpleNamespace(id="agent_a", name="agent_a", team_id=TEAM, named_agent_type=TEAM_ARCHITECT_AGENT_TYPE, task_manager=mgr, logger=mgr._logger, _notify_context_after_turn=AsyncMock(), _send_task_error_response=_flaky_send, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
+    agent = SimpleNamespace(
+        id="agent_a",
+        name="agent_a",
+        team_id=TEAM,
+        named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
+        task_manager=mgr,
+        logger=mgr._logger,
+        _notify_context_after_turn=AsyncMock(),
+        _send_task_error_response=_flaky_send,
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+    )
 
     with pytest.raises(RuntimeError, match="transient NATS error"):
         await turn_failure_runtime.fail_task_after_turn_error(agent, "t_prov", info, err)

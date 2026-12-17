@@ -567,6 +567,7 @@ def test_default_context_engine_end_to_end_verified_sender_and_fencing(tmp_path:
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
+        logger=logging.getLogger("test.a3.lead"),
         _team_view_reader=roster_reader,
         _protocol1_work_bridge=None,
         _people_directory=None,

@@ -144,14 +144,35 @@ def lead(tmp_path, monkeypatch):
             status="starting", agent_id=launch.agent_id, launch_id=launch.launch_id
         )
 
-    agent = SimpleNamespace(id="lead", name="lead", named_agent_type="TeamArchitect", team_id="team", is_team_lead=True, workspace_dir=str(tmp_path), team_composition_path=None, instance_config_path=None, mcp_profiles={}, authorization_config={"enabled": False}, task_manager=manager, logger=logging.getLogger(__name__), started_at=utc_now(), should_exit=asyncio.Event(), _scheduler_wake=asyncio.Event(), schedule_workers={}, _local_team_runtime=SimpleNamespace(
+    agent = SimpleNamespace(
+        id="lead",
+        name="lead",
+        named_agent_type="TeamArchitect",
+        team_id="team",
+        is_team_lead=True,
+        workspace_dir=str(tmp_path),
+        team_composition_path=None,
+        instance_config_path=None,
+        mcp_profiles={},
+        authorization_config={"enabled": False},
+        task_manager=manager,
+        logger=logging.getLogger(__name__),
+        started_at=utc_now(),
+        should_exit=asyncio.Event(),
+        _scheduler_wake=asyncio.Event(),
+        schedule_workers={},
+        _local_team_runtime=SimpleNamespace(
             agent_types=lambda: tuple(definitions),
             local_workers=lambda team_id: (),
             resolve_definition=definitions.get,
             spawn_agent=spawn,
             inspect_launch=lambda record: "starting",
             stop_launch=lambda record, *, reason: False,
-        ), starts=starts, definitions=definitions, stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)))
+        ),
+        starts=starts,
+        definitions=definitions,
+        stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)),
+    )
     schedule = ScheduledMessage(
         schedule_id="job",
         management_class=ScheduleManagementClass.USER,

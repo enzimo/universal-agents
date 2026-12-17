@@ -1876,7 +1876,22 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
         )
         bo_tm = _FakeTaskManager(db_path, bo_task_info)
         bo_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
-        bo_agent = SimpleNamespace(id="manager_1", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, is_team_lead=True, instance_timezone="UTC", _scheduler_wake=_FakeWake(), task_manager=bo_tm, test_task_id="task_current", logger=logging.getLogger("test.c27_bo"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=conversations))
+        bo_agent = SimpleNamespace(
+            id="manager_1",
+            name="TeamArchitect",
+            named_agent_type="TeamArchitect",
+            team_id=TEAM,
+            is_team_lead=True,
+            instance_timezone="UTC",
+            _scheduler_wake=_FakeWake(),
+            task_manager=bo_tm,
+            test_task_id="task_current",
+            logger=logging.getLogger("test.c27_bo"),
+            stores=AgentStoreRegistry(
+                schedule_store=store,
+                conversation_store=conversations,
+            ),
+        )
         set_agent_ref(bo_agent)
 
         # 1. One-shot create_scheduled_job from member's chat.
@@ -2018,7 +2033,22 @@ def test_agent_created_schedules_from_member_chat_route_replies_and_chat_list(
             ),
         )
         ada_tm.objective_coordinator = SimpleNamespace(get_task_objective_id=lambda _tid: None)  # type: ignore[attr-defined]
-        ada_agent = SimpleNamespace(id="manager_1", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, is_team_lead=True, instance_timezone="UTC", _scheduler_wake=_FakeWake(), task_manager=ada_tm, test_task_id="task_current", logger=logging.getLogger("test.c27_ada"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=conversations))
+        ada_agent = SimpleNamespace(
+            id="manager_1",
+            name="TeamArchitect",
+            named_agent_type="TeamArchitect",
+            team_id=TEAM,
+            is_team_lead=True,
+            instance_timezone="UTC",
+            _scheduler_wake=_FakeWake(),
+            task_manager=ada_tm,
+            test_task_id="task_current",
+            logger=logging.getLogger("test.c27_ada"),
+            stores=AgentStoreRegistry(
+                schedule_store=store,
+                conversation_store=conversations,
+            ),
+        )
         set_agent_ref(ada_agent)
         ada_sched_id = tool_json(create_scheduled_job(instruction="Check deploy", delay_seconds=300))["schedule_id"]
         ada_saved = store.get_scheduled_message(ada_sched_id)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -1020,6 +1021,7 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
         id="lead_1",
         team_id=TEAM_EX,
         task_manager=manager,
+        logger=logging.getLogger("test.decisions_ahead.lead_1"),
         _schedule_after_action_report_batch_review=_schedule_aar,
         _protocol1_work_bridge=SimpleNamespace(
             team_custody_repo=None,
@@ -1134,6 +1136,7 @@ async def test_lead_handle_ledger_fact_silently_completes_root_via_real_task_man
     # 5. silent_complete_root_for_decision_ahead refuses if TaskManager lacks operations_runtime (C24).
     no_ops_agent = SimpleNamespace(
         id="lead_1",
+        logger=logging.getLogger("test.decisions_ahead.no_ops"),
         task_manager=SimpleNamespace(operations_runtime=None, get_task_info=lambda _tid: SimpleNamespace(state=ProgressState.IN_PROGRESS)),
     )
     assert await silent_complete_root_for_decision_ahead(
@@ -1189,6 +1192,7 @@ async def test_c23_result_first_race_defers_until_team_services_verdict_then_clo
             named_agent_type="TeamArchitect",
             task_manager=manager,
             deferred_inbox=_FakeInbox(),
+            logger=logging.getLogger("test.decisions_ahead.c23"),
         )
         bridge = build_agent_protocol1_work_bridge(
             agent,
@@ -1714,6 +1718,7 @@ async def test_c45_lead_reporting_schedule_run_defers_and_takes_zero_lead_turns_
         named_agent_type="TeamArchitect",
         task_manager=manager,
         deferred_inbox=_FakeInbox(),
+        logger=logging.getLogger("test.decisions_ahead.c45"),
     )
     bridge = build_agent_protocol1_work_bridge(
         agent,
@@ -1825,6 +1830,7 @@ async def test_f3_declined_lead_reporting_schedule_run_forward_is_still_admitted
         named_agent_type="TeamArchitect",
         task_manager=manager,
         deferred_inbox=_FakeInbox(),
+        logger=logging.getLogger("test.decisions_ahead.c45"),
     )
     bridge = build_agent_protocol1_work_bridge(
         agent,

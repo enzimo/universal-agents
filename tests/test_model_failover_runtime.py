@@ -87,7 +87,7 @@ class FakeAgent:
     def __post_init__(self) -> None:
         self._configured_model_provider = self.model_provider
         self._configured_model_id = self.model_id
-        self._logger = logging.getLogger(f"FakeAgent.{self.id}")
+        self.logger = logging.getLogger(f"FakeAgent.{self.id}")
         self.applied: list[tuple[str, str, str]] = []
         self.persistent_refreshes = 0
         self.activity_events: list[dict[str, Any]] = []

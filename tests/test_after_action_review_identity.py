@@ -88,7 +88,32 @@ def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) ->
     tasks = TaskManager(db_path=db_path)
     tasks.set_owner_identity(agent_id=MANAGER_ID, agent_name="lead", team_id=TEAM, named_agent_type=LEAD_TYPE)
     store = ScheduleStore(db_path=db_path, storage_settings=tasks.storage_settings)
-    manager = SimpleNamespace(id=MANAGER_ID, name="lead", team_id=TEAM, named_agent_type=LEAD_TYPE, is_team_lead=True, access_role="team_lead", authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)}, instance_root=None, instance_timezone="UTC", task_manager=tasks, _scheduler_wake=None, paused=False, is_executing=True, main_lane_busy=True, should_exit=asyncio.Event(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.lead"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=None))
+    manager = SimpleNamespace(
+        id=MANAGER_ID,
+        name="lead",
+        team_id=TEAM,
+        named_agent_type=LEAD_TYPE,
+        is_team_lead=True,
+        access_role="team_lead",
+        authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)},
+        instance_root=None,
+        instance_timezone="UTC",
+        task_manager=tasks,
+        _scheduler_wake=None,
+        paused=False,
+        is_executing=True,  # queue the review instead of starting a model turn
+        main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
+        # The review's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the review stays queued.
+        should_exit=asyncio.Event(),
+        _pending_work_task=None,
+        _continue_pending_work=AsyncMock(),
+        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.lead"),
+        stores=AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=None,
+        ),
+    )
     manager._schedule_after_action_report_batch_review = lambda batch: UniversalAgent._schedule_after_action_report_batch_review(
         manager, batch
     )
@@ -263,6 +288,7 @@ def _access_agent(world, task_id: str) -> SimpleNamespace:
         authorization_config=world.manager.authorization_config,
         task_manager=world.tasks,
         instance_root=None,
+        stores=AgentStoreRegistry(),
         test_task_id=task_id,
     )
 

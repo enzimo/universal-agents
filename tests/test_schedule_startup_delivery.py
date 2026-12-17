@@ -20,13 +20,38 @@ class SubscriptionProbeComplete(Exception):
 
 
 def startup_probe(tmp_path):
-    agent = SimpleNamespace(id="lead_1", name="TeamArchitect", team_id="team_startup", is_team_lead=True, named_agent_type="TeamArchitect", named_agent_type_queue_map={"TeamArchitect": "team_startup_TeamArchitect"}, logger=logging.getLogger("test.startup_probe"), _refresh_self_agent_state=AsyncMock(), should_exit=asyncio.Event(), _scheduler_wake=None, _activity_client=None, _local_team_runtime=None, _self_refresh_task=None, _local_schedule_task=None, _scheduler_task=None, instance_config_path="instance_config.yaml", instance_timezone="UTC", model_fields_set=set(), authorization_config={"enabled": False}, _cleanup_nats_runtime_on_exit=AsyncMock(), _bind_task_manager_authority_verifier=lambda: None, team_comms=SimpleNamespace(nats_adapter=None), task_manager=SimpleNamespace(
+    agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id="team_startup",
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        named_agent_type_queue_map={"TeamArchitect": "team_startup_TeamArchitect"},
+        logger=logging.getLogger("test.startup_probe"),
+        _refresh_self_agent_state=AsyncMock(),
+        should_exit=asyncio.Event(),
+        _scheduler_wake=None,
+        _activity_client=None,
+        _local_team_runtime=None,
+        _self_refresh_task=None,
+        _local_schedule_task=None,
+        _scheduler_task=None,
+        instance_config_path="instance_config.yaml",
+        instance_timezone="UTC",
+        model_fields_set=set(),
+        authorization_config={"enabled": False},
+        _cleanup_nats_runtime_on_exit=AsyncMock(),
+        _bind_task_manager_authority_verifier=lambda: None,
+        team_comms=SimpleNamespace(nats_adapter=None),
+        task_manager=SimpleNamespace(
             _db_path=str(tmp_path / "runtime.db"),
             storage_settings=resolve_storage_settings(
                 None, sqlite_fallback_path=str(tmp_path / "runtime.db")
             ),
             operations_runtime=TaskOperationRuntime(),
-        ), stores=AgentStoreRegistry(schedule_store=None))
+        ),
+        stores=AgentStoreRegistry(schedule_store=None),
+    )
     for method in (
         "ensure_schedule_store",
         "_connect_nats",

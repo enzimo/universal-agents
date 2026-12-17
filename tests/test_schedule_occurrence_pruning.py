@@ -236,7 +236,11 @@ async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_z
     async def _run_sync(fn):
         return fn()
 
-    lead = SimpleNamespace(team_id=TEAM, task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)), stores=AgentStoreRegistry(schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune))))
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)),
+        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune))),
+    )
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
     result = await controller.prune_records(limits=ScheduleWorkersConfig(retention_days=0))
     assert result.has_more is False
@@ -1051,7 +1055,14 @@ async def test_controller_prunes_hourly_across_5_second_ticks(tmp_path, monkeypa
 
     monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
 
-    lead = SimpleNamespace(team_id=TEAM, is_team_lead=True, _local_team_runtime=object(), task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()), logger=logging.getLogger("test.controller"), stores=AgentStoreRegistry(schedule_store=store))
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        is_team_lead=True,
+        _local_team_runtime=object(),
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
+        logger=logging.getLogger("test.controller"),
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
 
     # Tick 1 (t=0): runs prune once with 14-day cutoff.
     await schedule_worker_controller.reconcile_schedule_workers(lead)
@@ -1117,7 +1128,14 @@ async def test_controller_catchup_cadence_and_error_retry(tmp_path, monkeypatch)
         return item
 
     monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
-    lead = SimpleNamespace(team_id=TEAM, is_team_lead=True, _local_team_runtime=object(), task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()), logger=logging.getLogger("test.controller"), stores=AgentStoreRegistry(schedule_store=store))
+    lead = SimpleNamespace(
+        team_id=TEAM,
+        is_team_lead=True,
+        _local_team_runtime=object(),
+        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
+        logger=logging.getLogger("test.controller"),
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
 
     # First attempt fails -> last_prune_at is NOT updated, so the next tick retries cleanly.

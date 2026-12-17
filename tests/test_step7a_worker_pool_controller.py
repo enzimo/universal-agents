@@ -97,7 +97,7 @@ class _FakeProcessHost:
             )
         self.marshaled_calls = 0
 
-    async def _on_host_loop(self, coro: Any) -> Any:
+    async def run_on_host_loop(self, coro: Any) -> Any:
         self.marshaled_calls += 1
         return await coro
 

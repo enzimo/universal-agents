@@ -112,7 +112,24 @@ def _agent(tmp_path: Path, agent_type: str = "TeamArchitect", monkeypatch: pytes
         if monkeypatch is not None
         else None
     )
-    return SimpleNamespace(id="agent_1", name=agent_type, team_id=TEAM, is_team_lead=agent_type == "TeamArchitect", named_agent_type=agent_type, task_manager=tasks, _test_scheduler=sched, paused=False, is_executing=True, main_lane_busy=True, _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.conversation_join"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=ConversationStore(db_path, artifacts_dir=tmp_path / "artifacts")))
+    return SimpleNamespace(
+        id="agent_1",
+        name=agent_type,
+        team_id=TEAM,
+        is_team_lead=agent_type == "TeamArchitect",
+        named_agent_type=agent_type,
+        task_manager=tasks,
+        _test_scheduler=sched,
+        paused=False,
+        is_executing=True,  # queue the run instead of starting a model turn
+        main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
+        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.conversation_join"),
+        stores=AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=ConversationStore(db_path, artifacts_dir=tmp_path / "artifacts"),
+        ),
+    )
 
 
 def _people(agent: SimpleNamespace, *people: tuple[str, PersonStanding, tuple[str, ...]]) -> None:

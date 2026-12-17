@@ -94,7 +94,7 @@ def turn_executor_for(subject) -> LLMTurnExecutor:
         model=lambda: getattr(subject, "_strands_agent", None),
         context=lambda: getattr(subject, "_context_engine", None),
         debug_dump=lambda: getattr(subject, "_context_debug_dump_plugin", None),
-        logger=getattr(subject, "_logger", None),
+        logger=getattr(subject, "logger", None),
         tasks=TurnTaskOperations(**task_operations),
         effects=TurnRuntimeEffects(
             **bind_async_operations(TurnRuntimeEffects, effect_operations)

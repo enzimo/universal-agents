@@ -588,7 +588,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
             await lead_bridge.handle_control_delivery(lead_deliv)
 
         # Wire schedule_store into team_services so C02 seeds STATE_HANDED_BACK on work.team!
-        env["custody_svc"].stores.schedule_store = store
+        env["custody_svc"]._schedule_store = store
         ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
         ts_deliv = _delivery_from_raw(
             env, frames[0][0], frames[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now

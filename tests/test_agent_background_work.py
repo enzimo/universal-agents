@@ -27,7 +27,23 @@ from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def _stopping_agent(**extra):
-    agent = SimpleNamespace(id="agent_stopping", team_id=None, paused=False, is_executing=False, main_lane_busy=False, should_exit=asyncio.Event(), _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(), _local_schedule_task=None, _self_refresh_task=None, _scheduler_task=None, logger=logging.getLogger("test_agent_background_work"), _refresh_self_agent_state=AsyncMock(), stores=AgentStoreRegistry(agent_state_store=None))
+    agent = SimpleNamespace(
+        id="agent_stopping",
+        team_id=None,
+        paused=False,
+        is_executing=False,
+        main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
+        should_exit=asyncio.Event(),
+        _pending_work_task=None,
+        _pending_work_timers=set(),
+        _owned_tasks=set(),
+        _local_schedule_task=None,
+        _self_refresh_task=None,
+        _scheduler_task=None,
+        logger=logging.getLogger("test_agent_background_work"),
+        _refresh_self_agent_state=AsyncMock(),
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
     agent._cancel_scheduler_pass = lambda: UniversalAgent._cancel_scheduler_pass(agent)
     for key, value in extra.items():
         setattr(agent, key, value)

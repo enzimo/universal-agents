@@ -618,6 +618,7 @@ async def test_fixed_message_runner_shared_firing_checks_inactive_owner_and_stop
 async def test_b13_prepare_install_records_zero_repair_anomalies_for_task_and_fixed_message() -> None:
     """C12 / B13: prepare_install applies verified inbound routing by design with 0 repair anomalies."""
     import logging
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
     from custom_agents.schedule_installation import prepare_install
     from custom_agents.task_operation_runtime import TaskOperationRuntime
     from custom_messages.contracts.routing_v1 import MessageHeader
@@ -629,8 +630,8 @@ async def test_b13_prepare_install_records_zero_repair_anomalies_for_task_and_fi
         name = "TeamLead"
         team_id = TEAM_EX
         named_agent_type = "TeamArchitect"
-        _logger = logging.getLogger("test_b13")
-        _conversation_store = None
+        logger = logging.getLogger("test_b13")
+        stores = AgentStoreRegistry()
         task_manager = SimpleNamespace(operations_runtime=TaskOperationRuntime())
 
         async def _record_runtime_repair_anomaly(self, event: str, *_args: Any, **_kwargs: Any) -> None:

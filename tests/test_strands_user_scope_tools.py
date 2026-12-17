@@ -77,7 +77,13 @@ class _FakeAgent:
     test_task_id = _FakeTaskManager.current_task_id
 
     def __init__(self, db_path: Path, canonical_user_id: str) -> None:
-        self._pinned_memory_repository = SqlitePinnedMemoryRepository(str(db_path))
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        import logging
+
+        self.logger = logging.getLogger("test.user_scope_tools")
+        self.stores = AgentStoreRegistry(
+            pinned_memory_repository=SqlitePinnedMemoryRepository(str(db_path)),
+        )
         self.task_manager = _FakeTaskManager(canonical_user_id)
         self.task_manager.storage_settings = resolve_storage_settings(
             {"backend": "sqlite", "sqlite": {"path": str(db_path)}}

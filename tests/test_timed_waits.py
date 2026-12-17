@@ -138,7 +138,16 @@ def _make_agent(
     tools: tuple[Any, ...] = (wait,),
     schedule_store: Any = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(id=AGENT_ID, team_id=TEST_TEAM, named_agent_type="Worker", task_manager=manager, timed_wait_limits=limits or TimedWaitLimits(), authorization_config={"enabled": auth_enabled}, tools=list(tools), stores=AgentStoreRegistry(schedule_store=schedule_store))
+    return SimpleNamespace(
+        id=AGENT_ID,
+        team_id=TEST_TEAM,
+        named_agent_type="Worker",
+        task_manager=manager,
+        timed_wait_limits=limits or TimedWaitLimits(),
+        authorization_config={"enabled": auth_enabled},
+        tools=list(tools),
+        stores=AgentStoreRegistry(schedule_store=schedule_store),
+    )
 
 
 # -- Pure rules (Unit 10) -------------------------------------------------------------------

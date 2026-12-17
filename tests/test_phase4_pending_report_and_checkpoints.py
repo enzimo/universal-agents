@@ -5,6 +5,7 @@ checkpoints + periodic task.progress (<= 5m), and cut-off deadline partial-resul
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -1725,6 +1726,7 @@ async def test_steering_rework_storage_failure_does_not_abort_hold_release_or_st
         id="researcher-2",
         team_id=TEAM,
         task_manager=tm,
+        logger=logging.getLogger("test.pending_report.c30"),
         _clock=clock,
         _worker_hold_registry=reg,
         _protocol1_work_bridge=bridge,

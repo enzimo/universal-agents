@@ -24,6 +24,7 @@ from typing import Any, Mapping, Optional
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.deferred_message_runtime import DeferredInboxOwner, DeferredMessageInbox
 from custom_agents.pending_report_runtime import (
     CUTOFF_DISCONNECT_GRACE_SECONDS,
@@ -952,6 +953,8 @@ def test_scenario_07_remote_installation_other_team_standin_and_outbox(tmp_path:
             team_id=TEAM,
             _work_ledger=ledger,
             _team_view_reader=_EmptyTeamView(),
+            stores=AgentStoreRegistry(),
+            logger=logging.getLogger("test.s7"),
             task_manager=SimpleNamespace(),
         )
         clock.advance(3600)

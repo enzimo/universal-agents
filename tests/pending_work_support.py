@@ -162,7 +162,7 @@ class DrainAgent:
         self.named_agent_type_queue_map: dict[str, str] = {}
         self.nats_max_deliver = 5
         self.paused = False
-        self._should_exit = asyncio.Event()
+        self.should_exit = asyncio.Event()
         self._pending_work_task: asyncio.Task | None = None
         self._pending_work_requested = False
         self._pending_work_failures = 0
@@ -174,14 +174,14 @@ class DrainAgent:
         self._parallel_lanes = ParallelLanes()
         self._running_turns: dict[Any, Any] = {}
         self._lease_loss_wind_down = None
-        self._logger = logging.getLogger("tests.pending_work_support")
+        self.logger = logging.getLogger("tests.pending_work_support")
         self.task_manager = FakeTaskManager()
         self.dispatched: list[str] = []
         self.deferred_inbox = DeferredMessageInbox(
             owner=DeferredInboxOwner(self.id, self.name, self.team_id, self.named_agent_type),
             repository=_Repository(),
             is_execution_cancelled=_false,
-            logger=self._logger,
+            logger=self.logger,
         )
         self._runtime_coordinator = idle_runtime_coordinator
 
@@ -280,7 +280,7 @@ def call_tool_on_agent_loop(agent: Any, tool: Any, *args: Any, **kwargs: Any) ->
         agent._runtime_loop = asyncio.get_running_loop()
         agent.should_exit = asyncio.Event()
         agent._owned_tasks = set()
-        if not hasattr(agent, "_logger"):
+        if not hasattr(agent, "logger"):
             agent.logger = logging.getLogger("tests.pending_work_support")
         try:
             return await asyncio.to_thread(tool, *args, **kwargs)

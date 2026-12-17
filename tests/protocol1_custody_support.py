@@ -1017,6 +1017,7 @@ def make_agent(
         _agent_id_by_name={"Researcher-1": "worker_1"},
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"},
         logger=logging.getLogger(f"test.{agent_id}"),
+        stores=AgentStoreRegistry(),
         _protocol1_work_bridge=bridge,
         _running_turns={},
         _stop_reasons_by_task_id={},
@@ -1052,11 +1053,32 @@ def make_real_agent(
 ) -> SimpleNamespace:
     tm = TaskManager(storage_settings=storage_settings)
     tm.set_owner_identity(agent_id, agent_id, TEAM, named_agent_type)
-    return SimpleNamespace(id=agent_id, name=agent_id, team_id=TEAM, named_agent_type=named_agent_type, is_team_lead=is_team_lead, same_role_runtime_takeover_enabled=True, task_manager=tm, logger=logging.getLogger(f"test.a4.{agent_id}"), deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(
+        id=agent_id,
+        name=agent_id,
+        team_id=TEAM,
+        named_agent_type=named_agent_type,
+        is_team_lead=is_team_lead,
+        same_role_runtime_takeover_enabled=True,
+        task_manager=tm,
+        logger=logging.getLogger(f"test.a4.{agent_id}"),
+        deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=TEAM),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
-        ), _recovery_retry_deadline_seconds=lambda: None, _protocol1_work_bridge=None, _active_turn_task_id=None, _active_turn_handle=None, should_exit=asyncio.Event(), _owned_tasks=set(), _send_task_error_response=AsyncMock(), stores=AgentStoreRegistry(conversation_store=None, schedule_store=None))
+        ),
+        _recovery_retry_deadline_seconds=lambda: None,
+        _protocol1_work_bridge=None,
+        _active_turn_task_id=None,
+        _active_turn_handle=None,
+        should_exit=asyncio.Event(),
+        _owned_tasks=set(),
+        _send_task_error_response=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            schedule_store=None,
+        ),
+    )
 
 
 def make_delivery(

@@ -1318,6 +1318,7 @@ def test_task_probe_preserves_requester_kinds_fixed_rule_1(tmp_path: Path) -> No
     fake_agent = SimpleNamespace(
         id="worker_1",
         team_id=TEAM,
+        logger=logging.getLogger("test.topology.probe"),
         task_manager=SimpleNamespace(
             _runtime_state_store=store,
             runtime_state_store=store,

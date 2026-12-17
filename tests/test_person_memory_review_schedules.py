@@ -485,7 +485,18 @@ def test_each_run_prepares_jobs_only_for_its_own_person(world) -> None:
     for person in (OLIVE, MIA):
         pinned.create_usermem(writer=SYSTEM_MEMORY_WRITER, canonical_user_id=person, fact_text=f"{person} private fact", capacity=10)
         _seed_stale_conversation(conversations, person)
-    reviewer = SimpleNamespace(id="memreview_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={"review": {"enabled": True, "stale_conversation_after_seconds": 60}}, logger=logging.getLogger("test"), stores=AgentStoreRegistry(memory_review_store=reviews, conversation_store=conversations, pinned_memory_repository=pinned))
+    reviewer = SimpleNamespace(
+        id="memreview_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={"review": {"enabled": True, "stale_conversation_after_seconds": 60}},
+        logger=logging.getLogger("test"),
+        stores=AgentStoreRegistry(
+            memory_review_store=reviews,
+            conversation_store=conversations,
+            pinned_memory_repository=pinned,
+        ),
+    )
 
     for person in (OLIVE, MIA):
         for schedule_id in (_usermem_id(person), _stale_id(person)):

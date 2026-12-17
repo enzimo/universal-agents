@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import apply_starter_profile
 from custom_agents import access_request_runtime, access_runtime
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.protocol1_control_work import DecodedAccessDecision
 from custom_agents.task_human_interaction_blockers import (
     ACCESS_REQUEST_BLOCKER,
@@ -154,6 +156,8 @@ def make_agent(
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
         should_exit=asyncio.Event(),
+        logger=logging.getLogger(f"test.{agent_type}"),
+        stores=AgentStoreRegistry(),
         _pending_work_task=None,
         _continue_pending_work=AsyncMock(),
     )

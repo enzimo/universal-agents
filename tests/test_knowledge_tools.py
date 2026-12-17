@@ -68,9 +68,15 @@ class _Agent:
     knowledge_config: dict = {}
 
     def __init__(self, db_path, *, signed_for: str | None, claimed: str = "") -> None:
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        import logging
+
         settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
-        self._knowledge_repository = create_knowledge_repository(settings)
-        self._pinned_memory_repository = SqlitePinnedMemoryRepository(str(db_path))
+        self.logger = logging.getLogger("test.knowledge_tools")
+        self.stores = AgentStoreRegistry(
+            knowledge_repository=create_knowledge_repository(settings),
+            pinned_memory_repository=SqlitePinnedMemoryRepository(str(db_path)),
+        )
         self.task_manager = _TaskManager(signed_for=signed_for, claimed=claimed or (signed_for or ""))
         self.task_manager.storage_settings = settings
         self.task_manager._db_path = str(db_path)

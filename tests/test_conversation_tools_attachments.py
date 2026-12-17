@@ -103,7 +103,16 @@ def _conversation_with(layout: InstanceLayout, files: list[UserTaskAttachment]) 
         owner_person_id=PERSON,
     )
     set_agent_ref(
-        SimpleNamespace(id="lead", team_id=TEAM, is_team_lead=True, authorization_config={"enabled": False}, task_manager=task_manager, instance_root=str(layout.root), test_task_id=TASK, stores=AgentStoreRegistry(conversation_store=store))
+        SimpleNamespace(
+            id="lead",
+            team_id=TEAM,
+            is_team_lead=True,
+            authorization_config={"enabled": False},
+            task_manager=task_manager,
+            instance_root=str(layout.root),
+            test_task_id=TASK,
+            stores=AgentStoreRegistry(conversation_store=store),
+        )
     )
 
 

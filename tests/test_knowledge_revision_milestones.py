@@ -361,7 +361,19 @@ def test_curator_tool_and_schedule_prompt_report_high_revision_pages_without_wak
     service = KnowledgeService(repo, settings=KnowledgeSettings(), clock=lambda: NOW)
     _write_n_revisions(service, _person(), "team/busy-guide", 25, title="Busy Guide")
 
-    curator = SimpleNamespace(id="curator_1", team_id=TEAM_ID, named_agent_type="KnowledgeCuratorAgent", name="Curator", knowledge_config={"enabled": True}, logger=None, task_manager=SimpleNamespace(storage_settings=storage), stores=AgentStoreRegistry(knowledge_repository=repo, pinned_memory_repository=None))
+    curator = SimpleNamespace(
+        id="curator_1",
+        team_id=TEAM_ID,
+        named_agent_type="KnowledgeCuratorAgent",
+        name="Curator",
+        knowledge_config={"enabled": True},
+        logger=None,
+        task_manager=SimpleNamespace(storage_settings=storage),
+        stores=AgentStoreRegistry(
+            knowledge_repository=repo,
+            pinned_memory_repository=None,
+        ),
+    )
 
     set_agent_ref(curator)
     try:

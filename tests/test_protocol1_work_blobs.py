@@ -1111,7 +1111,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             nc=SimpleNamespace(jetstream=lambda: checked_outbox_js),
         )
 
-        async def _on_host_loop(self, coro: Any) -> Any:
+        async def run_on_host_loop(self, coro: Any) -> Any:
             if asyncio.get_running_loop() is host_loop:
                 return await coro
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, host_loop))
@@ -1144,7 +1144,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
                 )
                 return {"outcome": res.outcome, "present": res.present, "message": res.message}
 
-            return await self._on_host_loop(_do())
+            return await self.run_on_host_loop(_do())
 
     try:
         chart_file = _alice_workspace_file(h, "two_loop.png", b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
@@ -1153,6 +1153,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             id=LEAD_ID,
             team_id=TEAM,
             is_team_lead=True,
+            logger=logging.getLogger("test.work_blobs.c58"),
             instance_root=str(h["config"].instance_root),
             instance_config_path=str(Path(h["config"].instance_root) / "instance_config.yaml"),
             task_manager=SimpleNamespace(

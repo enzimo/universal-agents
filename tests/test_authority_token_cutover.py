@@ -661,7 +661,21 @@ def _minimal_agent_for_admission(tmp_path: Path, storage: Any, *, is_team_lead: 
             return True
 
     logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None)
-    return SimpleNamespace(id=f"agent_{agent_type.lower()}", name=agent_type, team_id=tv.TEAM, named_agent_type=agent_type, is_team_lead=is_team_lead, access_role="", instance_root=str(tmp_path), authorization_config={"enabled": False}, task_manager=_TaskManager(), logger=logger, _ensure_request_timezone=lambda meta, **_: meta, _admitted=admitted, stores=AgentStoreRegistry(conversation_store=None))
+    return SimpleNamespace(
+        id=f"agent_{agent_type.lower()}",
+        name=agent_type,
+        team_id=tv.TEAM,
+        named_agent_type=agent_type,
+        is_team_lead=is_team_lead,
+        access_role="",
+        instance_root=str(tmp_path),
+        authorization_config={"enabled": False},
+        task_manager=_TaskManager(),
+        logger=logger,
+        _ensure_request_timezone=lambda meta, **_: meta,
+        _admitted=admitted,
+        stores=AgentStoreRegistry(conversation_store=None),
+    )
 
 
 def test_bootstrap_only_lead_host_admission_fetches_gateway_cert_on_demand_c12(

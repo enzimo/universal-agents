@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.task_v1 import Task
@@ -90,6 +91,7 @@ def _set_person_agent(
             task_manager=task_manager,
             instance_root=str(layout.root),
             workspace_dir=str(layout.workspaces_dir),
+            stores=AgentStoreRegistry(),
             _blob_store=blob_store,
             test_task_id="task_1",  # the tool calls are this task's turn
         )

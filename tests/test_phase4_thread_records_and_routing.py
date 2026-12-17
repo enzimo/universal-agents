@@ -1524,6 +1524,8 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         now=now_dt,
     )
 
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     fake_agent = SimpleNamespace(
         id="lead-1",
         name="TeamLead",
@@ -1531,6 +1533,7 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         is_team_lead=True,
         named_agent_type="TeamLead",
         task_manager=tm,
+        stores=AgentStoreRegistry(),
         logger=logging.getLogger("test.c16"),
     )
     fake_host = SimpleNamespace(

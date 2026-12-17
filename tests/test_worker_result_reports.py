@@ -163,7 +163,12 @@ async def test_report_terminal_state_keeps_its_original_signed_request_open(tmp_
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT state FROM change_requests WHERE request_id=?", (signed.bound_to.request_id,)).fetchone()[0] == "open"
     # Use the tools' verified actor, not an actor assembled from claimed identity.
-    facade = SimpleNamespace(id="lead", name="Lead", team_id="team", named_agent_type=TEAM_ARCHITECT_AGENT_TYPE, task_manager=lead, knowledge_config={}, stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(lead.storage_settings)))
+    facade = SimpleNamespace(
+        id="lead", name="Lead", team_id="team", named_agent_type=TEAM_ARCHITECT_AGENT_TYPE,
+        task_manager=lead, knowledge_config={},
+        logger=logging.getLogger("test.worker_result_reports"),
+        stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(lead.storage_settings)),
+    )
     lead.task_state.current_in_progress_task_id = "request"
     bind_task(lead.task_state.current_in_progress_task_id)
     saved = knowledge_service(facade).write(knowledge_actor(facade), "personal/notes", DraftInput(title="Notes", body="Still running."))

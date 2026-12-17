@@ -691,7 +691,13 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
     host = FakeSchedulerHost(scheduler, team=TEAM)
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
 
-    manager = SimpleNamespace(id=MANAGER_ID, team_id=TEAM, is_team_lead=True, task_manager=tasks, stores=AgentStoreRegistry(schedule_store=store))
+    manager = SimpleNamespace(
+        id=MANAGER_ID,
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tasks,
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
     worker = worker_agent(tasks, store, WORKER_ID)
     return SimpleNamespace(
         tasks=tasks,
@@ -710,7 +716,27 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
 
 
 def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> SimpleNamespace:
-    worker = SimpleNamespace(id=agent_id, name="researcher", team_id=TEAM, is_team_lead=False, named_agent_type=WORKER_TYPE, task_manager=tasks, schedule_workers={}, paused=False, is_executing=True, main_lane_busy=True, should_exit=asyncio.Event(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.worker"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=None))
+    worker = SimpleNamespace(
+        id=agent_id,
+        name="researcher",
+        team_id=TEAM,
+        is_team_lead=False,
+        named_agent_type=WORKER_TYPE,
+        task_manager=tasks,
+        schedule_workers={},
+        paused=False,
+        is_executing=True,  # queue the run instead of starting a model turn
+        main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
+        should_exit=asyncio.Event(),
+        _pending_work_task=None,
+        _continue_pending_work=AsyncMock(),
+        _ensure_request_timezone=lambda meta, top_level_request: meta,
+        logger=logging.getLogger("test.worker"),
+        stores=AgentStoreRegistry(
+            schedule_store=store,
+            conversation_store=None,
+        ),
+    )
     return worker
 
 
@@ -854,4 +880,16 @@ def access_agent(world, run) -> SimpleNamespace:
 
     access_runtime._runtime_access.cache_clear()
     bind_task(run.task.task_id)
-    return SimpleNamespace(id=WORKER_ID, name="researcher", team_id=TEAM, named_agent_type=WORKER_TYPE, is_team_lead=False, access_role="worker", authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)}, task_manager=world.tasks, instance_root=None, test_task_id=run.task.task_id, stores=AgentStoreRegistry(schedule_store=world.store))
+    return SimpleNamespace(
+        id=WORKER_ID,
+        name="researcher",
+        team_id=TEAM,
+        named_agent_type=WORKER_TYPE,
+        is_team_lead=False,
+        access_role="worker",
+        authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)},
+        task_manager=world.tasks,
+        instance_root=None,
+        test_task_id=run.task.task_id,
+        stores=AgentStoreRegistry(schedule_store=world.store),
+    )

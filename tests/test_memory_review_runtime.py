@@ -50,7 +50,17 @@ def _reviewer(memory_store: MemoryReviewStore, tmp_path: Path) -> SimpleNamespac
     """MemReviewAgent on a task for REVIEW_PERSON (resolving is limited to that person's jobs)."""
 
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
-    return SimpleNamespace(id="memreview_current", team_id="team_test", named_agent_type="MemReviewAgent", task_manager=SignedTaskManager(team_id="team_test", person_id=REVIEW_PERSON, storage_settings=storage), authorization_config={"enabled": False}, stores=AgentStoreRegistry(memory_review_store=memory_store, conversation_store=None))
+    return SimpleNamespace(
+        id="memreview_current",
+        team_id="team_test",
+        named_agent_type="MemReviewAgent",
+        task_manager=SignedTaskManager(team_id="team_test", person_id=REVIEW_PERSON, storage_settings=storage),
+        authorization_config={"enabled": False},
+        stores=AgentStoreRegistry(
+            memory_review_store=memory_store,
+            conversation_store=None,
+        ),
+    )
 
 
 def test_memory_review_eligibility_filters_by_trusted_fields_only() -> None:

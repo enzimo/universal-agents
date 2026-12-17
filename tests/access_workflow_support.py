@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from strands.interrupt import Interrupt, InterruptException, _InterruptState
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
 from custom_agents import change_approvals
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import ChangeProposalV1, contract_digest
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -98,6 +100,8 @@ def make_agent(
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
         should_exit=asyncio.Event(),
+        logger=logging.getLogger(f"test.{agent_type}"),
+        stores=AgentStoreRegistry(),
         _pending_work_task=None,
         _continue_pending_work=AsyncMock(),
         # Limits come from the instance configuration in production; the

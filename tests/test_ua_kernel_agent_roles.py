@@ -6,6 +6,8 @@ import logging
 from pathlib import Path
 from typing import cast
 
+import pytest
+
 from custom_agents.agent_host import AgentProcessHost
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
@@ -110,8 +112,10 @@ def test_archived_lineage_cache_eviction() -> None:
     assert cache.lookup("t4") == "arch-4"
 
 
-def test_lifecycle_callback_registry_deduplicates_and_isolates_failures() -> None:
-    """TaskLifecycleCallbackRegistry deduplicates registrations and isolates callback errors (C11)."""
+def test_lifecycle_callback_registry_deduplicates_and_isolates_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TaskLifecycleCallbackRegistry deduplicates registrations and isolates callback errors (C11, C15)."""
     registry = TaskLifecycleCallbackRegistry()
     seen: list[tuple[str, str]] = []
 
@@ -128,10 +132,17 @@ def test_lifecycle_callback_registry_deduplicates_and_isolates_failures() -> Non
     assert seen == [("t1", "completed")]
 
     custody_seen: list[str] = []
+
+    def bad_custody(_task_id: str) -> None:
+        raise RuntimeError("custody-boom")
+
+    registry.add_custody_confirmed_callback(bad_custody)
     registry.add_custody_confirmed_callback(custody_seen.append)
     registry.add_custody_confirmed_callback(custody_seen.append)
-    registry.run_custody_confirmed_callbacks("t2", logger=logging.getLogger("test.cb"))
+    with caplog.at_level(logging.ERROR):
+        registry.run_custody_confirmed_callbacks("t2")
     assert custody_seen == ["t2"]
+    assert "event=task_custody_confirmed_callback_failed" in caplog.text
 
     terminal_seen: list[tuple[str, str, str]] = []
     registry.add_terminal_callback(lambda tid, st, ts: terminal_seen.append((tid, str(st), ts)))

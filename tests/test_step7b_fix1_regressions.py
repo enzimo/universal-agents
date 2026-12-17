@@ -458,7 +458,22 @@ async def test_f1_error_response_preserves_custody_token_after_fail_task(tmp_pat
     async def _send_err(_t: Any, _h: Any, _m: Any, _msg: str, **kw: Any) -> None:
         captured.append(kw.get("custody_token"))
 
-    agent = SimpleNamespace(id="worker_1", team_id="team_f1", named_agent_type="Researcher", task_manager=tm, logger=logging.getLogger("test.f1"), _send_task_error_response=_send_err, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
+    agent = SimpleNamespace(
+        id="worker_1",
+        team_id="team_f1",
+        named_agent_type="Researcher",
+        task_manager=tm,
+        logger=logging.getLogger("test.f1"),
+        _send_task_error_response=_send_err,
+        _refresh_self_agent_state=AsyncMock(),
+        _notify_context_after_turn=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_summary_generator=None,
+            conversation_artifact_offloader=None,
+        ),
+    )
     await fail_task_after_turn_error(agent, "t_tok2", info, RuntimeError("boom"))
     assert captured == [2]
 
@@ -608,7 +623,13 @@ def test_f6_f17_invalid_settled_handback_quarantined_unsettled_closing_raises_an
     assert repo.interruption_count("team_f6", "t_bad") == 0
     stuck_tm = TaskManager(storage_settings=settings, db_path=str(settings.sqlite_path))
     stuck_tm.set_owner_identity("lead_1", "Lead", "team_f6", "TeamArchitect")
-    stuck_agent = SimpleNamespace(id="lead_1", team_id="team_f6", task_manager=stuck_tm, logger=logging.getLogger("test.f6.stuck"), stores=AgentStoreRegistry(schedule_store=SimpleNamespace(all_rows=lambda: [])))
+    stuck_agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_f6",
+        task_manager=stuck_tm,
+        logger=logging.getLogger("test.f6.stuck"),
+        stores=AgentStoreRegistry(schedule_store=SimpleNamespace(all_rows=lambda: [])),
+    )
     stuck = StuckTasks(stuck_agent, StuckTaskSettings())
     assert stuck.findings(NOW) == []
 
@@ -1511,8 +1532,22 @@ async def test_f16_scheduled_redispatch_defers_occurrence_takeover_until_confirm
     meta = MessageMeta(redispatch_notice=notice)
     task = Task(task_id="t_sched_f16", task_type=MessageMetaType.REQUEST, problem_statement="run")
     hdr = MessageHeader(from_agent_id="lead_1", to_routing_path="team_f16_Researcher")
-    loser = SimpleNamespace(id="worker_loser", team_id="team_f16", task_manager=tm_loser, _worker_launch=None, logger=logging.getLogger("test.f16.loser"), stores=AgentStoreRegistry(schedule_store=store))
-    winner = SimpleNamespace(id="worker_winner", team_id="team_f16", task_manager=tm_winner, _worker_launch=None, logger=logging.getLogger("test.f16.winner"), stores=AgentStoreRegistry(schedule_store=store))
+    loser = SimpleNamespace(
+        id="worker_loser",
+        team_id="team_f16",
+        task_manager=tm_loser,
+        _worker_launch=None,
+        logger=logging.getLogger("test.f16.loser"),
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
+    winner = SimpleNamespace(
+        id="worker_winner",
+        team_id="team_f16",
+        task_manager=tm_winner,
+        _worker_launch=None,
+        logger=logging.getLogger("test.f16.winner"),
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
 
     assert await apply_redispatch_notice(loser, task.task_id, meta, defer_scheduled_takeover=True) is True
     assert await apply_redispatch_notice(winner, task.task_id, meta, defer_scheduled_takeover=True) is True
@@ -1625,9 +1660,18 @@ async def test_c54_overtaken_scheduled_rerun_closes_claimed_custody_terminal(
 
     closed_locally: list[str] = []
     fake_coord = SimpleNamespace(_awaiting_meta={}, record_task_closed=lambda tid: closed_locally.append(tid))
-    worker = SimpleNamespace(id="worker_winner", team_id="team_c54", task_manager=tm, _worker_launch=None, _protocol1_work_bridge=SimpleNamespace(
+    worker = SimpleNamespace(
+        id="worker_winner",
+        team_id="team_c54",
+        task_manager=tm,
+        _worker_launch=None,
+        _protocol1_work_bridge=SimpleNamespace(
             send_delegated_task_result=_send_delegated_result, custody_coordinator=fake_coord
-        ), _protocol1_custody_coordinator=fake_coord, logger=logging.getLogger("test.c54"), stores=AgentStoreRegistry(schedule_store=store))
+        ),
+        _protocol1_custody_coordinator=fake_coord,
+        logger=logging.getLogger("test.c54"),
+        stores=AgentStoreRegistry(schedule_store=store),
+    )
 
     coord = Protocol1CustodyCoordinator(
         task_manager=tm,
@@ -2386,7 +2430,23 @@ async def test_c57_f1_all_failure_paths_preserve_custody_token_2(
     async def _cap_wdog(_t: Any, _h: Any, _m: Any, _msg: str, *, custody_token: Optional[int] = None) -> None:
         wdog_tokens.append(custody_token)
 
-    wdog_agent = SimpleNamespace(id="w1", name="W1", team_id="team_f1", named_agent_type="Researcher", task_manager=tm, logger=logging.getLogger("test.c57.f1.wdog"), _notify_context_after_turn=AsyncMock(), _send_task_error_response=_cap_wdog, _finalize_conversation_turn=AsyncMock(), stores=AgentStoreRegistry(conversation_summary_generator=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_store=None))
+    wdog_agent = SimpleNamespace(
+        id="w1",
+        name="W1",
+        team_id="team_f1",
+        named_agent_type="Researcher",
+        task_manager=tm,
+        logger=logging.getLogger("test.c57.f1.wdog"),
+        _notify_context_after_turn=AsyncMock(),
+        _send_task_error_response=_cap_wdog,
+        _finalize_conversation_turn=AsyncMock(),
+        stores=AgentStoreRegistry(
+            conversation_summary_generator=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_store=None,
+        ),
+    )
     await _fail_subtask_and_reconcile_parent(
         wdog_agent,
         parent_task_id="t_parent_f1",
@@ -2756,7 +2816,14 @@ async def test_c57_f23_runtime_handback_lock_serializes_concurrent_processing(
         return 1
 
     monkeypatch.setattr(whr, "_publish_redispatch", _slow_publish)
-    lead = SimpleNamespace(id="lead_1", team_id="team_f23_lock", is_team_lead=True, task_manager=tm, logger=logging.getLogger("test.c57.f23"), stores=AgentStoreRegistry(schedule_store=None))
+    lead = SimpleNamespace(
+        id="lead_1",
+        team_id="team_f23_lock",
+        is_team_lead=True,
+        task_manager=tm,
+        logger=logging.getLogger("test.c57.f23"),
+        stores=AgentStoreRegistry(schedule_store=None),
+    )
 
     t1 = asyncio.create_task(whr._process_safely(lead, repo, hb))
     await asyncio.wait_for(entered.wait(), timeout=2.0)

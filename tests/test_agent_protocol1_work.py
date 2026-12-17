@@ -3116,7 +3116,13 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
 
     # 8. Defense-in-depth: _handle_task_query_for_parent discards AGENT_REQUESTER response on a USER_REQUESTER task.
     before_queries = len(task_manager.get_task_queries("task_owner_root_1"))
-    fake_runtime_agent = SimpleNamespace(id="lead", task_manager=task_manager, logger=logging.getLogger("test.f3.runtime"), _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False), stores=AgentStoreRegistry(conversation_store=None))
+    fake_runtime_agent = SimpleNamespace(
+        id="lead",
+        task_manager=task_manager,
+        logger=logging.getLogger("test.f3.runtime"),
+        _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
+        stores=AgentStoreRegistry(conversation_store=None),
+    )
     await _handle_task_query_for_parent(
         fake_runtime_agent,
         task_query_msg=TaskQuery(

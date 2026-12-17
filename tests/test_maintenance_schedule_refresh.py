@@ -294,7 +294,19 @@ def _escalation_for(world, *, task_id: str = ESCALATION_TASK) -> tuple[Any, Any]
     meta.requester_type = RequesterType.AGENT_REQUESTER
     meta.manager_escalation = ManagerEscalationContext(escalation_type="worker_result")
     tasks = world.tasks
-    lead = SimpleNamespace(id="agent-TeamArchitect", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, is_team_lead=True, access_role="worker", authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)}, task_manager=tasks, instance_root=None, test_task_id=task_id, stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store))
+    lead = SimpleNamespace(
+        id="agent-TeamArchitect",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        access_role="worker",
+        authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+        task_manager=tasks,
+        instance_root=None,
+        test_task_id=task_id,
+        stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store),
+    )
     admitted = sign_system_escalation(lead, meta, task_id=task_id)
     tasks.add_task(Task(task_id=task_id, task_type=MessageMetaType.REQUEST), MessageHeader(), admitted, owner_person_id=None)
     return admitted, lead

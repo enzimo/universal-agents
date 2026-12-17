@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -371,6 +372,7 @@ def test_selective_attachment_labels_allocate_on_answer_and_result_and_filter_de
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
+        logger=logging.getLogger("test.pass_by_ref.lead"),
         task_manager=SimpleNamespace(runtime_state_store=repo),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
@@ -587,6 +589,7 @@ def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
+        logger=logging.getLogger("test.pass_by_ref.lead"),
         task_manager=SimpleNamespace(runtime_state_store=repo),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")
@@ -890,6 +893,7 @@ def test_c22_oversized_delegation_and_open_forward_subtask_fail_during_turn_vali
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
+        logger=logging.getLogger("test.pass_by_ref.lead"),
         task_manager=SimpleNamespace(runtime_state_store=repo),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _agent: "person:alice")

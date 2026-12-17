@@ -314,15 +314,15 @@ class TaskLifecycleCallbackRegistry:
     def run_custody_confirmed_callbacks(
         self, task_id: str, *, logger: logging.Logger | None = None
     ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
         for callback in tuple(self._custody_confirmed_callbacks):
             try:
                 callback(task_id)
             except Exception:
-                if logger is not None:
-                    logger.exception(
-                        "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
-                        task_id,
-                    )
+                active_logger.exception(
+                    "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
+                    task_id,
+                )
 
     def add_terminal_callback(self, callback: Callable[[str, Any, str], None]) -> None:
         if callback not in self._terminal_callbacks:

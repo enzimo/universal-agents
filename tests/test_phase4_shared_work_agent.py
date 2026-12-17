@@ -3422,7 +3422,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     f13_agent._protocol1_work_bridge = object()
     f13_agent.should_exit = asyncio.Event()
     f13_agent._owned_tasks = set()
-    f13_agent._logger = logging.getLogger("test_f13")
+    f13_agent.logger = logging.getLogger("test_f13")
     try:
         set_agent_ref(f13_agent)  # type: ignore[arg-type]
         with task_work("req_f13"):

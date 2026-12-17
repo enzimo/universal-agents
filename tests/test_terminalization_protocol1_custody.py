@@ -176,12 +176,42 @@ def _fake_agent(
     custody_repo: TeamCustodyRepository | None = None,
     bridge: Any = None,
 ) -> Any:
-    return SimpleNamespace(id=agent_id, name=agent_id, team_id=team_id, named_agent_type="TeamArchitect", is_team_lead=True, task_manager=mgr, deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(
+        id=agent_id,
+        name=agent_id,
+        team_id=team_id,
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        task_manager=mgr,
+        deferred_inbox=SimpleNamespace(
             restore=AsyncMock(return_value=0),
             clear=AsyncMock(),
             stored_team_id=AsyncMock(return_value=None),
             messages=[],
-        ), same_role_runtime_takeover_enabled=True, main_lane_busy=False, is_executing=False, logger=logging.getLogger(f"test.{agent_id}"), _finalize_conversation_turn=AsyncMock(), _notify_context_after_turn=AsyncMock(), _send_task_error_response=AsyncMock(), _schedule_after_action_report_batch_review=AsyncMock(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _recovery_retry_deadline_seconds=lambda: None, _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None, should_exit=SimpleNamespace(is_set=lambda: False), _protocol1_work_bridge=bridge, _team_custody_repository=custody_repo, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None, schedule_store=SimpleNamespace(worker_records=None, get_earliest_fire_time=lambda **_kw: None)))
+        ),
+        same_role_runtime_takeover_enabled=True,
+        main_lane_busy=False,
+        is_executing=False,
+        logger=logging.getLogger(f"test.{agent_id}"),
+        _finalize_conversation_turn=AsyncMock(),
+        _notify_context_after_turn=AsyncMock(),
+        _send_task_error_response=AsyncMock(),
+        _schedule_after_action_report_batch_review=AsyncMock(),
+        _pending_work_task=None,
+        _continue_pending_work=AsyncMock(),
+        _recovery_retry_deadline_seconds=lambda: None,
+        _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
+        should_exit=SimpleNamespace(is_set=lambda: False),
+        _protocol1_work_bridge=bridge,
+        _team_custody_repository=custody_repo,
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+            schedule_store=SimpleNamespace(worker_records=None, get_earliest_fire_time=lambda **_kw: None),
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

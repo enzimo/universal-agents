@@ -47,7 +47,7 @@ def agent(tmp_path, request):
         is_team_lead=request.param,
         task_manager=manager,
         team_comms=_CaptureComms(),
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
         _stop_reasons_by_task_id={},
         _strands_agent=SimpleNamespace(),
         _finalize_conversation_turn=AsyncMock(),

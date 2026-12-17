@@ -174,7 +174,28 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def agent(
         agent_type: str, *, role: str = "system", task_id: str = MAINTENANCE_TASK, lead: bool = False
     ) -> SimpleNamespace:
-        return SimpleNamespace(id=f"agent-{agent_type}", name=agent_type, named_agent_type=agent_type, team_id=TEAM, is_team_lead=lead, access_role=role, authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)}, task_manager=tasks, instance_root=str(layout.root), workspace_dir=str(layout.workspaces_dir), test_task_id=task_id, _scheduler_wake=None, named_agent_type_queue_map={}, team_comms=None, logger=logging.getLogger(f"test.{agent_type}"), stores=AgentStoreRegistry(schedule_store=schedules, memory_review_store=reviews, conversation_store=None))
+        return SimpleNamespace(
+            id=f"agent-{agent_type}",
+            name=agent_type,
+            named_agent_type=agent_type,
+            team_id=TEAM,
+            is_team_lead=lead,
+            access_role=role,
+            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
+            task_manager=tasks,
+            instance_root=str(layout.root),
+            workspace_dir=str(layout.workspaces_dir),
+            test_task_id=task_id,
+            _scheduler_wake=None,
+            named_agent_type_queue_map={},
+            team_comms=None,
+            logger=logging.getLogger(f"test.{agent_type}"),
+            stores=AgentStoreRegistry(
+                schedule_store=schedules,
+                memory_review_store=reviews,
+                conversation_store=None,
+            ),
+        )
 
     yield SimpleNamespace(
         layout=layout,

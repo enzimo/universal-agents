@@ -437,6 +437,7 @@ async def test_real_strands_agent_streaming_tool_call_unifies_proposed_allowed_s
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
         emit_telemetry_action=captured_actions.append,
     )
     hook = AccessDecisionHook(ua_agent)
@@ -538,6 +539,7 @@ async def test_access_hook_emits_proposed_and_failed_for_unknown_tool_and_earlie
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
         emit_telemetry_action=captured.append,
     )
     hook = AccessDecisionHook(ua_agent)
@@ -691,6 +693,7 @@ async def test_concurrent_sibling_tool_calls_both_keep_completed_records(
         team_id="team_real",
         named_agent_type="ResearchAgent",
         task_manager=tm,
+        logger=logging.getLogger("test.telemetry.worker"),
         emit_telemetry_action=captured.append,
     )
     hook = AccessDecisionHook(ua_agent)

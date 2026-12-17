@@ -23,7 +23,7 @@ def agent(tmp_path):
     agent = TurnHost(
         id="lead", name="Lead", team_id="team", is_team_lead=True,
         task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger(__name__), _stop_reasons_by_task_id={},
+        logger=logging.getLogger(__name__), _stop_reasons_by_task_id={},
         _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={},
     )
     agent._consume_stop_reason = lambda task_id: agent._stop_reasons_by_task_id.pop(task_id, None)

@@ -389,7 +389,39 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
         )
         from unittest.mock import AsyncMock
 
-        worker_agent_stub = SimpleNamespace(id=WORKER1_AGENT_ID, name="Researcher-2", team_id=TEAM, named_agent_type=POOL_TYPE, is_team_lead=False, task_manager=worker_tm, logger=logging.getLogger("test.live.7b.worker.stop"), _protocol1_control_coordinator=worker_control, _protocol1_custody_coordinator=worker_coord, _team_custody_repository=custody_repo, _protocol1_work_bridge=None, team_comms=None, deferred_inbox=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
+        worker_agent_stub = SimpleNamespace(
+            id=WORKER1_AGENT_ID,
+            name="Researcher-2",
+            team_id=TEAM,
+            named_agent_type=POOL_TYPE,
+            is_team_lead=False,
+            task_manager=worker_tm,
+            logger=logging.getLogger("test.live.7b.worker.stop"),
+            _protocol1_control_coordinator=worker_control,
+            _protocol1_custody_coordinator=worker_coord,
+            _team_custody_repository=custody_repo,
+            _protocol1_work_bridge=None,
+            team_comms=None,
+            deferred_inbox=None,
+            _active_turn_registry=None,
+            _refresh_self_agent_state=AsyncMock(),
+            _notify_context_after_turn=AsyncMock(),
+            _finalize_conversation_turn=AsyncMock(),
+            named_agent_type_queue_map={},
+            _agent_id_by_name={},
+            _stop_reasons_by_task_id={},
+            _stop_reply_owner_counts={},
+            _pending_proactive_task_steering={},
+            _running_turns={},
+            _active_tasks=set(),
+            _owned_tasks=set(),
+            stores=AgentStoreRegistry(
+                conversation_store=None,
+                conversation_compactor=None,
+                conversation_summary_generator=None,
+                conversation_artifact_offloader=None,
+            ),
+        )
         lead_replay = Protocol1ReplayLedger(
             StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lr.db"))),
             receiver_scope=f"lead:{TEAM}",

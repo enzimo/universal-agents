@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from custom_tools.runtime_context import TaskWork
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.control_runtime import consume_handback_interrupt
 from custom_agents.custody_loss import custody_moved, install_custody_listeners
 from custom_agents.sdk.strands.turn_tool_stop import CUSTODY_LOST_REASON
@@ -28,6 +29,7 @@ def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
     return SimpleNamespace(
         id="worker_a",
         logger=logging.getLogger("custody-release-test"),
+        stores=AgentStoreRegistry(),
         task_manager=manager,
         deferred_inbox=SimpleNamespace(on_custody_lost=None),
         # The turn running now (custom_agents.turn_registry), by its asyncio task.

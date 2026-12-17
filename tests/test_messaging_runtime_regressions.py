@@ -23,7 +23,12 @@ from custom_agents.agent_runtime_state import AgentStoreRegistry
 def test_live_refresh_without_target_asks_each_matching_agent(monkeypatch):
     status = AgentStatus(self_id="worker", team_id="team", name="Worker", agent_role="Researcher", named_agent_type="ResearchAgent", status_type=MessageMetaType.RESPONSE, is_paused=False, is_busy=False)
     asked = []
-    agent = SimpleNamespace(id="lead", team_id="team", name="Lead", role="Manager", named_agent_type="TeamArchitect", paused=False, is_executing=False, task_manager=SimpleNamespace(current_task_id=None), _agent_id_by_name={}, stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: [status])))
+    agent = SimpleNamespace(
+        id="lead", team_id="team", name="Lead", role="Manager", named_agent_type="TeamArchitect", paused=False, is_executing=False,
+        task_manager=SimpleNamespace(current_task_id=None),
+        _agent_id_by_name={},
+        stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: [status])),
+    )
 
     async def ask_agent(asker, kind, body, target, *, timeout=None):
         asked.append((asker.id, kind, body, target))
@@ -55,7 +60,9 @@ def test_live_status_asks_every_agent_at_once_and_keeps_each_answer_apart(monkey
     rows = [AgentStatus(self_id=agent_id, team_id="team", name=agent_id, agent_role="Researcher",
                         named_agent_type="ResearchAgent", status_type=MessageMetaType.RESPONSE, is_paused=False,
                         is_busy=False) for agent_id in ("answers", "breaks", "hangs")]
-    agent = SimpleNamespace(id="lead", team_id="team", _agent_id_by_name={}, stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: rows)))
+    agent = SimpleNamespace(id="lead", team_id="team", _agent_id_by_name={},
+                            stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: rows)),
+                        )
     waits = []
 
     async def ask_agent(asker, kind, body, target, *, timeout=None):
@@ -96,7 +103,9 @@ def test_live_status_says_why_when_this_process_cannot_ask(monkeypatch):
     rows = [AgentStatus(self_id="worker", team_id="team", name="worker", agent_role="Researcher",
                         named_agent_type="ResearchAgent", status_type=MessageMetaType.RESPONSE, is_paused=False,
                         is_busy=False)]
-    agent = SimpleNamespace(id="lead", team_id="team", _agent_id_by_name={}, stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: rows)))
+    agent = SimpleNamespace(id="lead", team_id="team", _agent_id_by_name={},
+                            stores=AgentStoreRegistry(agent_state_store=SimpleNamespace(query=lambda filters: rows)),
+                        )
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", None)
     monkeypatch.setattr(agent_management, "get_agent_ref", lambda: agent)
     monkeypatch.setattr(agent_management, "_run_agent_coroutine",

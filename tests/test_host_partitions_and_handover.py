@@ -397,6 +397,8 @@ def _make_fake_agent(
         "model_fields_set": set(),
         "_worker_launch": None,
         "_runtime_loop": asyncio.get_running_loop(),
+        "should_exit": asyncio.Event(),
+        "logger": logging.getLogger(f"test.{agent_id}"),
         "_recovered_previous_agent_ids": [],
     }
     if tm is not None:
@@ -1863,6 +1865,7 @@ async def test_f1_f3_hold_session_waits_for_jwt_rotation_and_kv_refresh_with_ato
         _protocol1_identity_lock=id_lock,
         _runtime_identity_renaming=True,
         _runtime_identity_frozen=False,
+        should_exit=asyncio.Event(),
         _runtime_loop=asyncio.get_running_loop(),
     )
 
@@ -2010,6 +2013,7 @@ async def test_c11_c12_credential_wait_failure_closes_session_records_refusal_bl
     caplog.clear()
     stuck_agent = SimpleNamespace(
         id="agent_stuck_rename",
+        should_exit=asyncio.Event(),
         _protocol1_identity_lock=threading.Lock(),
         _runtime_identity_renaming=True,
         _runtime_identity_frozen=False,

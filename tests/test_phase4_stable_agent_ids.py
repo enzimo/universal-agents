@@ -757,7 +757,19 @@ def test_c13_idle_sibling_startup_takeover_defers_to_restarting_stable_worker(
             deferred_filtered.append(list(eligible))
             return bool(eligible)
 
-    sibling_w1 = SimpleNamespace(id=w1_id, team_id=TEAM, named_agent_type="Researcher", schedule_maintenance={}, _recovered_previous_agent_ids=(), logger=logging.getLogger("test.c13"), started_at=now_utc, should_exit=asyncio.Event(), deferred_inbox=_FakeDeferredInbox(), task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})), stores=AgentStoreRegistry(agent_state_store=state_store))
+    sibling_w1 = SimpleNamespace(
+        id=w1_id,
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        schedule_maintenance={},
+        _recovered_previous_agent_ids=(),
+        logger=logging.getLogger("test.c13"),
+        started_at=now_utc,
+        should_exit=asyncio.Event(),
+        deferred_inbox=_FakeDeferredInbox(),
+        task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})),
+        stores=AgentStoreRegistry(agent_state_store=state_store),
+    )
 
     with caplog.at_level(logging.INFO):
         restored_by_sibling = asyncio.run(_restore_saved_tasks(sibling_w1, same_role_takeover_enabled=True))
@@ -953,7 +965,22 @@ def test_c16_overnight_restart_defers_startup_takeover_and_allows_post_grace_orp
             deferred_filtered.append(list(eligible))
             return bool(eligible)
 
-    sibling = SimpleNamespace(id=sibling_id, name="Researcher", team_id=TEAM, named_agent_type="Researcher", is_team_lead=False, started_at=boot_now, schedule_maintenance={}, _runtime_state_store=store, logger=logging.getLogger("test.c16.sibling"), _agent_liveness_owner_gone_after_seconds=600.0, _recovered_previous_agent_ids=(), deferred_inbox=_FakeDeferredInbox(), task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})), stores=AgentStoreRegistry(agent_state_store=state_store))
+    sibling = SimpleNamespace(
+        id=sibling_id,
+        name="Researcher",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        is_team_lead=False,
+        started_at=boot_now,
+        schedule_maintenance={},
+        _runtime_state_store=store,
+        logger=logging.getLogger("test.c16.sibling"),
+        _agent_liveness_owner_gone_after_seconds=600.0,
+        _recovered_previous_agent_ids=(),
+        deferred_inbox=_FakeDeferredInbox(),
+        task_manager=SimpleNamespace(operations_runtime=_OpsRuntime(), runtime_state_store=store, storage_settings=settings, runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state=lambda: None, restore_runtime_state_for_owner_ids=lambda ids: adopted_owners.append(list(ids)) or {"task_count": 1})),
+        stores=AgentStoreRegistry(agent_state_store=state_store),
+    )
 
     # Idle sibling reaches startup recovery first: must NOT steal the 8-hour-old active stable owner's task or deferred inbox.
     assert asyncio.run(_restore_saved_tasks(sibling, same_role_takeover_enabled=True)) is None
@@ -1186,13 +1213,23 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
 
     now = datetime.now(timezone.utc)
     takeover_launch_id = launch_id_for(TEAM, owner_person, takeover_request_id(dead_worker_id, 1))
-    replacement = SimpleNamespace(id="rep_worker_f1", team_id=TEAM, named_agent_type="Researcher", _worker_launch=SimpleNamespace(
+    replacement = SimpleNamespace(
+        id="rep_worker_f1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=SimpleNamespace(
             launch_id=takeover_launch_id,
             source="delegation",
             owner_canonical_user_id=owner_person,
-        ), started_at=now, logger=logging.getLogger("test.f1.replacement"), _recovered_previous_agent_ids=[], task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+        ),
+        started_at=now,
+        logger=logging.getLogger("test.f1.replacement"),
+        _recovered_previous_agent_ids=[],
+        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids), "top_level_task_ids": ["task_dead_f1"]}
-            ))), stores=AgentStoreRegistry(agent_state_store=None))
+            ))),
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
 
     # Takeover replacement aimed at dead_worker_id MUST NOT apply own-start grace.
     assert (
@@ -1205,13 +1242,22 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
     # C31: Pool, schedule, and manual launched workers MUST still defer across long overnight
     # downtime (preserving C13/C16 so a pool worker cannot steal a restarting configured worker's work).
     for non_takeover_source in ("pool", "schedule", "manual"):
-        launched_peer = SimpleNamespace(id=f"{non_takeover_source}_worker_c31", team_id=TEAM, named_agent_type="Researcher", _worker_launch=SimpleNamespace(
+        launched_peer = SimpleNamespace(
+            id=f"{non_takeover_source}_worker_c31",
+            team_id=TEAM,
+            named_agent_type="Researcher",
+            _worker_launch=SimpleNamespace(
                 launch_id=launch_id_for(TEAM, owner_person, f"{non_takeover_source}_req_1"),
                 source=non_takeover_source,
                 owner_canonical_user_id=owner_person,
-            ), started_at=now, logger=logging.getLogger(f"test.c31.{non_takeover_source}"), task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+            ),
+            started_at=now,
+            logger=logging.getLogger(f"test.c31.{non_takeover_source}"),
+            task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                     adopted_owners.extend(oids) or {"task_count": len(oids)}
-                ))), stores=AgentStoreRegistry(agent_state_store=None))
+                ))),
+            stores=AgentStoreRegistry(agent_state_store=None),
+        )
         assert (
             is_restarting_active_stable_agent(
                 launched_peer, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
@@ -1220,11 +1266,20 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
         )
 
     # Configured startup worker without _worker_launch still preserves startup grace (C16).
-    startup_peer = SimpleNamespace(id="peer_worker_f1", team_id=TEAM, named_agent_type="Researcher", _worker_launch=None, started_at=now, logger=logging.getLogger("test.f1.peer"), task_manager=SimpleNamespace(
+    startup_peer = SimpleNamespace(
+        id="peer_worker_f1",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=None,
+        started_at=now,
+        logger=logging.getLogger("test.f1.peer"),
+        task_manager=SimpleNamespace(
             _db_path=str(tmp_path / "f1_takeover.db"),
             storage_settings=_storage_settings(tmp_path, "f1_takeover.db"),
             runtime_state_store=store,
-        ), stores=AgentStoreRegistry(agent_state_store=None))
+        ),
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
     assert (
         is_restarting_active_stable_agent(
             startup_peer, dead_worker_id, updated_at=old_time, now=now, startup_recovery=True
@@ -1245,13 +1300,23 @@ def test_f1_replacement_worker_takes_over_dead_configured_worker_without_startup
     monkeypatch.setattr("custom_agents.runtime_recovery._recovery_now", lambda _a: now)
 
     # Pool worker running _take_over_saved_tasks adopts NOTHING (defers to active stable worker).
-    pool_worker = SimpleNamespace(id="pool_worker_c31_exec", team_id=TEAM, named_agent_type="Researcher", _worker_launch=SimpleNamespace(
+    pool_worker = SimpleNamespace(
+        id="pool_worker_c31_exec",
+        team_id=TEAM,
+        named_agent_type="Researcher",
+        _worker_launch=SimpleNamespace(
             launch_id=launch_id_for(TEAM, owner_person, "pool_work_1"),
             source="pool",
             owner_canonical_user_id=owner_person,
-        ), started_at=now, logger=logging.getLogger("test.c31.pool_exec"), _recovered_previous_agent_ids=[], task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
+        ),
+        started_at=now,
+        logger=logging.getLogger("test.c31.pool_exec"),
+        _recovered_previous_agent_ids=[],
+        task_manager=SimpleNamespace(_db_path=str(tmp_path / "f1_takeover.db"), storage_settings=_storage_settings(tmp_path, "f1_takeover.db"), runtime_state_store=store, operations_runtime=_OpsRuntime(), runtime_snapshot_coordinator=SimpleNamespace(restore_runtime_state_for_owner_ids=lambda oids: (
                 adopted_owners.extend(oids) or {"task_count": len(oids)}
-            ))), stores=AgentStoreRegistry(agent_state_store=None))
+            ))),
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
     assert asyncio.run(_take_over_saved_tasks(pool_worker)) is None
     assert adopted_owners == []
 

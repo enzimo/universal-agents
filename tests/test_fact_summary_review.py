@@ -182,7 +182,20 @@ def _reviewer_agent(
     person_id: str = PERSON_A,
 ) -> SimpleNamespace:
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
-    return SimpleNamespace(id="memreview_worker_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage), authorization_config={"enabled": False}, stores=AgentStoreRegistry(memory_review_store=review_store, pinned_memory_repository=pinned_repo, conversation_store=None))
+    return SimpleNamespace(
+        id="memreview_worker_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage),
+        authorization_config={"enabled": False},
+        logger=logging.getLogger("test.fact_summary_review.reviewer"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            pinned_memory_repository=pinned_repo,
+            conversation_store=None,
+        ),
+    )
 
 
 def _enqueue_summary(
@@ -807,7 +820,18 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
     assert 'notify_user(target=' not in prompt
 
     # 2. Verify stale-conversation scheduled review picks up PERSON_A's pending fact_summary job only (not PERSON_B's).
-    reviewer_for_schedule = SimpleNamespace(id="memreview_sched_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_schedule_pickup"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=None, pinned_memory_repository=pinned_repo))
+    reviewer_for_schedule = SimpleNamespace(
+        id="memreview_sched_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        logger=logging.getLogger("test_schedule_pickup"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=None,
+            pinned_memory_repository=pinned_repo,
+        ),
+    )
     scheduled_msg = ScheduledMessage(
         schedule_id="sched_stale_alpha",
         schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}_{PERSON_A}",
@@ -1285,7 +1309,18 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
     task_mgr = SignedTaskManager(person_id=PERSON_A, team_id=TEAM, storage_settings=storage)
     task_mgr.operations_runtime = SimpleNamespace(run_sync=lambda fn, *args, **kwargs: fn(*args, **kwargs))
-    lead_agent = SimpleNamespace(id="lead_1", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, task_manager=task_mgr, logger=logging.getLogger("test_c22_tools"), stores=AgentStoreRegistry(conversation_store=store, conversation_compactor=compactor))
+    lead_agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        named_agent_type="TeamArchitect",
+        team_id=TEAM,
+        task_manager=task_mgr,
+        logger=logging.getLogger("test_c22_tools"),
+        stores=AgentStoreRegistry(
+            conversation_store=store,
+            conversation_compactor=compactor,
+        ),
+    )
     set_agent_ref(lead_agent)
     try:
         summary_payload = json.loads(get_conversation_summary(conversation_id=conv_id))
@@ -1393,7 +1428,18 @@ def test_unresolved_fact_summary_and_conversation_window_jobs_fail_at_pickup_cap
         payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
         interval_ms=3_600_000,
     )
-    fake_mem = SimpleNamespace(id="mem_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_f1_pickup"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=conv_store, pinned_memory_repository=pinned_repo))
+    fake_mem = SimpleNamespace(
+        id="mem_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        logger=logging.getLogger("test_f1_pickup"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=conv_store,
+            pinned_memory_repository=pinned_repo,
+        ),
+    )
 
     fs_picked: list[bool] = []
     cw_picked: list[bool] = []
@@ -2338,7 +2384,18 @@ def test_expired_claimed_review_jobs_fail_at_pickup_cap_over_ticks(
         payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
         interval_ms=3_600_000,
     )
-    fake_mem = SimpleNamespace(id="mem_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_f1_expired_claim"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=conv_store, pinned_memory_repository=pinned_repo))
+    fake_mem = SimpleNamespace(
+        id="mem_1",
+        team_id=TEAM,
+        named_agent_type="MemReviewAgent",
+        memory_config={},
+        logger=logging.getLogger("test_f1_expired_claim"),
+        stores=AgentStoreRegistry(
+            memory_review_store=review_store,
+            conversation_store=conv_store,
+            pinned_memory_repository=pinned_repo,
+        ),
+    )
 
     fs_picked: list[bool] = []
     cw_picked: list[bool] = []

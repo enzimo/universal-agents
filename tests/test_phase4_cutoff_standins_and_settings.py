@@ -1217,12 +1217,15 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
             ),
         ),
     )
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     agent = SimpleNamespace(
         id="lead-1",
         team_id="team-cut",
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=repo),
         agent_settings={"unreachable_overdue_seconds": 86_400},
+        stores=AgentStoreRegistry(),
         logger=logging.getLogger("c14-test"),
     )
 

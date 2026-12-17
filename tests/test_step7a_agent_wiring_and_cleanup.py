@@ -823,6 +823,8 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         is_execution_cancelled=AsyncMock(return_value=False),
         logger=logging.getLogger("test.4c.lead_inbox"),
     )
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     lead_agent = SimpleNamespace(
         id=lead_agent_id,
         name="Lead",
@@ -831,6 +833,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
         deferred_inbox=lead_inbox,
+        stores=AgentStoreRegistry(),
         logger=logging.getLogger("test.4c.lead"),
     )
     lead_admitted: list[int] = []
@@ -1018,7 +1021,10 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
     # 2. sign_system_run_async(require_wire_token=True) skips standing permit and passes root_task_id.
     monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
     sys_meta = MessageMeta(conversation_id="conv_sys")
-    sys_agent = SimpleNamespace(id="lead_1", team_id=SCHED_TEAM, _authority_verifier=world.verifier, stores=AgentStoreRegistry(schedule_store=world.store))
+    sys_agent = SimpleNamespace(
+        id="lead_1", team_id=SCHED_TEAM, _authority_verifier=world.verifier,
+        stores=AgentStoreRegistry(schedule_store=world.store),
+    )
     assert await sign_system_run_async(
         sys_agent,
         sys_meta,
@@ -1040,7 +1046,13 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
         task_id="task_mem_tpl",
         stmt="Review",
     )
-    lead_mem_agent = SimpleNamespace(id="lead_1", team_id=SCHED_TEAM, task_manager=world.tasks, _authority_verifier=world.verifier, stores=AgentStoreRegistry(schedule_store=world.store))
+    lead_mem_agent = SimpleNamespace(
+        id="lead_1",
+        team_id=SCHED_TEAM,
+        task_manager=world.tasks,
+        _authority_verifier=world.verifier,
+        stores=AgentStoreRegistry(schedule_store=world.store),
+    )
     signed_mem = await sign_memory_review_for_protocol1(
         lead_mem_agent,
         MessageMeta(conversation_id="conv_ann"),
@@ -1112,7 +1124,24 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
 
     monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
 
-    lead_agent = SimpleNamespace(id="lead_1", name="TeamArchitect", team_id=SCHED_TEAM, is_team_lead=True, named_agent_type="TeamArchitect", task_manager=world.tasks, _authority_verifier=world.verifier, _protocol1_work_bridge=object(), logger=logging.getLogger("test.c30"), _refresh_self_agent_state=AsyncMock(), _notify_pending_work=lambda: None, _ensure_request_timezone=lambda meta, **_kw: meta, stores=AgentStoreRegistry(schedule_store=world.store, conversation_store=None))
+    lead_agent = SimpleNamespace(
+        id="lead_1",
+        name="TeamArchitect",
+        team_id=SCHED_TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=world.tasks,
+        _authority_verifier=world.verifier,
+        _protocol1_work_bridge=object(),
+        logger=logging.getLogger("test.c30"),
+        _refresh_self_agent_state=AsyncMock(),
+        _notify_pending_work=lambda: None,
+        _ensure_request_timezone=lambda meta, **_kw: meta,
+        stores=AgentStoreRegistry(
+            schedule_store=world.store,
+            conversation_store=None,
+        ),
+    )
 
     # (a) System-work regular permit must NOT escalate via lead_owner_escalation;
     # (b) User standing permit must NOT fall back to memory-review schedule signing (zero scheduler calls).
@@ -1434,7 +1463,17 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         return ReplayStatus.NEW
 
     lead_js = _FakeJetStream()
-    lead_agent = SimpleNamespace(id=lead_agent_id, name="TeamArchitect", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect", task_manager=lead_tm, deferred_inbox=SimpleNamespace(admit_with_replay=_lead_admit), logger=logging.getLogger("test.c32.lead"), stores=AgentStoreRegistry(schedule_store=None))
+    lead_agent = SimpleNamespace(
+        id=lead_agent_id,
+        name="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        named_agent_type="TeamArchitect",
+        task_manager=lead_tm,
+        deferred_inbox=SimpleNamespace(admit_with_replay=_lead_admit),
+        logger=logging.getLogger("test.c32.lead"),
+        stores=AgentStoreRegistry(schedule_store=None),
+    )
     lead_bridge = build_agent_protocol1_work_bridge(
         lead_agent, _make_host(lead_id, js=lead_js), inbox_ready=lambda: True, on_admitted=lambda: None
     )

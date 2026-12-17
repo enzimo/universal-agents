@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,6 +27,7 @@ from strands.interrupt import Interrupt, InterruptException
 from access_control.changes import ChangeApproval
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_messages.contracts.access_v2 import AccessRequestV1, AccessReviewChoice, ChangeApprovalMode
 from custom_tools.providers.changes import apply_change
 from tests.task_work_support import bind_task, set_agent_ref
@@ -144,6 +146,8 @@ def change_agent(
 
     agent_type = "TeamArchitect" if is_team_lead else "CodeWritingAgent"
     team_id = config.gateway.team_id
+    extra.setdefault("stores", AgentStoreRegistry())
+    extra.setdefault("logger", logging.getLogger("test.change_agent"))
     return SimpleNamespace(
         id="agent_team_lead" if is_team_lead else "agent_specialist",
         team_id=team_id,

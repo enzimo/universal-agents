@@ -50,7 +50,7 @@ def _host(*, current_task_id: str | None = None) -> TurnHost:
     }
     return TurnHost(
         id="agent-1",
-        _logger=logging.getLogger("test_turn_work_isolation"),
+        logger=logging.getLogger("test_turn_work_isolation"),
         _running_turns={},
         _strands_parts=main,
         _strands_agent=main.agent,

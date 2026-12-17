@@ -555,6 +555,7 @@ def _fake_lead_for_mediation(ledger: Any, bridge: Any) -> SimpleNamespace:
         id="lead-1",
         team_id="team-main",
         is_team_lead=True,
+        logger=logging.getLogger("test.mediation.lead"),
         _protocol1_work_bridge=bridge,
         task_manager=SimpleNamespace(runtime_state_store=ledger._repository),
     )
@@ -1430,7 +1431,7 @@ async def test_c14_escalation_turn_completes_cleanly_after_relay_and_coordinatio
                     mark_turn_action_record=lambda rid, **kw: marked.append((rid, str(kw.get("status")))),
                 ),
             ),
-            "_logger": logging.getLogger("test_c14"),
+            "logger": logging.getLogger("test_c14"),
             "_apply_runtime_content_defaults": _identity_defaults,
             "_validate_task_turn_llm_output": lambda **_kw: None,
             "_validate_outbound_request_routing": lambda **_kw: None,

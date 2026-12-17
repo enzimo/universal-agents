@@ -514,12 +514,14 @@ async def test_lead_steering_controls_and_strands_tools_roundtrip_auth_labels_an
         id="lead_1",
         team_id=TEAM,
         is_team_lead=True,
+        logger=logging.getLogger("test.steering.lead_1"),
         task_manager=tm,
     )
     worker = SimpleNamespace(
         id="worker_1",
         team_id=TEAM,
         is_team_lead=False,
+        logger=logging.getLogger("test.steering.worker_1"),
         task_manager=tm,
     )
 

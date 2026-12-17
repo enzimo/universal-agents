@@ -2726,11 +2726,19 @@ async def test_f10_agent_schedules_install_and_objective_link_switch_record_in_l
         link_req_id = link_tok.bound_to.request_id
         ChangeRequestStore(settings).open(team_id=TEAM, request_id=link_req_id, person_id=ALICE, now=NOW)
         meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=link_tok))
-        fake_agent = SimpleNamespace(id="lead_1", team_id=TEAM, authorization_config={"enabled": False}, _heartbeat_store=hb_store, task_manager=SimpleNamespace(
+        fake_agent = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            authorization_config={"enabled": False},
+            _heartbeat_store=hb_store,
+            task_manager=SimpleNamespace(
                 current_task_id="task_f10_link",
                 get_task_info=lambda _tid: SimpleNamespace(meta=meta),
                 storage_settings=settings,
-            ), test_task_id="task_f10_link", stores=AgentStoreRegistry(schedule_store=sched_store))
+            ),
+            test_task_id="task_f10_link",
+            stores=AgentStoreRegistry(schedule_store=sched_store),
+        )
         hb_item = hb_store.add_item(
             source_id="src_f10", title="Link HB", instruction="Check link",
             conversation_id="conv_f10", enabled=True,
@@ -3085,7 +3093,11 @@ def test_c36_schedule_install_client_surfaces_change_conflict_brief_and_refusals
             team_id=TEAM, task_id="task_c36_a", holder_agent_id="lead_1",
             person_ref=broker_person_ref(ALICE), request_id="req_c36_a",
         )
-        agent = SimpleNamespace(id="lead_1", agent_id="lead_1", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect", _process_host=bound.host, stores=AgentStoreRegistry(schedule_store=sched_store))
+        agent = SimpleNamespace(
+            id="lead_1", agent_id="lead_1", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect",
+            _process_host=bound.host,
+            stores=AgentStoreRegistry(schedule_store=sched_store),
+        )
 
         def _sched(instruction: str) -> ScheduledMessage:
             return _make_schedule(
@@ -3190,11 +3202,18 @@ def test_c38_objective_resume_surfaces_case_id_when_person_paused_linked_schedul
         sched_store.set_enabled("sched_c38_1", False, change_writer=ScheduleWriter.person(TEAM, ALICE))
 
         meta = SimpleNamespace(gateway_context=SimpleNamespace(canonical_user_id=ALICE, task_context=tok))
-        fake_agent = SimpleNamespace(id="lead_1", team_id=TEAM, authorization_config={"enabled": False}, task_manager=SimpleNamespace(
+        fake_agent = SimpleNamespace(
+            id="lead_1",
+            team_id=TEAM,
+            authorization_config={"enabled": False},
+            task_manager=SimpleNamespace(
                 current_task_id="task_c38",
                 get_task_info=lambda _tid: SimpleNamespace(meta=meta),
                 storage_settings=settings,
-            ), test_task_id="task_c38", stores=AgentStoreRegistry(schedule_store=sched_store))
+            ),
+            test_task_id="task_c38",
+            stores=AgentStoreRegistry(schedule_store=sched_store),
+        )
         objective = ObjectiveRecord(
             objective_id="obj_c38",
             title="Test Obj",

@@ -55,9 +55,15 @@ class _FakeAgent:
         # The per-call access hook is not part of these tests.
         self.authorization_config = {"enabled": False}
         self.task_manager = task_manager
-        self._schedule_store = ScheduleStore(
-            db_path=task_manager._db_path,
-            storage_settings=task_manager.storage_settings,
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+        import logging
+
+        self.logger = logging.getLogger("test.objective_tools")
+        self.stores = AgentStoreRegistry(
+            schedule_store=ScheduleStore(
+                db_path=task_manager._db_path,
+                storage_settings=task_manager.storage_settings,
+            ),
         )
         self._scheduler_wake = type("FakeWake", (), {"set": lambda self: None})()
 

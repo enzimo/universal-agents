@@ -493,9 +493,11 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                 _local_team_runtime = None
                 _protocol1_work_bridge = None
                 _worker_ready = False
-                _logger = logging.getLogger("test_c02")
+                logger = logging.getLogger("test_c02")
 
                 def __init__(self) -> None:
+                    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
                     self.team_comms = SimpleNamespace(
                         nats_adapter=None,
                         _ensure_nats_adapter=lambda *_a, **_kw: (_ for _ in ()).throw(
@@ -503,14 +505,15 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                         ),
                     )
                     self.task_manager = SimpleNamespace(_db_path=str(tmp_path / "db.sqlite"), storage_settings=None)
-                    self._should_exit = asyncio.Event()
+                    self.should_exit = asyncio.Event()
+                    self.stores = AgentStoreRegistry()
 
                 def _bind_task_manager_authority_verifier(self) -> None:
                     return
 
                 _acquire_host_adapter = UniversalAgent._acquire_host_adapter
 
-                def _ensure_schedule_store(self) -> None:
+                def ensure_schedule_store(self) -> None:
                     return
 
                 def _cancel_scheduler_pass(self) -> None:
@@ -524,7 +527,7 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
                     return
 
                 async def _self_refresh_loop(self) -> None:
-                    await self._should_exit.wait()
+                    await self.should_exit.wait()
 
                 async def _cleanup_nats_runtime_on_exit(
                     self, adapter: Any, *, close_adapter: bool = True

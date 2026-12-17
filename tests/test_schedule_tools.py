@@ -156,10 +156,16 @@ class _FakeAgent:
                 now=datetime.now(timezone.utc),
                 root_task_id="task_current",
             )
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+
         # The tool calls below are the person's request's own turn.
         self.test_task_id = "task_current"
-        self._schedule_store = ScheduleStore(db_path=db_path)
-        self._conversation_store = ConversationStore(db_path=db_path, artifacts_dir=Path(db_path).parent / "conversation_artifacts")
+        self.stores = AgentStoreRegistry(
+            schedule_store=ScheduleStore(db_path=db_path),
+            conversation_store=ConversationStore(
+                db_path=db_path, artifacts_dir=Path(db_path).parent / "conversation_artifacts"
+            ),
+        )
         self._scheduler_wake = _FakeWake()
         self.id = "manager_id"
         self.name = "manager"
@@ -171,7 +177,7 @@ class _FakeAgent:
         # The per-call access hook is not part of these tests; the tools'
         # own owner checks are.
         self.authorization_config = {"enabled": False}
-        self._logger = logging.getLogger("test.schedule_tools")
+        self.logger = logging.getLogger("test.schedule_tools")
 
 
 def test_agent_send_message_tool_is_deleted() -> None:
@@ -254,15 +260,20 @@ class _LoopAgent:
         self.main_lane_busy = not can_start
         self.paused = False
         self.subtask_watchdog_interval_seconds = 1
-        self._logger = logging.getLogger("test_scheduler_loop")
-        self._should_exit = asyncio.Event()
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+
+        self.logger = logging.getLogger("test_scheduler_loop")
+        self.should_exit = asyncio.Event()
         self._scheduler_wake = asyncio.Event()
         self.task_manager = _LoopTaskManager(can_start=can_start)
-        self._schedule_store = _LoopScheduleStore(scheduled_message)
+        self.stores = AgentStoreRegistry(schedule_store=_LoopScheduleStore(scheduled_message))
         # Mirrors UniversalAgent's private state; scheduler_loop runs the
         # lead's queue-pressure check on every pass before claiming work.
         self._queue_pressure_notifications = QueuePressureNotifications()
         self.enqueued = []
+
+    def ensure_schedule_store(self):
+        return self.stores.schedule_store
 
     def _ensure_nats_transport_adapter(self):
         return SimpleNamespace(connected=False)

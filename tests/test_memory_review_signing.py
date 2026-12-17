@@ -67,7 +67,18 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "custom_agents.delegation_runtime._verify_delegation_target",
         AsyncMock(return_value=True),
     )
-    lead = SimpleNamespace(id="agent_lead", name="TeamArchitect", team_id=TEAM, is_team_lead=True, task_manager=tasks, team_comms=SimpleNamespace(send_message=AsyncMock()), memory_config={}, logger=logging.getLogger("test.memory_review_signing"), _memory_review_task_ttl_seconds=lambda: 600.0, stores=AgentStoreRegistry(schedule_store=schedules))
+    lead = SimpleNamespace(
+        id="agent_lead",
+        name="TeamArchitect",
+        team_id=TEAM,
+        is_team_lead=True,
+        task_manager=tasks,
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        memory_config={},
+        logger=logging.getLogger("test.memory_review_signing"),
+        _memory_review_task_ttl_seconds=lambda: 600.0,
+        stores=AgentStoreRegistry(schedule_store=schedules),
+    )
     yield SimpleNamespace(
         tasks=tasks, schedules=schedules, lead=lead, tmp_path=tmp_path, scheduler=sched.scheduler, verifier=sched.verifier
     )

@@ -86,11 +86,23 @@ def _interrupted_task(root: Path, agent_type: str) -> None:
 
 
 def _restarted_agent(root: Path, agent_type: str = "TeamArchitect") -> SimpleNamespace:
-    return SimpleNamespace(deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(
+        deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=None),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
-        ), id="manager_1", team_id="team_1", named_agent_type=agent_type, same_role_runtime_takeover_enabled=True, task_manager=_manager(root, agent_type), instance_root=str(root), logger=logging.getLogger("test.restart_resume"), _recovery_retry_deadline_seconds=lambda: 900.0, _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None, stores=AgentStoreRegistry(agent_state_store=None))
+        ),
+        id="manager_1",
+        team_id="team_1",
+        named_agent_type=agent_type,
+        same_role_runtime_takeover_enabled=True,
+        task_manager=_manager(root, agent_type),
+        instance_root=str(root),
+        logger=logging.getLogger("test.restart_resume"),
+        _recovery_retry_deadline_seconds=lambda: 900.0,
+        _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None,
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
 
 
 def _history(manager: TaskManager) -> list[str]:

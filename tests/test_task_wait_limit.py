@@ -131,4 +131,22 @@ def test_the_sixth_wait_is_refused_before_anything_is_sent(tmp_path, caplog):
 
 
 def _failing_agent(manager: TaskManager) -> SimpleNamespace:
-    return SimpleNamespace(id="worker_1", name="worker", team_id="team", named_agent_type="KnowledgeCurator", task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(), logger=logging.getLogger("task-wait-limit-test"), _strands_agent=None, _custody_release=None, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
+    return SimpleNamespace(
+        id="worker_1",
+        name="worker",
+        team_id="team",
+        named_agent_type="KnowledgeCurator",
+        task_manager=manager,
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        _send_task_error_response=AsyncMock(),
+        _notify_context_after_turn=AsyncMock(),
+        logger=logging.getLogger("task-wait-limit-test"),
+        _strands_agent=None,
+        _custody_release=None,
+        stores=AgentStoreRegistry(
+            conversation_store=None,
+            conversation_compactor=None,
+            conversation_artifact_offloader=None,
+            conversation_summary_generator=None,
+        ),
+    )

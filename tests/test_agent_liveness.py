@@ -161,7 +161,21 @@ async def test_every_caller_uses_one_heartbeat_threshold(team, silent_for, gone)
 
 def exiting_agent(team, agent_id, *, is_lead):
     """The parts of an agent its exit cleanup touches."""
-    agent = SimpleNamespace(id=agent_id, team_id="team", is_team_lead=is_lead, logger=logging.getLogger("test.liveness.exit"), _agent_state_io=BlockingIOLane(), should_exit=asyncio.Event(), _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(), _local_schedule_task=None, _self_refresh_task=None, _scheduler_task=None, stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store))
+    agent = SimpleNamespace(
+        id=agent_id,
+        team_id="team",
+        is_team_lead=is_lead,
+        logger=logging.getLogger("test.liveness.exit"),
+        _agent_state_io=BlockingIOLane(),
+        should_exit=asyncio.Event(),
+        _pending_work_task=None,
+        _pending_work_timers=set(),
+        _owned_tasks=set(),
+        _local_schedule_task=None,
+        _self_refresh_task=None,
+        _scheduler_task=None,
+        stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store),
+    )
     agent.get_self_status = lambda is_exiting=False, **_: status(agent_id, exiting=is_exiting, agent_type="TeamArchitect")
     agent._refresh_self_agent_state = partial(UniversalAgent._refresh_self_agent_state, agent)
     agent._cancel_scheduler_pass = partial(UniversalAgent._cancel_scheduler_pass, agent)
@@ -269,7 +283,12 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
         return rows
 
     monkeypatch.setattr(store, "load_task_runtime_by_owner", rival_commits_after_this_read)
-    agent = SimpleNamespace(id="starting", team_id="team", named_agent_type="Worker", same_role_runtime_takeover_enabled=True, task_manager=starting, schedule_maintenance={}, _local_team_runtime=None, logger=logging.getLogger("test.liveness.race"), stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store))
+    agent = SimpleNamespace(
+        id="starting", team_id="team", named_agent_type="Worker", same_role_runtime_takeover_enabled=True,
+        task_manager=starting, schedule_maintenance={},
+        _local_team_runtime=None, logger=logging.getLogger("test.liveness.race"),
+        stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store),
+    )
     agent.deferred_inbox = UniversalAgent.deferred_inbox.fget(SimpleNamespace(
         _deferred_inbox=None, id="starting", name="starting", team_id="team", named_agent_type="Worker",
         task_manager=starting, logger=agent.logger, deferred_message_warning_threshold=0, max_deferred_messages=10,

@@ -71,11 +71,20 @@ async def test_restart_preserves_waiting_task_with_durable_human_interaction_blo
     )
 
     restored_manager = _manager(tmp_path)
-    agent = SimpleNamespace(deferred_inbox=SimpleNamespace(
+    agent = SimpleNamespace(
+        deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=None),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
-        ), id="manager_1", team_id="team_1", named_agent_type="TeamArchitect", same_role_runtime_takeover_enabled=True, task_manager=restored_manager, logger=logging.getLogger("test.runtime_human_interaction_recovery"), stores=AgentStoreRegistry(agent_state_store=None))
+        ),
+        id="manager_1",
+        team_id="team_1",
+        named_agent_type="TeamArchitect",
+        same_role_runtime_takeover_enabled=True,
+        task_manager=restored_manager,
+        logger=logging.getLogger("test.runtime_human_interaction_recovery"),
+        stores=AgentStoreRegistry(agent_state_store=None),
+    )
 
     await recover_runtime_after_restart(agent)
 

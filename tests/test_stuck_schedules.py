@@ -48,7 +48,19 @@ def make_lead(tmp_path):
     manager.set_owner_identity(
         agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect"
     )
-    lead = SimpleNamespace(id="lead", name="lead", team_id="team", named_agent_type="TeamArchitect", is_team_lead=True, instance_config_path=None, task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), logger=logging.getLogger("stuck-schedules-test"), schedule_workers={}, stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)))
+    lead = SimpleNamespace(
+        id="lead",
+        name="lead",
+        team_id="team",
+        named_agent_type="TeamArchitect",
+        is_team_lead=True,
+        instance_config_path=None,
+        task_manager=manager,
+        team_comms=SimpleNamespace(send_message=AsyncMock()),
+        logger=logging.getLogger("stuck-schedules-test"),
+        schedule_workers={},
+        stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)),
+    )
     lead._p1_harness = attach_agent_protocol1_work(lead, tmp_path=tmp_path)
     return lead
 

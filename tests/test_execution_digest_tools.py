@@ -67,7 +67,9 @@ class _FakeAgent:
             (),
             {"messages": strands_messages or [], "model": self._strands_model},
         )()
-        self._schedule_store = schedule_store
+        from custom_agents.agent_runtime_state import AgentStoreRegistry
+
+        self.stores = AgentStoreRegistry(schedule_store=schedule_store)
         self._scheduler_wake = type("FakeWake", (), {"set": lambda self: None})()
 
     def _build_team_routing_prompt_context(self):

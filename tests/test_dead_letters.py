@@ -178,7 +178,16 @@ async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_d
     await asyncio.gather(task, return_exceptions=True)
     pool_rx._runner._loop_done(task)
 
-    agent = SimpleNamespace(named_agent_type="Researcher", name="Ada", team_id="team_t", is_team_lead=False, _skill_catalog_runtime_state=SimpleNamespace(last_error=""), _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))), team_comms=SimpleNamespace(nats_adapter=adapter), stores=AgentStoreRegistry(memory_graph_degraded_reason=""))
+    agent = SimpleNamespace(
+        named_agent_type="Researcher",
+        name="Ada",
+        team_id="team_t",
+        is_team_lead=False,
+        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
+        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
+        team_comms=SimpleNamespace(nats_adapter=adapter),
+        stores=AgentStoreRegistry(memory_graph_degraded_reason=""),
+    )
     findings = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
     assert len(findings) == 1
     assert findings[0].finding_id == "receiver_stopped:Researcher (Ada):p1:pool:team_t:Researcher:worker_1"
