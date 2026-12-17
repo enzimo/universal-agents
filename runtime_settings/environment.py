@@ -19,7 +19,7 @@ from default_values import (
     WEB_SERVICES_DEFAULTS,
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
-from runtime_settings.instance_layout import resolve_instance_path
+from ua_kernel.instance_layout import resolve_instance_path
 from runtime_settings.network import reject_removed_public_url_env_vars
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,

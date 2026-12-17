@@ -12,7 +12,7 @@ from custom_agents.team_composition import (
     validate_stored_agent_type_name,
     write_generated_agent_bundle,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def test_change_approval_record_refuses_a_request_id_for_agreement() -> None:

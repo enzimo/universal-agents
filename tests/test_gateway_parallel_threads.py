@@ -19,7 +19,7 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_gateway.application.website_application import WebChatParallelSettingResult
-from assistant_gateway.domain.sessions import ParallelSettingOutcome
+from ua_kernel.gateway_domain.sessions import ParallelSettingOutcome
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.envelope_v1 import MessageEnvelope

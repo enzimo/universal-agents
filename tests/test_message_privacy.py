@@ -10,8 +10,7 @@ from aiohttp import encode_basic_auth, web
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_gateway.http_activity_source import HttpGatewayActivitySource
-from assistant_gateway.runtime_config import build_collector_runtime_settings
-from activity_collector.service import ActivityCollectorService
+from tests.telemetry_support import RunningTelemetryCollector
 from custom_agents.instance_delivery_context import render_delivery_settings_context
 from custom_agents.prompt_context_sanitization import render_incoming_message_summary
 from custom_messages.contracts.routing_v1 import (
@@ -46,16 +45,17 @@ async def test_agent_status_requires_sign_in_before_contacting_collector(tmp_pat
 async def test_collector_rejects_tokens_in_urls_and_supports_header_auth(
     collector_config,
 ):
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config)
-    )
-    async with TestClient(TestServer(service.build_app())) as client:
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
         response = await client.get("/api/user/team-summary?token=user-token")
         assert response.status == 401
         response = await client.get("/user")
         assert response.status == 401
         assert response.headers["WWW-Authenticate"].startswith("Basic ")
-        response = await client.get("/user", headers={"Authorization": encode_basic_auth("token", "user-token")})
+        response = await client.get(
+            "/user", headers={"Authorization": encode_basic_auth("token", "user-token")}
+        )
         assert response.status == 200
         assert 'searchParams.set("token"' not in await response.text()
         response = await client.get(
@@ -63,7 +63,8 @@ async def test_collector_rejects_tokens_in_urls_and_supports_header_auth(
         )
         assert response.status == 200
         response = await client.get(
-            "/api/admin/agents", headers={"Authorization": encode_basic_auth("token", "user-token")}
+            "/api/admin/agents",
+            headers={"Authorization": encode_basic_auth("token", "user-token")},
         )
         assert response.status == 401
 

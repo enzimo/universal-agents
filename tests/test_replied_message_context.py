@@ -114,7 +114,7 @@ def test_clarification_reply_context_survives_storage_and_reaches_the_parent_pro
 
     restored = TaskManager(db_path=path)
     restored.set_owner_identity(agent_id="manager", agent_name="Manager", team_id="team", named_agent_type="TeamArchitect")
-    assert restored.restore_runtime_state() is not None
+    assert restored.runtime_snapshot_coordinator.restore_runtime_state() is not None
     stored = restored.get_task_queries(task.task_id)[-1]
     assert stored.replied_message == reply.replied_message
     prompt = restored.summarize_task_history_markdown(task.task_id)

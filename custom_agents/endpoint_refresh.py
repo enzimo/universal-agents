@@ -128,7 +128,7 @@ def forget_cached_configuration() -> None:
 def _load(path: Path) -> tuple[dict[str, str], bool] | None:
     """The team's endpoint (key ``""``), each agent type's own, and whether the operator overrides it."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.endpoint_switch import operator_overrides_endpoint
 
     try:

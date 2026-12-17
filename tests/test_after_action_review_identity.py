@@ -290,7 +290,7 @@ def _access_agent(world, task_id: str) -> SimpleNamespace:
 
 
 def _review_ids(world, person_id: str | None) -> list[str]:
-    return [review.report_id for review in world.tasks.list_after_action_report_reviews(person_id=person_id)]
+    return [review.report_id for review in world.tasks.after_action_report_coordinator.list_after_action_report_reviews(person_id=person_id)]
 
 
 # -- the bug ------------------------------------------------------------------------------
@@ -358,13 +358,13 @@ def test_review_tools_see_and_resolve_only_the_reviewed_persons_reports(world) -
 def test_an_existing_review_cannot_be_reassigned_to_another_person(world) -> None:
     parent = _parent_task(world, "task_parent_ann", _person_meta(ANN))
     _receive(world, _report("aar_ann", parent.task_id), _person_meta(ANN))
-    original = world.tasks.get_after_action_report_review_by_report_id("aar_ann", person_id=ANN)
+    original = world.tasks.after_action_report_coordinator.get_after_action_report_review_by_report_id("aar_ann", person_id=ANN)
     other = original.model_copy(update={"person_id": BOB, "report_id": "aar_bob", "summary": "Bob's report."})
 
     with pytest.raises(ValueError, match="cannot change whose work"):
         world.tasks.after_action_report_repository.upsert_review(other)
 
-    assert world.tasks.get_after_action_report_review(original.review_id, person_id=ANN) == original
+    assert world.tasks.after_action_report_coordinator.get_after_action_report_review(original.review_id, person_id=ANN) == original
     assert _review_ids(world, BOB) == []
 
 
@@ -601,7 +601,7 @@ def _save(**fields) -> dict:
 
 @needs_cedar
 def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> None:
-    from knowledge_base.vocabulary import ContributionStatus
+    from ua_kernel.knowledge.vocabulary import ContributionStatus
 
     world.fired = set()
     agent = _knowledge_agent(world, _review_task(world, "aar_ann", _person_meta(ANN)))
@@ -647,7 +647,7 @@ def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
 
     world.fired = set()
     agent = _knowledge_agent(world, _review_task(world, "aar_ann", _person_meta(ANN)))
-    [ann_review] = world.tasks.list_after_action_report_reviews(person_id=ANN)
+    [ann_review] = world.tasks.after_action_report_coordinator.list_after_action_report_reviews(person_id=ANN)
     bobs = AfterActionReportReviewRecord.model_validate({**ann_review.model_dump(), "person_id": BOB})
     with caplog.at_level(logging.WARNING), pytest.raises(LessonRefused) as refused:
         save_review_lesson(agent, bobs, KnowledgeLesson(page="team/x", title="X", body="Text."))

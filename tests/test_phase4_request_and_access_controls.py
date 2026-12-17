@@ -44,7 +44,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_messages.wire.frame import FrameRefused, body_model
 from custom_messages.wire.kinds import KINDS
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -107,8 +107,12 @@ def _lead_verified_frame(
         if include_authority and token_root_task_id is not None
         else None
     )
+    from tests.team_services_support import make_test_verified_frame
+
     session = SimpleNamespace(agent_role=session_role, agent_type="TeamArchitect") if session_role else None
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        kind,
+        body,
         raw={
             "body": body,
             "idempotency_key": body["request_id"],
@@ -572,15 +576,11 @@ async def test_lead_request_control_callers_resolve_short_labels_attach_authorit
     ledger.register_task(task_id="root-1", root_task_id="root-1", person_ref="person-a")
 
     token_dict = {"bound_to": {"type": "root_task", "id": "root-1"}, "person": "pref-a"}
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        resolve_root_task_id=lambda tid: tid,
-        get_task_info=lambda tid: SimpleNamespace(
+    fake_tm = SimpleNamespace(runtime_state_store=store, get_task_info=lambda tid: SimpleNamespace(
             meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=token_dict))
         )
         if tid == "root-1"
-        else None,
-    )
+        else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid))
     lead_agent = SimpleNamespace(
         id="lead-1",
         team_id=TEAM_EX,
@@ -647,7 +647,7 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
        atomically in the same claim transaction and the pending row is cleared.
     """
 
-    from custom_transport.protocol1.durable_receiver import DurableDelivery
+    from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
     from storage.team_custody_repository import STATE_HANDED_BACK
     from team_services.custody import TeamCustodyService
@@ -811,7 +811,11 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
         installation_fn=lambda: INSTALL_EX,
         clock=lambda: now,
     )
-    claim_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    claim_verified = make_test_verified_frame(
+        "task.claimed",
+        {"task_id": "child-2", "claim_id": "claim-c34-1", "recovered": False},
         frame=SimpleNamespace(
             id="claim-c34-1",
             kind="task.claimed",
@@ -824,7 +828,11 @@ async def test_c34_access_withdraw_retry_before_once_final_and_deferred_handback
             ),
             authority=None,
         ),
-        raw={"id": "claim-c34-1", "kind": "task.claimed", "body": {"task_id": "child-2"}},
+        raw={
+            "id": "claim-c34-1",
+            "kind": "task.claimed",
+            "body": {"task_id": "child-2", "claim_id": "claim-c34-1", "recovered": False},
+        },
         certificate=SimpleNamespace(
             installation=INSTALL_EX,
             runtime="rt-worker-2",
@@ -911,11 +919,7 @@ async def test_c35_control_task_queue_surfaces_team_services_refusal_note(
         id="lead-1",
         team_id=TEAM_EX,
         is_team_lead=True,
-        task_manager=SimpleNamespace(
-            runtime_state_store=store,
-            operations_runtime=_SyncOps(),
-            resolve_root_task_id=lambda tid: tid,
-        ),
+        task_manager=SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid)),
         _logger=logging.getLogger("test.c35"),
     )
     monkeypatch.setattr("custom_tools.providers.task_queue._private_user_scope", lambda _a, **_k: ("person-a", None))
@@ -1284,15 +1288,11 @@ async def test_f2_lead_request_controls_refuse_cross_request_raw_ids_and_never_h
     tok_1 = {"bound_to": {"type": "root_task", "id": "root-1"}, "person": "pref-a"}
     tok_2 = {"bound_to": {"type": "root_task", "id": "root-2"}, "person": "pref-a"}
     tokens = {"root-1": tok_1, "root-2": tok_2}
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        resolve_root_task_id=lambda tid: tid,
-        get_task_info=lambda tid: SimpleNamespace(
+    fake_tm = SimpleNamespace(runtime_state_store=store, get_task_info=lambda tid: SimpleNamespace(
             meta=SimpleNamespace(gateway_context=SimpleNamespace(task_context=tokens[tid]))
         )
         if tid in tokens
-        else None,
-    )
+        else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid))
     lead_agent = SimpleNamespace(
         id="lead-1",
         team_id=TEAM_EX,

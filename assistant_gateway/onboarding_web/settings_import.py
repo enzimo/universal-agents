@@ -29,12 +29,12 @@ from typing import Any, Mapping
 import yaml
 from pydantic import ValidationError
 
-from assistant_gateway.config import REMOVED_TEAM_MODEL_KEYS_SETTING, GatewayInstanceConfig
+from runtime_settings.instance_config import REMOVED_TEAM_MODEL_KEYS_SETTING, GatewayInstanceConfig
 from runtime_settings.appearance import OnboardingAppearanceSettings
 from runtime_settings.common import removed_mcp_server_keys
 from runtime_settings.governance import removed_access_settings
 from runtime_settings.legacy_layout import present_removed_location_settings
-from runtime_settings.secrets_source import normalize_secrets_source
+from ua_kernel.secrets_source import normalize_secrets_source
 from runtime_settings.security import (
     REMOVED_CREDENTIAL_CATALOG_KEYS,
     REMOVED_SEALBOX_KEYS,

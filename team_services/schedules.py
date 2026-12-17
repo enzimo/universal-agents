@@ -29,7 +29,7 @@ from custom_agents.person_schedule_controls import (
 )
 from custom_agents.schedule_conversation_context import schedule_conversation_seed_task_id
 from custom_agents.schedule_execution_identity import follow_authorized_change
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     SystemScheduleMutationDenied,
@@ -68,7 +68,16 @@ from custom_messages.enums import (
 )
 from custom_messages.system_schedules import SystemScheduleScope, system_schedule_spec
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame, body_model
+from custom_messages.wire.frame import AUTHORITY_AT, VerifiedFrame, body_model, wire_dump, wire_optional
+from custom_messages.wire.models import (
+    SchedulesDisableBody,
+    SchedulesInstallBodySystem,
+    SchedulesInstallBodyUser,
+    SchedulesListBody,
+    SchedulesPauseBody,
+    SchedulesRemoveBody,
+    SchedulesResumeBody,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
@@ -203,22 +212,21 @@ class ScheduleOperations:
     async def handle(self, verified: VerifiedFrame) -> dict[str, Any]:
         resolved_instruction: Optional[str] = None
         if verified.frame.kind == "schedules.install":
-            body = verified.raw["body"]
-            action_spec = body.get("action")
-            if isinstance(action_spec, dict):
-                if action_spec.get("type") == "task":
-                    instruction_content = action_spec.get("instruction")
-                elif action_spec.get("type") == "fixed_message":
-                    instruction_content = action_spec.get("text")
-                else:
-                    instruction_content = None
-                if isinstance(instruction_content, dict) and instruction_content.get("type") == "blob":
-                    try:
-                        resolved_instruction = await self._decode_blob_instruction(instruction_content)
-                    except (BlobCorrupted, BlobTooLarge) as exc:
-                        return _message("invalid_request", str(exc))
-                    except KnowledgeBlobUnavailable as exc:
-                        return _message("runtime_error", str(exc))
+            install_body = verified.require_body((SchedulesInstallBodyUser, SchedulesInstallBodySystem))
+            action_spec = install_body.action
+            if action_spec.type == "task":
+                instruction_content = action_spec.instruction
+            elif action_spec.type == "fixed_message":
+                instruction_content = action_spec.text
+            else:
+                instruction_content = None
+            if instruction_content is not None and instruction_content.type == "blob":
+                try:
+                    resolved_instruction = await self._decode_blob_instruction(wire_dump(instruction_content))
+                except (BlobCorrupted, BlobTooLarge) as exc:
+                    return _message("invalid_request", str(exc))
+                except KnowledgeBlobUnavailable as exc:
+                    return _message("runtime_error", str(exc))
         cancelled = Event()
         running = asyncio.create_task(
             asyncio.to_thread(
@@ -328,17 +336,34 @@ class ScheduleOperations:
         resolved_instruction: Optional[str] = None,
     ) -> dict[str, Any]:
         action = verified.frame.kind.removeprefix("schedules.")
-        body = verified.raw["body"]
         if action == "install":
-            return self._answer_install(verified, body, cancelled=cancelled, resolved_instruction=resolved_instruction)
+            install_body = verified.require_body((SchedulesInstallBodyUser, SchedulesInstallBodySystem))
+            return self._answer_install(
+                verified, install_body, cancelled=cancelled, resolved_instruction=resolved_instruction
+            )
         check = command_person(verified, self._people, self._logger)
+        if action == "list":
+            list_body = verified.require_body(SchedulesListBody)
+            person = check.person
+            if person is None:
+                return _message("not_allowed", check.reason)
+            try:
+                return self._list(person, list_body)
+            except Exception:
+                self._logger.exception("A schedule list failed. event=team_schedule_list_failed person=%s",
+                                       person.person_id)
+                return _message("runtime_error", "The schedules could not be listed.")
+        change_body = verified.require_body(
+            (SchedulesPauseBody, SchedulesResumeBody, SchedulesDisableBody, SchedulesRemoveBody)
+        )
         once = None
-        if action != "list" and check.person_id is not None:
+        if check.person_id is not None:
             outcome = CommandOutcome(
                 team_id=self._people.team_id, person_id=check.person_id,
-                retry_key=str(verified.raw["idempotency_key"]), kind=verified.frame.kind,
-                body_digest=str(verified.raw["body_digest"]), now=self._clock(),
-                reply_for=lambda write: _checked_change_reply(action, body["schedule_id"], write), logger=self._logger,
+                retry_key=verified.frame.idempotency_key, kind=verified.frame.kind,
+                body_digest=verified.frame.body_digest, now=self._clock(),
+                reply_for=lambda write: _checked_change_reply(action, change_body.schedule_id, write),
+                logger=self._logger,
             )
             once = CommandOnce(
                 self._store.command_outcomes, outcome, reply_from_receipt=lambda reply: reply,
@@ -353,16 +378,9 @@ class ScheduleOperations:
         if person is None:
             reply = _message("not_allowed", check.reason)
             return once.final(reply) if once is not None else reply
-        if action == "list":
-            try:
-                return self._list(person, body)
-            except Exception:
-                self._logger.exception("A schedule list failed. event=team_schedule_list_failed person=%s",
-                                       person.person_id)
-                return _message("runtime_error", "The schedules could not be listed.")
         assert once is not None
-        reply = once.run(lambda: self._change(person, action, body, once.outcome, cancelled),
-                         refusal_for=lambda error: self._refusal(person, action, body, error))
+        reply = once.run(lambda: self._change(person, action, change_body, once.outcome, cancelled),
+                         refusal_for=lambda error: self._refusal(person, action, change_body, error))
         if action == "resume" and reply.get("outcome") == "ok" and self._on_fixed_message_changed is not None:
             self._on_fixed_message_changed()
         return reply
@@ -372,7 +390,7 @@ class ScheduleOperations:
     def _answer_install(
         self,
         verified: VerifiedFrame,
-        body: dict[str, Any],
+        body: SchedulesInstallBodyUser | SchedulesInstallBodySystem,
         *,
         cancelled: Optional[Event],
         resolved_instruction: Optional[str],
@@ -385,9 +403,9 @@ class ScheduleOperations:
             outcome = CommandOutcome(
                 team_id=self._people.team_id,
                 person_id=actor.person_id,
-                retry_key=str(verified.raw["idempotency_key"]),
+                retry_key=verified.frame.idempotency_key,
                 kind=verified.frame.kind,
-                body_digest=str(verified.raw["body_digest"]),
+                body_digest=verified.frame.body_digest,
                 now=self._clock(),
                 reply_for=lambda write: _checked_install_reply(write.result),
                 logger=self._logger,
@@ -599,7 +617,7 @@ class ScheduleOperations:
     def _authorize_install(
         self,
         actor: InstallActorCheck,
-        body: dict[str, Any],
+        body: SchedulesInstallBodyUser | SchedulesInstallBodySystem,
         management_class: ScheduleManagementClass,
         system_kind: Optional[SystemScheduleKind],
     ) -> bool:
@@ -609,7 +627,7 @@ class ScheduleOperations:
         person = actor.person
         if management_class != ScheduleManagementClass.SYSTEM:
             return False
-        mode = str(body["mode"])
+        mode = str(body.mode)
         spec = system_schedule_spec(system_kind) if system_kind is not None else None
         if actor.from_gateway:
             if mode in ("ensure", "refresh") and spec is not None and spec.scope is SystemScheduleScope.PERSON:
@@ -618,7 +636,7 @@ class ScheduleOperations:
                 raise ScheduleInstallRefused("not_allowed", SYSTEM_NOT_ALLOWED_TEXT)
             return bool(spec is not None and spec.scope is SystemScheduleScope.TEAM)
         if system_kind in _AGENT_PERSON_SYSTEM_KINDS:
-            if system_kind == SystemScheduleKind.OBJECTIVE_WORK_SESSION and not body.get("objective_id"):
+            if system_kind == SystemScheduleKind.OBJECTIVE_WORK_SESSION and not wire_optional(body.objective_id):
                 raise ScheduleInstallRefused(
                     "invalid_request", "An objective_work_session schedule requires objective_id."
                 )
@@ -638,21 +656,21 @@ class ScheduleOperations:
     def _build_schedule_from_install(
         self,
         actor: InstallActorCheck,
-        body: dict[str, Any],
+        body: SchedulesInstallBodyUser | SchedulesInstallBodySystem,
         *,
         resolved_instruction: Optional[str],
         existing: Optional[ScheduledMessage] = None,
     ) -> tuple[ScheduledMessage, Optional[str]]:
         assert actor.person is not None
         person = actor.person
-        schedule_id = str(body["schedule_id"])
-        management_class = ScheduleManagementClass(body["management_class"])
+        schedule_id = str(body.schedule_id)
+        management_class = ScheduleManagementClass(body.management_class)
         system_kind: Optional[SystemScheduleKind] = None
-        if management_class == ScheduleManagementClass.SYSTEM:
-            system_kind = SystemScheduleKind(body.get("system_schedule_kind") or "unclassified")
+        if isinstance(body, SchedulesInstallBodySystem):
+            system_kind = SystemScheduleKind(wire_optional(body.system_schedule_kind) or "unclassified")
 
-        action_spec = body["action"]
-        action_type = str(action_spec["type"])
+        action_spec = body.action
+        action_type = str(action_spec.type)
         fixed_message_text: Optional[str] = None
         fixed_message_attachments: Optional[list[dict[str, Any]]] = None
         if action_type == "fixed_message":
@@ -661,9 +679,9 @@ class ScheduleOperations:
                     "invalid_request",
                     "System-managed schedules cannot use action.type='fixed_message'.",
                 )
-            text_content = action_spec["text"]
-            if text_content["type"] == "inline":
-                fixed_message_text = str(text_content["text"])
+            text_content = action_spec.text  # type: ignore[union-attr]
+            if text_content.type == "inline":
+                fixed_message_text = str(text_content.text)
             else:
                 if resolved_instruction is None:
                     raise ScheduleInstallRefused(
@@ -673,14 +691,9 @@ class ScheduleOperations:
                 fixed_message_text = resolved_instruction
             if not fixed_message_text.strip():
                 raise ScheduleInstallRefused("invalid_request", "Fixed reminder text must not be empty.")
-            raw_attachments = action_spec.get("attachments")
-            if isinstance(raw_attachments, list) and raw_attachments:
-                candidate_attachments = [dict(item) for item in raw_attachments if isinstance(item, dict)]
-                if len(candidate_attachments) != len(raw_attachments):
-                    raise ScheduleInstallRefused(
-                        "invalid_request",
-                        "Each fixed_message attachment must be a valid attachment object.",
-                    )
+            raw_attachments = wire_optional(action_spec.attachments)
+            if raw_attachments:
+                candidate_attachments = [wire_dump(item) for item in raw_attachments]
                 # C37: Validate attachments against person.notify schema at install time so
                 # malformed attachments are refused up front and can never break the runner.
                 try:
@@ -703,9 +716,9 @@ class ScheduleOperations:
                 fixed_message_attachments = candidate_attachments
             instruction = fixed_message_text.strip()
         else:
-            instruction_content = action_spec["instruction"]
-            if instruction_content["type"] == "inline":
-                instruction = str(instruction_content["text"])
+            instruction_content = action_spec.instruction  # type: ignore[union-attr]
+            if instruction_content.type == "inline":
+                instruction = str(instruction_content.text)
             else:
                 if resolved_instruction is None:
                     raise ScheduleInstallRefused(
@@ -721,7 +734,7 @@ class ScheduleOperations:
         is_gateway_action_toggle = (
             existing is not None
             and actor.from_gateway
-            and str(body.get("mode") or "") == "replace"
+            and body.mode == "replace"
             and (getattr(existing, "action_type", "task") or "task") != action_type
         )
         if is_gateway_action_toggle and existing is not None:
@@ -740,22 +753,22 @@ class ScheduleOperations:
             if action_type == "fixed_message" and fixed_message_attachments is None and existing.fixed_message_attachments:
                 fixed_message_attachments = [dict(item) for item in existing.fixed_message_attachments]
 
-        timing = body["timing"]
-        timing_kind = timing["kind"]
+        timing = body.timing
+        timing_kind = timing.kind
         interval_ms: Optional[int] = None
         cron_expression: Optional[str] = None
         cron_timezone: Optional[str] = None
         next_fire_at: Optional[str] = None
         now = self._clock().astimezone(timezone.utc)
         if timing_kind == "interval":
-            interval_ms = int(timing["interval_ms"])
+            interval_ms = int(timing.interval_ms)
             try:
                 next_fire_at = compute_next_fire_at(interval_ms=interval_ms, from_time=now)
             except (OverflowError, ValueError) as exc:
                 raise ScheduleInstallRefused("invalid_request", f"Invalid interval timing: {exc}") from exc
         elif timing_kind == "cron":
-            cron_expression = str(timing["expression"])
-            cron_timezone = str(timing["time_zone"])
+            cron_expression = str(timing.expression)
+            cron_timezone = str(timing.time_zone)
             try:
                 ZoneInfo(cron_timezone)
                 next_fire_at = compute_next_fire_at(
@@ -767,13 +780,13 @@ class ScheduleOperations:
                 raise ScheduleInstallRefused("invalid_request", f"Invalid cron schedule or time zone: {exc}") from exc
         elif timing_kind == "once":
             try:
-                next_fire_at = parse_timestamp(str(timing["at"])).isoformat()
+                next_fire_at = parse_timestamp(str(timing.at)).isoformat()
             except ValueError as exc:
                 raise ScheduleInstallRefused("invalid_request", f"Invalid one-time timestamp: {exc}") from exc
         else:
             raise ScheduleInstallRefused("invalid_request", f"Unsupported timing kind: {timing_kind!r}")
 
-        raw_repeat = body.get("repeat_count")
+        raw_repeat = wire_optional(body.repeat_count)
         if timing_kind == "once":
             if raw_repeat is not None and int(raw_repeat) not in (0, 1):
                 raise ScheduleInstallRefused("invalid_request", "A one-time schedule runs once (repeat_count 0 or 1).")
@@ -781,12 +794,14 @@ class ScheduleOperations:
         else:
             repeat_count = None if raw_repeat is None or int(raw_repeat) == 0 else int(raw_repeat)
 
-        expires_at_utc = parse_timestamp(str(body["expires_at"])).isoformat() if "expires_at" in body else None
-        paused_until = parse_timestamp(str(body["paused_until"])).isoformat() if "paused_until" in body else None
+        raw_expires_at = wire_optional(body.expires_at)
+        raw_paused_until = wire_optional(body.paused_until)
+        expires_at_utc = parse_timestamp(str(raw_expires_at)).isoformat() if raw_expires_at is not None else None
+        paused_until = parse_timestamp(str(raw_paused_until)).isoformat() if raw_paused_until is not None else None
 
-        worker = body.get("worker") or {}
-        agent_type = worker.get("agent_type")
-        agent_id = worker.get("agent_id")
+        worker = wire_optional(body.worker)
+        agent_type = wire_optional(worker.agent_type) if worker is not None else None
+        agent_id = wire_optional(worker.agent_id) if worker is not None else None
         if not agent_type and not agent_id and is_gateway_action_toggle and existing is not None:
             # C09: restore stored worker type/id across fixed_message <-> task toggles, or default to lead.
             agent_type = (
@@ -798,24 +813,26 @@ class ScheduleOperations:
             spec = system_schedule_spec(system_kind) if system_kind is not None else None
             agent_type = (spec.agent_type if spec is not None and spec.agent_type else None) or self._install_defaults.lead_agent_type
 
-        deliver_to = body.get("deliver_to")
+        deliver_to = wire_optional(body.deliver_to)
         existing_gw = getattr(existing.payload_meta, "gateway_context", None) if existing is not None else None
+        deliver_ref_raw = deliver_to.delivery_ref if deliver_to is not None else None
         delivery_ref = (
-            str(deliver_to["delivery_ref"])
-            if isinstance(deliver_to, dict) and deliver_to.get("delivery_ref")
+            str(deliver_ref_raw)
+            if deliver_ref_raw
             else (
                 str(existing_gw.delivery_ref)
-                if actor.from_gateway and str(body.get("mode") or "") == "replace" and existing_gw and existing_gw.delivery_ref
+                if actor.from_gateway and body.mode == "replace" and existing_gw and existing_gw.delivery_ref
                 else None
             )
         )
+        deliver_conv_raw = wire_optional(deliver_to.conversation_id) if deliver_to is not None else None
         conversation_id = (
-            str(deliver_to["conversation_id"])
-            if isinstance(deliver_to, dict) and deliver_to.get("conversation_id")
+            str(deliver_conv_raw)
+            if deliver_conv_raw
             else (
                 str(existing.payload_meta.conversation_id)
                 if actor.from_gateway
-                and str(body.get("mode") or "") == "replace"
+                and body.mode == "replace"
                 and existing is not None
                 and existing.payload_meta is not None
                 and existing.payload_meta.conversation_id
@@ -831,18 +848,21 @@ class ScheduleOperations:
                 if conversation_id is None or conversation_id == seed_conv_id:
                     conversation_id = seed_conv_id
                     followup_to_task_id = seed_task_id
-        schedule_name = str(body["name"]) if "name" in body and body["name"] != "" else None
+        raw_name = wire_optional(body.name)
+        schedule_name = str(raw_name) if raw_name is not None and raw_name != "" else None
         if system_kind == SystemScheduleKind.ISOLATED_RECOVERY_CHECKPOINT and schedule_name:
             parts = schedule_name.split(":", 2)
             if len(parts) == 3 and parts[1]:
                 followup_to_task_id = parts[1]
+        deliver_tz = wire_optional(deliver_to.time_zone) if deliver_to is not None else None
         request_timezone = (
-            (str(deliver_to["time_zone"]) if isinstance(deliver_to, dict) and deliver_to.get("time_zone") else None)
+            (str(deliver_tz) if deliver_tz else None)
             or cron_timezone
             or self._install_defaults.default_timezone
         )
 
-        schedule_memory = _parse_run_notes(body.get("run_notes"))
+        raw_run_notes = wire_optional(body.run_notes)
+        schedule_memory = _parse_run_notes(wire_dump(raw_run_notes) if raw_run_notes is not None else None)
         delivery_mode = _delivery_mode_for(management_class, system_kind)
         heartbeat_source_id = (
             self._install_defaults.heartbeat_source_id
@@ -866,7 +886,12 @@ class ScheduleOperations:
             if system_kind == SystemScheduleKind.ISOLATED_RECOVERY_CHECKPOINT
             else f"schedule_corr_{schedule_id}"
         )
-        raw_decisions_ahead = body.get("decisions_ahead")
+        raw_decisions_models = wire_optional(body.decisions_ahead)
+        raw_decisions_ahead = (
+            [wire_dump(item) for item in raw_decisions_models]
+            if raw_decisions_models is not None
+            else None
+        )
         decisions_authorized = bool(
             actor.from_agent
             and actor.is_lead_host
@@ -883,6 +908,7 @@ class ScheduleOperations:
                 str(exc),
             ) from exc
         decisions_ahead_dicts = [entry.to_wire_dict() for entry in validated_decisions] or None
+        objective_id = wire_optional(body.objective_id)
 
         payload_meta = MessageMeta(
             from_agent_name=(
@@ -893,7 +919,7 @@ class ScheduleOperations:
             msg_correlation_id=correlation_id,
             conversation_id=conversation_id,
             followup_to_task_id=followup_to_task_id,
-            objective_id=body.get("objective_id"),
+            objective_id=objective_id,
             request_timezone=request_timezone,
             requester_type=RequesterType.TIMER_REQUESTER,
             is_response_requested=is_response_requested,
@@ -915,7 +941,7 @@ class ScheduleOperations:
             )
         fixed_message_edge_id: Optional[str] = None
         if (
-            str(body.get("mode") or "") == "replace"
+            body.mode == "replace"
             and existing is not None
             and existing.fixed_message_edge_id
         ):
@@ -936,7 +962,7 @@ class ScheduleOperations:
             schedule_name=schedule_name,
             management_class=management_class,
             system_schedule_kind=system_kind,
-            objective_id=body.get("objective_id"),
+            objective_id=objective_id,
             action_type="fixed_message" if action_type == "fixed_message" else "task",
             fixed_message_text=fixed_message_text.strip() if fixed_message_text is not None else None,
             fixed_message_attachments=fixed_message_attachments,
@@ -954,7 +980,7 @@ class ScheduleOperations:
             next_fire_at=next_fire_at,
             paused_until=paused_until,
             expires_at_utc=expires_at_utc,
-            enabled=bool(body["enabled"]),
+            enabled=bool(body.enabled),
             schedule_memory=schedule_memory,
             claim_team_id=person.team_id,
             claim_named_agent_type=None if action_type == "fixed_message" else agent_type,
@@ -965,7 +991,7 @@ class ScheduleOperations:
     def _install(
         self,
         actor: InstallActorCheck,
-        body: dict[str, Any],
+        body: SchedulesInstallBodyUser | SchedulesInstallBodySystem,
         outcome: CommandOutcome,
         cancelled: Optional[Event],
         *,
@@ -978,8 +1004,8 @@ class ScheduleOperations:
         now = self._clock().astimezone(timezone.utc)
         self._check_permit_source(actor, now)
         raw_existing = (
-            self._store.get_scheduled_message(str(body["schedule_id"]))
-            if str(body.get("mode") or "") == "replace"
+            self._store.get_scheduled_message(str(body.schedule_id))
+            if body.mode == "replace"
             else None
         )
         # Only inherit metadata/text from an existing schedule that belongs to this same person.
@@ -1006,7 +1032,7 @@ class ScheduleOperations:
                 return
             if actor.from_gateway:
                 spec = system_schedule_spec(current.effective_system_schedule_kind)
-                if body["mode"] == "refresh" and spec is not None and spec.scope is SystemScheduleScope.PERSON:
+                if body.mode == "refresh" and spec is not None and spec.scope is SystemScheduleScope.PERSON:
                     return
                 if not self._may_change_system(person):
                     raise ScheduleInstallRefused("not_allowed", SYSTEM_NOT_ALLOWED_TEXT)
@@ -1025,7 +1051,7 @@ class ScheduleOperations:
                 raise ScheduleInstallRefused("not_allowed", SYSTEM_NOT_ALLOWED_TEXT)
 
         def _permit_for(current: ScheduledMessage, candidate: ScheduledMessage) -> Any:
-            if body["mode"] == "refresh":
+            if body.mode == "refresh":
                 return build_schedule_mutation_permit(
                     schedule=current,
                     operation=ScheduleMutationOperation.UPDATE,
@@ -1054,7 +1080,7 @@ class ScheduleOperations:
             )
 
         replies: list[dict[str, Any]] = []
-        mode = str(body.get("mode") or "")
+        mode = str(body.mode)
         install_writer: Optional[ScheduleWriter] = None
         if mode != "refresh":
             if actor.from_gateway:
@@ -1065,12 +1091,12 @@ class ScheduleOperations:
                     writer_request_ids.append(install_writer.writer.request_id)
         result = self._store.install(
             schedule,
-            mode=str(body["mode"]),
+            mode=mode,
             team_id=person.team_id,
             owner_id=person.person_id,
             owner_vouched=actor.owner_vouched,
             delivery_ref=delivery_ref,
-            expected_record_digest=body.get("seen_version"),
+            expected_record_digest=wire_optional(body.seen_version),
             require_seen_version_on_update=actor.from_agent,
             allow_team_owner_change=allow_team_owner_change,
             check_existing=_check_existing,
@@ -1085,7 +1111,7 @@ class ScheduleOperations:
             "Installed schedule via schedules.install. event=team_schedule_installed schedule_id=%s "
             "mode=%s state=%s person=%s from_gateway=%s owner_vouched=%s",
             result.schedule_id,
-            body["mode"],
+            mode,
             result.state,
             person.person_id,
             actor.from_gateway,
@@ -1210,7 +1236,7 @@ class ScheduleOperations:
     def _install_refusal(
         self,
         person: CommandPerson,
-        body: dict[str, Any],
+        body: SchedulesInstallBodyUser | SchedulesInstallBodySystem,
         error: Exception,
         *,
         writer_request_id: Optional[str] = None,
@@ -1251,7 +1277,7 @@ class ScheduleOperations:
                 return _message("runtime_error", str(error))
             if error.reason is ChangeRefusal.CHANGED_SINCE_READ:
                 try:
-                    current = self._store.read_scheduled_message(str(body["schedule_id"]))
+                    current = self._store.read_scheduled_message(str(body.schedule_id))
                 except Exception:
                     return _message("runtime_error", str(error))
                 if current is not None and current.claim_team_id == person.team_id:
@@ -1270,7 +1296,7 @@ class ScheduleOperations:
             return _message(error.outcome, str(error))
         if isinstance(error, (ScheduleWriteConflict, SystemScheduleMutationDenied)):
             try:
-                current = self._store.read_scheduled_message(str(body["schedule_id"]))
+                current = self._store.read_scheduled_message(str(body.schedule_id))
             except Exception as failure:
                 return self._install_refusal(person, body, failure)
             if current is None or current.claim_team_id != person.team_id or not schedule_owned_by(
@@ -1289,8 +1315,8 @@ class ScheduleOperations:
         self._logger.error(
             "A schedule install failed. event=team_schedule_install_failed schedule_id=%s mode=%s "
             "person=%s error_type=%s",
-            body.get("schedule_id"),
-            body.get("mode"),
+            body.schedule_id,
+            body.mode,
             person.person_id,
             type(error).__name__,
             exc_info=error,
@@ -1299,15 +1325,15 @@ class ScheduleOperations:
 
     # -- list -------------------------------------------------------------------------
 
-    def _list(self, person: CommandPerson, body: dict[str, Any]) -> dict[str, Any]:
-        wanted = body.get("delivery_ref")
+    def _list(self, person: CommandPerson, body: SchedulesListBody) -> dict[str, Any]:
+        wanted = wire_optional(body.delivery_ref)
         if wanted is not None and self._delivery_refs is None:
             self._logger.warning("A chat's schedule list needs the delivery reference key. "
                                  "event=team_schedule_delivery_ref_unavailable")
             return _message("runtime_error", "This chat's schedules cannot be listed until an administrator "
                             "restarts the team through the launcher to prepare its chat reference key.")
         rows = self._visible_schedules(person, wanted)
-        return self._list_page(rows, person, offset=int(body["offset"]), limit=int(body["limit"]))
+        return self._list_page(rows, person, offset=int(body.offset), limit=int(body.limit))
 
     def _visible_schedules(self, person: CommandPerson, wanted: Optional[str]) -> list[ScheduledMessage]:
         """The person's rows in stable id order, optionally restricted to one opaque chat reference."""
@@ -1459,9 +1485,15 @@ class ScheduleOperations:
 
     # -- changes ----------------------------------------------------------------------
 
-    def _change(self, person: CommandPerson, action: str, body: dict[str, Any], outcome: CommandOutcome,
-                cancelled: Optional[Event]) -> dict[str, Any]:
-        schedule = self._store.read_scheduled_message(body["schedule_id"])
+    def _change(
+        self,
+        person: CommandPerson,
+        action: str,
+        body: SchedulesPauseBody | SchedulesResumeBody | SchedulesDisableBody | SchedulesRemoveBody,
+        outcome: CommandOutcome,
+        cancelled: Optional[Event],
+    ) -> dict[str, Any]:
+        schedule = self._store.read_scheduled_message(body.schedule_id)
         needed = PRIVATE_DELETE if action == "remove" else PRIVATE_UPDATE
         if schedule is None or schedule.claim_team_id != person.team_id or not schedule_owned_by(
             schedule, person_id=person.person_id, action=needed,
@@ -1475,9 +1507,10 @@ class ScheduleOperations:
         if cancelled is not None and cancelled.is_set():
             raise RuntimeError("The schedule command was cancelled before its write.")
         replies: list[dict[str, Any]] = []
+        paused_until = body.paused_until if isinstance(body, SchedulesPauseBody) else None
         applied = apply_person_schedule_change(
             self._store, action, schedule, person_id=person.person_id, team_id=person.team_id,
-            expected_record_digest=body["seen_version"], paused_until=body.get("paused_until"),
+            expected_record_digest=body.seen_version, paused_until=paused_until,
             command_outcome=_capturing(outcome, replies),
         )
         if not applied:
@@ -1486,7 +1519,13 @@ class ScheduleOperations:
                           schedule.schedule_id, action, person.person_id)
         return replies[-1]
 
-    def _refusal(self, person: CommandPerson, action: str, body: dict[str, Any], error: Exception) -> dict[str, Any]:
+    def _refusal(
+        self,
+        person: CommandPerson,
+        action: str,
+        body: SchedulesPauseBody | SchedulesResumeBody | SchedulesDisableBody | SchedulesRemoveBody,
+        error: Exception,
+    ) -> dict[str, Any]:
         if isinstance(error, ChangeRefused) and error.reason is ChangeRefusal.RECORD_BUSY:
             busy = record_busy_reply(error.details, str(error))
             if busy is not None:
@@ -1498,25 +1537,25 @@ class ScheduleOperations:
             # The person may make the change (checked above); the store's permit, built from the schedule as
             # read, no longer matches it: it changed in between, like a stale listed version.
             self._logger.warning("A system schedule change was refused. event=team_schedule_change_refused schedule_id=%s "
-                                 "action=%s person=%s reason=%s", body.get("schedule_id"), action, person.person_id,
+                                 "action=%s person=%s reason=%s", body.schedule_id, action, person.person_id,
                                  error.reason_code)
         if isinstance(error, (ScheduleWriteConflict, SystemScheduleMutationDenied)):
             try:
-                current = self._store.read_scheduled_message(body["schedule_id"])
+                current = self._store.read_scheduled_message(body.schedule_id)
             except Exception as failure:
                 return self._refusal(person, action, body, failure)
             if current is None or current.claim_team_id != person.team_id or not schedule_owned_by(
                 current, person_id=person.person_id, action=PRIVATE_READ,
             ):
                 return _message("not_found", NOT_FOUND_TEXT)
-            if isinstance(error, SystemScheduleMutationDenied) and schedule_record_digest(current) == body["seen_version"]:
+            if isinstance(error, SystemScheduleMutationDenied) and schedule_record_digest(current) == body.seen_version:
                 return _message("not_allowed", "The schedule changed while this command was checked. Refresh and try again.")
             return {"outcome": "changed_since_read", "current_version": schedule_record_digest(current),
                     "message": CHANGED_TEXT}
         if isinstance(error, PermissionError):
             return _message("not_allowed", str(error))
         self._logger.error("A schedule change failed. event=team_schedule_change_failed schedule_id=%s action=%s "
-                           "person=%s error_type=%s", body.get("schedule_id"), action, person.person_id,
+                           "person=%s error_type=%s", body.schedule_id, action, person.person_id,
                            type(error).__name__, exc_info=error)
         return _message("runtime_error", "The schedule was not changed.")
 

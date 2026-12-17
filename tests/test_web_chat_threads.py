@@ -34,9 +34,9 @@ from assistant_gateway.application.website_application import (
     web_chat_threads_revision,
 )
 from assistant_gateway.application.website_services import WebsiteSessionApplication
-from assistant_gateway.domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
-from assistant_gateway.domain.sessions import WebChatThreadRecord
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.request_state import REQUEST_STATUS_WAITING_FOR_CREDENTIAL
+from ua_kernel.gateway_domain.sessions import WebChatThreadRecord
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_ACCESS_REVIEW,
     TranscriptAppendRequest,
     TranscriptAttachmentReference,
@@ -640,7 +640,8 @@ def _seed_asked_change_case(
 ) -> None:
     from custom_messages.enums import ChangeRecordKind
     from storage.change_cases import ChangeCaseStore
-    from storage.change_ledger import CaseState, ensure_ledger_tables
+    from storage.change_ledger import CaseState
+    from storage.change_ledger_schema import ensure_ledger_tables
     from storage.sql_dialect import SQLITE
     from storage.sqlite_connection import connect_sqlite
 

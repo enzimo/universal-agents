@@ -25,7 +25,7 @@ from custom_agents.protocol1_delegation import (
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_recovery import recover_runtime_after_restart
 from custom_agents.runtime_state_store import RuntimeStateStore
-from custom_transport.protocol1.durable_outbox import PublishAttemptResult
+from protocol1_durable.durable_outbox import PublishAttemptResult
 from custom_agents.work_ledger import (
     LABEL_KIND_ATTACHMENT,
     LABEL_KIND_QUESTION,
@@ -650,10 +650,17 @@ def test_handback_ledger_snapshot_roundtrip_and_250_delegation_bounds_c10(tmp_pa
     assert '"S250"' not in serialized_hb and '"Q1"' not in serialized_hb and '"T1"' not in serialized_hb
 
     # Decode handback -> TaskRedispatchNoticeV1 -> task.request.reassignment.ledger -> decode_reassignment_notice
-    fake_verified = SimpleNamespace(
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+
+    fake_verified = VerifiedFrame(
         raw={"body": handback_body},
-        frame=SimpleNamespace(issuer=SimpleNamespace(agent="worker-old", runtime="rt-1")),
-        session=SimpleNamespace(agent_type="ResearchAgent"),
+        body=body_model("task.handback")[0].validate_python(handback_body),
+        frame=SimpleNamespace(kind="task.handback", issuer=SimpleNamespace(agent="worker-old", runtime="rt-1")),  # type: ignore[arg-type]
+        certificate=None,
+        authority=None,
+        session=SimpleNamespace(agent_type="ResearchAgent"),  # type: ignore[arg-type]
+        replay_key=ReplayKey(installation="inst", runtime="rt-1", membership_epoch=1, message_id="hb-1"),
+        frame_digest="0" * 64,
     )
     decoded_hb = decode_task_handback(fake_verified)  # type: ignore[arg-type]
     assert decoded_hb.ledger == snapshot
@@ -756,17 +763,9 @@ async def test_c11_startup_reconciliation_adoption_retirement_and_handback_reaso
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(
-        operations_runtime=_SyncOps(),
-        runtime_state_store=store,
-        get_stored_runtime_team_id=lambda: None,
-        restore_runtime_state=lambda: None,
-        get_task_info=lambda _tid: None,
-        get_task_from_db=lambda tid: {"status": ProgressState.COMPLETED}
+    fake_tm = SimpleNamespace(operations_runtime=_SyncOps(), runtime_state_store=store, get_task_info=lambda _tid: None, get_task_from_db=lambda tid: {"status": ProgressState.COMPLETED}
         if tid == "task-drifted-startup"
-        else None,
-        is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-    )
+        else None, is_terminal_state=lambda st: st in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}, runtime_snapshot_coordinator=SimpleNamespace(get_stored_runtime_team_id=lambda: None, restore_runtime_state=lambda: None))
     fake_deferred = SimpleNamespace(
         stored_team_id=lambda: _async_val(None),
         restore=lambda: _async_val(False),

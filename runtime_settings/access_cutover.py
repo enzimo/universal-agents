@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 OBSOLETE_BINDING_DATA_PRESENT = "obsolete_credential_binding_data_present"
 _BINDING_KEYS = frozenset({"credential_bindings", "credential_binding_ids"})

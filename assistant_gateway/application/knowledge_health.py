@@ -57,7 +57,7 @@ from knowledge_base.exporter import (
     build_export_zip_bytes,
     format_editor_label,
 )
-from knowledge_base.vocabulary import (
+from ua_kernel.knowledge.vocabulary import (
     DEFAULT_STALE_DAYS,
     OPEN_NOTES_READ_LIMIT,
     KnowledgeSpace,

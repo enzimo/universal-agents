@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable, Sequence
 
 from pydantic import ValidationError
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from custom_messages.contracts.model_keys_v1 import (
     MODEL_KEY_AUTH_PROVIDER,
     PERSONAL_MODEL_KEY_METHOD,

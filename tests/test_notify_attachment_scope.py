@@ -28,7 +28,7 @@ from assistant_gateway.attachments import (
     stage_user_notification_attachments,
     validate_user_notification_attachments,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 @pytest.fixture

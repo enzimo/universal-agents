@@ -31,8 +31,8 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeliveryRefused,
     DurableDelivery,
     Protocol1DurableReceiver,
@@ -40,7 +40,7 @@ from custom_transport.protocol1.durable_receiver import (
 )
 from custom_transport.protocol1.state_records import StateRecords, rising_sequence
 from custom_transport.protocol1.trust_state import PersistentTrustStore
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
@@ -780,15 +780,22 @@ def test_gateway_holder_enforcement_task_result_question_notify_report_and_recei
         assert exc_n.value.reason == "not_holder"
 
         # Non-holder task.report arriving at handle_edge_delivery refuses with not_holder + structured log.
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import TaskReportBody
+
         fake_report_delivery = DurableDelivery(
-            verified=SimpleNamespace(
-                frame=SimpleNamespace(
+            verified=VerifiedFrame(
+                frame=SimpleNamespace(  # type: ignore[arg-type]
                     kind="task.report",
                     message_id="0193748a-0000-7000-8000-000000000901",
                     issuer=SimpleNamespace(runtime=env["worker_id"].runtime, agent="worker_1"),
                 ),
+                body=TaskReportBody.model_construct(task_id="task_alice_root", report_id="rep_1"),
                 certificate=env["worker_id"].certificate,
-                session=SimpleNamespace(agent_role="worker"),
+                session=SimpleNamespace(agent_role="worker"),  # type: ignore[arg-type]
+                authority=None,
+                replay_key=ReplayKey(INSTALLATION, env["worker_id"].runtime, 1, "0193748a-0000-7000-8000-000000000901"),
+                frame_digest="d",
                 raw={"body": {"task_id": "task_alice_root", "report_id": "rep_1"}},
             ),
             admission=None,  # type: ignore[arg-type]

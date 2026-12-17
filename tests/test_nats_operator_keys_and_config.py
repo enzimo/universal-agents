@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from assistant_cli import _nats_external_account_setup, build_parser
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     INSTANCE_CONFIG_SCHEMA_VERSION,
     GatewayInstanceConfig,
     _migrate_instance_config_dict,
@@ -57,7 +57,7 @@ from custom_transport.protocol1.nats_operator import (
     write_trust_reader_nats_credential,
 )
 from docker.nats_service import write_local_nats_server_config
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import (
     present_removed_nats_auth_env_vars,
     reject_removed_nats_auth_env_vars,
@@ -694,7 +694,7 @@ def test_c30_external_account_setup_uses_instance_root_when_config_is_split(
     ],
 )
 def test_is_local_nats_endpoint_classification(endpoint: str, expected: bool) -> None:
-    from runtime_settings.transport import is_local_nats_endpoint
+    from ua_kernel.nats_endpoints import is_local_nats_endpoint
 
     assert is_local_nats_endpoint(endpoint) is expected
 
@@ -984,7 +984,7 @@ def test_local_nats_enabled_from_empty_env_does_not_leak_os_environ(
 def test_nats_endpoint_host_returns_invalid_for_malformed_ipv6_url() -> None:
     """Malformed bracketed IPv6 URLs return '<invalid>' instead of raising ValueError."""
 
-    from runtime_settings.transport import is_local_nats_endpoint, nats_endpoint_host
+    from ua_kernel.nats_endpoints import is_local_nats_endpoint, nats_endpoint_host
 
     assert nats_endpoint_host("nats://[bad") == "<invalid>"
     assert is_local_nats_endpoint("nats://[bad") is False

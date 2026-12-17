@@ -31,7 +31,7 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_manager import TaskManager
 from custom_agents.task_steering_runtime import resume_interrupted_task_turn
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     DONE,
     RUN_FINISHED,
     TOOL_SETUP_RUN_KIND,
@@ -42,7 +42,6 @@ from custom_agents.tool_setup_runs import (
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
-from custom_tools.tool_stop import ToolStop
 
 TASK = "task-lead"
 AGENT_ID = "agent-lead"
@@ -80,8 +79,9 @@ def lead(tmp_path: Path) -> SimpleNamespace:
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda task_id: ToolStop(agent_id=AGENT_ID, task_id=task_id),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.setup_run_resume_wait"),
     )
@@ -598,7 +598,7 @@ async def test_a_draining_agents_scheduler_pass_still_runs_setup_run_recovery(mo
 def persist_fails_once(monkeypatch: pytest.MonkeyPatch, manager: TaskManager) -> None:
     """The next runtime-state save raises, as when the database is locked; later saves work."""
 
-    original = manager._persist_runtime_state
+    original = manager.runtime_snapshot_coordinator._persist_runtime_state
     failures = [RuntimeError("database is locked")]
 
     def persist(*args, **kwargs):
@@ -606,7 +606,7 @@ def persist_fails_once(monkeypatch: pytest.MonkeyPatch, manager: TaskManager) ->
             raise failures.pop()
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "_persist_runtime_state", persist)
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", persist)
 
 
 @pytest.mark.asyncio
@@ -747,7 +747,7 @@ def _saved_setup_waits(tmp_path: Path, owner: str, *waits: tuple[str, str, bool]
         pause_on_setup(stopped, run_id, f"i-{run_id}", task_id=task_id, page=DONE if run_ended else "waiting")
         if run_ended:
             ended(stopped, run_id)
-    manager._persist_runtime_state()
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
 
 
 def _starting_lead(tmp_path: Path, *, draining: bool) -> SimpleNamespace:
@@ -905,8 +905,9 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.setup_run_c09"),
         _agent_id_by_name={},
@@ -1030,8 +1031,9 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.f7"),
         _agent_id_by_name={},
@@ -1507,7 +1509,12 @@ async def test_c02_c14_unreadable_setup_run_fail_post_write_error_still_notifies
     record_human_interaction_blocker(lead.task_manager, TASK, {"kind": TOOL_SETUP_RUN_KIND, "run_id": "run-old-post"})
     _insert_unreadable_setup_run(lead, "run-old-post")
 
-    orig = getattr(lead.task_manager, failing_hook)
+    hook_owner = (
+        lead.task_manager.objective_coordinator
+        if failing_hook == "review_objective_after_task_terminal"
+        else lead.task_manager
+    )
+    orig = getattr(hook_owner, failing_hook)
     raised = [False]
 
     def _fail_once(*args: object, **kwargs: object) -> object:
@@ -1516,7 +1523,7 @@ async def test_c02_c14_unreadable_setup_run_fail_post_write_error_still_notifies
             raise sqlite3.OperationalError(f"sqlite busy in {failing_hook}")
         return orig(*args, **kwargs)
 
-    monkeypatch.setattr(lead.task_manager, failing_hook, _fail_once)
+    monkeypatch.setattr(hook_owner, failing_hook, _fail_once)
 
     with caplog.at_level(logging.WARNING):
         for step in range(4):
@@ -1681,7 +1688,7 @@ async def test_c02_c14_unreadable_setup_run_custody_lost_sends_no_message_and_ke
     # A replacement agent takes over custody of the saved runtime row.
     new_owner = TaskManager(db_path=str(tmp_path / "manager.db"))
     new_owner.set_owner_identity("agent-lead-replacement", "TeamArchitect", "team", "TeamArchitect")
-    assert new_owner.restore_runtime_state_for_owner_ids([AGENT_ID])
+    assert new_owner.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([AGENT_ID])
 
     with caplog.at_level(logging.WARNING):
         assert await tool_setup_run_runtime.resume_ended_setup_runs(lead) == 0
@@ -1720,7 +1727,7 @@ async def test_f8_restart_after_failed_state_persisted_on_unreadable_setup_run_f
 
     mgr2 = TaskManager(db_path=db_path)
     mgr2.set_owner_identity("ta-2", "TeamArchitect", "team", "TeamArchitect")
-    assert mgr2.restore_runtime_state_for_owner_ids(["ta-1"]) is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(["ta-1"]) is not None
     send_err = AsyncMock()
     lead2 = SimpleNamespace(
         id="ta-2",
@@ -1746,7 +1753,12 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
     from strands.interrupt import InterruptException
 
     from custom_agents import access_runtime
-    from custom_agents.tool_setup_runs import FAILED, PIECE_ACCESS, RUN_STOPPED, still_waits
+    from custom_messages.records.tool_setup_runs import (
+        FAILED,
+        PIECE_ACCESS,
+        RUN_STOPPED,
+        still_waits,
+    )
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_tools.providers.tool_setup import set_up_tools
     from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
@@ -1775,7 +1787,7 @@ async def test_f9_setup_run_recovery_rebinds_agent_id_applies_decisions_and_hand
 
     mgr2 = TaskManager(db_path=str(tmp_path / "part1" / "manager.db"))
     mgr2.set_owner_identity("ta-f9-2", "TeamArchitect", TEAM, "TeamArchitect")
-    assert mgr2.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
     lead2_attrs = {
         k: v
         for k, v in vars(lead1).items()
@@ -1841,7 +1853,7 @@ async def test_c24_reconcile_recovered_run_records_denial_seen_on_save_conflict_
 
     from custom_agents import access_runtime
     from custom_agents.access_workflows import workflow_service_for
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from custom_messages.contracts.access_workflow_v2 import WorkflowStepState
     from custom_tools.providers.tool_setup import set_up_tools
@@ -1872,7 +1884,7 @@ async def test_c24_reconcile_recovered_run_records_denial_seen_on_save_conflict_
 
     mgr2 = TaskManager(db_path=str(tmp_path / "c24_retry_deny" / "manager.db"))
     mgr2.set_owner_identity("ta-c24-2", "TeamArchitect", TEAM, "TeamArchitect")
-    assert mgr2.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
     lead2_attrs = {
         k: v
         for k, v in vars(lead1).items()
@@ -1925,7 +1937,7 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
     from strands.interrupt import InterruptException
 
     from custom_agents import access_runtime
-    from custom_agents.tool_setup_runs import PIECE_ACCESS
+    from custom_messages.records.tool_setup_runs import PIECE_ACCESS
     from custom_tools.providers.tool_setup import set_up_tools
     from tests.access_workflow_support import TEAM, ToolCall, run_tool, use_signed_contexts
     from tests.tool_setup_run_support import broker_states, lead_agent, pause_turn, the_run
@@ -1952,7 +1964,7 @@ async def test_c24_recovery_does_not_rebind_request_when_custody_lost_before_reb
 
     mgr2 = TaskManager(db_path=str(tmp_path / "c24_custody_race" / "manager.db"))
     mgr2.set_owner_identity("ta-c24-stale", "TeamArchitect", TEAM, "TeamArchitect")
-    assert mgr2.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids([old_lead_id]) is not None
     lead2_attrs = {
         k: v
         for k, v in vars(lead1).items()
@@ -1984,7 +1996,7 @@ async def test_cp4b_on_access_decided_returns_false_when_task_waits_on_access_re
 ) -> None:
     """CP4b: if an access_request blocker reused a request id from a stopped setup run, on_access_decided returns False."""
 
-    from custom_agents.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
+    from custom_messages.records.tool_setup_runs import RUN_STOPPED, STOP_REASON_SUPERSEDED
     from custom_messages.contracts.access_v2 import (
         AccessLevel,
         AccessRequestStatus,

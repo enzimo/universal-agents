@@ -16,7 +16,7 @@ sends the notices. The manager measures, for each active person:
   conversation);
 - their folder (``workspaces/users/<folder>/``), like the manager's other
   walks of people's folders (scratch and saved output retention), never
-  following a link (``access_control.safe_open.folder_bytes``).
+  following a link (``ua_kernel.safe_open.folder_bytes``).
 
 Where it runs: in the team lead's process, as its own task, started and kept
 alive by the scheduler loop (``keep_storage_usage_measured``, called from
@@ -46,9 +46,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from knowledge_base.milestones import reconcile_revision_milestones
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME,
     TEAM_DIRNAME,
     InstanceLayout,

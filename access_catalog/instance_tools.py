@@ -30,7 +30,7 @@ import yaml
 
 from access_catalog.catalog import INSTALLED_CLI_ACTION, CatalogError, ToolCatalog, _http_operations, _tool_fields
 from access_catalog.cli_tables import policy_from_data
-from access_control import safe_open
+from ua_kernel import safe_open
 from custom_messages.contracts.access_v2 import (
     OperationDefinitionV1,
     ProposedCliToolV1,
@@ -41,7 +41,7 @@ from custom_messages.contracts.access_v2 import (
     ToolKind,
 )
 from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
 

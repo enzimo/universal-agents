@@ -31,7 +31,7 @@ from custom_tools.task_uploads import (
 )
 from custom_tools.workspace_scope import current_workspace_scope
 from custom_transport.protocol1.blob_errors import BlobError
-from runtime_settings.instance_layout import PERSON_UPLOADS_DIRNAME
+from ua_kernel.instance_layout import PERSON_UPLOADS_DIRNAME
 
 
 DEFAULT_MAX_CHARS = 6000

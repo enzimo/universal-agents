@@ -100,7 +100,6 @@
   var dpr = 1;
   var frameHandle = 0;
   var lastFrameTime = 0;
-  var frozenTime = null;
   var lastStepTime = 0;
   var reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -762,9 +761,6 @@
       nextMomentAt: 3,
       chromeTarget: 0,
       nextId: mesh.points.length,
-      flips: 0,
-      births: 0,
-      deaths: 0,
       bounds: bounds,
     };
     w.points.forEach(function (p, index) {
@@ -949,8 +945,6 @@
     if (!removed.size && !gaps.length) return;
     removed.forEach(function (i) { P[i].dead = true; });
     gaps.forEach(function (gap) { addPoint(w, gap.x, gap.y); });
-    w.births += gaps.length;
-    w.deaths += removed.size;
     retriangulate(w);
   }
 
@@ -986,7 +980,7 @@
     }
     updateHeights(w);
     if (meshDt > 0) {
-      w.flips += flipEdges(w);
+      flipEdges(w);
       repairInvertedFaces(w);
     }
     w.ghosts.forEach(function (g) { g.opacity -= realDt / GHOST_FADE_SECONDS; });
@@ -1212,16 +1206,6 @@
       });
     });
     return { data: data, count: faces.length * 3 };
-  }
-
-  function narrowestVisibleCornerDeg(w) {
-    var narrowest = Math.PI;
-    w.tris.forEach(function (t) {
-      if (!inViewport(baseCenter(w, t), 0)) return;
-      var angles = cornerAngles(w.points[t[0]], w.points[t[1]], w.points[t[2]]);
-      narrowest = Math.min(narrowest, angles[0], angles[1], angles[2]);
-    });
-    return Math.round(narrowest * 180 / Math.PI);
   }
 
   // ---------- shaders ----------
@@ -1509,20 +1493,6 @@
       gl.bufferData(gl.ARRAY_BUFFER, packed.data, gl.DYNAMIC_DRAW);
       vertexCount = packed.count;
     }
-  }
-
-  function meshStats() {
-    return {
-      mode: mode,
-      triangles: world.tris.length,
-      ghosts: world.ghosts.length,
-      flips: world.flips,
-      births: world.births,
-      deaths: world.deaths,
-      points: world.points.filter(function (p) { return !p.dead; }).length,
-      chromeMoments: world.moments.length,
-      narrowestCornerDeg: narrowestVisibleCornerDeg(world),
-    };
   }
 
   function uploadMesh() {
@@ -1970,15 +1940,13 @@
       drawBasic(studioLight(world.shimmer), params);
       return;
     }
-    if (frozenTime === null) {
-      var realDt = lastStepTime ? Math.min(MAX_STEP_SECONDS, (time - lastStepTime) / 1000) : 0;
-      lastStepTime = time;
-      var meshDt = meshMotionEnabled() ? realDt * settings.meshSpeed / 100 : 0;
-      var shimmerDt = lightMotionEnabled() ? realDt * settings.lightSpeed / 100 : 0;
-      if (meshDt > 0 || shimmerDt > 0 || (realDt > 0 && world.ghosts.length)) {
-        stepWorld(world, realDt, meshDt, shimmerDt, studioLight(world.shimmer + shimmerDt), cameraPosition());
-        uploadWorld();
-      }
+    var realDt = lastStepTime ? Math.min(MAX_STEP_SECONDS, (time - lastStepTime) / 1000) : 0;
+    lastStepTime = time;
+    var meshDt = meshMotionEnabled() ? realDt * settings.meshSpeed / 100 : 0;
+    var shimmerDt = lightMotionEnabled() ? realDt * settings.lightSpeed / 100 : 0;
+    if (meshDt > 0 || shimmerDt > 0 || (realDt > 0 && world.ghosts.length)) {
+      stepWorld(world, realDt, meshDt, shimmerDt, studioLight(world.shimmer + shimmerDt), cameraPosition());
+      uploadWorld();
     }
     if (reveal) {
       // Faces fade in through their packed opacity; the last pack after the
@@ -2014,7 +1982,7 @@
   function animating() {
     if (!enabled || contextLost) return false;
     if (revealing(window.performance.now())) return true;
-    return mode === MODE_FULL && frozenTime === null
+    return mode === MODE_FULL
       && (meshMotionEnabled() || lightMotionEnabled());
   }
 
@@ -2030,7 +1998,7 @@
   function restart() {
     if (frameHandle) window.cancelAnimationFrame(frameHandle);
     frameHandle = 0;
-    draw(frozenTime === null ? window.performance.now() : frozenTime);
+    draw(window.performance.now());
     if (animating()) frameHandle = window.requestAnimationFrame(loop);
   }
 
@@ -2074,34 +2042,6 @@
       held = false;
       reveal = { start: window.performance.now(), duration: Math.max(200, Number(duration) || 1800) };
       restart();
-    },
-    // Inspection and stepping hooks for the background lab
-    // (ui/background-playground) and visual checks. Pages do not use them.
-    lab: {
-      mode: function () { return mode; },
-      settings: function () { return JSON.parse(JSON.stringify(settings)); },
-      world: function () { return world; },
-      stats: function () { return world ? meshStats() : null; },
-      light: function () {
-        return { camera: cameraPosition(), light: studioLight(world ? world.shimmer : 0) };
-      },
-      // Stops the clock; `null` resumes it. Drawing still follows settings.
-      freeze: function (frozen) {
-        frozenTime = frozen ? window.performance.now() : null;
-        restart();
-      },
-      // Advances the mesh by some real seconds in fixed steps, at the
-      // current mesh and reflection speeds.
-      advance: function (seconds) {
-        var step = 1 / 24;
-        for (var elapsed = 0; elapsed < seconds; elapsed += step) {
-          var meshDt = meshMotionEnabled() ? step * settings.meshSpeed / 100 : 0;
-          var shimmerDt = lightMotionEnabled() ? step * settings.lightSpeed / 100 : 0;
-          stepWorld(world, step, meshDt, shimmerDt, studioLight(world.shimmer + shimmerDt), cameraPosition());
-        }
-        uploadWorld();
-        draw(window.performance.now());
-      },
     },
   };
   window.UAMetallicMesh = api;

@@ -15,12 +15,9 @@ from datetime import datetime
 from typing import Any, Sequence
 
 from custom_messages.enums import ChangeRecordKind
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from storage.change_ledger import (
-    CaseState,
-    _set_lock_timeout,
-    ensure_ledger_tables,
-)
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from storage.change_ledger import CaseState, _set_lock_timeout
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import StorageSettings
 from storage.postgres_connection import connect_postgres, ensure_storage_parent_dir
 from storage.read_only import repositories_are_read_only

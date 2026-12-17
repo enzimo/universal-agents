@@ -31,7 +31,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from old_file_cleanup import SECONDS_PER_DAY
 from runtime_hosting.builds import BUILD_LOCK_FILENAME
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from storage.task_archive_repository import create_task_archive_repository
 

@@ -146,7 +146,7 @@ def test_conversation_repository_filters_turns_by_created_at(tmp_path: Path) -> 
 def test_long_texts_go_to_the_instance_layouts_folder_not_beside_the_database(tmp_path: Path) -> None:
     """The folder comes from InstanceLayout for every backend; nothing guesses it from a path."""
 
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     layout = InstanceLayout.at(tmp_path / "instance")
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "elsewhere" / "task.db")}})

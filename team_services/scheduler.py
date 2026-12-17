@@ -36,10 +36,13 @@ from typing import Any, Awaitable, Callable, Optional
 from uuid import uuid4
 
 from access_control.authority_verifier import AuthorityTokenVerifier
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_agents.heartbeat_store import HeartbeatStore, is_heartbeat_launcher
-from custom_agents.schedule_management import effective_system_schedule_kind, is_system_managed_schedule
+from storage.schedule_permits import (
+    effective_system_schedule_kind,
+    is_system_managed_schedule,
+)
 from custom_agents.schedule_occurrences import expected_scheduled_run_task_id
 from custom_agents.schedule_store import (
     ScheduleStore,
@@ -214,8 +217,11 @@ class SchedulerOperations:
             and isinstance(reply, dict)
             and reply.get("outcome") == "ok"
         ):
-            raw_body = verified.raw.get("body") if isinstance(verified.raw, dict) else None
-            raw_purpose = raw_body.get("claim_purpose") if isinstance(raw_body, dict) else None
+            from custom_messages.wire.frame import wire_optional
+            from custom_messages.wire.models import RunContextSignBody
+
+            typed_body = verified.body
+            raw_purpose = wire_optional(typed_body.claim_purpose) if isinstance(typed_body, RunContextSignBody) else None
             claim_purpose = str(raw_purpose) if isinstance(raw_purpose, str) and raw_purpose else "claim"
             authority = reply.get("authority")
             bound_to = authority.get("bound_to") if isinstance(authority, dict) else None
@@ -242,19 +248,22 @@ class SchedulerOperations:
     def answer(self, verified: VerifiedFrame) -> dict[str, Any]:
         """Answer one ``run_context.sign`` request frame (contract: run_context.sign.reply)."""
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        schedule_id = str(body["schedule_id"])
-        raw_claim_token = body.get("claim_token")
+        from custom_messages.wire.frame import wire_optional
+        from custom_messages.wire.models import RunContextSignBody
+
+        body = verified.require_body(RunContextSignBody)
+        request_id = body.request_id
+        schedule_id = body.schedule_id
+        raw_claim_token = wire_optional(body.claim_token)
         claim_token = str(raw_claim_token) if isinstance(raw_claim_token, str) and raw_claim_token else None
-        raw_purpose = body.get("claim_purpose")
+        raw_purpose = wire_optional(body.claim_purpose)
         claim_purpose = str(raw_purpose) if isinstance(raw_purpose, str) and raw_purpose else "claim"
-        raw_root_task_id = body.get("root_task_id")
+        raw_root_task_id = wire_optional(body.root_task_id)
         requested_root_task_id = (
             str(raw_root_task_id) if isinstance(raw_root_task_id, str) and raw_root_task_id else None
         )
-        scheduled_job_id = str(body["scheduled_job_id"])
-        heartbeat_item_id = body.get("heartbeat_item_id")
+        scheduled_job_id = body.scheduled_job_id
+        heartbeat_item_id = wire_optional(body.heartbeat_item_id)
         asking_agent = verified.frame.issuer.agent
         certificate = getattr(verified, "certificate", None)
         session = getattr(verified, "session", None)

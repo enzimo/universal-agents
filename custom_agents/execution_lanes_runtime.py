@@ -35,6 +35,7 @@ Kept outside ``UniversalAgent``, whose size is capped
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
@@ -56,6 +57,8 @@ from custom_agents.pending_work_runtime import (
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.task_queue_safety import queued_parallel_lanes
 from runtime_hosting.agent_execution import MAIN_LANE
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -215,7 +218,7 @@ async def parallel_lanes_with_work(agent: Any) -> list[str]:
         ]
         for lane in (await run(partial(lanes_for_messages, agent.task_manager), contents)).values():
             add(lane)
-    for record in await run(agent.task_manager.due_turn_action_retry_records):
+    for record in await run(agent.task_manager.runtime_operations_coordinator.due_turn_action_retry_records):
         add(await lane_of(agent, record.source_task_id))
     for root_task_id in await drainable_mailbox_roots(agent):
         add(await lane_of(agent, root_task_id))
@@ -353,9 +356,15 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
                 was_announced = bool(is_ann(lane)) if callable(is_ann) else (steps > 0)
     finally:
         if was_announced:
-            announce = getattr(agent, "_announce_execution_state", None)
-            if callable(announce):
-                await announce()
+            refresh = getattr(agent, "_refresh_self_agent_state", None)
+            if callable(refresh):
+                await refresh()
+            else:
+                _LOGGER.warning(
+                    "Agent is missing _refresh_self_agent_state while finishing execution lane. "
+                    "event=execution_lane_missing_refresh_hook lane=%s",
+                    lane,
+                )
         # Its Strands agent goes with it; an interrupted session keeps its own.
         state.parts.pop(lane, None)
 

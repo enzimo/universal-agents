@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from custom_agents import model_failover_runtime
 from tests.task_work_support import bind_turn
 from custom_messages.enums import ProgressState
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 class FakeTaskManager:

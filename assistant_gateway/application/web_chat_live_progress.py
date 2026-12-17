@@ -24,7 +24,7 @@ from assistant_gateway.application.website_application import (
     WebChatLiveProgressStepV1,
     WebChatLiveProgressV1,
 )
-from assistant_gateway.ports.repositories import RequestRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import RequestRepository, SessionRepository
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 
 LOGGER = logging.getLogger(__name__)

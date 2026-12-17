@@ -9,16 +9,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import hashlib
 import json
 from pathlib import Path
-import os
 import re
 from typing import Any, Generic, Mapping, Protocol, TypeVar, cast, runtime_checkable
 
 from pydantic import BaseModel, ValidationError
 
-from id_generation import new_id_suffix
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 
 
 PlanT = TypeVar("PlanT", bound=BaseModel)
@@ -34,12 +32,6 @@ def canonical_json(value: Any) -> str:
         ensure_ascii=False,
         default=str,
     )
-
-
-def sha256_bytes(value: bytes) -> str:
-    """Return the lowercase SHA-256 digest of exact bytes."""
-
-    return hashlib.sha256(value).hexdigest()
 
 
 def canonical_json_sha256(value: Any) -> str:
@@ -58,22 +50,6 @@ def model_digest(model: BaseModel, *, digest_field: str = "plan_digest") -> str:
     return canonical_json_sha256(payload)
 
 
-
-
-def atomic_write_bytes(path: Path, content: bytes, *, immutable: bool = False) -> None:
-    """Atomically replace one file, optionally making the completed artifact read-only."""
-
-    path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{new_id_suffix()}.tmp")
-    try:
-        temporary.write_bytes(content)
-        if immutable:
-            # Complete permission changes before publication. A failed
-            # chmod must not leave a visible record callers treat as committed.
-            temporary.chmod(0o444)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def atomic_write_json(

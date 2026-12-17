@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import assistant_gateway.interactive_apps.telegram as telegram_module
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.command_composition import build_gateway_command_application
 from tests.application_test_doubles import (
     RecordingLinkResults,

@@ -29,7 +29,7 @@ from assistant_gateway.attachment_media import (
     resolve_attachment_content_type,
 )
 from assistant_gateway.attachments import validate_user_notification_attachments
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import (
     ConfigGatewayDeliveryAttachmentResolver,
 )
@@ -40,7 +40,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageMeta
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import _agent_ctx, get_agent_ref
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import resolve_storage_settings
 from tests.pending_work_support import call_tool_on_agent_loop
 from tests.task_work_support import set_agent_ref

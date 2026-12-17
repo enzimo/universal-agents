@@ -73,7 +73,7 @@ def test_tool_setup_primary_route_uses_trusted_header(response_route, sender, ex
 
 
 def test_lead_question_about_worker_escalation_reaches_person(monkeypatch):
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.message_routing import requester_bound_primary_route
     from custom_messages.contracts.task_v1 import TaskQuery
     from custom_messages.enums import RequesterType

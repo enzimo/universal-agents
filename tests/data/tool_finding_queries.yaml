@@ -371,3 +371,9 @@ tools:
       - reassign a cut-off or overdue subtask to another agent from its checkpoint
       - adopt merge or drop late work from a former holder
       - decide what to do with late work after task custody moved
+  fn:telemetry:
+    queries:
+      - how many tokens did my tasks use by model this week
+      - which tool calls failed or were denied in my recent task
+      - show the telemetry trace and span timeline of my last request
+      - check telemetry observations and model failover counts

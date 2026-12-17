@@ -985,8 +985,8 @@ that leads to it (owner's request 2026-10-12).
   and otherwise selects the text with a note to copy it by hand. Apply reads
   pasted text (that YAML, JSON, or a piece of the config file around the
   appearance section, or a dark section on its own) and previews it; Done
-  still saves. The background lab shows the same text from the same code
-  (`UAAppearance.settingsText`), so settings copy between the lab, Web Chat
+  still saves. The Share settings text comes from shared code
+  (`UAAppearance.settingsText`), so settings copy cleanly between Web Chat
   and onboarding; the owner hit JSON in one and YAML in the other
   (2026-10-04). Accents come last, one line each (`gold: {color: …, share:
   …}`) as in `config.example.yaml`, and the header says to move every line
@@ -1758,9 +1758,8 @@ the chat card); after a click it reads **Marked Done** until the step updates.
 Setup pages that matched no single step are listed with the requests not on a
 step.
 Inbox links to the owner-scoped workflow list. There is no review conversation
-on the page; questions go through chat. The standalone example in
-`ui/access-review-preview/` remains the reference for the broader
-combined-access interaction described below.
+on the page; questions go through chat. The broader combined-access interaction
+is described below.
 
 The live **Review Ready Requests** dialog shows the plan's waiting requests as
 the same review cards the Inbox renders (`access_inbox.mjs`), with the Inbox's
@@ -1778,7 +1777,7 @@ this page.
 Lasting access appears only as the Inbox's per-grant **Keep for later tasks**
 checkbox, off by default. Do not show blanket future-use choices, a combined
 credential and attachment permit, or automatic **Start/Stop** execution controls
-merely because the prototype contains them. Those require their own enforced
+merely because an earlier prototype had them. Those require their own enforced
 runtime contracts. The agent task remains the executor in the live
 implementation; source-task failure or completion before the plan finishes is
 shown separately from agent progress. The workflow list and activity use

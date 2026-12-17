@@ -67,7 +67,7 @@ def test_create_objective_promotes_task_and_creates_initial_plan(tmp_path: Path)
     manager = _task_manager(tmp_path)
     task = _add_root_task(manager)
 
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=task.task_id,
         title="Maintain weekly research coverage",
         desired_outcome="A durable stream of research updates is maintained.",
@@ -78,16 +78,16 @@ def test_create_objective_promotes_task_and_creates_initial_plan(tmp_path: Path)
 
     assert objective is not None
     assert objective.current_plan_id is not None
-    assert manager.get_task_plan_id(task.task_id) == objective.current_plan_id
-    assert manager.get_task_objective_id(task.task_id) == objective.objective_id
-    assert manager.get_objective(objective.objective_id).related_task_ids == [task.task_id]
+    assert manager.plan_coordinator.get_task_plan_id(task.task_id) == objective.current_plan_id
+    assert manager.objective_coordinator.get_task_objective_id(task.task_id) == objective.objective_id
+    assert manager.objective_coordinator.get_objective(objective.objective_id).related_task_ids == [task.task_id]
     assert task.execution_history[-1].objective_id == objective.objective_id
-    plan = manager.get_plan(objective.current_plan_id)
+    plan = manager.plan_coordinator.get_plan(objective.current_plan_id)
     assert plan is not None
     assert plan.objective_id == objective.objective_id
     assert plan.root_task_id == task.task_id
     # The task works for no person, so this is a team Objective.
-    assert manager.list_objectives(view=ObjectiveView(person_id=None))[0].objective_id == objective.objective_id
+    assert manager.objective_coordinator.list_objectives(view=ObjectiveView(person_id=None))[0].objective_id == objective.objective_id
 
 
 def test_replacement_manager_adopts_durable_objective_and_plan_scope(
@@ -95,7 +95,7 @@ def test_replacement_manager_adopts_durable_objective_and_plan_scope(
 ) -> None:
     original = _task_manager(tmp_path)
     task = _add_root_task(original)
-    objective = original.create_objective(
+    objective = original.objective_coordinator.create_objective(
         task_id=task.task_id,
         title="Survive manager replacement",
         desired_outcome="The replacement manager continues the durable work.",
@@ -118,8 +118,8 @@ def test_replacement_manager_adopts_durable_objective_and_plan_scope(
         named_agent_type="TeamArchitect",
     )
 
-    restored_objective = replacement.get_objective(objective.objective_id)
-    restored_plan = replacement.get_plan(objective.current_plan_id)
+    restored_objective = replacement.objective_coordinator.get_objective(objective.objective_id)
+    restored_plan = replacement.plan_coordinator.get_plan(objective.current_plan_id)
     assert replacement.durable_manager_scope_id() == (
         "manager_scope:team_1:TeamArchitect"
     )
@@ -132,7 +132,7 @@ def test_replacement_manager_adopts_durable_objective_and_plan_scope(
 def test_objective_completion_policies_are_enforced(tmp_path: Path) -> None:
     manager = _task_manager(tmp_path)
     task = _add_root_task(manager)
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=task.task_id,
         title="Confirm before closing",
         desired_outcome="The user confirms the objective is complete.",
@@ -144,9 +144,9 @@ def test_objective_completion_policies_are_enforced(tmp_path: Path) -> None:
     assert objective is not None
 
     with pytest.raises(ValueError):
-        manager.update_objective_status(objective.objective_id, ObjectiveStatus.SATISFIED)
+        manager.objective_coordinator.update_objective_status(objective.objective_id, ObjectiveStatus.SATISFIED)
 
-    objective = manager.update_objective_progress(
+    objective = manager.objective_coordinator.update_objective_progress(
         objective.objective_id,
         criterion_updates=[
             {
@@ -159,7 +159,7 @@ def test_objective_completion_policies_are_enforced(tmp_path: Path) -> None:
     assert objective is not None
     assert objective.success_criteria[0].status == ObjectiveCriterionStatus.MET
 
-    objective = manager.update_objective_status(
+    objective = manager.objective_coordinator.update_objective_status(
         objective.objective_id,
         ObjectiveStatus.SATISFIED,
         user_confirmation_summary="User confirmed the objective is met.",
@@ -169,7 +169,7 @@ def test_objective_completion_policies_are_enforced(tmp_path: Path) -> None:
     assert objective.status == ObjectiveStatus.SATISFIED
     assert objective.satisfied_by_task_id == task.task_id
     assert objective.user_confirmation_summary == "User confirmed the objective is met."
-    plan = manager.get_plan(objective.current_plan_id)
+    plan = manager.plan_coordinator.get_plan(objective.current_plan_id)
     assert plan is not None
     assert plan.status == PlanStatus.COMPLETED
 
@@ -190,7 +190,7 @@ def test_a_task_ending_keeps_a_persons_pause_or_pending_deletion(
     """
     manager = _task_manager(tmp_path)
     task = _add_root_task(manager)
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=task.task_id,
         title="Keep the person's control",
         desired_outcome="A pause or deletion outlasts the task that was running.",
@@ -198,17 +198,17 @@ def test_a_task_ending_keeps_a_persons_pause_or_pending_deletion(
         horizon=ObjectiveHorizon.FINITE,
     )
     assert objective is not None
-    manager.update_objective_status(objective.objective_id, held_status, summary="Set by the person.")
-    events_before = len(manager.get_objective(objective.objective_id).event_log)
+    manager.objective_coordinator.update_objective_status(objective.objective_id, held_status, summary="Set by the person.")
+    events_before = len(manager.objective_coordinator.get_objective(objective.objective_id).event_log)
 
     if task_ends == "completed":
         manager.complete_task(task.task_id, "2026-05-23T10:00:00+00:00")
     else:
         manager.fail_task(task.task_id, "verification failed", "2026-05-23T10:00:00+00:00")
 
-    refreshed = manager.get_objective(objective.objective_id)
+    refreshed = manager.objective_coordinator.get_objective(objective.objective_id)
     assert refreshed.status == held_status
-    assert manager.get_plan(objective.current_plan_id).status == PlanStatus.ACTIVE
+    assert manager.plan_coordinator.get_plan(objective.current_plan_id).status == PlanStatus.ACTIVE
     new_events = refreshed.event_log[events_before:]
     assert [event.event_type for event in new_events] == [
         ObjectiveEventType.REVIEW_REQUESTED,
@@ -221,7 +221,7 @@ def test_a_task_ending_keeps_a_persons_pause_or_pending_deletion(
 def test_terminal_linked_task_blocks_objective_waiting_for_user_confirmation(tmp_path: Path) -> None:
     manager = _task_manager(tmp_path)
     task = _add_root_task(manager)
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=task.task_id,
         title="Wait for user acceptance",
         desired_outcome="The user confirms the work is acceptable.",
@@ -240,7 +240,7 @@ def test_terminal_linked_task_blocks_objective_waiting_for_user_confirmation(tmp
 
     manager.complete_task(task.task_id, "2026-05-23T10:00:00+00:00")
 
-    refreshed = manager.get_objective(objective.objective_id)
+    refreshed = manager.objective_coordinator.get_objective(objective.objective_id)
     assert refreshed is not None
     assert refreshed.status == ObjectiveStatus.BLOCKED
     assert refreshed.satisfied_by_task_id is None
@@ -251,7 +251,7 @@ def test_terminal_linked_task_blocks_objective_waiting_for_user_confirmation(tmp
 def test_failed_first_task_can_be_replaced_without_losing_objective_plan(tmp_path: Path) -> None:
     manager = _task_manager(tmp_path)
     first_task = _add_root_task(manager)
-    objective = manager.create_objective(
+    objective = manager.objective_coordinator.create_objective(
         task_id=first_task.task_id,
         title="Deliver a durable outcome",
         desired_outcome="Work continues across replaceable execution Tasks.",
@@ -275,8 +275,8 @@ def test_failed_first_task_can_be_replaced_without_losing_objective_plan(tmp_pat
         "2026-05-23T10:00:00+00:00",
     )
 
-    blocked = manager.get_objective(objective.objective_id)
-    surviving_plan = manager.get_plan(plan_id)
+    blocked = manager.objective_coordinator.get_objective(objective.objective_id)
+    surviving_plan = manager.plan_coordinator.get_plan(plan_id)
     assert blocked is not None
     assert blocked.status == ObjectiveStatus.BLOCKED
     assert surviving_plan is not None
@@ -293,15 +293,15 @@ def test_failed_first_task_can_be_replaced_without_losing_objective_plan(tmp_pat
 
     assert continuation is not None
     continuation_task_id = continuation.task.task_id
-    assert manager.get_task_plan_id(continuation_task_id) == plan_id
+    assert manager.plan_coordinator.get_task_plan_id(continuation_task_id) == plan_id
     digest = manager.get_execution_digest(continuation_task_id)
     assert digest is not None
     assert digest.plan_items[0].step_id == plan_item.step_id
-    assert manager.get_objective(objective.objective_id).status == ObjectiveStatus.ACTIVE
-    assert manager.begin_final_review_if_needed(continuation_task_id) is None
+    assert manager.objective_coordinator.get_objective(objective.objective_id).status == ObjectiveStatus.ACTIVE
+    assert manager.plan_coordinator.begin_final_review_if_needed(continuation_task_id) is None
 
     repository_only_manager = _task_manager(tmp_path)
-    assert repository_only_manager.get_task_plan_id(continuation_task_id) == plan_id
+    assert repository_only_manager.plan_coordinator.get_task_plan_id(continuation_task_id) == plan_id
 
     manager.upsert_execution_plan_item(
         continuation_task_id,
@@ -319,7 +319,7 @@ def test_failed_first_task_can_be_replaced_without_losing_objective_plan(tmp_pat
     ) is not None
     manager.complete_task(continuation_task_id, "2026-05-23T10:05:00+00:00")
 
-    completed = manager.get_objective(objective.objective_id)
+    completed = manager.objective_coordinator.get_objective(objective.objective_id)
     assert completed is not None
     assert completed.status == ObjectiveStatus.SATISFIED
     assert completed.satisfied_by_task_id == continuation_task_id

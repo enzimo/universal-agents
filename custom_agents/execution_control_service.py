@@ -35,7 +35,7 @@ from runtime_hosting.authorization import (
     SSHDisabledError,
 )
 from runtime_hosting.builds import DeterministicBuilder, OpenShellRustBuilder
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     ArtifactKind,
@@ -93,7 +93,7 @@ class ExecutionControlService:
     """Stage, activate, and inspect owner-scoped execution records."""
 
     def __init__(self, agent: Any, *, config: Any = None):
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         configured_path = str(getattr(agent, "instance_config_path", "") or "").strip()
         if config is None and not configured_path:

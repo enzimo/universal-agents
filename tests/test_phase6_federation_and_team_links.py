@@ -41,7 +41,7 @@ from installation_authority.federation import (
 )
 from installation_authority.joins import public_key_fingerprint_sha256
 from installation_authority.service import InstallationAuthority
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from team_services.federation_quotas import FederationQuotaTracker, validate_peer_person_ref
 from tests.test_phase5_tls_leaf_and_host_joins import _free_port, _start_nats_with_config, _stop_proc
 
@@ -111,7 +111,7 @@ def test_quota_tracker_and_peer_person_validation() -> None:
 async def test_live_federation_pairing_invites_team_links_and_external_peers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from runtime_settings import protocol_features
+    from ua_kernel import protocol_features
 
     # Exercise the underlying Protocol 1.2 engine explicitly; default-inactive refusal
     # is verified in tests/test_phase04_protocol_features_inactive.py.

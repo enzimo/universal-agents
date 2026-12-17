@@ -11,7 +11,7 @@ or changes the switch (``/user team-keys``); the choices and the report are
   administrator made it private with ``/accounts private model``). Someone
   added back keeps their earlier record unless the administrator chose again.
 - Folders are created below ``workspaces/team/`` one component at a time and
-  never through a link (``access_control.safe_open``): ``team/`` is
+  never through a link (``ua_kernel.safe_open``): ``team/`` is
   agent-writable, so a planted link must not send the gateway elsewhere.
 
 - A new person also gets a first-time setup (``assistant_gateway.personal_setup``):
@@ -30,14 +30,14 @@ import os
 from dataclasses import replace
 from typing import Callable
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.account_sharing import TeamAccountSharing
 from access_control.person_settings import PersonSettings
 from assistant_gateway.application.person_setup import PersonSettingsView, PersonSetupChoices
 from assistant_gateway.personal_setup import GatewayPersonalSetup, setup_summary
 from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
 from model_providers.endpoints import display_host
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     TEAM_DIRNAME,
     TEAM_SHARED_DIRNAME,
     USERS_DIRNAME,

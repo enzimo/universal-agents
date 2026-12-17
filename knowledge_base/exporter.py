@@ -31,7 +31,7 @@ from knowledge_base.export_errors import (
 )
 from knowledge_base.export_html import render_static_html_files
 from knowledge_base.export_links import PageTarget, rewrite_vault_wikilinks
-from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
+from ua_kernel.knowledge.vocabulary import ActorKind, KnowledgeSpace, PageStatus
 
 LOGGER = logging.getLogger(__name__)
 

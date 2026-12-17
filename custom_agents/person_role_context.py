@@ -15,7 +15,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from access_control.people import ROLE_WORDS, PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER, is_administrator, is_owner
+from access_control.people import ROLE_WORDS
+from ua_kernel.person_roles import (
+    PERSON_ROLE_ADMIN,
+    PERSON_ROLE_MEMBER,
+    PERSON_ROLE_OWNER,
+    is_administrator,
+    is_owner,
+)
 
 PERSON_ROLE_CONTEXT_PREFIX = "Person you work for:"
 

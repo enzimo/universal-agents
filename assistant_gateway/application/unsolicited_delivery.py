@@ -30,8 +30,8 @@ from assistant_gateway.delivery import (
     GatewayDeliveryPolicy,
     evaluate_delivery,
 )
-from assistant_gateway.domain.request_state import RequestRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.request_state import RequestRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.task_v1 import Task, TaskQuery

@@ -278,7 +278,7 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
     def rival_commits_after_this_read(owner_agent_id):
         rows = read(owner_agent_id)
         if owner_agent_id == "gone_owner":
-            rival.restore_runtime_state_for_owner_ids(["gone_owner"])
+            rival.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids(["gone_owner"])
         return rows
 
     monkeypatch.setattr(store, "load_task_runtime_by_owner", rival_commits_after_this_read)

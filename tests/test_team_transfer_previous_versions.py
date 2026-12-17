@@ -24,9 +24,9 @@ from pathlib import Path
 import pytest
 
 from team_transfer.access import AccessSection
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.registry import TRANSFER_SECTIONS
@@ -78,9 +78,10 @@ def test_previous_release_sections_read_and_validate_with_current_record_models(
         # for 27 taking defaults for cut-off waiting rules (86400/300/partial_result),
         # for 28 taking the new default 20 for agent.knowledge.limits.new_pages_per_work,
         # for 29 taking defaults (10/600) for worker_pools start-failure backoff settings,
-        # and for 30 importing cleanly without transport.tls while keeping the destination's TLS values.
+        # for 30 importing cleanly without transport.tls while keeping the destination's TLS values,
+        # and for 31 taking defaults (512/False/4096/True) for activity_collector telemetry settings.
         if name == "settings":
-            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30))
+            allowed.update((6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31))
         # Access versions 4 and 5 have real export/import cases in test_team_transfer_access.
         if name == "access":
             allowed.update({4, 5})
@@ -195,7 +196,7 @@ def test_an_unsupported_export_is_refused_before_anything_is_written(
     source_sections, expected_problem = {
         "0.8.5": (
             (SettingsAsV085(), PeopleSection(), AccessAsV085()),
-            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 and 31.",
+            "This file's settings section is version 3, but this version of Universal Agents reads versions 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31 and 32.",
         ),
         "0.9.0": (
             (SettingsSection(), PeopleSection(), AccessSection(), KnowledgeAsV090()),

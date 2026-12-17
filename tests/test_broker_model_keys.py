@@ -34,7 +34,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from access_control.caller_tokens import CALLER_MANAGER, agent_caller_label
-from secure_tool_broker.defaults import MODEL_KEY_LOOKUP_ROUTE, MODEL_KEY_REPORT_ROUTE, MODEL_KEY_STATUS_ROUTE
+from ua_kernel.broker_defaults import MODEL_KEY_LOOKUP_ROUTE, MODEL_KEY_REPORT_ROUTE, MODEL_KEY_STATUS_ROUTE
 from custom_messages.contracts.model_keys_v1 import (
     ModelKeyEndpointUseV1,
 )

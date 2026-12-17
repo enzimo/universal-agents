@@ -10,7 +10,7 @@ location, must be in the person's folder, the shared ``team/`` and
 ``agents/`` folders, a registered data folder (decision D16) or something
 another person shared with this person (decision D15), and is opened without
 following links
-(``access_control.safe_open``), so a link swapped in after the check cannot
+(``ua_kernel.safe_open``), so a link swapped in after the check cannot
 send a control file to a person.
 
 The copy lives where the person's files live, so trusted maintenance deletes
@@ -39,9 +39,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import FOLDER_ROOT_DATA, PathSpellingError, check_spelling_below
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from access_control.sensitive_paths import sensitive_reason
 from old_file_cleanup import (
     OldFilesRemoved,
@@ -59,7 +59,7 @@ from assistant_gateway.attachment_media import (
 )
 from custom_messages.contracts.delivery_v1 import UserNotificationAttachment
 from id_generation import new_id
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     SCRATCH_SENT_DIRNAME,
     InstanceLayout,
     WorkspaceScope,

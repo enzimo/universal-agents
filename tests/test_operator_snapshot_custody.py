@@ -102,7 +102,7 @@ def _seed_runtime_task(
         info.state = ProgressState.FAILED
         info.task.errors = ["legacy failure"]
         info.task.task_state = [*(info.task.task_state or []), (ProgressState.FAILED, "2026-12-05T18:00:00+00:00")]
-        mgr._persist_runtime_state(task_id=task_id)
+        mgr.runtime_snapshot_coordinator._persist_runtime_state(task_id=task_id)
     return mgr
 
 

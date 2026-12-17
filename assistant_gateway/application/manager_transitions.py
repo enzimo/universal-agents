@@ -21,8 +21,8 @@ from assistant_gateway.application.proactive_delivery import (
 from assistant_gateway.application.response_coordinator import (
     GatewayResponseCoordinator,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_TELEGRAM
 
 

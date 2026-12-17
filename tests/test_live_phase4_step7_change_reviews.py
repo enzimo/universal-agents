@@ -66,9 +66,9 @@ from assistant_gateway.access_inbox import GatewayAccessInbox, GatewayAccessInbo
 from assistant_gateway.access_setup import MembershipRoles
 from assistant_gateway.application.access_reviews import CHANGE_REVIEW_CHOICES
 from assistant_gateway.application.delivery_projection import ResolvedProtocol1Delivery
-from assistant_gateway.domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import GatewayAccessResolvedDispatch
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.message_types import ACCESS_REVIEW_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispatch
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from custom_agents.change_review_runtime import resume_decided_change_reviews
 from custom_agents.conversation_store import ConversationStore
@@ -102,10 +102,10 @@ from custom_tools.runtime_context import set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import get_blob, sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
 from storage.change_cases import ChangeCaseRecord, ChangeCaseStore
@@ -119,12 +119,12 @@ from storage.change_ledger import (
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     open_request,
     record_change,
     save_review,
     work_writer,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository, pinned_memory_record_digest

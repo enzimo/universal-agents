@@ -27,7 +27,6 @@ import pytest
 
 from storage.access_repository import AccessRepository
 from storage.access_workflow_repository import AccessWorkflowRepository
-from storage.activity_collector_repository import create_activity_collector_repository
 from storage.adapter_host_repository import create_adapter_host_repository
 from storage.after_action_report_repository import create_after_action_report_repository
 from storage.agent_launch_repository import AgentLaunchRepository
@@ -73,7 +72,6 @@ OPENERS = 4
 STORES: dict[str, Callable[[StorageSettings, Path], object]] = {
     "access": lambda settings, _tmp: AccessRepository(settings),
     "access_workflow": lambda settings, _tmp: AccessWorkflowRepository(settings),
-    "activity_collector": lambda settings, _tmp: create_activity_collector_repository(settings),
     "adapter_host": lambda settings, _tmp: create_adapter_host_repository(settings),
     "after_action_report": lambda settings, _tmp: create_after_action_report_repository(settings),
     "agent_launch": lambda settings, _tmp: AgentLaunchRepository(settings),

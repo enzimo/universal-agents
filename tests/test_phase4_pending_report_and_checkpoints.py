@@ -33,7 +33,7 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.models import TaskProgressBody, TaskResultBody
 from custom_tools.runtime_context import task_work
 from custom_transport.protocol1.blobs import BlobError, BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.host_keys import HostKeys
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.work_blobs import fetch_checkpoint_blob
@@ -1783,7 +1783,6 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
     from custom_agents.work_ledger import LABEL_KIND_SUBTASK, LedgerVisibilityScope
     from custom_agents.work_ledger_digest import build_work_ledger_digest
     from custom_agents.worker_steering_hold import is_custody_window_held_tool
-    from custom_tools import non_interactive_shell as shell_mod
     from runtime_settings.security import SECURITY_LAYER_MODE_BROKER, SECURITY_LAYER_MODE_OPENSHELL
 
     clock = _MutableClock()
@@ -1903,9 +1902,11 @@ async def test_r2_5_r2_7_r2_9_r2_10_digest_rework_action_id_cutoff_isolation_and
     assert "sub_healthy" in emitted_for
 
     # R2 #10: unconfined="false" is NOT held in broker mode; code:shell IS held in OpenShell mode!
-    monkeypatch.setattr(shell_mod, "_security_layer_mode", lambda: SECURITY_LAYER_MODE_BROKER)
+    import runtime_settings.security as security_settings_mod
+
+    monkeypatch.setattr(security_settings_mod, "security_layer_mode", lambda: SECURITY_LAYER_MODE_BROKER)
     assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "false"}) is False
     assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "true"}) is True
-    monkeypatch.setattr(shell_mod, "_security_layer_mode", lambda: SECURITY_LAYER_MODE_OPENSHELL)
+    monkeypatch.setattr(security_settings_mod, "security_layer_mode", lambda: SECURITY_LAYER_MODE_OPENSHELL)
     assert is_custody_window_held_tool(agent, "shell", {"command": "ls", "unconfined": "false"}) is True
 

@@ -23,9 +23,11 @@ from custom_messages.wire.kinds import MAX_FRAME_BYTES
 from custom_messages.wire.sizes import encoded_size
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
 from custom_transport.protocol1.host_runtime import MessageHost
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.schedule_repository import RowWrite
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.schedules import ScheduleOperations
 from tests.people_directory_support import access_store_at
 from tests.test_live_team_services import TEAM, broker, connect, installation, until_team_services_serve  # noqa: F401

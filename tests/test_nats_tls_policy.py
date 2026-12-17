@@ -24,8 +24,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
-from assistant_gateway.deployment_environment import apply_deployment_environment
+from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION, GatewayInstanceConfig
+from runtime_settings.deployment_environment import apply_deployment_environment
 from assistant_gateway.nats_manager_runtime import (
     NatsGatewayManagerRuntime,
     NatsGatewayManagerRuntimeSettings,
@@ -1061,3 +1061,33 @@ def test_unsupported_non_nats_scheme_reports_unsupported_scheme_not_plaintext() 
 
     with pytest.raises(ValueError, match="Plaintext NATS endpoint"):
         require_tls_for_remote_nats_endpoints(["nats://nats.example.test:4222"])
+
+
+def test_nats_transport_config_from_settings_rejects_malformed_objects() -> None:
+    """Objects missing tls or lacking the NatsTransportSettingsView fields raise TypeError."""
+    missing_tls = SimpleNamespace(
+        nats_servers=["nats://127.0.0.1:4222"],
+        nats_url="nats://127.0.0.1:4222",
+        nats_name="x",
+        subject_prefix="ua",
+    )
+    with pytest.raises(TypeError, match="expects TransportSettings or NatsTlsOptions"):
+        nats_transport_config_from_settings(missing_tls)  # type: ignore[arg-type]
+
+    malformed_tls = SimpleNamespace(
+        nats_servers=["nats://127.0.0.1:4222"],
+        nats_url="nats://127.0.0.1:4222",
+        nats_name="x",
+        subject_prefix="ua",
+        jetstream_enabled=True,
+        storage="file",
+        replicas=1,
+        ack_wait_seconds=30.0,
+        max_deliver=5,
+        duplicate_window_seconds=120.0,
+        work_max_age_seconds=None,
+        process_consumer_inactive_threshold_seconds=60.0,
+        tls=SimpleNamespace(ca_cert_path=None),
+    )
+    with pytest.raises(TypeError, match="expects TransportSettings or NatsTlsOptions"):
+        nats_transport_config_from_settings(malformed_tls)  # type: ignore[arg-type]

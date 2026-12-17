@@ -20,7 +20,7 @@ verified active hook call's ``call_operation_id``
 claiming any matching hook-held one-time ``procedure:tool_setup`` use at most
 once. The person
 is always the one in the task's signed context, never an argument. Each gap
-comes with its fix and who can do it; ``custom_agents.tool_setup_runs`` turns
+comes with its fix and who can do it; ``custom_messages.records.tool_setup_runs`` turns
 the gaps into the pieces of a setup run. The check also refreshes the
 person's stored last known setup states (``access_control.tool_setup_states``).
 """
@@ -37,7 +37,7 @@ from urllib.request import Request, urlopen
 from access_control.account_sharing import TeamAccountSharing
 from access_control.entities import AgentPrincipal, PersonPrincipal
 from access_control.identity import IdentityRejected
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccountMode,
@@ -63,7 +63,7 @@ from custom_tools.call_arg_rules import (
 )
 from custom_tools.runtime_context import get_agent_ref
 from id_generation import new_id
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 from storage.access_repository import AccessRepository
 

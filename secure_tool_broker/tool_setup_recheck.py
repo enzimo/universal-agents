@@ -49,7 +49,7 @@ from custom_messages.contracts.access_v2 import (
     ToolSetupStateV1,
 )
 from secure_tool_broker.tool_setup_status import record_status, tool_status_entry
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import link_command
 
 LOGGER = logging.getLogger(__name__)

@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
+from runtime_settings.instance_config import GatewayInstanceConfig, _INSTANCE_CONFIG_COMMENTS
 from config_loader import resolve_agent_type_settings
 from custom_agents.protocol1_work import AgentProtocol1WorkBridge
 from custom_agents.runtime_setting_registry import OPERATOR_ONLY_RUNTIME_SETTINGS
@@ -51,11 +51,11 @@ from custom_messages.contracts.runtime_snapshot_v3 import (
 from custom_messages.contracts.task_v1 import Task, TaskQuery
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from custom_messages.wire.encoding import format_timestamp
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from default_values import AGENT_DEFAULTS
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
 from storage import sqlite_connection as sqlite_conn_mod
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
 from storage.runtime_state_repository import (
@@ -83,7 +83,7 @@ from storage.thread_record_sql import (
     upsert_thread_record_on_conn,
 )
 from team_services.team_view import TeamViewWriter, team_view_topologies_key
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.sections import upgrade_records
 from team_transfer.settings import SettingsSection
 
@@ -166,11 +166,12 @@ def _fake_verified_request_frame(
     origin: str = "person_request",
     reply_target: str = "edge",
     reply_id: str = "edge-gw-1",
-    delivery_ref: str | None = "dref-1",
+    delivery_ref: str | None = "dr_thread_0123456789abcdef",
     person_ref: str | None = "pref-alice",
     conversation_id: str | None = "conv-1",
-    topology: Any = None,
+    topology: Any = "hub_and_spoke",
     intent_version: int = 0,
+    intent_text: str = "Complete the requested work.",
     session_role: str | None = None,
     cert_roles: tuple[str, ...] = ("gateway",),
     issuer_agent: str | None = None,
@@ -180,12 +181,13 @@ def _fake_verified_request_frame(
     authority_bound_id: str = "task-1",
     authority_schedule_id: str | None = None,
     target_agent_id: str = "lead-1",
+    strict: bool = True,
 ) -> tuple[Any, Any]:
     work: dict[str, Any] = {
         "origin": origin,
         "root_task_id": root_task_id,
         "reply_to": {"target": reply_target, "id": reply_id},
-        "intent": {"version": intent_version},
+        "intent": {"version": intent_version, "text": intent_text},
     }
     if topology is not None:
         work["topology"] = topology
@@ -248,12 +250,17 @@ def _fake_verified_request_frame(
     raw = {"body": body}
     if raw_authority is not None:
         raw["authority"] = raw_authority
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "task.request",
+        body,
         raw=raw,
         frame=frame_obj,
         session=session_obj,
         certificate=cert_obj,
         authority=authority_obj,
+        strict=strict,
     )
     decoded = SimpleNamespace(
         task_id=task_id,
@@ -293,7 +300,7 @@ def test_sqlite_thread_record_deferred_flush_barrier_and_restart_durability(
         origin="person_request",
         reply_target="edge",
         reply_id="edge-gw-1",
-        delivery_ref="dref-abc",
+        delivery_ref="dr_abc_0123456789abcdef",
         person_ref="pref-alice",
         conversation_id="conv-42",
         intent_version=0,
@@ -340,14 +347,14 @@ def test_sqlite_thread_record_deferred_flush_barrier_and_restart_durability(
     assert loaded.topology == "hub_and_spoke"
     assert loaded.requester_role == "gateway"
     assert loaded.person_ref == "pref-alice"
-    assert loaded.delivery_ref == "dref-abc"
+    assert loaded.delivery_ref == "dr_abc_0123456789abcdef"
     assert loaded.delivery_edge == "edge-gw-1"
     assert loaded.row.authority_token_id == "tok-1"
     assert loaded.row.authority_bound_type == "root_task"
     assert loaded.row.authority_bound_id == "task-1"
     assert loaded.requester_route().target == "edge"
     assert loaded.requester_route().target_id == "edge-gw-1"
-    assert loaded.requester_route().delivery_ref == "dref-abc"
+    assert loaded.requester_route().delivery_ref == "dr_abc_0123456789abcdef"
     assert loaded.person_route().target == "edge"
     assert loaded.person_route().target_id == "edge-gw-1"
 
@@ -413,11 +420,13 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
     assert disallowed_exc.value.task_id == "task-peer-1"
 
     # C11: unknown topology is refused (no silent repair to hub_and_spoke).
+    # Intentionally non-strict: exercises defensive handling of an unknown topology value.
     unknown_frame, unknown_decoded = _fake_verified_request_frame(
         task_id="task-unknown-topo",
         topology="mesh_9000",
         session_role="lead",
         cert_roles=("lead_host", "worker_host"),
+        strict=False,
     )
     with pytest.raises(DisallowedTopologyError):
         build_thread_record_from_protocol1_request(
@@ -468,10 +477,12 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
     assert "unknown_topology_fallback_to_hub_and_spoke" in caplog.text
 
     # C14: missing reply_target/reply_id raises InvalidThreadRecordError (never falls back to runtime id).
+    # Intentionally non-strict: exercises defensive refusal of missing reply_to fields.
     missing_reply_frame, missing_reply_decoded = _fake_verified_request_frame(
         task_id="task-no-reply",
         reply_target="",
         reply_id="",
+        strict=False,
     )
     with pytest.raises(InvalidThreadRecordError, match="reply_target/reply_id"):
         build_thread_record_from_protocol1_request(
@@ -482,9 +493,11 @@ def test_thread_record_builder_refuses_disallowed_topologies_and_missing_fields(
         )
 
     # C14: missing origin raises InvalidThreadRecordError (never silently defaults to person_request).
+    # Intentionally non-strict: exercises defensive refusal of empty work.origin.
     missing_origin_frame, missing_origin_decoded = _fake_verified_request_frame(
         task_id="task-no-origin",
         origin="",
+        strict=False,
     )
     with pytest.raises(InvalidThreadRecordError, match="work.origin"):
         build_thread_record_from_protocol1_request(
@@ -891,7 +904,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
         origin="person_request",
         reply_target="edge",
         reply_id="edge-gw-1",
-        delivery_ref="dref-live-1",
+        delivery_ref="dr_live_thread_record_0001",
         person_ref="pref-alice",
         conversation_id="conv-live-1",
         authority_token_id=None,  # simulate Decision 43 pool/unconfirmed token arriving later on custody.confirmed
@@ -914,7 +927,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
     assert rec.topology == "hub_and_spoke"
     assert rec.requester_target == "edge"
     assert rec.requester_id == "edge-gw-1"
-    assert rec.delivery_ref == "dref-live-1"
+    assert rec.delivery_ref == "dr_live_thread_record_0001"
     assert rec.row.authority_token_id is None
 
     # 3. custody.confirmed enriches the thread record's authority binding atomically with the snapshot!
@@ -1000,7 +1013,7 @@ def test_live_bridge_and_task_manager_persist_full_thread_record_lifecycle(tmp_p
     )
     reloaded = restarted.require("task-live-1")
     assert reloaded.requester_route().target_id == "edge-gw-1"
-    assert reloaded.person_route().delivery_ref == "dref-live-1"
+    assert reloaded.person_route().delivery_ref == "dr_live_thread_record_0001"
     assert len(reloaded.open_delegations) == 1
     assert reloaded.open_delegations[0].child_task_id == "sub-live-1"
 
@@ -1534,15 +1547,17 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     )
 
     def _claimed_delivery(claimant: str, msg_id: str) -> DurableDelivery:
-        verified = SimpleNamespace(
-            raw={
-                "body": {
-                    "claim_id": f"claim-{msg_id}",
-                    "task_id": "sub-c16",
-                    "parent_task_id": "root-c16",
-                    "recovered": False,
-                }
-            },
+        from tests.team_services_support import make_test_verified_frame
+
+        claim_body = {
+            "claim_id": f"claim-{msg_id}",
+            "task_id": "sub-c16",
+            "parent_task_id": "root-c16",
+            "recovered": False,
+        }
+        verified = make_test_verified_frame(
+            "task.claimed",
+            claim_body,
             frame=SimpleNamespace(
                 message_id=msg_id,
                 idempotency_key=f"idem-{msg_id}",
@@ -1579,15 +1594,17 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-win"
 
     # 3a. Unrelated worker-loser handback is refused with not_holder and leaves worker-win intact.
-    stale_hb_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "handback_id": "hb-stale",
-                "task_id": "sub-c16",
-                "disposition": "not_started",
-                "launch_id": "launch-stale",
-                "reason": "shutting_down",
-            }
+    from tests.team_services_support import make_test_verified_frame
+
+    stale_hb_verified = make_test_verified_frame(
+        "task.handback",
+        {
+            "handback_id": "hb-stale",
+            "task_id": "sub-c16",
+            "disposition": "not_started",
+            "launch_id": "launch-stale",
+            "reason": "shutting_down",
+            "actions": [],
         },
         frame=SimpleNamespace(
             message_id="msg-hb-stale",
@@ -1650,16 +1667,16 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     )
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
 
-    prior_hb_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "handback_id": "hb-prior",
-                "task_id": "sub-c16",
-                "disposition": "not_started",
-                "custody_token": 1,
-                "launch_id": "launch-prior",
-                "reason": "shutting_down",
-            }
+    prior_hb_verified = make_test_verified_frame(
+        "task.handback",
+        {
+            "handback_id": "hb-prior",
+            "task_id": "sub-c16",
+            "disposition": "not_started",
+            "custody_token": 1,
+            "launch_id": "launch-prior",
+            "reason": "shutting_down",
+            "actions": [],
         },
         frame=SimpleNamespace(
             message_id="msg-hb-prior",
@@ -1688,14 +1705,13 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
     assert threads.require("root-c16").delegation_holder("sub-c16") == "worker-next"
 
     # 4. custody.moved delivered on control queue changes ZERO thread rows on the delegator!
-    moved_verified = SimpleNamespace(
-        raw={
-            "body": {
-                "task_id": "sub-c16",
-                "custody_token": 2,
-                "sequence": 2,
-                "reason": "reassigned",
-            }
+    moved_verified = make_test_verified_frame(
+        "custody.moved",
+        {
+            "task_id": "sub-c16",
+            "custody_token": 2,
+            "sequence": 2,
+            "reason": "reassigned",
         },
         frame=SimpleNamespace(
             message_id="msg-moved-1",

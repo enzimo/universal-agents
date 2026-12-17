@@ -42,9 +42,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import FolderRoots
-from access_control.safe_open import REASON_TOO_LARGE, UnsafePath
+from ua_kernel.safe_open import REASON_TOO_LARGE, UnsafePath
 from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import ChangeRecordKind
 from custom_tools import file_access
@@ -53,16 +53,15 @@ from custom_tools.path_policy import ensure_allowed_path
 from custom_tools.path_rules import is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from storage.change_ledger_schema import ALL_FIELDS, ensure_ledger_tables
 from storage.change_ledger import (
-    ALL_FIELDS,
     ChangeRefused,
     ChangeType,
     ChangeWriter,
     PlannedChange,
     RecordRef,
     check_change,
-    ensure_ledger_tables,
     record_change,
     save_review,
 )

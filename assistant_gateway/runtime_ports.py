@@ -11,14 +11,10 @@ from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
 from access_control.ownership import private_access
-from access_control.people import (
-    is_administrator,
-    removal_refusal,
-    role_change_refusal,
-    status_change_refusal,
-)
+from ua_kernel.person_roles import is_administrator
+from access_control.people import removal_refusal, role_change_refusal, status_change_refusal
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX
+from ua_kernel.gateway_domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX
 from id_generation import new_id
 
 OutputSink = Callable[[str], Awaitable[None] | None]

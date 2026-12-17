@@ -88,7 +88,7 @@ def test_cleanup_removes_whole_defaults_and_preserves_named_and_recent_envs(layo
 _PRUNE_PROBE = """
 import sys
 from python_env_lifecycle import prune_request_environments
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 print(prune_request_environments(InstanceLayout.at(sys.argv[1])))
 """
 

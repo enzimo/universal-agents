@@ -16,8 +16,8 @@ from pathlib import Path
 import stat
 from typing import ClassVar
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from old_file_cleanup import (
     FOLDER_FLAGS,
     MAX_DEPTH,
@@ -29,7 +29,7 @@ from old_file_cleanup import (
     remove_folder_tree,
     retention_cutoff,
 )
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     RUNTIME_DIRNAME,
     TEAM_IMPORT_DIRNAME,
     TEAM_IMPORT_MARKER_FILENAME,

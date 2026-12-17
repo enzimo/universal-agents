@@ -47,7 +47,7 @@ from access_control.authority_verifier import (
 from access_control.cedar import CedarAccessClient
 from access_control.decisions import AccessService
 from access_control.entities import PersonPrincipal
-from access_control.people import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from access_control.people_directory import PeopleDirectory
 from access_control.starter_profiles import apply_starter_profile
 from assistant_gateway.message_host import GATEWAY_RUNTIME, GatewayMessageHost, gateway_profile
@@ -82,10 +82,11 @@ from custom_transport.protocol1.joining import HostProfile
 from custom_transport.protocol1.live import utc_now
 from docker import message_hosts
 from installation_authority.service import AUTHORITY_RUNTIME, InstallationAuthority, revocations_key
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
-from team_services.process import TEAM_SERVICES_ROLES, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import TEAM_SERVICES_ROLES, team_services_profile
 from team_services.scheduler import SchedulerOperations
 from team_services.schedules import ScheduleOperations
 from tests.nats_operator_support import OperatorAccount

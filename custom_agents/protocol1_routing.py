@@ -43,10 +43,13 @@ from custom_agents.thread_records import (
     effective_step2_topology,
     verified_sender_role_from_frame,
 )
-from custom_messages.wire.frame import VerifiedFrame
+from pydantic import MISSING
+
+from custom_messages.wire.frame import VerifiedFrame, wire_dump, wire_optional
 from custom_messages.wire.kinds import KINDS, REQUESTER_KINDS, TOPOLOGIES
+from custom_messages.wire.models import RecipientAdministrators, RecipientPerson, TaskRequestBody, WireModel
 from custom_messages.wire.topology import DOWN, NOT_CHECKED, PERSON, edge_allowed
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 
 _LOGGER = logging.getLogger(__name__)
 _TEAM_TOPOLOGIES_YAML = (
@@ -264,26 +267,30 @@ def resolve_local_execution_task_id(
     if not task_id:
         return None
     owner = getattr(task_info_lookup, "__self__", None)
-    get_step_link = getattr(owner, "get_plan_step_task_link", None) if owner is not None else None
-    get_recovery_link = getattr(owner, "get_recovery_link", None) if owner is not None else None
-    if not callable(get_step_link) and not callable(get_recovery_link):
+    plan_coord = getattr(owner, "plan_coordinator", None) if owner is not None else None
+    if plan_coord is None:
+        if owner is not None and not isinstance(owner, dict) and hasattr(owner, "task_state"):
+            _LOGGER.warning(
+                "TaskManager is missing plan_coordinator while resolving plan/recovery root_task_id; returning task_id. "
+                "event=protocol1_routing_missing_plan_coordinator task_id=%s",
+                task_id,
+            )
         return task_id
     current = str(task_id).strip()
     seen: set[str] = set()
     while current and current not in seen:
         seen.add(current)
         next_id: Optional[str] = None
-        if callable(get_step_link):
-            step_link = get_step_link(current)
-            candidate = (
-                str(getattr(step_link, "root_task_id", "") or "").strip()
-                if step_link is not None
-                else ""
-            )
-            if candidate and candidate != current:
-                next_id = candidate
-        if next_id is None and callable(get_recovery_link):
-            rec_link = get_recovery_link(current)
+        step_link = plan_coord.get_plan_step_task_link(current)
+        candidate = (
+            str(getattr(step_link, "root_task_id", "") or "").strip()
+            if step_link is not None
+            else ""
+        )
+        if candidate and candidate != current:
+            next_id = candidate
+        if next_id is None:
+            rec_link = plan_coord.get_recovery_link(current)
             candidate = (
                 str(getattr(rec_link, "original_task_id", "") or "").strip()
                 if rec_link is not None
@@ -996,10 +1003,11 @@ async def enforce_inbound_topology_on_agent(
             reason=f"topology_sender_role_unavailable:{kind}:{sender_agent_id or 'unknown'}",
         )
 
-    body = verified.raw.get("body")
-    body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    resolved_task_id = task_id or _extract_task_id_from_body(body_map)
-    resolved_question_id = question_id or _extract_question_id_from_body(body_map)
+    typed_body = verified.body
+    raw_tid = wire_optional(getattr(typed_body, "task_id", MISSING)) if typed_body is not None else None
+    raw_qid = wire_optional(getattr(typed_body, "question_id", MISSING)) if typed_body is not None else None
+    resolved_task_id = task_id or (str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None)
+    resolved_question_id = question_id or (str(raw_qid).strip() if isinstance(raw_qid, str) and raw_qid.strip() else None)
 
     ctx = await load_routing_context_async(
         thread_store,
@@ -1014,14 +1022,14 @@ async def enforce_inbound_topology_on_agent(
     # sharing peer_edge.root_task_id so the verified, lead-chosen topology governs admission
     # without trusting an unverified sender claim.
     peer_root_record: Optional[TaskThreadRecordRow] = None
-    raw_peer_edge = body_map.get("peer_edge")
+    raw_peer_edge = wire_optional(getattr(typed_body, "peer_edge", MISSING)) if typed_body is not None else None
     if (
         record is None
         and kind in {"task.question", "task.answer"}
-        and isinstance(raw_peer_edge, Mapping)
+        and raw_peer_edge is not None
         and thread_store is not None
     ):
-        claimed_root = str(raw_peer_edge.get("root_task_id") or "").strip()
+        claimed_root = str(getattr(raw_peer_edge, "root_task_id", "") or "").strip()
         if claimed_root:
             peer_root_record = await asyncio.to_thread(thread_store.find_by_root_task_id, claimed_root)
 
@@ -1039,9 +1047,10 @@ async def enforce_inbound_topology_on_agent(
         and kind == "task.request"
         and sender_role == "worker"
         and "nested" in allowed_set
+        and isinstance(typed_body, TaskRequestBody)
     ):
-        raw_work = body_map.get("work")
-        if isinstance(raw_work, Mapping) and str(raw_work.get("topology") or "").strip() == "nested":
+        req_topology = wire_optional(typed_body.work.topology)
+        if isinstance(req_topology, str) and req_topology.strip() == "nested":
             topology = "nested"
 
     norm_receiver_role = (
@@ -1099,9 +1108,18 @@ async def enforce_inbound_topology_on_agent(
                 "Receiver holds no thread record for peer_edge.root_task_id; refusing sideways peer frame."
             )
         else:
+            peer_body: dict[str, Any] = {}
+            if raw_peer_edge is not None:
+                peer_body["peer_edge"] = wire_dump(raw_peer_edge)
+            raw_can_answer = wire_optional(getattr(typed_body, "can_answer", MISSING)) if typed_body is not None else None
+            if raw_can_answer is not None:
+                peer_body["can_answer"] = raw_can_answer
+            raw_purpose = wire_optional(getattr(typed_body, "purpose", MISSING)) if typed_body is not None else None
+            if raw_purpose is not None:
+                peer_body["purpose"] = wire_dump(raw_purpose)
             validation_error = validate_peer_exchange(
                 kind=kind,
-                body=body_map,
+                body=peer_body,
                 active_topology=active_topology,
                 sender_agent_id=sender_agent_id,
                 target_agent_id=receiver_agent_id,
@@ -1123,10 +1141,9 @@ async def enforce_inbound_topology_on_agent(
         and sender_role == "worker"
         and active_topology == "nested"
     ):
-        raw_work = body_map.get("work")
         if "nested" not in allowed_set:
             validation_error = "Team configuration does not allow nested worker delegation."
-        elif not isinstance(raw_work, Mapping):
+        elif not isinstance(typed_body, TaskRequestBody):
             validation_error = "Nested worker task.request requires work object."
         else:
             audience_obj = getattr(verified.frame, "audience", None)
@@ -1138,7 +1155,7 @@ async def enforce_inbound_topology_on_agent(
                 else (aud_id if aud_target == "pool" else None)
             )
             validation_error = validate_nested_delegation(
-                raw_work,
+                wire_dump(typed_body.work),
                 task_id=str(resolved_task_id or "").strip(),
                 issuer_agent=sender_agent_id,
                 issuer_role=sender_role,
@@ -1224,15 +1241,15 @@ async def enforce_inbound_topology_on_gateway(
             reason=f"gateway_topology_sender_role_unavailable:{kind}:{sender_agent_id or 'unknown'}",
         )
 
-    body = verified.raw.get("body")
-    body_map: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    resolved_task_id = task_id or _extract_task_id_from_body(body_map)
+    typed_body = verified.body
+    raw_tid = wire_optional(getattr(typed_body, "task_id", MISSING)) if typed_body is not None else None
+    resolved_task_id = task_id or (str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None)
 
     given_by_person = False
     if sender_role == "worker" and kind in _DIRECT_PERSON_OUTPUT_KINDS:
         given_by_person = await _gateway_worker_given_by_person(
             verified=verified,
-            body=body_map,
+            body=typed_body,
             sender_agent_id=sender_agent_id,
             task_id=resolved_task_id,
             team_view_tasks=team_view_tasks,
@@ -1270,7 +1287,7 @@ async def enforce_inbound_topology_on_gateway(
 async def _gateway_worker_given_by_person(
     *,
     verified: VerifiedFrame,
-    body: Mapping[str, Any],
+    body: Optional[WireModel],
     sender_agent_id: str,
     task_id: Optional[str],
     team_view_tasks: Any,
@@ -1281,8 +1298,8 @@ async def _gateway_worker_given_by_person(
     """Verify whether a worker's output to the gateway is direct person-given work (C02, C04)."""
 
     # Workers may never broadcast administrator notices, even during a scheduled run.
-    recipient = body.get("recipient")
-    if isinstance(recipient, Mapping) and str(recipient.get("type") or "").strip() == "administrators":
+    recipient = wire_optional(getattr(body, "recipient", MISSING)) if body is not None else None
+    if isinstance(recipient, RecipientAdministrators):
         return False
 
     authority = getattr(verified, "authority", None)
@@ -1299,12 +1316,12 @@ async def _gateway_worker_given_by_person(
     if lookup_task_id and callable(is_gateway_request) and is_gateway_request(lookup_task_id):
         return False
 
-    delivery_ref = (
-        str(recipient.get("delivery_ref") or "").strip()
-        if isinstance(recipient, Mapping)
-        else str(body.get("delivery_ref") or "").strip()
-    ) or None
-    raw_conv = body.get("conversation_id")
+    if isinstance(recipient, RecipientPerson):
+        raw_dref = recipient.delivery_ref
+    else:
+        raw_dref = wire_optional(getattr(body, "delivery_ref", MISSING)) if body is not None else None
+    delivery_ref = str(raw_dref or "").strip() or None
+    raw_conv = wire_optional(getattr(body, "conversation_id", MISSING)) if body is not None else None
     conv_id = str(raw_conv).strip() if isinstance(raw_conv, str) and raw_conv.strip() else None
     targets_registered_schedule = bool(
         delivery_ref

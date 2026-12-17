@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 from secure_tool_broker.credential_state import credential_owner_environment
 from secure_tool_broker.fd_wait import wait_readable
-from secure_tool_broker.redaction import parse_and_redact_stdout, redact_text
+from ua_kernel.redaction import parse_and_redact_stdout, redact_text
 from secure_tools.providers import ToolResult
 
 

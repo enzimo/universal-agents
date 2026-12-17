@@ -120,21 +120,11 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
     lifecycle = TaskManager(storage_settings=storage)
     lifecycle.set_owner_identity("lead", "lead", "team_t", "TeamArchitect")
     subtask = SimpleNamespace(task=Task(task_id="sub_1", parent_task_id="parent_1", task_type=MessageMetaType.REQUEST), state=ProgressState.ACCEPTED)
-    manager = SimpleNamespace(
-        storage_settings=storage,
-        operations_runtime=_Runtime(),
-        # Claim validation reads the real lifecycle stores even while this
-        # fixture isolates task transitions and the worker-loss retry count.
-        runtime_state_store=lifecycle.runtime_state_store,
-        get_task_from_db=lifecycle.get_task_from_db,
-        get_task_info=lambda task_id: subtask if task_id == "sub_1" else None,
-        get_pending_subtasks=lambda: [subtask],
-        get_parent_task_id=lambda task_id: "parent_1" if task_id == "sub_1" else None,
-        is_terminal_state=lambda state: state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED},
-        is_execution_cancelled=lambda task_id: False,
-        append_history_entry=lambda *args, **kwargs: None,
-        resolve_root_task_id=lambda task_id: "parent_1",
-        update_task_result=lambda task_id, update: subtask,
+    manager = SimpleNamespace(storage_settings=storage, operations_runtime=_Runtime(), runtime_state_store=lifecycle.runtime_state_store, get_task_from_db=lifecycle.get_task_from_db, get_task_info=lambda task_id: subtask if task_id == "sub_1" else None, get_pending_subtasks=lambda: [subtask], get_parent_task_id=lambda task_id: "parent_1" if task_id == "sub_1" else None, is_terminal_state=lambda state: state in {ProgressState.COMPLETED, ProgressState.FAILED, ProgressState.CANCELLED}, is_execution_cancelled=lambda task_id: False, append_history_entry=lambda *args, **kwargs: None, update_task_result=lambda task_id, update: subtask, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "parent_1"))
+    fail_subtask_spy = AsyncMock()
+    monkeypatch.setattr(
+        "custom_agents.subtask_watchdog_runtime._fail_subtask_and_reconcile_parent",
+        fail_subtask_spy,
     )
     agent = SimpleNamespace(
         id="lead",
@@ -144,7 +134,7 @@ def _requester(tmp_path, monkeypatch, *, retries: int = 1):
         _logger=logging.getLogger("claim-test"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
-        _fail_subtask_and_reconcile_parent=AsyncMock(),
+        fail_subtask_spy=fail_subtask_spy,
     )
     monkeypatch.setattr(
         "custom_agents.worker_pool_settings.current_worker_pool_settings",
@@ -163,10 +153,10 @@ async def test_claims_record_the_holder_and_moves_until_the_retry_limit(tmp_path
         await handle_delegated_task_claimed(agent, claim=_claim(worker), msg_header=MessageHeader(from_agent_id=worker), msg_meta=None)
     record = delegated_tasks(agent).get("team_t", "sub_1")
     assert (record.holder_agent_id, record.interruptions) == ("w2", 1)
-    agent._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    agent.fail_subtask_spy.assert_not_awaited()
     # A second move exceeds one automatic retry: stop the holder and fail the task.
     await handle_delegated_task_claimed(agent, claim=_claim("w3"), msg_header=MessageHeader(from_agent_id="w3"), msg_meta=None)
-    agent._fail_subtask_and_reconcile_parent.assert_awaited_once()
+    agent.fail_subtask_spy.assert_awaited_once()
     stop = agent._protocol1_work_bridge.send_task_stop.await_args.kwargs
     assert stop["holder_agent_id"] == "w3"
     assert stop["task_id"] == "sub_1"
@@ -212,7 +202,7 @@ async def test_a_move_after_a_drain_hand_back_does_not_count_as_a_lost_worker(tm
     await handle_delegated_task_claimed(agent, claim=_claim("w3"), msg_header=MessageHeader(from_agent_id="w3"), msg_meta=None)
     assert delegated_tasks(agent).get("team_t", "sub_1").interruptions == 1
     assert "was lost" in history[-1]
-    agent._fail_subtask_and_reconcile_parent.assert_not_awaited()
+    agent.fail_subtask_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio

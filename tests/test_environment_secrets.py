@@ -17,8 +17,8 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from assistant_cli import build_parser
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_config import GatewayInstanceConfig
+from runtime_settings.instance_secrets import (
     NATS_DECISION_ENV_NAMES,
     uses_local_nats_endpoint,
 )
@@ -31,7 +31,7 @@ from assistant_gateway.onboarding_engine import (
 )
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings
 from docker.launch_headless import resolve_env_file_path
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT
 
 # Every name onboarding may require or read; cleared so the host running the
 # tests cannot supply them by accident.
@@ -91,7 +91,7 @@ def test_environment_mode_writes_no_team_env_and_generates_nothing(
     def refuse_generation(*_args: object, **_kwargs: object) -> dict[str, str]:
         raise AssertionError("nothing may be generated when secrets come from the environment")
 
-    monkeypatch.setattr("assistant_gateway.instance_secrets.generate_internal_credentials", refuse_generation)
+    monkeypatch.setattr("runtime_settings.instance_secrets.generate_internal_credentials", refuse_generation)
     seeded_envs: list[dict[str, str]] = []
     monkeypatch.setattr(
         "assistant_gateway.onboarding_engine.seed_default_gateway_user",

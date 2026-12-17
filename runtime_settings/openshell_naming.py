@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 
-from runtime_settings.instance_layout import person_folder_name
+from ua_kernel.instance_layout import person_folder_name
 
 ENV_SANDBOX_NAME = "OPENSHELL_SANDBOX_NAME"  # the name prefix, set by the launcher
 DEFAULT_SANDBOX_PREFIX = "ua"

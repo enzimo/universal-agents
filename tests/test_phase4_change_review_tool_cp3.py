@@ -75,7 +75,7 @@ from custom_messages.contracts.task_v1 import (
 from custom_messages.enums import ChangeRecordKind, MessageMetaType, ProgressState
 from custom_messages.wire.frame import Receiver, VerifiedFrame, body_model, verify_frame
 from custom_tools.providers.change_review import ask_about_change
-from custom_transport.protocol1.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_outbox import sign_durable_frame
 from storage.change_cases import ChangeCaseStore
 from storage.change_ledger import (
     ChangeRequestStore,
@@ -1295,7 +1295,7 @@ async def test_f6_remote_worker_defers_early_withdrawn_person_message_during_int
     from custom_agents.access_request_runtime import handle_access_decision
     from custom_agents.change_review_runtime import is_change_review_decision
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from custom_transport.protocol1.durable_receiver import DeferDelivery
+    from protocol1_durable.durable_receiver import DeferDelivery
 
     remote_agent, _ = _make_agent(tmp_path, agent_id="worker-remote-f6", task_id="task_f6_rem", with_storage=False)
     monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)

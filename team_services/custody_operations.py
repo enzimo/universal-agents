@@ -29,10 +29,17 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping, Optional
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.frame import VerifiedFrame, body_model, wire_dump, wire_optional
+from custom_messages.wire.models import (
+    CustodyDecideBody,
+    CustodyDecideBodyDecisionAdoptLateWork,
+    CustodyDecideBodyDecisionReassign,
+    CustodyDecideBodyDecisionReassignToAgent,
+    CustodyDecideBodyOverride,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.trust import AgentSession, HostCertificate, VerifiedRecord
 from custom_messages.wire.values import parse_timestamp
@@ -483,8 +490,9 @@ class CustodyOperations:
         verified: VerifiedFrame,
         sender: _SenderContext,
         row: Optional[TeamTaskCustodyRecord],
-        decision: Mapping[str, Any],
-        override: Optional[Mapping[str, Any]],
+        task_id: str,
+        decision: CustodyDecideBodyDecisionReassign | CustodyDecideBodyDecisionAdoptLateWork,
+        override: Optional[CustodyDecideBodyOverride],
     ) -> Optional[dict[str, Any]]:
         """Return a final refusal reply if sender/override/binding rules reject this command, else None."""
 
@@ -517,11 +525,11 @@ class CustodyOperations:
                     )
             return None
 
-        if decision.get("type") == "adopt_late_work":
+        if isinstance(decision, CustodyDecideBodyDecisionAdoptLateWork):
             if not sender.is_lead:
                 return _message("not_allowed", "Only the team lead or gateway may adopt late work.")
             if row is None:
-                return _message("not_found", f"Task {verified.raw['body']['task_id']} was not found.")
+                return _message("not_found", f"Task {task_id} was not found.")
             if verified.authority is not None:
                 bound_id = getattr(verified.authority.token.bound_to, "id", None)
                 if bound_id != row.root_task_id:
@@ -535,7 +543,7 @@ class CustodyOperations:
             return _message("not_allowed", "Sender role is not permitted to call custody.decide.")
 
         if row is None:
-            return _message("not_found", f"Task {verified.raw['body']['task_id']} was not found.")
+            return _message("not_found", f"Task {task_id} was not found.")
 
         if verified.authority is not None:
             bound_id = getattr(verified.authority.token.bound_to, "id", None)
@@ -551,11 +559,10 @@ class CustodyOperations:
                     "request_closed",
                     f"Task {row.task_id} is already closed or stopping (state={row.state}).",
                 )
-            to = decision.get("to")
+            to = decision.to
             if (
-                not isinstance(to, Mapping)
-                or to.get("target") != "agent"
-                or str(to.get("agent") or "") != sender.agent_id
+                not isinstance(to, CustodyDecideBodyDecisionReassignToAgent)
+                or str(to.agent or "") != sender.agent_id
             ):
                 return _message(
                     "not_allowed",
@@ -839,21 +846,21 @@ class CustodyOperations:
         """Handle one verified ``custody.decide`` request on ``svc.team``."""
 
         now = _utc(self._clock())
-        body = verified.raw["body"]
-        task_id = str(body["task_id"])
-        seen_custody_token = int(body["seen_custody_token"])
-        decision = body["decision"]
-        override = body.get("override")
+        body = verified.require_body(CustodyDecideBody)
+        task_id = str(body.task_id)
+        seen_custody_token = int(body.seen_custody_token)
+        decision = body.decision
+        override = wire_optional(body.override)
         sender = _sender_context(verified)
 
         row = await asyncio.to_thread(self._repository.get, self._team_id, task_id)
         person_id = await asyncio.to_thread(self._derive_person_id, verified, row)
         outcome = CommandOutcome(
             team_id=self._team_id,
-            retry_key=str(verified.raw["idempotency_key"]),
+            retry_key=verified.frame.idempotency_key,
             person_id=person_id,
             kind=CUSTODY_DECIDE_KIND,
-            body_digest=str(verified.raw["body_digest"]),
+            body_digest=verified.frame.body_digest,
             now=now,
             reply_for=_validate_reply,
             logger=self._logger,
@@ -873,6 +880,7 @@ class CustodyOperations:
             verified=verified,
             sender=sender,
             row=row,
+            task_id=task_id,
             decision=decision,
             override=override,
         )
@@ -880,7 +888,7 @@ class CustodyOperations:
             return await self._store_and_return_refusal(outcome, auth_refusal)
 
         # 3. Phase 4 Step 6: adopt late work from a former holder (A3, C05).
-        if decision.get("type") == "adopt_late_work":
+        if isinstance(decision, CustodyDecideBodyDecisionAdoptLateWork):
             return await self._handle_adopt_late_work(
                 verified=verified,
                 sender=sender,
@@ -989,15 +997,15 @@ class CustodyOperations:
                     return await self._store_and_return_refusal(outcome, window_refusal)
 
             # 5. Resolve target (agent placement/session/host connection_class vs pool).
-            to = decision["to"]
-            target_kind = str(to["target"])
+            to = decision.to
+            target_kind = str(to.target)
             resolved_target: Optional[_ResolvedTarget] = None
             new_window: Optional[dict[str, Any]] = None
-            if target_kind == "agent":
+            if isinstance(to, CustodyDecideBodyDecisionReassignToAgent):
                 if records is None or trust is None:
                     raise RuntimeError("StateRecords and TrustStore are required to verify target agent placement")
                 resolved_target, target_refusal = await self._resolve_target_agent(
-                    target_agent=str(to["agent"]),
+                    target_agent=str(to.agent),
                     installation=installation,
                     verified=verified,
                     records=records,
@@ -1012,7 +1020,7 @@ class CustodyOperations:
                 target_id = resolved_target.agent_id
                 new_window = custody_window_for_host(resolved_target.connection_class, now)
             else:
-                target_id = str(to["pool"])
+                target_id = str(to.pool)
 
             same_type_self_takeover = (
                 target_kind == "agent"
@@ -1079,10 +1087,8 @@ class CustodyOperations:
                 )
 
             # 6. Commit custody transfer + outbox frames + stored CommandOutcome atomically.
-            raw_from_checkpoint = decision.get("from_checkpoint")
-            from_checkpoint = (
-                dict(raw_from_checkpoint) if isinstance(raw_from_checkpoint, Mapping) else None
-            )
+            raw_from_checkpoint = wire_optional(decision.from_checkpoint)
+            from_checkpoint = wire_dump(raw_from_checkpoint) if raw_from_checkpoint is not None else None
 
             def _build_checkpoint_steer(
                 updated: TeamTaskCustodyRecord,
@@ -1182,7 +1188,7 @@ class CustodyOperations:
         row: Optional[TeamTaskCustodyRecord],
         task_id: str,
         seen_custody_token: int,
-        decision: Mapping[str, Any],
+        decision: CustodyDecideBodyDecisionAdoptLateWork,
         outcome: CommandOutcome,
         now: datetime,
     ) -> dict[str, Any]:
@@ -1238,8 +1244,8 @@ class CustodyOperations:
         if outbox is None or not installation:
             raise RuntimeError("team_services outbox or installation identity is not ready for custody.decide")
 
-        late_message_id = str(decision.get("late_message_id") or "").strip()
-        stop_current = bool(decision.get("stop_current", False))
+        late_message_id = str(decision.late_message_id or "").strip()
+        stop_current = bool(wire_optional(decision.stop_current, False))
         decided_by = (
             str(verified.authority.token.person)
             if sender.is_gateway and verified.authority is not None and verified.authority.token.person

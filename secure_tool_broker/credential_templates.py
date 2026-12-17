@@ -16,8 +16,8 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from access_control import safe_open
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel import safe_open
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.private_files import write_private_file
 from secure_tools.providers import ToolResult
 

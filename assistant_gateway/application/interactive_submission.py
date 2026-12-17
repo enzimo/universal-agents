@@ -21,7 +21,7 @@ from assistant_gateway.application.local_responses import (
 )
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayIdGenerator
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     GatewayTaskRequestDispatch,
 )
@@ -51,13 +51,13 @@ from assistant_gateway.application.transcript_service import (
     TranscriptRequestRecord,
     gateway_response_from_transcript,
 )
-from assistant_gateway.domain.transcript import (
+from ua_kernel.gateway_domain.transcript import (
     TRANSCRIPT_SOURCE_GATEWAY_RESPONSE,
     TRANSCRIPT_SOURCE_GUIDANCE_ANSWER,
     GatewayTranscriptMessage,
 )
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.request_state import (
     GUIDANCE_STATUS_HELD,
     REQUEST_KIND_INTERACTIVE,
     REQUEST_KIND_TASK_STEERING,
@@ -66,7 +66,7 @@ from assistant_gateway.domain.request_state import (
     ThreadRequestRunning,
 )
 from assistant_gateway.inbound_attachments import attachment_debug_summary
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 from custom_messages.contracts.replied_message_v1 import RepliedMessage

@@ -42,7 +42,7 @@ from storage.db_locks import (
     release_sqlite_lease,
 )
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import ChangeRefusal, ObjectiveStatus
 from custom_messages.records.objectives import ObjectiveRecord, objective_version
@@ -50,10 +50,10 @@ from storage.change_ledger import (
     ChangeRefused,
     PlannedChange,
     check_change,
-    ensure_ledger_tables,
     record_change,
     save_review,
 )
+from storage.change_ledger_schema import ensure_ledger_tables
 from storage.coordination_repository import on_record_removed
 from storage.objective_changes import (
     ObjectiveWriter,

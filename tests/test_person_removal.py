@@ -22,7 +22,7 @@ from assistant_gateway.application.request_context import (
     GatewayRequestContextSettings,
     GatewayRequestRoute,
 )
-from assistant_gateway.domain.identity import TeamRoleHolderRequired
+from ua_kernel.gateway_domain.identity import TeamRoleHolderRequired
 from assistant_gateway.runtime_ports import MembershipRoleIdentityAuthorizer
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.access_v2 import PersonStanding

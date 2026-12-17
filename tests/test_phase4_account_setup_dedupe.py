@@ -27,7 +27,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     CredentialCollectionRecord,
     CredentialCollectionWaiterRecord,
 )
@@ -43,7 +43,7 @@ from secure_tools.credential_dedupe import (
     credential_form_dedupe_key,
     is_sign_in_tool_credential,
 )
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from tests.protocol1_work_support import (
     attach_gateway_protocol1_work,

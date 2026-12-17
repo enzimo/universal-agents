@@ -11,7 +11,7 @@ from typing import Any, Optional
 import pytest
 
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.wire.frame import VerifiedAuthority, VerifiedFrame
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, REPLY_BODY_MAX_BYTES, encoded_size
@@ -60,26 +60,34 @@ def _root_task_frame(
         bound_to=SimpleNamespace(type="root_task", id=task_id, request_id=request_id),
     )
     authority = VerifiedAuthority(token=token, certificate=cert)  # type: ignore[arg-type]
+    from custom_messages.wire.frame import ReplayKey, body_model
+
+    typed_body = body_model(kind)[0].validate_python(body)
+    idem = f"{kind}:{body['request_id']}"
+    digest = sha256_unpadded(str(sorted(body.items())).encode("utf-8"))
     frame = SimpleNamespace(
         kind=kind,
+        message_id=body["request_id"],
+        idempotency_key=idem,
+        body_digest=digest,
         issuer=SimpleNamespace(installation="install_test", team=TEAM, runtime=host_runtime, agent=agent_id),
     )
     raw = {
         "kind": kind,
-        "idempotency_key": f"{kind}:{body['request_id']}",
-        "body_digest": sha256_unpadded(str(sorted(body.items())).encode("utf-8")),
+        "idempotency_key": idem,
+        "body_digest": digest,
         "body": body,
     }
-    return SimpleNamespace(
-        frame=frame,
-        body=body,
+    return VerifiedFrame(
+        frame=frame,  # type: ignore[arg-type]
+        body=typed_body,
         raw=raw,
-        certificate=cert,
+        certificate=cert,  # type: ignore[arg-type]
         authority=authority,
         session=session,
-        replay_key=None,
+        replay_key=ReplayKey(installation="install_test", runtime=host_runtime, membership_epoch=1, message_id=body["request_id"]),
         frame_digest="",
-    )  # type: ignore[return-value]
+    )
 
 
 def _setup(tmp_path: Path, *, max_body_chars: int = 500_000, max_note_chars: int = 50_000) -> SimpleNamespace:
@@ -717,8 +725,9 @@ async def test_f9_f10_knowledge_merge_change_ledger_refusals_and_conflict_switch
     """F9 & F10: knowledge.merge emits schema-valid change_conflict/needs_person_decision/request_closed/record_busy
     and honors request_conflict_checks."""
 
-    from knowledge_base.records import KnowledgeError
-    from storage.change_ledger import RequestState, close_request, open_request
+    from custom_messages.records.knowledge import KnowledgeError
+    from storage.change_ledger_schema import RequestState
+    from storage.change_ledger import close_request, open_request
 
     env = _setup(tmp_path)
     curator_session = SimpleNamespace(agent="curator-1", agent_type="KnowledgeCuratorAgent")

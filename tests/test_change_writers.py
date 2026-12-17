@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from access_control.identity import ISSUER_GATEWAY
+from ua_kernel.identity_defaults import ISSUER_GATEWAY
 from custom_agents import access_runtime
 from custom_agents.change_writers import agent_change_writer, verified_work
 from storage.change_ledger import ChangeWriter, ChangeWriterKind
@@ -112,16 +112,13 @@ def test_c24_worker_held_grandchild_never_substitutes_missing_parent_for_root() 
     with task_work("task_grandchild_1"):
         assert resolve_coordination_root_task_id(agent) == "task_true_root_1"
 
-    # 2. Without protocol1_root_task_id or signed token, TaskManager.resolve_root_task_id wins.
+    # 2. Without protocol1_root_task_id or signed token, runtime_operations_coordinator.resolve_root_task_id wins.
     grandchild_plain = SimpleNamespace(
         protocol1_root_task_id=None,
         task=SimpleNamespace(task_id="task_grandchild_2", parent_task_id="task_missing_parent_2"),
         meta=None,
     )
-    mgr_with_resolver = SimpleNamespace(
-        get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid),
-        resolve_root_task_id=lambda tid: "task_true_root_2" if tid == "task_grandchild_2" else None,
-    )
+    mgr_with_resolver = SimpleNamespace(get_task_info=lambda tid: {"task_grandchild_2": grandchild_plain}.get(tid), runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "task_true_root_2" if tid == "task_grandchild_2" else None))
     agent2 = _agent(None)
     agent2.task_manager = mgr_with_resolver
     with task_work("task_grandchild_2"):

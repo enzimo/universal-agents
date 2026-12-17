@@ -2,7 +2,7 @@
 
 Covers the owner's decision of 2026-09-28: one setup piece needs no workflow,
 two or more get one workflow with a step per piece and a final work step
-(``custom_agents.tool_setup_runs``). Trusted code links each setup page a
+(``custom_messages.records.tool_setup_runs``). Trusted code links each setup page a
 ``set_up_tools`` run opens to the one step that expects it, also
 when the page comes from another task with the same signed task context; a
 page no single step expects is kept as "not on a step" and logged. Each result
@@ -28,7 +28,7 @@ from assistant_gateway.application.tool_setup import GatewayToolSetups
 from custom_agents import access_runtime
 from custom_agents.access_workflow_setup_hooks import link_setup_request, record_setup_result
 from access_catalog.catalog import CatalogSource
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     WORK_STEP_ID,
     ToolSetupRunV1,
     needs_workflow,

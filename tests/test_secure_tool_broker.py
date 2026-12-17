@@ -24,7 +24,7 @@ from secure_tool_broker.credential_state_store import (
     write_credential_state,
 )
 from secure_tool_broker.credential_state import broker_credential_file
-from secure_tool_broker.redaction import parse_and_redact_stdout, redact_json, redact_text
+from ua_kernel.redaction import parse_and_redact_stdout, redact_json, redact_text
 from secure_tool_broker.service import (
     SecureToolBrokerService,
 )

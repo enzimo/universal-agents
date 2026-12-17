@@ -100,6 +100,7 @@ async def test_restart_preserves_waiting_task_with_durable_human_interaction_blo
 
 @pytest.mark.asyncio
 async def test_overdue_waiting_worker_is_not_probed_on_every_idle_tick(tmp_path, monkeypatch):
+    from custom_agents import subtask_watchdog_runtime
     from tests.test_turn_action_outbox import _make_agent
     from custom_messages.contracts.task_v1 import TaskStatus
 
@@ -114,30 +115,28 @@ async def test_overdue_waiting_worker_is_not_probed_on_every_idle_tick(tmp_path,
     probe = AsyncMock(return_value=TaskStatus(
         status_type=MessageMetaType.RESPONSE, task_id=child.task_id, is_known_task=True, task_state=ProgressState.WAITING,
     ))
-    object.__setattr__(agent, "_probe_subtask_task_status", probe)
-    await agent._recover_stalled_subtasks()
+    monkeypatch.setattr(subtask_watchdog_runtime, "_probe_subtask_task_status", probe)
+    await subtask_watchdog_runtime._recover_stalled_subtasks(agent)
     history_count = len(manager.get_task_history_entries(root.task_id, limit=None))
     for _ in range(4):
-        await agent._recover_stalled_subtasks()
+        await subtask_watchdog_runtime._recover_stalled_subtasks(agent)
     assert probe.await_count == 1
     assert len(manager.get_task_history_entries(root.task_id, limit=None)) == history_count
     assert manager.get_task_info(child.task_id).task.task_state[-1][1] == stale
 
     restored = _manager(tmp_path)
-    restored.restore_runtime_state()
+    restored.runtime_snapshot_coordinator.restore_runtime_state()
     replacement = _make_agent(tmp_path, task_manager=restored, subtask_timeout_seconds=1200)
-    object.__setattr__(replacement, "_probe_subtask_task_status", probe)
-    await replacement._recover_stalled_subtasks()
+    await subtask_watchdog_runtime._recover_stalled_subtasks(replacement)
     assert probe.await_count == 1
     # Another probe is still due at the next configured threshold. Failure to
     # answer that probe does not cause a retry on every following idle tick.
-    from custom_agents import subtask_watchdog_runtime
     from unittest.mock import Mock
 
     clock = Mock()
     clock.now.return_value = datetime.now(timezone.utc) + timedelta(seconds=301)
     monkeypatch.setattr(subtask_watchdog_runtime, "datetime", clock)
     probe.return_value = None
-    await replacement._recover_stalled_subtasks()
-    await replacement._recover_stalled_subtasks()
+    await subtask_watchdog_runtime._recover_stalled_subtasks(replacement)
+    await subtask_watchdog_runtime._recover_stalled_subtasks(replacement)
     assert probe.await_count == 2

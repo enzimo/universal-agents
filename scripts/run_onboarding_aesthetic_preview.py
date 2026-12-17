@@ -37,7 +37,7 @@ from assistant_gateway.application.command_help import (  # noqa: E402
 from assistant_gateway.application.workspace_text_presentation import (  # noqa: E402
     present_workspace_text,
 )
-from access_control import safe_open  # noqa: E402
+from ua_kernel import safe_open  # noqa: E402
 from assistant_gateway.interactive_apps.website_support import (  # noqa: E402
     KNOWLEDGE_ASSET_MAX_BYTES,
     KNOWLEDGE_ASSETS_PREFIX,

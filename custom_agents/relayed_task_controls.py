@@ -24,9 +24,19 @@ import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from pydantic import MISSING
+
 from custom_agents.runtime_task_controls import TaskControlCommand, TaskRemovalNotAllowed
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, wire_optional
+from custom_messages.wire.models import (
+    DebugDumpBody,
+    TasksListBody,
+    TasksListFinishedBody,
+    TasksPurgeBody,
+    TasksRemoveBody,
+    WireModel,
+)
 from custom_messages.wire.sizes import INLINE_TEXT_MAX_CHARS, INLINE_TEXT_TYPE, REPLY_BODY_MAX_BYTES, encoded_size
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,7 +96,7 @@ def _timestamp(value: Optional[str]) -> Optional[str]:
     return format_timestamp(moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc))
 
 
-async def _task_control(agent: Any, action: str, body: dict[str, Any], person: Any) -> TaskControlCommand:
+async def _task_control(agent: Any, action: str, body: WireModel, person: Any) -> TaskControlCommand:
     from custom_agents.manager_control_runtime import (
         _cancel_runtime_work_roots,
         _runtime_work_root_summary,
@@ -94,11 +104,15 @@ async def _task_control(agent: Any, action: str, body: dict[str, Any], person: A
     )
     from custom_agents.runtime_task_controls import apply_task_control
 
+    reason = wire_optional(getattr(body, "reason", MISSING))
     command = TaskControlCommand(
-        action=action, scope="user", target_task_id=body.get("task_id"),
-        inventory_digest=body.get("seen_queue_digest"), task_offset=int(body.get("offset", 0)),
-        task_limit=min(TASKS_PAGE_MAX, int(body.get("limit", TASKS_PAGE_MAX))),
-        **({"reason": body["reason"]} if body.get("reason") else {}),
+        action=action,
+        scope="user",
+        target_task_id=wire_optional(getattr(body, "task_id", MISSING)),
+        inventory_digest=wire_optional(getattr(body, "seen_queue_digest", MISSING)),
+        task_offset=int(wire_optional(getattr(body, "offset", MISSING), 0)),
+        task_limit=min(TASKS_PAGE_MAX, int(wire_optional(getattr(body, "limit", MISSING), TASKS_PAGE_MAX))),
+        **({"reason": reason} if reason else {}),
     )
     response = command.model_copy(deep=True)
     response.roots, response.cancellation_receipts = [], []
@@ -111,7 +125,7 @@ async def tasks_list(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
     person, reason = relayed_person(agent, verified)
     if person is None:
         return _message("not_allowed", reason)
-    body = verified.raw["body"]
+    body = verified.require_body(TasksListBody)
     response = await _task_control(agent, "list_tasks", body, person)
     tasks = []
     for root in response.roots:
@@ -134,7 +148,7 @@ async def tasks_list(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
                              "queued_count": int(response.queued_task_count or 0),
                              "current_count": int(response.current_task_count or 0),
                              "queue_digest": str(response.inventory_digest)}
-    return _page_reply(reply, int(body["offset"]))
+    return _page_reply(reply, int(body.offset))
 
 
 async def tasks_list_finished(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
@@ -145,9 +159,9 @@ async def tasks_list_finished(agent: Any, verified: VerifiedFrame) -> dict[str, 
     person, reason = relayed_person(agent, verified)
     if person is None:
         return _message("not_allowed", reason)
-    body = verified.raw["body"]
-    command = TaskControlCommand(action="list_finished_tasks", scope="user", task_offset=int(body["offset"]),
-                                        task_limit=min(TASKS_PAGE_MAX, int(body["limit"])))
+    body = verified.require_body(TasksListFinishedBody)
+    command = TaskControlCommand(action="list_finished_tasks", scope="user", task_offset=int(body.offset),
+                                        task_limit=min(TASKS_PAGE_MAX, int(body.limit)))
     finished, total = await agent.task_manager.operations_runtime.run(
         partial(finished_task_inventory, agent, person=person), command)
     tasks = []
@@ -164,7 +178,7 @@ async def tasks_list_finished(agent: Any, verified: VerifiedFrame) -> dict[str, 
             row["owner_agent_name"] = item.owner_agent_name
         tasks.append(row)
     reply: dict[str, Any] = {"outcome": "ok", "tasks": tasks, "total": int(total)}
-    return _page_reply(reply, int(body["offset"]))
+    return _page_reply(reply, int(body.offset))
 
 
 def _page_reply(reply: dict[str, Any], offset: int) -> dict[str, Any]:
@@ -189,7 +203,7 @@ async def _removal(agent: Any, verified: VerifiedFrame, action: str) -> dict[str
     person, reason = relayed_person(agent, verified)
     if person is None:
         return _message("not_allowed", reason)
-    body = verified.raw["body"]
+    body = verified.require_body((TasksRemoveBody, TasksPurgeBody))
     try:
         response = await _task_control(agent, action, body, person)
     except TaskRemovalNotAllowed as exc:
@@ -202,7 +216,7 @@ async def _removal(agent: Any, verified: VerifiedFrame, action: str) -> dict[str
             exc.reason or "denied",
         )
         return _message("not_allowed", "Task removal requires its owner's authorization.")
-    if response.inventory_digest != body["seen_queue_digest"] and not response.cancellation_receipts:
+    if response.inventory_digest != body.seen_queue_digest and not response.cancellation_receipts:
         return {"outcome": "queue_changed", "current_digest": str(response.inventory_digest),
                 "message": _message("queue_changed", response.message or "")["message"]}
     if action == "remove_task" and not response.cancellation_receipts and not response.success:
@@ -230,8 +244,8 @@ async def debug_dump(agent: Any, verified: VerifiedFrame) -> dict[str, Any]:
         return _message("not_allowed", reason)
     if not getattr(agent, "is_team_lead", False):
         return _message("not_allowed", "Context dumps are the team lead's setting.")
-    body = verified.raw["body"]
-    applied = agent.apply_runtime_context_dump_settings(enabled=bool(body["enabled"]), mode=str(body["mode"]),
+    body = verified.require_body(DebugDumpBody)
+    applied = agent.apply_runtime_context_dump_settings(enabled=bool(body.enabled), mode=str(body.mode),
                                                         source=f"person:{person.canonical_user_id}")
     return {"outcome": "ok", "enabled": bool(applied["enabled"]), "mode": str(applied["mode"])}
 
@@ -251,8 +265,8 @@ def _once(handler: Any) -> Any:
             store = await asyncio.to_thread(RelayedCommandOutcomes, agent.task_manager.storage_settings)
             agent._relayed_command_outcomes = store
         outcome = CommandOutcome(team_id=str(agent.team_id), person_id=person.canonical_user_id,
-                                 retry_key=verified.raw["idempotency_key"], kind=verified.frame.kind,
-                                 body_digest=verified.raw["body_digest"], now=datetime.now(timezone.utc),
+                                 retry_key=verified.frame.idempotency_key, kind=verified.frame.kind,
+                                 body_digest=verified.frame.body_digest, now=datetime.now(timezone.utc),
                                  reply_for=lambda reply: reply)
         try:
             previous = await asyncio.to_thread(store.admit, outcome)

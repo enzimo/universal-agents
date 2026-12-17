@@ -37,10 +37,20 @@ from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from access_control.people_directory import PeopleDirectory
 from custom_messages.wire.encoding import format_timestamp
+from custom_messages.wire.frame import wire_dump, wire_optional
+from custom_messages.wire.models import (
+    TaskAccountBody,
+    TaskClaimedBody,
+    TaskHandbackBody,
+    TaskProgressBody,
+    TaskRequestBody,
+    TaskResultBody,
+    TaskStopBody,
+)
 from custom_messages.wire.refusals import FrameRefused
 from custom_messages.wire.values import parse_timestamp
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -347,16 +357,14 @@ def _extract_request_fields(
     allowed_topologies: Sequence[str] = ("hub_and_spoke",),
 ) -> NewTaskCustodyRequest:
     verified = delivery.verified
-    body = verified.raw.get("body")
-    if not isinstance(body, Mapping):
+    if not isinstance(verified.body, TaskRequestBody):
         raise DeliveryRefused("task_unknown")
-    work = body.get("work")
-    if not isinstance(work, Mapping):
-        raise DeliveryRefused("task_unknown")
+    body = verified.body
+    work = body.work
 
-    task_id = str(body.get("task_id") or "")
-    root_task_id = str(work.get("root_task_id") or task_id)
-    parent_raw = work.get("parent_task_id")
+    task_id = str(body.task_id or "")
+    root_task_id = str(work.root_task_id or task_id)
+    parent_raw = wire_optional(work.parent_task_id)
     parent_task_id = str(parent_raw) if isinstance(parent_raw, str) and parent_raw else None
     if parent_task_id is None and task_id and root_task_id and task_id != root_task_id:
         _LOGGER.warning(
@@ -368,19 +376,15 @@ def _extract_request_fields(
             verified.frame.issuer.runtime,
         )
         raise DeliveryRefused("edge_not_allowed", task_id=task_id)
-    origin = str(work.get("origin") or "delegation")
-    reply_to = work.get("reply_to")
-    requester_target = str(reply_to.get("target") or "agent") if isinstance(reply_to, Mapping) else "agent"
-    requester_id = (
-        str(reply_to.get("id") or "")
-        if isinstance(reply_to, Mapping)
-        else ""
-    ) or str(verified.frame.issuer.agent or verified.frame.issuer.runtime)
+    origin = str(work.origin or "delegation")
+    reply_to = work.reply_to
+    requester_target = str(reply_to.target or "agent")
+    requester_id = str(reply_to.id or "") or str(verified.frame.issuer.agent or verified.frame.issuer.runtime)
 
-    target = body.get("target")
-    if isinstance(target, Mapping) and target.get("kind") and target.get("id"):
-        target_kind = str(target["kind"])
-        target_id = str(target["id"])
+    target = wire_optional(body.target)
+    if target is not None and target.kind and target.id:
+        target_kind = str(target.kind)
+        target_id = str(target.id)
     else:
         # Backward-safe fallback when an existing Step 6a test omits optional body.target.
         target_kind = "agent"
@@ -465,19 +469,20 @@ def _extract_request_fields(
             and requester_id == issuer_agent
         )
         is_valid_nested_worker = False
+        work_topology = wire_optional(work.topology)
         if (
             not is_lead_requester
             and session_role == "worker"
             and issuer_agent is not None
             and requester_id == issuer_agent
             and "nested" in set(allowed_topologies)
-            and str(work.get("topology") or "").strip() == "nested"
+            and str(work_topology or "").strip() == "nested"
             and parent_task_id is not None
         ):
             from custom_agents.nested_delegation import validate_nested_delegation
 
             nested_err = validate_nested_delegation(
-                work,
+                wire_dump(work),
                 task_id=task_id,
                 issuer_agent=issuer_agent,
                 issuer_role="worker",
@@ -516,22 +521,24 @@ def _extract_request_fields(
         if isinstance(token.schedule_id, str) and token.schedule_id:
             schedule_id = token.schedule_id
 
-    objective_raw = work.get("objective_id")
+    objective_raw = wire_optional(work.objective_id)
     objective_id = str(objective_raw) if isinstance(objective_raw, str) and objective_raw else None
-    delivery_ref_raw = work.get("delivery_ref")
+    delivery_ref_raw = wire_optional(work.delivery_ref)
     delivery_ref = str(delivery_ref_raw) if isinstance(delivery_ref_raw, str) and delivery_ref_raw else None
-    conv_raw = work.get("conversation_id")
+    conv_raw = wire_optional(work.conversation_id)
     conversation_id = str(conv_raw) if isinstance(conv_raw, str) and conv_raw else None
-    reassignment = body.get("reassignment")
-    has_reassignment = isinstance(reassignment, Mapping)
+    reassignment = wire_optional(body.reassignment)
+    has_reassignment = reassignment is not None
+    raw_prior_holder = wire_optional(reassignment.prior_holder) if reassignment is not None else None
     reassignment_prior_holder = (
-        str(reassignment.get("prior_holder") or "").strip() or None
-        if isinstance(reassignment, Mapping)
+        str(raw_prior_holder).strip() or None
+        if isinstance(raw_prior_holder, str)
         else None
     )
+    raw_reassignment_hb = wire_optional(reassignment.handback_id) if reassignment is not None else None
     reassignment_handback_id = (
-        str(reassignment.get("handback_id") or "").strip() or None
-        if isinstance(reassignment, Mapping)
+        str(raw_reassignment_hb).strip() or None
+        if isinstance(raw_reassignment_hb, str)
         else None
     )
 
@@ -540,7 +547,12 @@ def _extract_request_fields(
         or sender_is_scheduler
         or (sender_is_lead_host and session_role == "lead")
     )
-    raw_decisions = work.get("decisions_ahead")
+    raw_decisions_models = wire_optional(work.decisions_ahead)
+    raw_decisions = (
+        [wire_dump(item) for item in raw_decisions_models]
+        if raw_decisions_models is not None
+        else None
+    )
     try:
         validated_decisions = validate_decisions_ahead(
             raw_decisions,
@@ -966,10 +978,13 @@ class TeamCustodyService:
                     req.sender_agent_id or "-",
                 )
                 raise DeliveryRefused("edge_not_allowed", task_id=req.task_id)
-            raw_body = delivery.verified.raw.get("body")
-            raw_work = raw_body.get("work") if isinstance(raw_body, Mapping) else None
-            raw_limits = raw_work.get("delegation_limits") if isinstance(raw_work, Mapping) else None
-            max_children = int(raw_limits.get("max_children", 0)) if isinstance(raw_limits, Mapping) else 0
+            req_body = delivery.verified.body
+            raw_limits = (
+                wire_optional(req_body.work.delegation_limits)
+                if isinstance(req_body, TaskRequestBody)
+                else None
+            )
+            max_children = int(raw_limits.max_children) if raw_limits is not None else 0
             if max_children > 0 and req.parent_task_id:
                 existing_root_rows = await asyncio.to_thread(
                     self._repository.list_by_root_tasks,
@@ -1160,10 +1175,9 @@ class TeamCustodyService:
         """Resolve a ``task.claimed`` frame and atomically enqueue ``custody.confirmed`` or ``custody.moved``."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskClaimedBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
+        task_id = str(verified.body.task_id or "")
         claimant_agent_id = str(verified.frame.issuer.agent or "").strip()
         if not task_id or not claimant_agent_id:
             raise DeliveryRefused("not_holder")
@@ -1451,13 +1465,13 @@ class TeamCustodyService:
         """Enforce holder + custody_token, scrub stored authority token, update team view, and end blobs."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskResultBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        outcome = body.get("outcome")
-        outcome_state = str(outcome.get("state") or "") if isinstance(outcome, Mapping) else ""
-        raw_token = outcome.get("custody_token") if isinstance(outcome, Mapping) else None
+        body = verified.body
+        task_id = str(body.task_id or "")
+        outcome = body.outcome
+        outcome_state = str(outcome.state or "")
+        raw_token = wire_optional(getattr(outcome, "custody_token", None))
         outcome_token = int(raw_token) if isinstance(raw_token, int) else None
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         sender_is_lead, sender_is_team_services = _task_result_sender_flags(verified)
@@ -1471,7 +1485,7 @@ class TeamCustodyService:
                 parse_decisions_ahead(subtask_rec.decisions_ahead_json),
                 DECISION_FORWARD_RESULT,
             )
-            if decision is None or not isinstance(outcome, Mapping):
+            if decision is None:
                 return ()
             edge_id, lead_agent_id = self._resolve_forward_edge_and_lead(subtask_rec, root_rec)
             if not edge_id:
@@ -1485,7 +1499,7 @@ class TeamCustodyService:
                     conversation_id=root_rec.conversation_id,
                     custody_token=max(1, int(root_rec.custody_token)),
                     sequence=max(1, int(root_rec.custody_sequence)) + 1,
-                    subtask_outcome=outcome,
+                    subtask_outcome=wire_dump(outcome),
                 )
             except ValueError as exc:
                 self._logger.warning(
@@ -1617,7 +1631,7 @@ class TeamCustodyService:
             build_decision_ahead_forward_outbox=_build_forward_result_outbox,
             primary_message_id=primary_message_id,
             copy_message_id=verified.frame.message_id,
-            result_body=body,
+            result_body=wire_dump(body),
             build_former_holder_moved_outbox=_build_former_holder_moved,
             build_late_work_fact_outbox=_build_late_work_fact,
         )
@@ -1723,7 +1737,7 @@ class TeamCustodyService:
         get_schedule = getattr(self._schedule_store, "get_scheduled_message", None)
         schedule = get_schedule(occurrence.schedule_id) if callable(get_schedule) else None
         if schedule is not None:
-            from custom_agents.schedule_management import effective_system_schedule_kind
+            from storage.schedule_permits import effective_system_schedule_kind
             from custom_messages.system_schedules import is_system_work_kind
 
             if is_system_work_kind(effective_system_schedule_kind(schedule)):
@@ -1751,15 +1765,15 @@ class TeamCustodyService:
         """Enforce holder + C01 omitted-token guard on ``task.handback`` copies."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskHandbackBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        disposition = str(body.get("disposition") or "")
-        reason = str(body.get("reason") or "handback")
-        raw_token = body.get("custody_token")
+        body = verified.body
+        task_id = str(body.task_id or "")
+        disposition = str(body.disposition or "")
+        reason = str(wire_optional(body.reason) or "handback")
+        raw_token = wire_optional(body.custody_token)
         handback_token = int(raw_token) if isinstance(raw_token, int) else None
-        raw_handback_id = body.get("handback_id")
+        raw_handback_id = body.handback_id
         handback_id = (
             str(raw_handback_id).strip()
             if isinstance(raw_handback_id, str) and raw_handback_id.strip()
@@ -2045,14 +2059,14 @@ class TeamCustodyService:
         """Process ``task.stop`` on ``work.team``: withdraw unclaimed work or forward to active holder (A1, C01, C06)."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskStopBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        stop_id = str(body.get("stop_id") or "")
-        reason_raw = body.get("reason")
+        body = verified.body
+        task_id = str(body.task_id or "")
+        stop_id = str(body.stop_id or "")
+        reason_raw = wire_optional(body.reason)
         reason = str(reason_raw) if isinstance(reason_raw, str) and reason_raw else None
-        cascade = bool(body.get("cascade_to_subtasks", True))
+        cascade = bool(wire_optional(body.cascade_to_subtasks, True))
         if not task_id or not stop_id:
             raise DeliveryRefused("task_unknown")
 
@@ -2124,21 +2138,21 @@ class TeamCustodyService:
         """Enforce holder + custody_token on ``task.progress`` copies and mirror state to team view."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskProgressBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
-        raw_token = body.get("custody_token")
+        body = verified.body
+        task_id = str(body.task_id or "")
+        raw_token = wire_optional(body.custody_token)
         token = int(raw_token) if isinstance(raw_token, int) else None
-        progress_state = str(body.get("state") or "")
-        status_text = str(body.get("status") or "").strip()
-        raw_steering_seen = body.get("steering_seen")
+        progress_state = str(wire_optional(body.state) or "")
+        status_text = str(body.status or "").strip()
+        raw_steering_seen = wire_optional(body.steering_seen)
         steering_seen = (
             str(raw_steering_seen).strip()
             if isinstance(raw_steering_seen, str) and raw_steering_seen.strip()
             else None
         )
-        raw_seq = body.get("sequence")
+        raw_seq = body.sequence
         progress_seq = int(raw_seq) if isinstance(raw_seq, int) and raw_seq >= 1 else 1
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         now = self._clock()
@@ -2276,15 +2290,14 @@ class TeamCustodyService:
         """Atomically record ``task.account`` custody pause + steering account + lead wake (C18)."""
 
         verified = delivery.verified
-        body = verified.raw.get("body")
-        if not isinstance(body, Mapping):
+        if not isinstance(verified.body, TaskAccountBody):
             raise DeliveryRefused("task_unknown")
-        task_id = str(body.get("task_id") or "")
+        body = verified.body
+        task_id = str(body.task_id or "")
         sender_agent = str(verified.frame.issuer.agent or "").strip() or None
         now = self._clock()
-        steer_id = str(body.get("steer_id") or "").strip()
-        raw_stage = body.get("stage")
-        stage_type = str(raw_stage.get("type") or "").strip() if isinstance(raw_stage, Mapping) else ""
+        steer_id = str(body.steer_id or "").strip()
+        stage_type = str(body.stage.type or "").strip()
         steering_service = self._person_steering
         attach_steering = steering_service is not None and bool(steer_id) and bool(stage_type)
 
@@ -2299,7 +2312,7 @@ class TeamCustodyService:
             replay_admission=delivery.admission,
             account_steer_id=steer_id if attach_steering else None,
             account_stage_type=stage_type if attach_steering else None,
-            account_body=body if attach_steering else None,
+            account_body=wire_dump(body) if attach_steering else None,
             build_lead_steer_outbox=(
                 steering_service.build_lead_guidance_for_session
                 if attach_steering and steering_service is not None

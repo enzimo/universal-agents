@@ -30,7 +30,7 @@ from custom_agents.task_human_interaction_blockers import (
 )
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import TIMED_WAIT_RESPONSE_KIND
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
+from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_RESPONSE_KIND
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskSteering
 from custom_messages.enums import MessageMetaType, ProgressState, TaskSteeringStatus, TaskSteeringType
@@ -414,7 +414,7 @@ def test_c02_resume_wait_from_note_rolls_back_when_task_not_ready(
         trigger=RecoverablePauseTrigger.TOOL_CALL_BUDGET_EXCEEDED,
         friendly_reason="Waiting for operator approval to continue.",
     )
-    before = manager._export_runtime_state()
+    before = manager.runtime_snapshot_coordinator._export_runtime_state()
 
     with caplog.at_level(logging.WARNING):
         resumed = resume_wait_from_note(
@@ -430,7 +430,7 @@ def test_c02_resume_wait_from_note_rolls_back_when_task_not_ready(
 
     assert resumed is False
     assert "event=wait_resume_not_ready" in caplog.text
-    assert manager._export_runtime_state() == before
+    assert manager.runtime_snapshot_coordinator._export_runtime_state() == before
     assert get_human_interaction_blocker(manager, TASK) is not None
     assert manager.read_runtime_resume_directive(TASK) is None
     assert list(manager.task_state.task_queue) == []
@@ -459,18 +459,18 @@ def test_c03_resume_wait_from_note_handles_custody_loss_and_persist_error(
 
     # 1. Transient DB error: rolls back completely.
     mgr_err = _fresh("err")
-    before_err = mgr_err._export_runtime_state()
-    monkeypatch.setattr(mgr_err, "_persist_runtime_state", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("locked")))
+    before_err = mgr_err.runtime_snapshot_coordinator._export_runtime_state()
+    monkeypatch.setattr(mgr_err.runtime_snapshot_coordinator, "_persist_runtime_state", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("locked")))
     with pytest.raises(RuntimeError, match="locked"):
         resume_wait_from_note(
             mgr_err, TASK, kind=TIMED_WAIT_BLOCKER, wait_id="i-wait",
             note="Note", history="Ended", history_details={}, timestamp=_now(),
         )
-    assert mgr_err._export_runtime_state() == before_err
+    assert mgr_err.runtime_snapshot_coordinator._export_runtime_state() == before_err
 
     # 2. TaskCustodyTakenOver: drops just this task and returns normally -> returns False.
     mgr_taken = _fresh("taken")
-    monkeypatch.setattr(mgr_taken, "_persist_runtime_state", lambda *_a, **_k: mgr_taken._forget_task(TASK))
+    monkeypatch.setattr(mgr_taken.runtime_snapshot_coordinator, "_persist_runtime_state", lambda *_a, **_k: mgr_taken._forget_task(TASK))
     assert (
         resume_wait_from_note(
             mgr_taken, TASK, kind=TIMED_WAIT_BLOCKER, wait_id="i-wait",
@@ -488,7 +488,7 @@ def test_c03_resume_wait_from_note_handles_custody_loss_and_persist_error(
         mgr_lost.runtime_snapshot_coordinator._release_lost_custody(lost)
         raise lost
 
-    monkeypatch.setattr(mgr_lost, "_persist_runtime_state", lose_all)
+    monkeypatch.setattr(mgr_lost.runtime_snapshot_coordinator, "_persist_runtime_state", lose_all)
     with pytest.raises(RuntimeCustodyLost):
         resume_wait_from_note(
             mgr_lost, TASK, kind=TIMED_WAIT_BLOCKER, wait_id="i-wait",
@@ -625,8 +625,11 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     )
     agent = _fake_agent(manager, interrupt_id="i-c15")
     agent._interrupted_turn_sessions[TASK].start_notes = None
-    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
-    agent._clear_active_execution_context = lambda: None
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
     agent._logger = logging.getLogger("test.c15")
 
@@ -636,7 +639,7 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     assert TASK in agent._pending_interrupt_responses
 
     # 2. The live resume pops the answer, then fails while persisting the clear+note write.
-    orig_persist = manager._persist_runtime_state
+    orig_persist = manager.runtime_snapshot_coordinator._persist_runtime_state
     fail_once = [True]
 
     def fail_clear(*args, **kwargs):
@@ -645,7 +648,7 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
             raise RuntimeError("database is locked")
         return orig_persist(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "_persist_runtime_state", fail_clear)
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", fail_clear)
     with pytest.raises(RuntimeError, match="database is locked"):
         await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
 
@@ -721,8 +724,11 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     agent._interrupted_turn_sessions[TASK].start_notes = TurnStartNotes.read(TASK, "Initial start note.", None)
     agent._interrupted_turn_sessions[TASK].pending_recovery_directive = recovery_a
     agent._pending_interrupt_responses[TASK] = _timed_steering("i-c39-wait")
-    agent._set_active_execution_context = lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid)
-    agent._clear_active_execution_context = lambda: None
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
     agent._logger = logging.getLogger("test.c39")
 
@@ -833,7 +839,7 @@ def test_tool_setup_run_repository_for_task_partitioned_separates_unreadable_row
 
     import json
 
-    from custom_agents.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import RUN_WAITING, RunPieceV1, ToolSetupRunV1
     from storage.config import resolve_storage_settings
     from storage.tool_setup_run_repository import ToolSetupRunRepository, UnreadableToolSetupRunError
 
@@ -932,7 +938,13 @@ def test_c21_unreadable_waiting_setup_run_does_not_block_outlived_run_sweep(
     import json
 
     from custom_agents.access_runtime import withdraw_requests_of_finished_tasks
-    from custom_agents.tool_setup_runs import RUN_STOPPED, RUN_WAITING, TASK_ENDED_STOP_REASON, RunPieceV1, ToolSetupRunV1
+    from custom_messages.records.tool_setup_runs import (
+        RUN_STOPPED,
+        RUN_WAITING,
+        TASK_ENDED_STOP_REASON,
+        RunPieceV1,
+        ToolSetupRunV1,
+    )
     from storage.config import resolve_storage_settings
     from storage.tool_setup_run_repository import ToolSetupRunRepository
 

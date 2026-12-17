@@ -40,7 +40,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.team_agents import TeamAgents
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
@@ -88,7 +88,11 @@ def _make_request_delivery(
         if session_role is not None
         else None
     )
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "task.request",
+        body,
         frame=SimpleNamespace(
             kind="task.request",
             message_id=msg_id,
@@ -96,7 +100,6 @@ def _make_request_delivery(
             issuer=SimpleNamespace(runtime=runtime, agent=issuer_agent),
             audience=SimpleNamespace(target="team_services", id=TEAM_ID),
         ),
-        raw={"body": body},
         certificate=SimpleNamespace(roles=tuple(cert_roles)),
         session=session,
         authority=None,
@@ -340,14 +343,17 @@ async def test_a1_3_worker_allowed_topologies_reads_live_team_view_without_fallb
                 reply_id="lead_1",
                 topology="all_peers",
             )
-            all_peers_verified = SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            all_peers_verified = make_test_verified_frame(
+                "task.request",
+                all_peers_req_body,
                 frame=SimpleNamespace(
                     kind="task.request",
                     message_id=str(uuid4()),
                     issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1"),
                     audience=SimpleNamespace(target="agent", id="worker_topo_1"),
                 ),
-                raw={"body": all_peers_req_body},
                 certificate=SimpleNamespace(roles=("lead_host",)),
                 session=SimpleNamespace(agent_role="lead"),
                 authority=None,
@@ -859,12 +865,12 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
         body={
             "task_id": "root_outage_1",
             "sequence": 1,
-            "delivery_ref": "dr_root_outage_1",
+            "delivery_ref": "dr_root_outage_0123456789",
             "conversation_id": "conv_root_outage_1",
             "outcome": {
                 "state": "completed",
                 "custody_token": 1,
-                "answer": {"form": "inline", "text": "Lead fallback answer"},
+                "answer": {"form": "text", "text": "Lead fallback answer"},
             },
         },
         cert_roles=("lead_host",),
@@ -1141,8 +1147,16 @@ async def test_a1_2_team_services_and_lead_decisions_ahead_over_6s_outage_no_dou
 
 def _make_stop_verified(task_id: str, *, stop_id: str, reason: str, requester: str = "lead_1") -> Any:
     from custom_messages.wire.encoding import format_timestamp
+    from tests.team_services_support import make_test_verified_frame
 
-    return SimpleNamespace(
+    return make_test_verified_frame(
+        "task.stop",
+        {
+            "task_id": task_id,
+            "stop_id": stop_id,
+            "reason": reason,
+            "cascade_to_subtasks": True,
+        },
         frame=SimpleNamespace(
             kind="task.stop",
             message_id=str(uuid4()),
@@ -1150,14 +1164,6 @@ def _make_stop_verified(task_id: str, *, stop_id: str, reason: str, requester: s
             audience=SimpleNamespace(target="agent", id="worker_stop_1"),
             expires_at=format_timestamp(NOW + timedelta(hours=1)),
         ),
-        raw={
-            "body": {
-                "task_id": task_id,
-                "stop_id": stop_id,
-                "reason": reason,
-                "cascade": True,
-            }
-        },
         certificate=SimpleNamespace(roles=("lead_host",)),
         session=SimpleNamespace(agent_role="lead"),
         authority=None,
@@ -1205,7 +1211,11 @@ def _make_confirmed_verified(
                 person=None,
             )
         )
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        "custody.confirmed",
+        raw_doc["body"],
         frame=SimpleNamespace(
             kind="custody.confirmed",
             message_id=str(uuid4()),
@@ -1464,7 +1474,7 @@ async def test_a1_4_stop_before_confirm_survives_restart_with_live_terminalizati
 
     # Simulate worker restart on the same SQLite DB (empty in-memory coordinators).
     h2 = _build_worker_stop_harness(tmp_path, "a1_4_restart_live.db", monkeypatch=monkeypatch)
-    assert h2["tm"].restore_runtime_state() is not None
+    assert h2["tm"].runtime_snapshot_coordinator.restore_runtime_state() is not None
     restored_info = h2["tm"].get_task_info(task_id)
     assert restored_info is not None and restored_info.state == ProgressState.CANCELLED
     assert restored_info.awaiting_custody is True
@@ -1747,14 +1757,15 @@ async def test_live_a1_1_colocated_worker_on_lead_host_refused_while_lead_accept
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers
     from custom_transport.protocol1.contract_files import transport as contract_transport
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from storage.protocol1_replay_ledger import Protocol1ReplayLedger
     from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, MessageHost
-    from team_services.process import serve_team, team_services_profile
+    from team_services.process import serve_team
+    from team_services.profile import team_services_profile
     from team_services.stream_withdrawal import StreamWithdrawalService
     from team_services.team_view import TeamViewTaskWriter
     from team_services.work_inbox import TeamWorkInbox
@@ -2025,13 +2036,13 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
     from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
     from custom_messages.wire.queues import agent_consumers, team_consumers
     from custom_transport.protocol1.contract_files import transport as contract_transport
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
     from custom_transport.protocol1.live import utc_now
     from id_generation import new_id
     from runtime_settings.agents import ScheduleWorkersConfig
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-    from team_services.process import team_services_profile
+    from team_services.profile import team_services_profile
     from tests.operator_nats_support import operator_nats_installation
 
     register_protocol1_stop_executor_hook()
@@ -2464,7 +2475,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     # 2. Restart worker, restore_runtime_state(), and inject a transient send error on first attempt.
     tm2 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm2.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
-    assert tm2.restore_runtime_state() is not None
+    assert tm2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent2, ctrl2, coord2 = _make_stub_with_bridge(tm2)
 
     attempts = {"count": 0}
@@ -2521,7 +2532,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
     # 5. Simulate a crash/restart between confirmation and reply delivery.
     tm3 = TaskManager(db_path=str(db_path), storage_settings=settings)
     tm3.set_owner_identity("worker_f1", "WorkerF1", TEAM_ID, "Researcher")
-    assert tm3.restore_runtime_state() is not None
+    assert tm3.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent3, ctrl3, coord3 = _make_stub_with_bridge(tm3)
 
     # 5a. C28: While team_services_task_custody lookup fails, sweep must defer sending and keep unarchived.
@@ -2802,7 +2813,7 @@ async def test_f7_agent_process_host_cleanup_wake_runs_immediately_after_session
 
     from custom_agents import agent_host as agent_host_mod
     from custom_agents.agent_host import AgentProcessHost, lead_host_profile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     monkeypatch.setattr(agent_host_mod, "SESSION_CLEANUP_SECONDS", 60.0)
     layout = InstanceLayout.at(tmp_path / "inst_f7")

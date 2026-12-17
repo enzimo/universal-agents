@@ -30,7 +30,8 @@ from custom_messages.enums import MessageMetaType
 from custom_messages.system_schedules import STALE_CONVERSATION_SCHEDULE_NAME_PREFIX, person_system_schedule_name
 from custom_messages.wire.authority_bindings import SCHEDULER_ISSUER_ROLE
 from storage.access_repository import AccessRepository
-from storage.change_ledger import ChangeRequestStore, ChangeWriterKind, RequestState
+from storage.change_ledger import ChangeRequestStore, ChangeWriterKind
+from storage.change_ledger_schema import RequestState
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token
@@ -61,6 +62,10 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     sched = bind_test_scheduler(
         monkeypatch, store=schedules, team_id=TEAM, storage_settings=tasks.storage_settings
     )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._verify_delegation_target",
+        AsyncMock(return_value=True),
+    )
     lead = SimpleNamespace(
         id="agent_lead",
         name="TeamArchitect",
@@ -71,7 +76,6 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         memory_config={},
         _logger=logging.getLogger("test.memory_review_signing"),
-        _verify_delegation_target=AsyncMock(return_value=True),
         _memory_review_task_ttl_seconds=lambda: 600.0,
     )
     yield SimpleNamespace(

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
 
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_CREDENTIAL_STATE_FALLBACK_TO_FILES,
     DEFAULT_CREDENTIAL_STATE_MODE,
     DEFAULT_CREDENTIAL_STATE_NAMESPACE,
@@ -28,7 +28,7 @@ from secure_tool_broker.bitwarden_cli import ensure_bitwarden_server_configured_
 from secure_tool_broker.credential_sources.vault import (
     _default_mount as _vault_default_mount,
 )
-from access_control import safe_open
+from ua_kernel import safe_open
 from custom_messages.contracts.access_v2 import SignInService
 from secure_tool_broker.credential_catalog import delete_sealbox_item
 from secure_tool_broker.credential_state import (
@@ -41,7 +41,7 @@ from secure_tool_broker.credential_state import (
     credential_owner_context,
     write_private_broker_file,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     redacted_completed_content as sealbox_redacted_completed_content,
 )

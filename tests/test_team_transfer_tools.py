@@ -8,8 +8,8 @@ from pathlib import Path
 
 from access_catalog.instance_tools import write_instance_tool
 from custom_messages.contracts.access_v2 import ProposedCliToolV1, ProposedHttpToolV1
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import export_source, export_team, import_team
 from team_transfer.settings import SettingsSection
@@ -53,7 +53,7 @@ def _old_instance(tmp_path: Path) -> Path:
 
 
 def test_team_tools_arrive_with_their_programs_and_changed_programs_are_refused(tmp_path: Path) -> None:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     config_path = _old_instance(tmp_path)
     out = tmp_path / "team.uatransfer"

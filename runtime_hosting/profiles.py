@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from runtime_hosting.execution_contracts import ExecutionProfileV1
+from custom_messages.contracts.execution_v1 import ExecutionProfileV1
 
 
 class ExecutionProfileNotFound(LookupError):

@@ -11,7 +11,7 @@ broker keeps the token away from agents. This is data, no code per CLI:
   also names its https source and version, so trusted code can fetch it into
   that path at apply time. Because the team workspace is agent-writable, the
   broker never runs the workspace file: on every run it opens it without
-  following links (``access_control.safe_open``), copies it into a private run
+  following links (``ua_kernel.safe_open``), copies it into a private run
   folder, checks the copy's SHA-256 against the approved one, and runs only
   the checked copy, inside the same Landlock sandbox agents' code uses
   (``secure_tool_broker.installed_clis``). Updating a CLI is a new proposal

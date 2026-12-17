@@ -29,7 +29,7 @@ from custom_messages.contracts.access_v2 import (
     ProposedHttpToolV1,
 )
 from custom_messages.contracts.cli_tool_v1 import InstalledCliV1
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import (
     AccessRepository,
     DecisionClaim,

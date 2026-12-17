@@ -232,7 +232,7 @@ def _objective_in_view(agent: "UniversalAgent", objective_id: str, *, action: st
     """
 
     objective = agent.task_manager.operations_runtime.run_sync(
-        agent.task_manager.get_objective, objective_id
+        agent.task_manager.objective_coordinator.get_objective, objective_id
     )
     if objective is None:
         return False
@@ -270,13 +270,13 @@ def _resolve_objective_id_for_tool(
         resolved = objective_id
     elif plan_id:
         resolved = agent.task_manager.operations_runtime.run_sync(
-            agent.task_manager.get_plan_objective_id, plan_id
+            agent.task_manager.objective_coordinator.get_plan_objective_id, plan_id
         )
     else:
         resolved_task_id = task_id or bound_task_id()
         resolved = (
             agent.task_manager.operations_runtime.run_sync(
-                agent.task_manager.get_task_objective_id, resolved_task_id
+                agent.task_manager.objective_coordinator.get_task_objective_id, resolved_task_id
             )
             if resolved_task_id
             else None
@@ -374,9 +374,9 @@ def _link_to_objective(
     manager = agent.task_manager
     try:
         link = (
-            manager.link_schedule_to_objective
+            manager.objective_coordinator.link_schedule_to_objective
             if kind == "schedule"
-            else manager.link_heartbeat_to_objective
+            else manager.objective_coordinator.link_heartbeat_to_objective
         )
         manager.operations_runtime.run_sync(link, objective_id, item_id, **link_options)
     except Exception as exc:

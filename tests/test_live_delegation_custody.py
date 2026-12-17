@@ -54,7 +54,7 @@ from pydantic import MISSING
 from nats.js.api import ConsumerConfig, KeyValueConfig
 
 from access_control.authority_verifier import AuthorityTokenVerifier, use_process_verifier
-from access_control.people import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
+from ua_kernel.person_roles import PERSON_ROLE_MEMBER, PERSON_ROLE_OWNER
 from assistant_gateway.application.deferred_delivery import (
     GatewayDeferredDeliveryApplication,
     GatewayDeferredDeliverySettings,
@@ -76,14 +76,14 @@ from assistant_gateway.application.unsolicited_delivery import (
     GatewayUnsolicitedDeliveryApplication,
     GatewayUnsolicitedDeliverySettings,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.config_delivery_attachments import ConfigGatewayDeliveryAttachmentResolver
 from assistant_gateway.delivery import GatewayDeliveryPolicy, GatewayQuietHoursPolicy
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayDeliveryReceiptDispatch,
     GatewayTaskRequestDispatch,
 )
-from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_agents.conversation_store import ConversationStore
@@ -125,7 +125,7 @@ from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import sha256_unpadded
 from custom_transport.protocol1.contract_files import transport as contract_transport
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.identity import HostIdentity
 from custom_transport.protocol1.live import LiveHost, utc_now
 from custom_transport.protocol1.state_records import StateRecords
@@ -137,7 +137,7 @@ from installation_authority.service import (
     certificate_key,
     revocations_key,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.schedule_workers import ScheduleWorkersConfig
 from runtime_settings.worker_pools import WorkerPoolsConfig
 from storage.access_repository import AccessRepository

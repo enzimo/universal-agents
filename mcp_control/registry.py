@@ -40,7 +40,7 @@ from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprov
 from custom_messages.contracts.common_v1 import contract_sha256, utc_now
 from env_secrets import FILE_SUFFIX, PROCESS_SECURE_BROKER, is_listed_variable, is_withheld_from
 from id_generation import new_id_suffix
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.security import REMOVED_TOOL_CREDENTIAL_ENV_VARS
 from runtime_settings.services import REMOVED_LINKED_KEY_ENV_VARS
 

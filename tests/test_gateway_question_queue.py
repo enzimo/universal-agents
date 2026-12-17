@@ -23,7 +23,7 @@ from assistant_gateway.application.pending_questions import (
     QUESTION_WAITS_IN_LINE_TEXT,
 )
 from assistant_gateway.channel_bridge import ChannelBridge
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.translation import ChannelInboundMessage

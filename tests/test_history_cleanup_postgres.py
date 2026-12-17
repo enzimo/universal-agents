@@ -20,7 +20,7 @@ from uuid import uuid4
 
 import pytest
 
-from assistant_gateway.domain.history import ConversationCut, GatewayHistoryScope
+from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryScope
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.conversation_repository import create_conversation_repository
 from storage.gateway_state_repository import create_gateway_state_repository

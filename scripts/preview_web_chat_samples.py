@@ -54,12 +54,12 @@ from custom_messages.contracts.access_v2 import (
     SubjectKind,
     SubjectRefV1,
 )
-from secure_tools.chat_commands import (
+from secure_tools.chat_commands import link_command
+from ua_kernel.chat_commands import (
     ACCOUNTS_COMMAND,
     ACCOUNTS_MODEL_SUBJECT,
     ACCOUNTS_PRIVATE,
     ACCOUNTS_SHARE,
-    link_command,
 )
 
 PREVIEW_OBJECTIVE_ID = "objective-preview-release"

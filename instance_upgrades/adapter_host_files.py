@@ -71,7 +71,7 @@ What it does, per attachment id:
    is not reliable);
 2. checks each: the id is a plain file name (it becomes one), the path lies
    inside the transfer folder, the file is opened without following links
-   (``access_control.safe_open``), is a regular file with one link, and its
+   (``ua_kernel.safe_open``), is a regular file with one link, and its
    sha256 is the gateway record's. Records are not trusted by themselves:
    agent processes write conversation turns. A conversation entry or a held
    guidance copy is moved with the file only when it names the same path and
@@ -370,18 +370,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional
 
-from access_control import safe_open
-from assistant_gateway.adapter_host.domain import AdapterInboxRecord
-from assistant_gateway.adapter_host.repository import AdapterHostRepository
+from ua_kernel import safe_open
+from ua_kernel.adapter_host.domain import AdapterInboxRecord
+from ua_kernel.adapter_host.repository import AdapterHostRepository
 from assistant_gateway.contracts.adapter_host_v1 import (
     AdapterHostContractError,
     ChannelInboundMessageV1,
     decode_adapter_host_message_v1,
 )
-from assistant_gateway.domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX, AttachmentRecord
+from ua_kernel.gateway_domain.delivery import SENT_FILE_ATTACHMENT_ID_PREFIX, AttachmentRecord
 from assistant_gateway.inbound_attachments import safe_attachment_session_dir_name, sanitize_attachment_filename
 from id_generation import RANDOM_ID_SUFFIX_LENGTH, new_id_suffix
-from runtime_settings.instance_layout import SCRATCH_DIRNAME, SCRATCH_SENT_DIRNAME, InstanceLayout
+from ua_kernel.instance_layout import SCRATCH_DIRNAME, SCRATCH_SENT_DIRNAME, InstanceLayout
 from storage.adapter_host_repository import create_adapter_host_repository
 from storage.conversation_repository import ConversationRepository, create_conversation_repository
 from storage.gateway_state_repository import GatewayStateRepository, create_gateway_state_repository

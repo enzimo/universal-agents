@@ -16,7 +16,7 @@ from functools import partial
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator, List, Literal, Mapping, NamedTuple, Optional, Protocol
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .change_ledger import ChangeRefused, check_change, ensure_ledger_tables, record_change, save_review
 from .coordination_repository import on_record_removed
 from .schedule_changes import ScheduleWriter, planned_schedule_write

@@ -5,13 +5,14 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from strands.sandbox.not_a_sandbox_local_environment import (
     NotASandboxLocalEnvironment,
 )
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import agent_requests
 from custom_agents.live_controls import skills_changed
 from custom_agents.skill_catalog_runtime import (
@@ -148,10 +149,21 @@ def _manager_runtime(monkeypatch: pytest.MonkeyPatch) -> tuple[SimpleNamespace, 
     )
 
 
-def _event(body: dict, *, role: str = "lead", agent: str = "agent_team_architect") -> SimpleNamespace:
-    """What the ``skills.changed`` handler reads from a verified event: its body and the sender's session."""
+def _event(body: dict, *, role: str = "lead", agent: str = "agent_team_architect") -> Any:
+    """What the ``skills.changed`` handler reads from a verified event: its typed body and the sender's session."""
 
-    return SimpleNamespace(raw={"body": body}, session=SimpleNamespace(agent_role=role, team=TEAM_ID, agent=agent))
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
+
+    return VerifiedFrame(
+        frame=SimpleNamespace(kind="skills.changed"),  # type: ignore[arg-type]
+        body=body_model("skills.changed")[0].validate_python(body),
+        raw={"body": body},
+        certificate=None,
+        authority=None,
+        session=SimpleNamespace(agent_role=role, team=TEAM_ID, agent=agent),  # type: ignore[arg-type]
+        replay_key=ReplayKey(installation="inst", runtime="lead", membership_epoch=1, message_id="ev-1"),
+        frame_digest="0" * 64,
+    )
 
 
 def _write_receipt(

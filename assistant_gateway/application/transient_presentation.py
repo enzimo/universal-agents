@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal
 
-from assistant_gateway.domain.transcript import GatewayTranscriptMessage
+from ua_kernel.gateway_domain.transcript import GatewayTranscriptMessage
 
 
 SECURE_CREDENTIAL_COLLECTION_READY_TEXT = (

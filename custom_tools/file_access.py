@@ -14,7 +14,7 @@ skill drafts) goes through this module. For a requested path it:
    the person its task works for) may read or write that folder
    (``custom_agents.folder_access``; folder ids from ``access_control.folders``);
 5. opens the real location from the folder it belongs to through
-   ``access_control.safe_open``, one component at a time without following
+   ``ua_kernel.safe_open``, one component at a time without following
    links. A write replaces a file in one rename, so readers and other writers
    never see it half written.
 
@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from access_control.folders import (
     FOLDER_ROOT_DATA,
     PATH_SPELLING_MISMATCH,
@@ -46,7 +46,7 @@ from access_control.folders import (
     PathSpellingError,
     check_spelling_below,
 )
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from custom_tools.path_policy import (
     PathPolicyError,
     ensure_allowed_path,
@@ -55,7 +55,7 @@ from custom_tools.path_policy import (
 from custom_tools.path_rules import collect_folder_checks, is_same_or_child, lazy_data_folders
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.workspace_scope import current_workspace_scope
-from runtime_settings.instance_layout import USERS_DIRNAME, WorkspaceScope
+from ua_kernel.instance_layout import USERS_DIRNAME, WorkspaceScope
 
 logger = logging.getLogger(__name__)
 
@@ -287,7 +287,7 @@ def writable(
     """A binary writer for a file in the task's folders, new or replaced.
 
     The content replaces the file in one rename when the block ends
-    (``access_control.safe_open.writable_file``): readers see the old content
+    (``ua_kernel.safe_open.writable_file``): readers see the old content
     or the new, never a mix, and a block that raises leaves the file as it was.
     """
 

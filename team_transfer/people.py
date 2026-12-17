@@ -38,7 +38,7 @@ from typing import Any, ClassVar, Optional
 
 from pydantic import BaseModel, Field, JsonValue
 
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,
@@ -97,7 +97,7 @@ def _gateway_repository(storage_settings: Any) -> Any:
 
 
 def _gateway_storage(layout: Any) -> Any:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     return GatewayInstanceConfig.load_for_process(
         layout.instance_config_path
@@ -272,11 +272,8 @@ def _destination_accounts(context: ImportContext) -> dict[tuple[str, str, str], 
 def _person_problem(person: PersonV1, claimed: dict[tuple[str, str, str], str]) -> str:
     """Why this version refuses the person ("" when it accepts them); records their chat accounts as claimed."""
 
-    from access_control.people import (
-        PERSON_ROLES,
-        PERSON_STATUS_ACTIVE,
-        PERSON_STATUS_DISABLED,
-    )
+    from ua_kernel.person_roles import PERSON_ROLES
+    from access_control.people import PERSON_STATUS_ACTIVE, PERSON_STATUS_DISABLED
 
     problem = ""
     if person.role not in PERSON_ROLES:
@@ -294,13 +291,14 @@ def _person_problem(person: PersonV1, claimed: dict[tuple[str, str, str], str]) 
 
 
 def _require_active_owner(people: list[PersonV1]) -> None:
-    from access_control.people import PERSON_ROLE_OWNER, PERSON_STATUS_ACTIVE
+    from ua_kernel.person_roles import PERSON_ROLE_OWNER
+    from access_control.people import PERSON_STATUS_ACTIVE
 
     if not any(
         person.role == PERSON_ROLE_OWNER and person.status == PERSON_STATUS_ACTIVE
         for person in people
     ):
-        from team_transfer.errors import TransferError
+        from ua_kernel.transfer.errors import TransferError
 
         raise TransferError(
             "No active owner would be imported, so nobody could administer the new instance."

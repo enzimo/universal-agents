@@ -74,7 +74,7 @@ from custom_agents.providers.mcp_connections import CONFIGURED_CONNECTION_IDS, s
 from custom_agents.tool_loading import LoadedTools, offered, shown_names, work_key, work_preloaded
 from custom_agents.tool_presentation import withheld_functions
 from custom_messages.contracts.access_v2 import GrantKind
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from storage.access_repository import AccessRepository
 
 logger = logging.getLogger(__name__)

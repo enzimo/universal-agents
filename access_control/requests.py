@@ -62,7 +62,7 @@ from access_control.entities import (
     agent_type_id,
     schedule_subject,
 )
-from access_control.people import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, is_administrator
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, PERSON_ROLE_MEMBER, is_administrator
 from access_control.standard_grants import is_standard_grant
 from access_catalog.catalog import missing_operation
 from custom_messages.contracts.access_v2 import (

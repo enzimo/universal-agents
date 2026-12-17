@@ -25,7 +25,7 @@ from assistant_gateway.application.execution_ssh_page import (
     ExecutionSSHNotFound,
     ExecutionSSHRefused,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.execution_ssh import GatewayExecutionSSH
 from assistant_gateway.http_secure_broker import HttpGatewaySecureBroker
 from assistant_gateway.store import GatewayStateStore
@@ -37,7 +37,7 @@ from custom_messages.contracts.access_v2 import (
     ChangeApprovalMode,
     ChangeApprovalRecordV1,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     EnrolledSSHTargetV1,
@@ -54,7 +54,7 @@ from runtime_hosting.execution_contracts import (
     enrolled_ssh_target_digest,
     ssh_interaction_resource_digest,
 )
-from secure_tool_broker.defaults import EXECUTION_SSH_ROUTE_PREFIX
+from ua_kernel.broker_defaults import EXECUTION_SSH_ROUTE_PREFIX
 from secure_tool_broker.execution_ssh import register_execution_ssh_app
 from storage.execution_control_repository import (
     ExecutionControlRepository,

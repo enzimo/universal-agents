@@ -56,7 +56,7 @@ from secure_tool_broker.cli_passthrough import CommandRefused, check_installed_c
 from secure_tool_broker.credential_catalog import resolve_secret_field
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tools.chat_commands import link_command
 from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 

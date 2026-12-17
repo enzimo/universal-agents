@@ -45,7 +45,7 @@ from knowledge_base.export_links import (
     protect_table_wikilinks,
     resolve_redirect_target,
 )
-from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace, PageStatus
 
 if TYPE_CHECKING:
     from knowledge_base.exporter import ExportBundle, ExportPage

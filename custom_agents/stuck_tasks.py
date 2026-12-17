@@ -91,7 +91,7 @@ from access_control.authority_verifier import IdentityRejected, VerifiedTaskToke
 from custom_agents.instance_delivery_context import configured_owner_route, has_delivery_ref
 from custom_agents.agent_liveness import LivenessPurpose, owner_liveness, parse_utc, retain_decisions
 from custom_agents.conversation_attachments import TaskAttachments, has_valid_blob_ref
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.liveness_observation import heartbeat_checks_deferred
 from custom_agents.task_steering_runtime import GUIDANCE_ACCEPTED_EVENT, GUIDANCE_STEERING_KEY
 from custom_agents.stuck_work import (

@@ -73,8 +73,10 @@ from custom_agents.agent_host import (
 from custom_messages.contracts.control_v1 import AgentStatus
 from custom_messages.contracts.status_v1 import StatusFindingV1, StatusSeverity
 from custom_messages.enums import MessageMetaType
+from custom_messages.wire.frame import wire_dump, wire_optional
 from custom_messages.wire.ids import AGENT_TYPE
 from custom_messages.wire.kinds import CONTRACT_SHA256
+from custom_messages.wire.models import AgentStatusReplyOk
 from custom_transport.protocol1.live import RequestRefused, ServiceUnavailable
 from custom_transport.protocol1.team_agents import READER_STOPPED, HostComponent, TeamAgent, TeamAgents
 
@@ -626,19 +628,20 @@ class GatewayTeamView:
 
         await asyncio.gather(*(ask(agent_id, record) for agent_id, record in asked.items()))
 
-    def _read_details(self, record: TeamAgent, answer: Mapping[str, Any]) -> MemberDetails:
+    def _read_details(self, record: TeamAgent, answer: AgentStatusReplyOk) -> MemberDetails:
         findings = []
-        for finding in answer.get("findings", []):
+        for finding in wire_optional(answer.findings, ()):
             try:
-                findings.append(StatusFindingV1.model_validate(finding))
+                findings.append(StatusFindingV1.model_validate(wire_dump(finding)))
             except ValueError:
                 self._logger.warning("An agent's Status page finding could not be read. "
                                      "event=gateway_agent_finding_invalid agent=%s", record.agent)
-        capacity = answer.get("has_capacity")
-        return MemberDetails(record=record, skills=tuple(str(skill) for skill in answer.get("skills", [])),
+        capacity = answer.has_capacity
+        skills = wire_optional(answer.skills, ())
+        return MemberDetails(record=record, skills=tuple(str(skill) for skill in skills),
                              findings=tuple(findings), has_capacity=capacity if isinstance(capacity, bool) else None)
 
-    async def _ask(self, agent_id: str) -> Optional[dict[str, Any]]:
+    async def _ask(self, agent_id: str) -> Optional[AgentStatusReplyOk]:
         """One agent's ``agent.status`` answer, or None. Any failure stays with this agent (review F1): a reply that
         fails verification, a connection error or a malformed body is logged, and the other agents' answers count."""
 
@@ -648,7 +651,7 @@ class GatewayTeamView:
         try:
             reply = await host.live.request("agent.status", {"level": "basic"}, audience, team=self.team_id,
                                             timeout=DETAILS_TIMEOUT_SECONDS)
-            body = dict(reply.raw["body"])
+            body = reply.body
         except (ServiceUnavailable, RequestRefused) as error:
             self._logger.info("An agent did not give its status. event=gateway_agent_status_unanswered agent=%s "
                               "reason=%s", agent_id, error)
@@ -657,7 +660,7 @@ class GatewayTeamView:
             self._logger.warning("An agent's status answer could not be used. event=gateway_agent_status_failed "
                                  "agent=%s error_type=%s error=%s", agent_id, type(error).__name__, error)
             return None
-        return body if body.get("outcome") == "ok" else None
+        return body if isinstance(body, AgentStatusReplyOk) else None
 
 
 class LeadRoute(Protocol):

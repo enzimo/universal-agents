@@ -15,7 +15,7 @@ import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 
 logger = logging.getLogger(__name__)
 

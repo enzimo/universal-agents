@@ -50,11 +50,11 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, TypedDict
 
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from custom_agents.execution_lanes import schedule_runs_in_parallel_lane
 from custom_agents.schedule_fields import schedule_memory_now, trim_schedule_memory_ledger
 from storage.runtime_custody import DeferredMessageClaim
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationOperation,
     ScheduleMutationPermit,
     SystemScheduleMutationDenied,

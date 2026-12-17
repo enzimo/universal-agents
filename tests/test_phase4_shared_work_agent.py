@@ -97,9 +97,8 @@ from custom_tools.providers.shared_work import (
     shared_work,
 )
 from custom_tools.runtime_context import set_agent_ref, task_work
-from custom_tools.tool_stop import ToolStop
-from custom_transport.protocol1.durable_receiver import DeferDelivery, DurableDelivery
-from storage.backends import STORAGE_BACKEND_SQLITE
+from protocol1_durable.durable_receiver import DeferDelivery, DurableDelivery
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_replay_ledger import (
     Protocol1ReplayLedger,
@@ -263,9 +262,10 @@ def _make_agent(
         _pending_proactive_task_steering={},
         _scheduler_wake=asyncio.Event(),
         paused=True,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _should_exit=asyncio.Event(),
-        _set_active_execution_context=lambda tid: ToolStop(agent_id="agent_lead_1", task_id=tid),
-        _clear_active_execution_context=lambda: None,
         _refresh_self_agent_state=AsyncMock(),
         _logger=logging.getLogger("test.shared_work_agent"),
     )
@@ -298,9 +298,11 @@ def _make_wait_ended_delivery(
         issuer=SimpleNamespace(installation="inst_1", team=team_id, runtime="rt_ts", agent=None, session=None),
         audience=SimpleNamespace(installation="inst_1", team=team_id, target="agent", id=audience_agent_id),
     )
+    from custom_messages.wire.frame import body_model
+
     vf = VerifiedFrame(
         frame=frame,  # type: ignore[arg-type]
-        body=body,
+        body=body_model("wait.ended")[0].validate_python(body),
         raw={"body": body},
         replay_key=ReplayKey(installation="inst_1", runtime="rt_ts", membership_epoch=1, message_id=msg_id),
         frame_digest="d" * 64,
@@ -1500,7 +1502,11 @@ def test_cp9_protocol1_wait_ended_decode_and_sender_audience_checks() -> None:
         audience_team: str = "team_sw",
         audience_id: str = "agent_1",
     ) -> Any:
-        return SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        return make_test_verified_frame(
+            "wait.ended",
+            body,
             raw={"body": body},
             frame=SimpleNamespace(
                 kind="wait.ended",
@@ -2222,9 +2228,9 @@ def test_cp12_task_result_coordination_exception_only_all_six_events_wire_roundt
             require_delivery_ref=False,
             coordination=exc_events,
         )
-        TaskResultBody.model_validate(wire_body)
+        typed_wire_body = TaskResultBody.model_validate(wire_body)
         decoded = decode_task_result_body_to_envelope(
-            wire_body,
+            typed_wire_body,
             message_id="019a0000-0000-7000-8000-000000009955",
             idempotency_key="ik_exc",
             sender_agent_id="worker_1",
@@ -2813,7 +2819,6 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
     )
     agent._recoverable_trigger_from_task_history = lambda _t: None
     agent._runtime_budget_trigger_enabled = lambda _t: False
-    agent._task_response_history_transport_copy = lambda t: list(t.execution_history)
     async def _noop_resume(_parent_id: str) -> None:
         return None
     agent._resume_parent_task_if_ready = _noop_resume
@@ -2849,8 +2854,10 @@ def test_c54_handle_task_response_appends_coordination_without_erasing_lead_subt
             {"event": "write_refused", "resources": ["file:team/q4.md"], "total": 1}
         ],
     )
+    from custom_messages.wire.models import TaskResultBody
+
     decoded = decode_task_result_body_to_envelope(
-        wire_body,
+        TaskResultBody.model_validate(wire_body),
         message_id="019a0000-0000-7000-8000-00000000c540",
         idempotency_key="ik_c54",
         sender_agent_id="worker_c54",

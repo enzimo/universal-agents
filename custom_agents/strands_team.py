@@ -27,7 +27,7 @@ from default_values import (
     TOOL_POLICY_DEFAULTS,
     TRANSPORT_DEFAULTS,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.timed_waits import TimedWaitLimits
 from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.agent_instantiation_skill import (
@@ -39,7 +39,7 @@ from custom_agents.agent_instructions import strip_access_prompt
 from custom_agents.agent_catalog import load_agent_type_map
 from custom_agents.access_runtime import authorization_enabled
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_SQLITE,
 )
@@ -48,7 +48,7 @@ from runtime_settings.code_sandbox_contract import (
     ENV_CODE_SANDBOX_EXTRA_WRITE_PATHS,
     ENV_CODE_SANDBOX_MODE,
 )
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_agents.team_config_helpers import (
     HIDDEN_WITHOUT_AUTHORIZATION,
     build_system_prompt,
@@ -1004,6 +1004,22 @@ def create_strands_agent(config: dict):
         "activity_collector_ingest_token_env_var": config.get(
             "activity_collector_ingest_token_env_var",
             ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
+        ),
+        "activity_collector_preview_max_chars": config.get(
+            "activity_collector_preview_max_chars",
+            ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+        ),
+        "activity_collector_debug_preview_enabled": config.get(
+            "activity_collector_debug_preview_enabled",
+            ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+        ),
+        "activity_collector_debug_preview_max_chars": config.get(
+            "activity_collector_debug_preview_max_chars",
+            ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+        ),
+        "activity_collector_otlp_ingest_enabled": config.get(
+            "activity_collector_otlp_ingest_enabled",
+            ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
         ),
         "otel_enabled": config.get("otel_enabled", OTEL_DEFAULTS.enabled.value),
         "otel_enable_traces": config.get(

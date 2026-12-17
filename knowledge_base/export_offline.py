@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from knowledge_base.exporter import (
     EXPORTER_ID,
     EXPORT_SCHEMA_VERSION,
@@ -40,8 +40,8 @@ from knowledge_base.exporter import (
     validate_slug_component,
     zip_export_files,
 )
-from knowledge_base.records import KnowledgeExportSnapshot
-from knowledge_base.vocabulary import KnowledgeSpace
+from custom_messages.records.knowledge import KnowledgeExportSnapshot
+from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 from storage.config import StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.read_only import read_only_repositories

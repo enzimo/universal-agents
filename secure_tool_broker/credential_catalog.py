@@ -92,8 +92,8 @@ from secure_tool_broker.credential_templates import (
     list_credential_templates,
     render_credential_template_request,
 )
-from secure_tool_broker.defaults import DEFAULT_API_REQUEST_USER_AGENT
-from secure_tool_broker.redaction import SECRET_VALUE_RE, redact_json, redact_text
+from ua_kernel.broker_defaults import DEFAULT_API_REQUEST_USER_AGENT
+from ua_kernel.redaction import SECRET_VALUE_RE, redact_json, redact_text
 from secure_tool_broker.sealbox_cli import (
     first_json_value,
     is_auth_required as sealbox_is_auth_required,

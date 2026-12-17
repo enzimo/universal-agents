@@ -51,7 +51,7 @@ from custom_messages.contracts.runtime_v1 import (
 )
 from id_generation import new_id
 from runtime_hosting.authorization import SSH_SINGLE_REQUEST_ENDED_MESSAGE, SSHDisabledError
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     ActivationRecordV2,
     EnrolledSSHTargetV1,
@@ -84,7 +84,7 @@ from runtime_hosting.ssh_network import (
     SSHNetworkPolicy,
     validate_ssh_host,
 )
-from runtime_settings.instance_layout import RUNTIME_DIRNAME
+from ua_kernel.instance_layout import RUNTIME_DIRNAME
 from secure_tool_broker.credential_catalog import read_credential_metadata_readonly
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 import logging
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,7 @@ from assistant_gateway.application.command_help import (
 from assistant_gateway.application.website_application import (
     WebsiteGatewayApplication,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.host_ports import (
     InternalWebsiteHostEnvironment,
 )

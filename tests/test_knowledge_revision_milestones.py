@@ -25,9 +25,9 @@ from knowledge_base.milestones import (
     reconcile_revision_milestones,
     revision_milestone_notice_id,
 )
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind, KnowledgeSpace, PageStatus
+from ua_kernel.knowledge.vocabulary import ActorKind, KnowledgeSpace, PageStatus
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
 from storage.config import SqliteStorageSettings, StorageSettings

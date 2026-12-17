@@ -44,7 +44,7 @@ from custom_transport.protocol1.nats_operator import (
 )
 from custom_transport.protocol1.private_files import write_private_file as _write_private_bytes
 from env_secrets import PROCESS_NATS, environment_for
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import reject_removed_nats_auth_env_vars
 
 

@@ -169,7 +169,7 @@ def test_resumed_turn_after_an_answered_escalation_sees_the_work_already_done(tm
     # The note survives a reload of the saved task.
     reloaded = TaskManager(db_path=str(tmp_path / "worker.db"))
     reloaded.set_owner_identity("worker", "worker", "team", "KnowledgeCurator")
-    reloaded.restore_runtime_state()
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
     assert [entry.details["event"] for entry in turn_work_notes(reloaded.get_task("run_1"))] == [TURN_WORK_EVENT]
 
 

@@ -113,7 +113,6 @@ from custom_agents.agent_result_transformers import load_agent_result_transforme
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_runtime import (
     build_conversation_prompt_context,
-    build_turn_summary,
     finalize_conversation_turn,
 )
 from custom_agents.conversation_summary import (
@@ -155,7 +154,6 @@ from custom_agents.tool_call_limits import (
 from custom_agents.runtime_budget_policy import (
     friendly_budget_reason,
     max_user_guided_pauses_per_task,
-    parse_runtime_pause_decision,
     partial_tool_call_budget_multiplier,
     partial_tool_call_limit,
     provider_overload_pause_prompt,
@@ -166,24 +164,16 @@ from custom_agents.runtime_budget_policy import (
     runtime_pause_identity,
 )
 from custom_agents.runtime_recovery import (
-    discard_runtime_state_for_team_change,
-    fail_recovered_executing_task,
     recover_runtime_after_restart,
-    should_fail_stale_executing_recovery,
 )
 from custom_agents.scheduled_runtime import (
     enqueue_fired_scheduled_task,
-    enqueue_heartbeat_items,
     scheduler_loop,
 )
-from custom_agents.heartbeat_store import is_heartbeat_launcher
 from custom_agents.control_runtime import (
     _interrupt_active_execution,
-    cancel_task_tree_locally,
-    request_subtask_stop,
     resolve_control_target_task_info,
     send_control_status_response,
-    send_task_cancel_response,
     stop_task_execution,
 )
 from custom_agents.conversation_compaction import (
@@ -337,7 +327,6 @@ from custom_messages.system_schedules import (
 )
 from custom_messages.contracts.delegated_work_v1 import DelegatedTaskClaimedV1
 from custom_tools.comms_tools import TeamComms
-from custom_tools.tool_stop import ToolStop
 from custom_tools.runtime_context import TaskWork, current_task_work, task_work
 from custom_agents.strands_parts import StrandsParts, task_strands_messages, turn_strands_agent
 from custom_agents.tool_loading import LoadedTools
@@ -582,7 +571,7 @@ class UniversalAgent(BaseModel):
         default=None,
         description=(
             "Instance root. Control files, databases, runtime records and the agents' "
-            "workspaces/ area are derived from it (runtime_settings.instance_layout)."
+            "workspaces/ area are derived from it (ua_kernel.instance_layout)."
         ),
     )
     workspace_dir: Optional[str] = Field(
@@ -1040,6 +1029,22 @@ class UniversalAgent(BaseModel):
         default=ACTIVITY_COLLECTOR_DEFAULTS.ingest_token_env_var.value,
         description="Environment variable containing the activity collector ingest token.",
     )
+    activity_collector_preview_max_chars: int = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.preview_max_chars.value,
+        description="Maximum length of redacted telemetry previews.",
+    )
+    activity_collector_debug_preview_enabled: bool = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_enabled.value,
+        description="Admin opt-in for extended (secret-redacted) telemetry debug previews.",
+    )
+    activity_collector_debug_preview_max_chars: int = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.debug_preview_max_chars.value,
+        description="Maximum length of telemetry debug previews when enabled.",
+    )
+    activity_collector_otlp_ingest_enabled: bool = Field(
+        default=ACTIVITY_COLLECTOR_DEFAULTS.otlp_ingest_enabled.value,
+        description="Whether the local collector accepts metadata-only OTLP/HTTP trace ingest.",
+    )
     otel_enabled: bool = Field(
         default=OTEL_DEFAULTS.enabled.value,
         description="Enable OpenTelemetry export through Strands and OTLP.",
@@ -1237,20 +1242,11 @@ class UniversalAgent(BaseModel):
         try:
             async with self._execution_lanes.hold(lane):
                 if self._execution_lanes.mark_announced(lane):
-                    await self._announce_execution_state()
+                    await self._refresh_self_agent_state()
                 yield
         finally:
             if not nested:
-                await self._announce_execution_state()
-
-    async def _announce_execution_state(self) -> None:
-        """Record that this agent started or finished work.
-
-        Its signed record follows at once (``custom_agents.agent_host``), so Web Chat's
-        activity mesh lights the agent while it works, and its own status row is refreshed.
-        """
-
-        await self._refresh_self_agent_state()
+                await self._refresh_self_agent_state()
 
     def __init__(self, **kwargs):
         """
@@ -1302,6 +1298,20 @@ class UniversalAgent(BaseModel):
             service_name=self.otel_service_name,
             headers=self.otel_headers,
             logger=self._logger,
+            activity_collector_base_url=self.activity_collector_base_url,
+            activity_collector_ingest_token_env_var=self.activity_collector_ingest_token_env_var,
+            activity_collector_otlp_ingest_enabled=self.activity_collector_otlp_ingest_enabled,
+        )
+        from custom_agents.telemetry_capture import (
+            TelemetryCaptureSettings,
+            build_telemetry_redaction_rules,
+        )
+
+        self._telemetry_capture_settings = TelemetryCaptureSettings(
+            preview_max_chars=self.activity_collector_preview_max_chars,
+            debug_preview_enabled=self.activity_collector_debug_preview_enabled,
+            debug_preview_max_chars=self.activity_collector_debug_preview_max_chars,
+            rules=build_telemetry_redaction_rules(self.knowledge_config),
         )
         self._agent_result_transformer = load_agent_result_transformer(
             self.agent_result_transformer_spec
@@ -1619,16 +1629,8 @@ class UniversalAgent(BaseModel):
                 build_work_ledger_digest=lambda req: _build_work_ledger_digest_for_agent(self, req),
                 build_verified_sender_line=self._build_verified_sender_line,
                 build_changed_records_context=lambda meta: build_changed_records_context_for_agent(self, meta),
-                build_shared_work_context=self._build_shared_work_context,
+                build_shared_work_context=partial(build_shared_work_context_for_agent, self),
             ),
-        )
-
-    @staticmethod
-    def _provider_overload_error_summary(
-        error: BaseException, *, max_chars: int = 900
-    ) -> str:
-        return llm_turn_runtime._provider_overload_error_summary(
-            error, max_chars=max_chars
         )
 
     def _build_verified_sender_line(
@@ -1671,32 +1673,47 @@ class UniversalAgent(BaseModel):
         minutes, seconds = divmod(remainder, 60)
         return f"{days}d {hours}h {minutes}m {seconds}s"
 
-    def _resolve_manager_identity(self, *args, **kwargs):
-        return delegation_runtime._resolve_manager_identity(self, *args, **kwargs)
+    @property
+    def activity_client(self) -> Optional[ActivityCollectorClient]:
+        """Public read-only accessor for the agent's activity collector client."""
+        return self._activity_client
 
-    async def _record_delegation_subtask_abort(self, *args, **kwargs):
-        return await delegation_runtime._record_delegation_subtask_abort(
-            self, *args, **kwargs
+    @property
+    def telemetry_capture_settings(self) -> Optional[Any]:
+        """Public read-only accessor for the agent's telemetry capture settings."""
+        return self._telemetry_capture_settings
+
+    def emit_telemetry_turn(self, turn: Dict[str, Any]) -> None:
+        """Best-effort enqueue of a per-turn telemetry record into the isolated turn buffer."""
+
+        if not self._activity_client or not self._activity_client.enabled:
+            return
+        self._activity_client.emit_turn(turn)
+
+    def emit_telemetry_action(self, action: Dict[str, Any]) -> None:
+        """Best-effort enqueue of a correlated tool-action telemetry record."""
+
+        if not self._activity_client or not self._activity_client.enabled:
+            return
+        self._activity_client.emit_action(action)
+
+    def _resolve_telemetry_context(
+        self,
+        *,
+        task_id: Optional[str] = None,
+        msg_meta: Optional[MessageMeta] = None,
+        msg_content: Any = None,
+        objective_id: Optional[str] = None,
+    ) -> Any:
+        from custom_agents.telemetry_capture import resolve_telemetry_context
+
+        return resolve_telemetry_context(
+            self,
+            task_id=task_id,
+            msg_meta=msg_meta,
+            msg_content=msg_content,
+            objective_id=objective_id,
         )
-
-    async def _probe_live_named_agent_type(self, *args, **kwargs):
-        return await delegation_runtime._probe_live_named_agent_type(
-            self, *args, **kwargs
-        )
-
-    async def _verify_delegation_target(self, *args: Any, **kwargs: Any) -> bool:
-        return await delegation_runtime._verify_delegation_target(self, *args, **kwargs)
-
-    async def _create_subtask_request(self, *args, **kwargs):
-        return await delegation_runtime._create_subtask_request(self, *args, **kwargs)
-
-    @staticmethod
-    def _task_request_transport_copy(*args, **kwargs):
-        return delegation_runtime._task_request_transport_copy(*args, **kwargs)
-
-    @staticmethod
-    def _task_response_history_transport_copy(*args, **kwargs):
-        return delegation_runtime._task_response_history_transport_copy(*args, **kwargs)
 
     def emit_activity_event(
         self,
@@ -1744,7 +1761,7 @@ class UniversalAgent(BaseModel):
                 effective_task_id or effective_parent_task_id
             )
         )
-        manager_agent_id, manager_name = self._resolve_manager_identity()
+        manager_agent_id, manager_name = delegation_runtime._resolve_manager_identity(self)
         trace_id, span_id = current_trace_context()
 
         event_kwargs: Dict[str, Any] = {}
@@ -1929,10 +1946,10 @@ class UniversalAgent(BaseModel):
                 get_task_info=self.task_manager.get_task_info,
                 is_terminal_state=self.task_manager.is_terminal_state,
                 dispatch=RuntimeMailboxDispatch(
-                    enqueue_fired_scheduled_task=self._enqueue_fired_scheduled_task,
-                    fail_subtask_and_reconcile_parent=self._fail_subtask_and_reconcile_parent,
-                    handle_task_response=self._handle_task_response,
-                    handle_task_query_message=self._handle_task_query_message,
+                    enqueue_fired_scheduled_task=partial(enqueue_fired_scheduled_task, self),
+                    fail_subtask_and_reconcile_parent=partial(subtask_watchdog_runtime._fail_subtask_and_reconcile_parent, self),
+                    handle_task_response=partial(task_message_runtime._handle_task_response, self),
+                    handle_task_query_message=partial(task_message_runtime._handle_task_query_message, self),
                 ),
             )
         return self._task_runtime_coordinator
@@ -1953,14 +1970,6 @@ class UniversalAgent(BaseModel):
 
     def _partial_tool_call_limit(self, base_limit: Optional[int]) -> Optional[int]:
         return partial_tool_call_limit(self.runtime_budget_policy, base_limit)
-
-    @staticmethod
-    def _parse_runtime_pause_decision(
-        text: str,
-        *,
-        allowed_decisions: Optional[List[TaskQueryDecision]] = None,
-    ) -> Optional[str]:
-        return parse_runtime_pause_decision(text, allowed_decisions=allowed_decisions)
 
     @staticmethod
     def _runtime_pause_allowed_decisions(
@@ -2203,9 +2212,6 @@ class UniversalAgent(BaseModel):
             return msg_content.parent_task_id or msg_content.source_task_id
         return None
 
-    def _format_tool_count_summary(self, tool_sequence: List[str]) -> str:
-        return format_tool_count_summary(tool_sequence)
-
     def _build_team_routing_prompt_context(self) -> str:
         # Worker types come from the current catalog on every turn, so a type
         # created while the team runs is listed at once.
@@ -2251,7 +2257,7 @@ class UniversalAgent(BaseModel):
         limit_error: ToolCallLimitExceeded,
     ) -> None:
         history_task_id = self._history_task_id_for_content(msg_content)
-        count_summary = self._format_tool_count_summary(limit_error.tool_sequence)
+        count_summary = format_tool_count_summary(limit_error.tool_sequence)
         recent_tool_transcript = self._collect_recent_strands_tool_transcript()
         self._logger.warning(
             f"[{self.id}] Aborting execution after tool-call limit exceeded: "
@@ -2294,25 +2300,6 @@ class UniversalAgent(BaseModel):
                 "recent_history_markdown": recent_history,
             },
         )
-
-    async def _resolve_control_target_task_info(
-        self,
-        *,
-        control_instruction: ControlInstruction,
-        msg_meta: MessageMeta,
-    ) -> Optional[TaskInfo]:
-        return await resolve_control_target_task_info(
-            self,
-            control_instruction=control_instruction,
-            msg_meta=msg_meta,
-        )
-
-    def _set_active_execution_context(self, task_id: Optional[str]) -> ToolStop:
-        """Start the model turn of the bound task's work (custom_agents.turn_registry)."""
-        return start_turn(self, task_id)
-
-    def _clear_active_execution_context(self) -> None:
-        end_turn(self)
 
     def _consume_stop_reason(self, task_id: str) -> Optional[str]:
         return self._stop_reasons_by_task_id.pop(task_id, None)
@@ -2439,105 +2426,6 @@ class UniversalAgent(BaseModel):
             f"{debug_suffix}"
         )
 
-    async def _send_control_status_response(
-        self,
-        *,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-        status_text: str,
-    ) -> None:
-        await send_control_status_response(
-            self,
-            msg_header=msg_header,
-            msg_meta=msg_meta,
-            status_text=status_text,
-        )
-
-    async def _send_task_cancel_response(
-        self,
-        task_request: Task,
-        msg_header: MessageHeader,
-        msg_meta: MessageMeta,
-        cancel_reason: str,
-    ) -> None:
-        await send_task_cancel_response(
-            self,
-            task_request,
-            msg_header,
-            msg_meta,
-            cancel_reason,
-        )
-
-    async def _request_subtask_stop(
-        self,
-        *,
-        parent_task_id: str,
-        subtask_info: TaskInfo,
-        reason: str,
-    ) -> bool:
-        return await request_subtask_stop(
-            self,
-            parent_task_id=parent_task_id,
-            subtask_info=subtask_info,
-            reason=reason,
-        )
-
-    async def _cancel_task_tree_locally(
-        self,
-        *,
-        task_info: TaskInfo,
-        reason: str,
-        signal_pending_subtasks: bool,
-        send_response: bool = True,
-        defer_requester_notification: Optional[bool] = None,
-    ) -> Dict[str, Any]:
-        # send_response=False when an explicit stop already owns the final
-        # reply (control_runtime.handle_interrupted_turn); defer_requester_notification
-        # keeps a confirmed Protocol 1 root unarchived until that reply succeeds (C31).
-        return await cancel_task_tree_locally(
-            self,
-            task_info=task_info,
-            reason=reason,
-            signal_pending_subtasks=signal_pending_subtasks,
-            send_response=send_response,
-            defer_requester_notification=defer_requester_notification,
-        )
-
-    async def _stop_task_execution(
-        self,
-        *,
-        task_info: TaskInfo,
-        reason: str,
-        cascade_to_subtasks: bool,
-    ) -> Dict[str, Any]:
-        return await stop_task_execution(
-            self,
-            task_info=task_info,
-            reason=reason,
-            cascade_to_subtasks=cascade_to_subtasks,
-        )
-
-    def _should_fail_stale_executing_recovery(
-        self, task_info: TaskInfo, now_ts: str
-    ) -> tuple[bool, Optional[float]]:
-        return should_fail_stale_executing_recovery(self, task_info, now_ts)
-
-    async def _fail_recovered_executing_task(
-        self,
-        task_info: TaskInfo,
-        *,
-        now_ts: str,
-        reason: str,
-        snapshot_age_seconds: Optional[float],
-    ) -> None:
-        await fail_recovered_executing_task(
-            self,
-            task_info,
-            now_ts=now_ts,
-            reason=reason,
-            snapshot_age_seconds=snapshot_age_seconds,
-        )
-
     def _build_status_metrics(self) -> Dict[str, Any]:
         return {
             "execution_state": "executing" if self.is_executing else "idle",
@@ -2575,7 +2463,7 @@ class UniversalAgent(BaseModel):
     _agent_state_io: BlockingIOLane = PrivateAttr(default_factory=BlockingIOLane)
 
     def _report_record_state(self) -> None:
-        """Tell this process's host the agent's state; it writes the signed record when it changed."""
+        """Tell this process's host the agent's state; kept as a hook so lower runtime modules do not import agent_host."""
 
         report_agent_state(self)
 
@@ -2605,66 +2493,6 @@ class UniversalAgent(BaseModel):
             return await subtask_watchdog_runtime._resume_parent_task_if_ready(
                 self, parent_task_id, *args, **kwargs
             )
-
-    async def _fail_subtask_and_reconcile_parent(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
-            self, *args, **kwargs
-        )
-
-    async def _prepare_local_task_finalization_before_dispatch(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._prepare_local_task_finalization_before_dispatch(
-            self, *args, **kwargs
-        )
-
-    async def _complete_local_task_finalization_after_dispatch(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(
-            self, *args, **kwargs
-        )
-
-    async def _probe_subtask_task_status(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._probe_subtask_task_status(
-            self, *args, **kwargs
-        )
-
-    def _task_status_extends_subtask_wait(self, *args, **kwargs):
-        return subtask_watchdog_runtime._task_status_extends_subtask_wait(
-            self, *args, **kwargs
-        )
-
-    def _format_subtask_timeout_threshold(self, *args, **kwargs):
-        return subtask_watchdog_runtime._format_subtask_timeout_threshold(
-            *args, **kwargs
-        )
-
-    async def _record_subtask_timeout_probe(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._record_subtask_timeout_probe(
-            self, *args, **kwargs
-        )
-
-    async def _attempted_subtask_timeout_thresholds(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._attempted_subtask_timeout_thresholds(
-            self, *args, **kwargs
-        )
-
-    async def _next_due_subtask_timeout_threshold(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._next_due_subtask_timeout_threshold(
-            self, *args, **kwargs
-        )
-
-    async def _subtask_timeout_probe_summary(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._subtask_timeout_probe_summary(
-            self, *args, **kwargs
-        )
-
-    async def _recover_stalled_subtasks(self, *args, **kwargs):
-        return await subtask_watchdog_runtime._recover_stalled_subtasks(
-            self, *args, **kwargs
-        )
-
-    async def _discard_runtime_state_for_team_change(
-        self, previous_team_id: str
-    ) -> None:
-        await discard_runtime_state_for_team_change(self, previous_team_id)
 
     async def _recover_runtime_after_restart(self) -> None:
         await recover_runtime_after_restart(self)
@@ -2910,11 +2738,11 @@ class UniversalAgent(BaseModel):
             now_ts,
         )
         plan_id = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_task_plan_id, task_info.task.task_id
+            self.task_manager.plan_coordinator.get_task_plan_id, task_info.task.task_id
         )
         if plan_id:
             await self.task_manager.operations_runtime.run(
-                self.task_manager.record_plan_action,
+                self.task_manager.plan_coordinator.record_plan_action,
                 task_info.task.task_id,
                 PlanActionType.PAUSE_TASK,
                 f"Paused task for requester guidance: {friendly_reason}",
@@ -3173,7 +3001,7 @@ class UniversalAgent(BaseModel):
         if identity is None:
             return
         recorded = await self.task_manager.operations_runtime.run(
-            self.task_manager.record_after_action_report,
+            self.task_manager.after_action_report_coordinator.record_after_action_report,
             report,
             identity=identity,
             agent_name=report.source_agent_name
@@ -3235,7 +3063,7 @@ class UniversalAgent(BaseModel):
                 default_cron_timezone=self.instance_timezone,
             )
         review_task = await self.task_manager.operations_runtime.run(
-            self.task_manager.build_after_action_report_batch_review_task,
+            self.task_manager.after_action_report_coordinator.build_after_action_report_batch_review_task,
             batch.batch_id,
             task_id=review_task_id,
         )
@@ -3273,7 +3101,7 @@ class UniversalAgent(BaseModel):
             **schedule_claim_scope_for_agent(self),
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_after_action_report_batch_scheduled,
+            self.task_manager.after_action_report_coordinator.mark_after_action_report_batch_scheduled,
             batch.batch_id,
             scheduled_message_id=schedule_id,
             scheduled_review_task_id=review_task.task_id,
@@ -3623,15 +3451,6 @@ class UniversalAgent(BaseModel):
             source="persistent_override_file",
         )
 
-    def refresh_runtime_llm_selection(self) -> None:
-        model_failover_runtime.refresh_runtime_llm_selection(self)
-
-    def _model_failover_retry_strategy_config(self) -> Optional[Dict[str, int]]:
-        return model_failover_runtime.retry_strategy_config(self)
-
-    def _record_model_invocation_success(self, *, task_id: Optional[str]) -> None:
-        model_failover_runtime.record_model_success(self, task_id=task_id)
-
     def _refresh_skills_plugins(self, force: bool = False) -> None:
         """Refresh filesystem-backed Strands skills when the underlying directory changes."""
         if not self.plugins:
@@ -3649,10 +3468,6 @@ class UniversalAgent(BaseModel):
                 force=force,
                 previous_fingerprint=self._skills_fingerprint,
             )
-
-    def _build_turn_summary(self, task: Task) -> str:
-        """Compatibility wrapper for conversation-turn summarization."""
-        return build_turn_summary(task)
 
     async def _construct_header(
         self,
@@ -3826,7 +3641,7 @@ class UniversalAgent(BaseModel):
                 payload.get("review_kind"),
             )
             return
-        if not await self._verify_delegation_target(MEM_REVIEW_AGENT_TYPE):
+        if not await delegation_runtime._verify_delegation_target(self, MEM_REVIEW_AGENT_TYPE):
             self._logger.warning(
                 "[%s] Skipping memory review task dispatch for %s because no %s worker "
                 "could be verified or started. plugin_id=%s routing_key=%s",
@@ -4001,12 +3816,6 @@ class UniversalAgent(BaseModel):
         if isinstance(model_state, dict):
             model_state.clear()
 
-    @staticmethod
-    def _parsed_comms_routing_snapshot(
-        comms_message: CommsMessage, header: MessageHeader
-    ) -> Dict[str, Any]:
-        return llm_turn_runtime._parsed_comms_routing_snapshot(comms_message, header)
-
     async def _dispatch_message(
         self,
         msg_header: MessageHeader,
@@ -4047,7 +3856,8 @@ class UniversalAgent(BaseModel):
             )
         elif isinstance(msg_content, Task):
             if msg_content.task_type is MessageMetaType.RESPONSE:
-                await self._handle_task_response(
+                await task_message_runtime._handle_task_response(
+                    self,
                     sub_task_response=msg_content,
                     msg_header=msg_header,
                     msg_meta=msg_meta,
@@ -4078,7 +3888,8 @@ class UniversalAgent(BaseModel):
                     f"[{self.id}] Received Task message with unknown task_type: {msg_content.task_type}"
                 )
         elif isinstance(msg_content, TaskQuery):
-            await self._handle_task_query_message(
+            await task_message_runtime._handle_task_query_message(
+                self,
                 task_query_msg=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
@@ -4091,7 +3902,8 @@ class UniversalAgent(BaseModel):
                 incoming_msg_meta=msg_meta,
             )
         elif isinstance(msg_content, ToolSetupResultV1):
-            await self._handle_tool_setup_result(
+            await tool_setup_runtime.handle_tool_setup_result(
+                self,
                 setup_result=msg_content,
                 incoming_msg_header=msg_header,
                 incoming_msg_meta=msg_meta,
@@ -4184,13 +3996,13 @@ class UniversalAgent(BaseModel):
         the drain's context held (PR #57 review).
         """
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_stale_dispatching_turn_actions,
+            self.task_manager.runtime_operations_coordinator.mark_stale_dispatching_turn_actions,
             stale_after_seconds=self._turn_action_outbox_float(
                 "dispatching_stale_after_seconds", 30.0
             ),
         )
         due_records = await self.task_manager.operations_runtime.run(
-            self.task_manager.due_turn_action_retry_records,
+            self.task_manager.runtime_operations_coordinator.due_turn_action_retry_records,
         )
         for due_record in due_records:
             if await lane_of(self, due_record.source_task_id) != lane:
@@ -4203,7 +4015,7 @@ class UniversalAgent(BaseModel):
     async def _retry_due_turn_action_batch(self, due_record: Any) -> bool:
         """Retry one due batch from ``due_record`` on; False when there was nothing to retry."""
         batch = await self.task_manager.operations_runtime.run(
-            self.task_manager.get_turn_action_batch, due_record.batch_id
+            self.task_manager.runtime_operations_coordinator.get_turn_action_batch, due_record.batch_id
         )
         if batch is None:
             return False
@@ -4212,7 +4024,7 @@ class UniversalAgent(BaseModel):
         )
         if source_info is None:
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_record,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                 due_record.action_id,
                 status="failed_terminal",
                 recoverability="terminal",
@@ -4220,17 +4032,17 @@ class UniversalAgent(BaseModel):
             )
             return False
         await self.task_manager.operations_runtime.run(
-            self.task_manager.mark_turn_action_batch_status,
+            self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
             batch.batch_id,
             "retrying",
             current_action_index=due_record.action_index,
         )
         records = await self.task_manager.operations_runtime.run(
-            self.task_manager.list_turn_action_records, batch.batch_id
+            self.task_manager.runtime_operations_coordinator.list_turn_action_records, batch.batch_id
         )
         root_task_id = (
             await self.task_manager.operations_runtime.run(
-                self.task_manager.resolve_root_task_id, due_record.source_task_id
+                self.task_manager.runtime_operations_coordinator.resolve_root_task_id, due_record.source_task_id
             )
             or due_record.source_task_id
         )
@@ -4250,12 +4062,13 @@ class UniversalAgent(BaseModel):
                     continue
                 if record.status == "blocked":
                     await self.task_manager.operations_runtime.run(
-                        self.task_manager.mark_turn_action_record,
+                        self.task_manager.runtime_operations_coordinator.mark_turn_action_record,
                         record.action_id,
                         status="pending",
                     )
                 action = self._turn_action_from_outbox_record(record)
-                await self._execute_turn_action_with_recovery(
+                await turn_action_outbox_runtime._execute_turn_action_with_recovery(
+                    self,
                     batch_id=batch.batch_id,
                     record_id=record.action_id,
                     action=action,
@@ -4270,7 +4083,7 @@ class UniversalAgent(BaseModel):
                     record.action_index,
                 )
             await self.task_manager.operations_runtime.run(
-                self.task_manager.mark_turn_action_batch_status,
+                self.task_manager.runtime_operations_coordinator.mark_turn_action_batch_status,
                 batch.batch_id,
                 "completed",
             )
@@ -4702,7 +4515,7 @@ class UniversalAgent(BaseModel):
             register_local_worker(self)
             if self.is_team_lead and self._local_team_runtime is not None:
                 self._local_schedule_task = asyncio.create_task(local_schedule_runtime_loop(self))
-            self._scheduler_task = asyncio.create_task(self._scheduler_loop())
+            self._scheduler_task = asyncio.create_task(scheduler_loop(self))
             # Work recovered above runs in the retained drain, so a stop
             # request during a resumed turn still reaches cleanup.
             schedule_pending_work(self)
@@ -5038,18 +4851,10 @@ class UniversalAgent(BaseModel):
             current_task_status=current_task_status,
         )
 
-    async def _handle_task_query_message(self, *args, **kwargs):
-        return await task_message_runtime._handle_task_query_message(
-            self, *args, **kwargs
-        )
-
     async def _handle_secure_credential_collection_result(self, *args, **kwargs):
         return await task_message_runtime._handle_secure_credential_collection_result(
             self, *args, **kwargs
         )
-
-    async def _handle_tool_setup_result(self, *args, **kwargs):
-        return await tool_setup_runtime.handle_tool_setup_result(self, *args, **kwargs)
 
     async def _handle_task_request(self, *args, **kwargs):
         return await task_message_runtime._handle_task_request(self, *args, **kwargs)
@@ -5073,7 +4878,7 @@ class UniversalAgent(BaseModel):
                 return started
         finally:
             if refresh_state:
-                await self._announce_execution_state()
+                await self._refresh_self_agent_state()
 
     async def _apply_task_processing_result(self, *args, **kwargs):
         return await task_message_runtime._apply_task_processing_result(
@@ -5086,9 +4891,6 @@ class UniversalAgent(BaseModel):
             return None
         async with self._execution_scope(lane):
             return await resume_interrupted_task_turn(self, task_id)
-
-    async def _handle_task_response(self, *args, **kwargs):
-        return await task_message_runtime._handle_task_response(self, *args, **kwargs)
 
     def _ignore_agent_status(
         self,
@@ -5150,7 +4952,8 @@ class UniversalAgent(BaseModel):
                         f"from_agent_name={getattr(msg_meta, 'from_agent_name', None) or 'unknown'} "
                         f"cascade_to_subtasks={bool(control_instruction.cascade_to_subtasks)}"
                     )
-                    task_info = await self._resolve_control_target_task_info(
+                    task_info = await resolve_control_target_task_info(
+                        self,
                         control_instruction=control_instruction,
                         msg_meta=msg_meta,
                     )
@@ -5161,7 +4964,8 @@ class UniversalAgent(BaseModel):
                             f"target_correlation_id={control_instruction.target_correlation_id or 'unknown'} "
                             f"current_task_id={self.task_manager.current_task_id or 'none'}"
                         )
-                        await self._send_control_status_response(
+                        await send_control_status_response(
+                            self,
                             msg_header=msg_header,
                             msg_meta=msg_meta,
                             status_text="No active task matched the stop request.",
@@ -5177,13 +4981,13 @@ class UniversalAgent(BaseModel):
                     )
                     root_task_id = (
                         await self.task_manager.operations_runtime.run(
-                            self.task_manager.resolve_root_task_id,
+                            self.task_manager.runtime_operations_coordinator.resolve_root_task_id,
                             task_info.task.task_id,
                         )
                         or task_info.task.task_id
                     )
                     active_lease = await self.task_manager.operations_runtime.run(
-                        self.task_manager.get_active_runtime_lease, root_task_id
+                        self.task_manager.runtime_operations_coordinator.get_active_runtime_lease, root_task_id
                     )
                     if active_lease is not None:
                         event = await self.task_manager.operations_runtime.run(
@@ -5208,12 +5012,14 @@ class UniversalAgent(BaseModel):
                         bool(control_instruction.cascade_to_subtasks)
                         or task_info.state == ProgressState.WAITING
                     )
-                    result = await self._stop_task_execution(
+                    result = await stop_task_execution(
+                        self,
                         task_info=task_info,
                         reason=stop_reason,
                         cascade_to_subtasks=cascade_to_subtasks,
                     )
-                    await self._send_control_status_response(
+                    await send_control_status_response(
+                        self,
                         msg_header=msg_header,
                         msg_meta=msg_meta,
                         status_text=(
@@ -5260,15 +5066,15 @@ class UniversalAgent(BaseModel):
         if incoming_content.parent_task_id is not None:
             return None
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_plan_step_task, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_plan_step_task, incoming_content.task_id
         ):
             return None
         if await self.task_manager.operations_runtime.run(
-            self.task_manager.is_isolated_recovery_task, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_isolated_recovery_task, incoming_content.task_id
         ):
             return None
         if not await self.task_manager.operations_runtime.run(
-            self.task_manager.is_plan_execution_root_active, incoming_content.task_id
+            self.task_manager.plan_coordinator.is_plan_execution_root_active, incoming_content.task_id
         ):
             return None
 
@@ -5312,7 +5118,7 @@ class UniversalAgent(BaseModel):
             },
         )
         await self.task_manager.operations_runtime.run(
-            self.task_manager.record_plan_action,
+            self.task_manager.plan_coordinator.record_plan_action,
             incoming_content.task_id,
             PlanActionType.RECORD_FAILURE,
             f"Suppressed post-activation output that would bypass runtime plan steps: {bypass_kind}.",
@@ -5342,51 +5148,6 @@ class UniversalAgent(BaseModel):
             ),
         )
 
-    def _comms_message_from_turn_action(self, *args, **kwargs):
-        return turn_action_outbox_runtime._comms_message_from_turn_action(
-            self, *args, **kwargs
-        )
-
-    def _turn_decision_from_structured_output(self, *args, **kwargs):
-        return turn_action_outbox_runtime._turn_decision_from_structured_output(
-            self, *args, **kwargs
-        )
-
-    def _turn_decision_from_comms_message(self, *args, **kwargs):
-        return turn_action_outbox_runtime._turn_decision_from_comms_message(
-            self, *args, **kwargs
-        )
-
-    def _turn_action_retry_delay_seconds(self, *args, **kwargs):
-        return turn_action_outbox_runtime._turn_action_retry_delay_seconds(
-            self, *args, **kwargs
-        )
-
-    async def _schedule_turn_action_recovery(self, *args, **kwargs):
-        return await turn_action_outbox_runtime._schedule_turn_action_recovery(
-            self, *args, **kwargs
-        )
-
-    async def _execute_turn_action_record(self, *args, **kwargs):
-        return await turn_action_outbox_runtime._execute_turn_action_record(
-            self, *args, **kwargs
-        )
-
-    async def _execute_turn_action_with_recovery(self, *args, **kwargs):
-        return await turn_action_outbox_runtime._execute_turn_action_with_recovery(
-            self, *args, **kwargs
-        )
-
-    async def _notify_user_delegated_work_started(self, *args, **kwargs):
-        return await turn_action_outbox_runtime._notify_user_delegated_work_started(
-            self, *args, **kwargs
-        )
-
-    async def _execute_turn_decision_outbox(self, *args, **kwargs):
-        return await turn_action_outbox_runtime._execute_turn_decision_outbox(
-            self, *args, **kwargs
-        )
-
     @property
     def turn_executor(self) -> llm_turn_runtime.LLMTurnExecutor:
         if self._llm_turn_executor is None:
@@ -5409,21 +5170,21 @@ class UniversalAgent(BaseModel):
                     count_started_waits=self.task_manager.count_started_waits,
                     count_recoverable_pauses=self.task_manager.count_recoverable_pauses,
                     get_task_info=self.task_manager.get_task_info,
-                    is_isolated_recovery_task=self.task_manager.is_isolated_recovery_task,
-                    is_plan_step_task=self.task_manager.is_plan_step_task,
+                    is_isolated_recovery_task=self.task_manager.plan_coordinator.is_isolated_recovery_task,
+                    is_plan_step_task=self.task_manager.plan_coordinator.is_plan_step_task,
                     summarize_task_history_markdown=self.task_manager.summarize_task_history_markdown,
                     objective_work_coordinator=self.task_manager.objective_work_coordinator,
                 ),
                 effects=TurnRuntimeEffects(
-                    clear_active_execution_context=self._clear_active_execution_context,
+                    clear_active_execution_context=partial(end_turn, self),
                     create_context_engine=self._create_context_engine,
-                    execute_turn_decision_outbox=self._execute_turn_decision_outbox,
+                    execute_turn_decision_outbox=partial(turn_action_outbox_runtime._execute_turn_decision_outbox, self),
                     prepare_objective_work_completion=lambda task, meta, session: prepare_objective_work_completion(self, task, meta, session),
                     friendly_budget_reason=self._friendly_budget_reason,
                     history_task_id_for_content=self._history_task_id_for_content,
                     max_user_guided_pauses_per_task=self._max_user_guided_pauses_per_task,
                     raise_if_stop_requested=self._raise_if_stop_requested,
-                    record_model_invocation_success=self._record_model_invocation_success,
+                    record_model_invocation_success=partial(model_failover_runtime.record_model_success, self),
                     record_tool_call_limit_exceeded=self._record_tool_call_limit_exceeded,
                     record_tool_result_budget_events=self._record_tool_result_budget_events,
                     refresh_skills_plugins=self._refresh_skills_plugins,
@@ -5436,13 +5197,16 @@ class UniversalAgent(BaseModel):
                         self, **kwargs
                     ),
                     send_runtime_pause_query=self._send_runtime_pause_query,
-                    set_active_execution_context=self._set_active_execution_context,
+                    set_active_execution_context=partial(start_turn, self),
                     select_turn_model=lambda task_id: select_turn_model(self, task_id),
-                    turn_decision_from_comms_message=self._turn_decision_from_comms_message,
-                    turn_decision_from_structured_output=self._turn_decision_from_structured_output,
+                    turn_decision_from_comms_message=partial(turn_action_outbox_runtime._turn_decision_from_comms_message, self),
+                    turn_decision_from_structured_output=partial(turn_action_outbox_runtime._turn_decision_from_structured_output, self),
                     emit_activity_event=self.emit_activity_event,
+                    emit_telemetry_turn=self.emit_telemetry_turn,
+                    resolve_telemetry_context=self._resolve_telemetry_context,
+                    telemetry_capture_settings=self._telemetry_capture_settings,
                     refresh_persistent_llm_override=self.refresh_persistent_llm_override,
-                    refresh_runtime_llm_selection=self.refresh_runtime_llm_selection,
+                    refresh_runtime_llm_selection=partial(model_failover_runtime.refresh_runtime_llm_selection, self),
                     should_notify_user=lambda: (
                         model_failover_runtime.should_notify_user(self)
                     ),
@@ -5477,20 +5241,10 @@ class UniversalAgent(BaseModel):
                     wait_for_steering_hold_before_commit=self._wait_for_steering_hold_before_commit,
                     build_lead_steering_context=self._build_lead_steering_context,
                     build_worker_intent_context=self._build_worker_intent_context,
-                    refresh_shared_work_count=self._refresh_shared_work_count,
+                    refresh_shared_work_count=partial(refresh_shared_work_count_cache, self),
                 ),
             )
         return self._llm_turn_executor
-
-    def _build_shared_work_context(
-        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
-    ) -> Any:
-        return build_shared_work_context_for_agent(self, meta, task_id=task_id or "")
-
-    async def _refresh_shared_work_count(
-        self, meta: Optional[MessageMeta], task_id: Optional[str] = None
-    ) -> None:
-        await refresh_shared_work_count_cache(self, meta, task_id=task_id or "")
 
     def _mark_steering_turn_active(self, task_id: Optional[str]) -> None:
         if not task_id:
@@ -5639,31 +5393,3 @@ class UniversalAgent(BaseModel):
     # you MUST update the documentation to stay in sync.
     # ──────────────────────────────────────────────────────────────────────
 
-    def _is_heartbeat_launcher(self, scheduled_message: ScheduledMessage) -> bool:
-        return is_heartbeat_launcher(scheduled_message)
-
-    async def _enqueue_heartbeat_items(
-        self, scheduled_message: ScheduledMessage
-    ) -> bool:
-        return await enqueue_heartbeat_items(self, scheduled_message)
-
-    async def _enqueue_fired_scheduled_task(
-        self,
-        schedule_id: str,
-        scheduled_message: ScheduledMessage,
-        *,
-        from_runtime_mailbox: bool = False,
-        schedule_admission=None,
-        claim_token: Optional[str] = None,
-    ) -> bool:
-        return await enqueue_fired_scheduled_task(
-            self,
-            schedule_id,
-            scheduled_message,
-            from_runtime_mailbox=from_runtime_mailbox,
-            schedule_admission=schedule_admission,
-            claim_token=claim_token,
-        )
-
-    async def _scheduler_loop(self) -> None:
-        await scheduler_loop(self)

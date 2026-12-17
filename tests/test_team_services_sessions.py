@@ -75,11 +75,23 @@ def _service(records: _Records, installation: str = INSTALLATION) -> SessionServ
     return SessionService(records, trust, installation, lambda: NOW)  # type: ignore[arg-type]
 
 
-def _open(agent: str, agent_type: str, team: str = TEAM) -> SimpleNamespace:
+def _open(agent: str, agent_type: str, team: str = TEAM) -> Any:
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import SessionsOpenBody
+
     certificate = SimpleNamespace(runtime="lead-host", agent_types=frozenset({"TeamArchitect", "researcher"}),
                                   roles=("lead_host", "worker_host"), session_limit=4, membership_epoch=1)
-    return SimpleNamespace(certificate=certificate, frame=SimpleNamespace(issuer=SimpleNamespace(team=team)),
-                           raw={"body": {"agent": agent, "agent_type": agent_type, "definition_sha256": "0" * 64}})
+    body_dict = {"request_id": "open-1", "agent": agent, "agent_type": agent_type, "definition_sha256": "0" * 43}
+    return VerifiedFrame(
+        certificate=certificate,  # type: ignore[arg-type]
+        frame=SimpleNamespace(kind="sessions.open", issuer=SimpleNamespace(team=team)),  # type: ignore[arg-type]
+        body=SessionsOpenBody.model_validate(body_dict),
+        session=None,
+        authority=None,
+        replay_key=ReplayKey(installation=INSTALLATION, runtime="lead-host", membership_epoch=1, message_id="open-1"),
+        frame_digest="0" * 64,
+        raw={"body": body_dict},
+    )
 
 
 def _sent_refusal(reply: dict[str, Any]) -> dict[str, Any]:

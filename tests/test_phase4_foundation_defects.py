@@ -62,7 +62,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.frame import Receiver, verify_frame
 from custom_tools.runtime_context import task_work
 from custom_transport.protocol1.delivery_refs import DeliveryRefs
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from runtime_hosting.agent_execution import MAIN_LANE, AgentExecutionLanes
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.gateway_state_repository import create_gateway_state_repository
@@ -324,7 +324,7 @@ def test_b2_c11_gateway_identity_provider_handles_disconnect_and_pre_join(tmp_pa
     """C11: Gateway's real _build_protocol1_work_bridge identity provider returns HostIdentity
     while disconnected after join, and raises GatewayHostUnavailable (not AssertionError) pre-join."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from assistant_gateway.gateway import _gateway_protocol1_work_bridge
 
     clock = _FakeClock()
@@ -790,7 +790,6 @@ class _B5AgentHost(TurnHost):
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
     _execution_scope = UniversalAgent._execution_scope
-    _announce_execution_state = UniversalAgent._announce_execution_state
     process_llm_interaction = UniversalAgent.process_llm_interaction
     _check_and_process_next_task = UniversalAgent._check_and_process_next_task
     _resume_interrupted_task_turn = UniversalAgent._resume_interrupted_task_turn

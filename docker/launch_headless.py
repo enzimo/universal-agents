@@ -38,8 +38,8 @@ from custom_messages.contracts.runtime_v1 import (
 from custom_agents.governance.authorized_operations import atomic_write_json
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout, resolve_instance_path
-from team_transfer.export_requests import (
+from ua_kernel.instance_layout import InstanceLayout, resolve_instance_path
+from ua_kernel.transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     RepeatedProblemLog,
@@ -53,8 +53,8 @@ from access_control.caller_tokens import (
     agent_caller_label,
     derive_caller_token,
 )
-from assistant_gateway.config import GatewayInstanceConfig, StartupAgentSettings
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_config import GatewayInstanceConfig, StartupAgentSettings
+from runtime_settings.instance_secrets import (
     missing_secrets,
     missing_secrets_text,
 )
@@ -62,18 +62,18 @@ from runtime_settings.network import compose_public_base_url
 from runtime_settings.access_cutover import obsolete_binding_data, obsolete_binding_message
 from runtime_settings.approval_cutover import old_approval_message, old_approval_records
 from runtime_settings.legacy_layout import legacy_layout_message, legacy_layout_moves
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     configured_startup_agent_labels,
     resolve_team_composition_startup_agents as _resolve_team_composition_startup_agents,
     startup_agent_type as startup_agent_type,
 )
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     inspect_instance_config_version,
     migrate_instance_config_file,
 )
 from runtime_settings.governance import reject_removed_file_access_env_vars
 from runtime_settings.network import reject_removed_public_url_env_vars
-from runtime_settings.secrets_source import resolve_launch_env_file_path
+from ua_kernel.secrets_source import resolve_launch_env_file_path
 from runtime_settings.security import (
     reject_removed_credential_catalog_env_vars,
     reject_removed_sealbox_env_vars,
@@ -88,11 +88,11 @@ from runtime_settings.transport import (
     NATS_TLS_CHECK_HOSTNAME_ENV,
     NATS_TLS_CLIENT_CERT_ENV,
     NATS_TLS_CLIENT_KEY_ENV,
-    REMOVED_NATS_AUTH_ENV_VARS,
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
-from assistant_gateway.config import resolve_activity_collector_runtime_base_url
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
+from runtime_settings.instance_config import resolve_activity_collector_runtime_base_url
 from default_values import (
     EMBEDDING_DEFAULTS,
     STORAGE_DEFAULTS,
@@ -135,7 +135,8 @@ from env_secrets import (
     withheld_names,
 )
 from runtime_settings.secret_names import configured_secret_names
-from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from assistant_gateway.message_host import GATEWAY_RUNTIME, gateway_profile
 from custom_agents.agent_host import (
     LEAD_HOST_RUNTIME,
@@ -145,8 +146,8 @@ from custom_agents.agent_host import (
     startup_agent_host_profile,
 )
 from installation_authority.expected_hosts import ExpectedHost
-from secure_tool_broker.credential_state import resolve_broker_credentials_dir
-from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+from runtime_settings.security import resolve_broker_credentials_dir
+from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 from secure_tool_broker.sealbox_runtime import (
     SealboxRuntimeConfig,
     apply_sealbox_cli_env,
@@ -295,8 +296,9 @@ def protocol1_id_check_refusal(
     store that cannot be found, refuses the start as well.
     """
 
-    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, Protocol1IdCheckFailed, check_ids_before_upgrade
-    from team_transfer.errors import TransferError
+    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT, check_ids_before_upgrade
+    from team_transfer.id_caps import Protocol1IdCheckFailed
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT
 
     try:
@@ -330,11 +332,11 @@ def check_protocol1_ids(
 
     from instance_upgrades.protocol1_ids import (
         CHECK_FAILED_EVENT,
-        Protocol1IdCheckFailed,
         check_due,
         load_saved_for_check,
     )
-    from team_transfer.errors import TransferError
+    from team_transfer.id_caps import Protocol1IdCheckFailed
+    from ua_kernel.transfer.errors import TransferError
     from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
 
     try:
@@ -588,7 +590,7 @@ def build_instance_env_defaults(
             config.instance_root_path / "runtime" / "restart_requests"
         ),
         # The agents' area (workspaces/); every other location is derived
-        # from TEAM_INSTANCE_ROOT by runtime_settings.instance_layout.
+        # from TEAM_INSTANCE_ROOT by ua_kernel.instance_layout.
         "AGENT_WORKSPACE_DIR": str(config.workspace_path),
         "TRANSPORT_TYPE": config.transport.type,
         "NATS_URL": config.transport.nats_url,
@@ -1847,7 +1849,7 @@ def build_startup_agent_environments(
     The shared list keeps the scheduler signing key from startup agents: only
     the manager process holds it. A startup agent that claims one of its
     scheduled runs gives the run the schedule's manager-signed permit
-    (``custom_agents.schedule_permits``); only when the schedule has none does
+    (``storage.schedule_permits``); only when the schedule has none does
     it ask the manager to sign the run, showing its claim, and it does not
     start the run without one or the other
     (``custom_agents.scheduled_run_contexts``).
@@ -1906,18 +1908,92 @@ def build_gateway_command(
 
 
 def build_activity_collector_command(
-    config_path: Path,
+    config_path: Path | None = None,
     *,
     python_executable: str | None = None,
 ) -> list[str]:
-    return [
-        python_executable or sys.executable,
-        "-u",
-        str(resolve_python_entrypoint(REPO_ROOT / "assistant_cli.py")),
-        "run-activity-collector",
-        "--config",
-        str(config_path),
-    ]
+    del config_path, python_executable
+    from activity_collector.binary import build_telemetry_serve_command
+
+    return build_telemetry_serve_command()
+
+
+async def exec_or_run_telemetry_serve(
+    command: list[str],
+    child_env: dict[str, str],
+) -> None:
+    """Run ``ua-telemetry serve`` directly (``os.execve`` on POSIX, supervised subprocess otherwise)."""
+    import asyncio
+
+    if os.name == "posix":
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execve(command[0], command, child_env)
+
+    proc = await asyncio.create_subprocess_exec(*command, env=child_env)
+    try:
+        returncode = await proc.wait()
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+        raise
+    if returncode != 0:
+        raise RuntimeError(f"ua-telemetry serve exited with status {returncode}.")
+
+
+def run_telemetry_cli_subprocess(
+    binary: Path,
+    forwarded: list[str],
+    child_env: dict[str, str],
+) -> int:
+    """Execute the ``ua-telemetry`` CLI binary with the prepared environment."""
+    proc = subprocess.run([str(binary), *forwarded], env=child_env, check=False)
+    return int(proc.returncode)
+
+
+def build_activity_collector_restart_refresher(
+    *,
+    config_path: Path,
+    manifest_path: Path,
+    source_env: Mapping[str, str],
+    collector_dsn_from_operator_env: bool,
+) -> Callable[[dict[str, str]], None]:
+    """Re-render the collector manifest and re-inject config-sourced Postgres DSN on restart (C66)."""
+
+    from activity_collector.binary import inject_collector_postgres_dsn
+    from runtime_hosting.manifest_rendering import (
+        render_activity_collector_runtime_manifest,
+        write_runtime_manifest,
+    )
+    from ua_kernel.storage_backends import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+
+    def _refresh(collector_env: dict[str, str]) -> None:
+        try:
+            refreshed_config = GatewayInstanceConfig.load_for_process(config_path)
+            manifest = render_activity_collector_runtime_manifest(refreshed_config)
+            write_runtime_manifest(manifest, manifest_path)
+            collector_env["UA_RUNTIME_MANIFEST"] = str(manifest_path)
+            if not collector_dsn_from_operator_env:
+                collector_env.pop(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV, None)
+                inject_collector_postgres_dsn(
+                    refreshed_config,
+                    collector_env,
+                    source_env=source_env,
+                )
+        except Exception as exc:
+            LOGGER.error(
+                "Could not refresh activity collector manifest before restart; keeping previous manifest. "
+                "event=activity_collector_manifest_refresh_failed path=%s error=%s",
+                manifest_path,
+                exc,
+            )
+
+    return _refresh
 
 
 def build_adapter_host_command(
@@ -2163,7 +2239,7 @@ def refresh_external_skills_before_launch(
 class TeamExportRunner:
     """Runs the exports owners ask for with ``/upgrade``, one at a time.
 
-    The broker's export page leaves a request (``team_transfer.export_requests``,
+    The broker's export page leaves a request (``ua_kernel.transfer.export_requests``,
     no secret in it); on each pass of the supervisor's loop this takes the
     oldest one and starts ``assistant_cli team export-requested`` with the
     supervisor's full environment, because the export carries every operator
@@ -2576,6 +2652,7 @@ def run_supervised(
     adapter_host_env: Mapping[str, str] | None = None,
     startup_agent_envs: Mapping[str, Mapping[str, str]] | None = None,
     settings_environment: SettingsEnvironment | None = None,
+    refresh_activity_collector: Callable[[dict[str, str]], None] | None = None,
     agent_pass_fds: tuple[int, ...] = (),
     first_start_tasks: tuple[tuple[str, list[str], Mapping[str, str]], ...] = (),
     message_services: MessageServices | None = None,
@@ -2786,10 +2863,13 @@ def run_supervised(
             "Restarting activity collector after runtime restart request: %s",
             " ".join(activity_collector_command),
         )
+        refreshed_collector_env = restart_env(activity_collector_env, "activity collector")
+        if refresh_activity_collector is not None:
+            refresh_activity_collector(refreshed_collector_env)
         activity_collector = subprocess.Popen(
             activity_collector_command,
             cwd=REPO_ROOT,
-            env=restart_env(activity_collector_env, "activity collector"),
+            env=refreshed_collector_env,
         )
         LOGGER.info(
             "Restarting gateway after runtime restart request: %s",
@@ -3087,6 +3167,15 @@ def main() -> int:
     if not config_path.exists():
         raise SystemExit(f"No such instance config: {config_path}")
 
+    # C71 / C77(1): Locate the Rust ua-telemetry binary before upgrading instance_config.yaml,
+    # cleaning team.env, preparing databases, or writing manifests so a missing binary refuses
+    # cleanly without mutating any instance files on disk.
+    try:
+        activity_collector_command = build_activity_collector_command(config_path)
+    except FileNotFoundError as exc:
+        LOGGER.error("Headless launch refused. %s event=telemetry_binary_missing", exc)
+        return 2
+
     # Classify bundled vs external NATS before any disk mutation: external NATS refuses
     # removed shared NATS auth vars/settings fail-closed here; bundled NATS cleans team.env
     # and 0.9 config fields after protocol1_ids passes and strips ambient legacy vars.
@@ -3205,6 +3294,16 @@ def main() -> int:
             env_path=env_path,
             allow_legacy_signing_keys=not authority_upgrade_complete,
         )
+        from instance_upgrades.telemetry_credentials import (
+            ensure_agent_query_token_for_launch,
+        )
+
+        ensure_agent_query_token_for_launch(
+            config,
+            env_path,
+            inherited_env,
+            logger=LOGGER,
+        )
         authority_tokens_after_authority = prepare_authority_tokens_for_launch(
             config,
             config_path,
@@ -3317,7 +3416,25 @@ def main() -> int:
         renamed=renamed_secrets,
     )
     gateway_env = service_envs.gateway
-    activity_collector_env = service_envs.activity_collector
+    activity_collector_env = dict(service_envs.activity_collector)
+    from activity_collector.binary import inject_collector_postgres_dsn
+    from ua_kernel.storage_backends import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+
+    collector_dsn_from_operator_env = bool(
+        str(runtime_env.get(ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV) or "").strip()
+        or str(runtime_env.get(f"{ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV}_FILE") or "").strip()
+    )
+    inject_collector_postgres_dsn(
+        config,
+        activity_collector_env,
+        source_env=runtime_env,
+    )
+    refresh_activity_collector = build_activity_collector_restart_refresher(
+        config_path=config_path,
+        manifest_path=manifest_paths_by_service[PROCESS_ACTIVITY_COLLECTOR],
+        source_env=runtime_env,
+        collector_dsn_from_operator_env=collector_dsn_from_operator_env,
+    )
     secure_tool_broker_env = service_envs.secure_broker
     execution_controller_env = service_envs.execution_controller
     adapter_host_env = service_envs.adapter_host
@@ -3345,7 +3462,6 @@ def main() -> int:
             renamed=renamed_secrets,
         ).items()
     }
-    activity_collector_command = build_activity_collector_command(config_path)
     gateway_command = build_gateway_command(config_path, gateway_args)
     secure_tool_broker_command = build_secure_tool_broker_command(config_path)
     execution_controller_command = (
@@ -3444,6 +3560,7 @@ def main() -> int:
         restart_request_dir=config.instance_root_path / "runtime" / "restart_requests",
         startup_agent_envs=startup_agent_envs,
         settings_environment=settings_environment,
+        refresh_activity_collector=refresh_activity_collector,
         agent_pass_fds=process_run.pass_fds(),
         first_start_tasks=first_start_tasks,
         message_services=message_services,

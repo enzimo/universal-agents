@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
 )
 from strands_main import (

@@ -53,7 +53,7 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Protocol, runtime_checkable
 
-from assistant_gateway.domain.identity import PendingDepartureRefsRecord
+from ua_kernel.gateway_domain.identity import PendingDepartureRefsRecord
 
 from assistant_gateway.application.identity_service import (
     GatewayIdentityService,

@@ -8,7 +8,6 @@ import asyncio
 import logging
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -160,7 +159,6 @@ def lead(tmp_path, monkeypatch):
         _logger=logging.getLogger(__name__),
         _scheduler_wake=asyncio.Event(),
         schedule_workers={},
-        _probe_live_named_agent_type=AsyncMock(return_value=None),
         _local_team_runtime=SimpleNamespace(
             agent_types=lambda: tuple(definitions),
             local_workers=lambda team_id: (),

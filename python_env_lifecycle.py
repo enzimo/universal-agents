@@ -20,9 +20,9 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from file_locking import FileLockBusy, exclusive_file_lock
-from runtime_settings.instance_layout import (
+from ua_kernel.instance_layout import (
     AGENTS_DIRNAME, PERSON_PYTHON_ENVS_DIRNAME, USERS_DIRNAME, InstanceLayout,
 )
 

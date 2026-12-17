@@ -18,9 +18,9 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
 from access_control.ownership import request_context_id, sent_files_access
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.task_identity import reported_schedule_run, resolve_task_identity
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     PersonStanding,
@@ -46,12 +46,12 @@ from instance_upgrades.authority_tokens import (
 )
 from internal_credentials import InternalCredentialRequest, generate_internal_credentials, internal_credential_names
 from runtime_settings.security import (
-    REMOVED_SIGNING_KEY_ENV_VARS,
     reject_removed_signing_key_env_vars,
     removed_signing_key_env_problems,
 )
+from ua_kernel.removed_env_vars import REMOVED_SIGNING_KEY_ENV_VARS
 from storage.access_repository import AccessRepository
-from storage.change_ledger import RequestState
+from storage.change_ledger_schema import RequestState
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.runtime_state_repository import create_runtime_state_repository
 from tests.broker_access_support import (
@@ -1771,7 +1771,7 @@ def test_runtime_process_and_broker_refuse_removed_signing_keys_directly(
     import asyncio
 
     from assistant_cli import _upgrade_authority_tokens
-    from assistant_gateway.runtime_config import build_runtime_config_from_instance_config
+    from runtime_settings.runtime_config import build_runtime_config_from_instance_config
     from runtime_settings.environment import _apply_env_overrides
     from secure_tool_broker.service import run_secure_tool_broker
     from tests.broker_access_support import BROKER_ROOT, open_gate
@@ -2827,7 +2827,8 @@ def test_live_bundle_first_start_converter_hook_and_real_host_certificates(
     from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
     from custom_transport.protocol1.host_runtime import MessageHost
     from docker.launch_headless import terminate_process
-    from team_services.process import TEAM_SERVICES_RUNTIME, team_services_profile
+    from team_services.profile import team_services_profile
+    from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
     from team_services.serving import serving_process
 
     config = _make_config(tmp_path)

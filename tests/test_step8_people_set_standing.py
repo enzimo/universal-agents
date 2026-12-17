@@ -37,7 +37,7 @@ from typing import Any, Optional
 import pytest
 
 from access_control.held_person_folders import held_folder_path
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.memory_review_store import MemoryReviewStore
@@ -57,7 +57,7 @@ from custom_messages.enums import (
 from custom_messages.records.objectives import ObjectiveScheduleLink
 from custom_messages.wire.refusals import FrameRefused
 from docker.launch_headless import build_team_services_env
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import StorageSettings
 from storage.durable_owner_scope_repository import create_durable_owner_scope_repository
@@ -1094,7 +1094,7 @@ def test_c28_prepare_skips_immediate_iteration_0_upkeep_sweep(tmp_path: Path, mo
 def test_f3_delete_objective_records_checks_owner_before_touching_dependents(backend: str, tmp_path: Path) -> None:
     """F3 / SEC-2: delete_objective_records checks owner_canonical_user_id on objectives FIRST and preserves other owner's plans/policies."""
 
-    from custom_agents.durable_owner_scope import manager_durable_scope_id
+    from ua_kernel.durable_owner_scope import manager_durable_scope_id
     from custom_messages.enums import ObjectiveWorkPolicyStatus, PlanStatus
     from custom_messages.records.objectives import ObjectiveWorkBudget, ObjectiveWorkPolicy
     from custom_messages.records.plans import PlanRecord

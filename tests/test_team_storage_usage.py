@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from assistant_gateway.storage_usage import (
     GIGABYTE,
@@ -28,13 +28,13 @@ from custom_agents.storage_usage_runtime import (
 )
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding, TeamPersonV1
 from custom_messages.contracts.status_v1 import StatusSeverity
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ActorKind
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.knowledge.vocabulary import ActorKind
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.access_repository import AccessRepository
-from storage.backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.memory_graph_repository import create_memory_graph_repository

@@ -42,7 +42,7 @@ from access_control.data_folders import folder_roots_provider
 from access_control.decisions import AccessService
 from access_control.entities import agent_role_resolver
 from access_control.people_directory import PeopleDirectory
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.wire.frame import Receiver
 from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.nats_adapter import (
@@ -51,12 +51,10 @@ from custom_transport.nats_adapter import (
     nats_transport_config_from_settings,
 )
 from custom_transport.protocol1.blobs import blob_store_handle
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
-from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME, TRUST_REFRESH_INTERVAL, MessageHost
-from custom_transport.protocol1.joining import HostProfile
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, jetstream_for_host
+from custom_transport.protocol1.host_runtime import TRUST_REFRESH_INTERVAL, MessageHost
 from custom_transport.protocol1.live import LiveHost
 from custom_transport.unexpected_close import DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS, UnexpectedCloseSignal
-from release_version import release_version
 from runtime_settings.values import deep_merge_dicts
 from storage.access_repository import AccessRepository
 from storage.blob_index_repository import BlobIndexRepository
@@ -118,23 +116,19 @@ from custom_agents.conversation_store import ConversationStore
 from custom_agents.heartbeat_store import HeartbeatStore
 from id_generation import HEARTBEAT_SOURCE_ID_PREFIX, operational_id
 from access_control.authority_verifier import AuthorityTokenVerifier
-from assistant_gateway.runtime_config import lead_memory_config
+from runtime_settings.runtime_config import lead_memory_config
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from team_services.service import OperationFamily, TeamServices, Upkeep
 from team_services.serving import mark_serving
 from team_services.sessions import SessionService
 
-TEAM_SERVICES_ROLES = ("team_services", "scheduler")
 # How often the team services look after their own records (SessionService.maintain) and each family's.
 MAINTENANCE_INTERVAL = TRUST_REFRESH_INTERVAL
 # How long stopping waits for the requests being handled: the longest a team operation's request lasts
 # (the registry's expiry_seconds for memory commands); a handler still running then is logged.
 DRAIN_SECONDS = 30.0
 _LOGGER = logging.getLogger("team_services")
-
-
-def team_services_profile(team: str) -> HostProfile:
-    return HostProfile(TEAM_SERVICES_RUNTIME, (team,), TEAM_SERVICES_ROLES,
-                       software={"name": "universal-agents", "version": release_version()})
 
 
 def transport_config(config: GatewayInstanceConfig) -> NatsTransportConfig:

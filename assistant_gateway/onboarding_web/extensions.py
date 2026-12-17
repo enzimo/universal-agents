@@ -15,7 +15,7 @@ from typing import Any, Callable, Protocol
 
 from aiohttp import web
 
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 class OnboardingWebExtension(Protocol):

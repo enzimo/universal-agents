@@ -11,7 +11,7 @@ the file is given to the data folder's owner when the export runs as root; an
 instance on an external NATS server gets the export's ``NATS:`` line on the
 result, the page, the chat message and in the log (also when the archive's
 parts could not be read afterwards), and notices past the result's bound stay
-in the log; and the request and result helpers (``team_transfer.export_requests``).
+in the log; and the request and result helpers (``ua_kernel.transfer.export_requests``).
 """
 
 from __future__ import annotations
@@ -27,14 +27,15 @@ from aiohttp.test_utils import TestServer
 
 from access_control.caller_tokens import CALLER_GATEWAY, derive_caller_token
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1, new_person_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository
 from storage.gateway_state_repository import create_gateway_state_repository
-from team_transfer import crypto, requested_export
+from team_transfer import requested_export
+from ua_kernel.transfer import crypto
 from team_transfer.broker_credentials import BrokerCredentialsSection
-from team_transfer.container import TransferReader
-from team_transfer.export_requests import (
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.export_requests import (
     EXPORT_REQUESTS_BY_SUPERVISOR,
     EXPORT_REQUESTS_ENV,
     TeamExportRequestV1,
@@ -162,7 +163,7 @@ async def test_an_owners_export_collects_the_passphrase_writes_the_archive_and_e
 
     # Round trip: the archive /upgrade wrote imports into a fresh instance of this version.
     # (Its stored sign-in goes through the running broker; tests/test_team_transfer_broker_credentials.py.)
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     target = tmp_path / "fresh"
     with TransferReader.open(archive, PASSPHRASE) as reader:
@@ -305,8 +306,8 @@ NATS_PASSWORD_VALUE = "external-nats-password-value"
 def _export_with_external_nats(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The running team of ``_instance``, sending its messages through an external NATS server with a login."""
 
-    from assistant_gateway.instance_secrets import NATS_DECISION_ENV_NAMES
-    from runtime_settings.transport import REMOVED_NATS_AUTH_ENV_VARS
+    from runtime_settings.instance_secrets import NATS_DECISION_ENV_NAMES
+    from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
     import team_transfer.registry as registry
     from team_transfer.operator_secrets import OperatorSecretsSection
 
@@ -351,7 +352,7 @@ async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
     from assistant_gateway.application.broker_session_watch import WATCH_FINISHED, BrokerSessionOutcome
     from assistant_gateway.application.team_exports import team_export_result_text
     from secure_tool_broker import team_export_page
-    from team_transfer.export_requests import NOTICES_HEADING
+    from ua_kernel.transfer.export_requests import NOTICES_HEADING
 
     config_path = _export_with_external_nats(tmp_path, monkeypatch)
     if compose_address:
@@ -405,7 +406,7 @@ async def test_upgrade_tells_the_owner_what_an_external_nats_server_needs(
 def test_notices_past_the_results_bound_stay_in_the_log(caplog: pytest.LogCaptureFixture) -> None:
     """A published archive's result must always validate, so notices beyond the bound are logged, not dropped silently."""
 
-    from team_transfer.export_requests import EXPORT_NOTICES_MAX
+    from ua_kernel.transfer.export_requests import EXPORT_NOTICES_MAX
 
     many = [f"Notice {number}." for number in range(EXPORT_NOTICES_MAX + 2)]
 

@@ -853,7 +853,7 @@ async def _replay_deferred_takeover_messages(agent: Any, task_id: str) -> None:
             info = await agent.task_manager.operations_runtime.run(agent.task_manager.get_task_info, task_id)
             if info is not None:
                 from custom_agents.protocol1_control_work import apply_protocol1_task_steer
-                from custom_transport.protocol1.durable_receiver import DeferDelivery, DeliveryRefused
+                from protocol1_durable.durable_receiver import DeferDelivery, DeliveryRefused
 
                 blob_store = getattr(agent, "_protocol1_blob_store", None) or getattr(bridge, "blob_store", None)
                 for buffered_steer in early_steers:
@@ -1343,7 +1343,7 @@ async def _take_over_saved_tasks(agent: Any, *, last_attempt: bool = False) -> O
         return None
     try:
         restored: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.restore_runtime_state_for_owner_ids, immediate_owner_ids
+            agent.task_manager.runtime_snapshot_coordinator.restore_runtime_state_for_owner_ids, immediate_owner_ids
         )
     except RuntimeRecoveryConflict as conflict:
         if not last_attempt:
@@ -1446,7 +1446,7 @@ async def _restore_saved_tasks(
     """
     try:
         restored_own: Optional[Dict[str, Any]] = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.restore_runtime_state,
+            agent.task_manager.runtime_snapshot_coordinator.restore_runtime_state,
         )
     except RuntimeRecoveryConflict as conflict:
         if not last_attempt:
@@ -1727,7 +1727,7 @@ async def prepare_protocol1_takeover_tasks(
 
 async def recover_runtime_after_restart(agent: Any) -> None:
     stored_runtime_team_id = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.get_stored_runtime_team_id,
+        agent.task_manager.runtime_snapshot_coordinator.get_stored_runtime_team_id,
     )
     stored_deferred_team_id = await agent.deferred_inbox.stored_team_id()
     same_role_takeover_enabled = bool(
@@ -1738,7 +1738,7 @@ async def recover_runtime_after_restart(agent: Any) -> None:
 
     if stored_runtime_team_id and stored_runtime_team_id != agent.team_id:
         restored_runtime = await agent.task_manager.operations_runtime.run(
-            agent.task_manager.restore_runtime_state,
+            agent.task_manager.runtime_snapshot_coordinator.restore_runtime_state,
         )
         if restored_runtime:
             await discard_runtime_state_for_team_change(agent, stored_runtime_team_id)

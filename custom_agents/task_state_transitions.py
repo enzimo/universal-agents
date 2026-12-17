@@ -72,10 +72,10 @@ def build_task_history_entry(
     task_info = manager.get_task_info(task_id)
     if not task_info:
         return None
-    plan_id = manager._ensure_task_plan_link(task_info, create=False)
-    objective_id = manager._get_task_objective_id_from_context(task_id)
+    plan_id = manager.plan_coordinator._ensure_task_plan_link(task_info, create=False)
+    objective_id = manager.objective_coordinator._get_task_objective_id_from_context(task_id)
     if objective_id is None and plan_id:
-        objective = manager._get_objective_for_plan_id(plan_id)
+        objective = manager.objective_coordinator._get_objective_for_plan_id(plan_id)
         objective_id = objective.objective_id if objective else None
     entry: TaskHistoryEntry = manager._build_history_entry(
         summary,
@@ -190,7 +190,7 @@ def record_blocker_with_history(
     task_info.task.execution_history.append(entry)
     host.task_state.human_interaction_blockers[task_id] = dict(blocker)
     try:
-        host._persist_runtime_state()
+        host.runtime_snapshot_coordinator._persist_runtime_state()
     except Exception:
         if host.get_task_info(task_id) is task_info:
             if entry in task_info.task.execution_history:
@@ -266,14 +266,14 @@ def _commit_wait_resume(
                 manager.task_state.task_queue.appendleft(task_id)
             else:
                 manager.task_state.task_queue.append(task_id)
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
     except BaseException:
         _rollback()
         raise
     if manager.get_task_info(task_id) is not task_info:
         return False
     try:
-        manager._sync_plan_from_task(task_id, create=False)
+        manager.plan_coordinator._sync_plan_from_task(task_id, create=False)
     except Exception:
         logger.warning(
             "Task was resumed and queued, but plan sync failed. "
@@ -597,7 +597,7 @@ def clear_answered_blocker_with_resume_note(
     if task_info is not None and ended_entry is not None:
         task_info.task.execution_history.append(ended_entry)
     try:
-        manager._persist_runtime_state()
+        manager.runtime_snapshot_coordinator._persist_runtime_state()
     except Exception:
         if task_info is None or manager.get_task_info(task_id) is task_info:
             manager.task_state.human_interaction_blockers[task_id] = unmarked_blocker

@@ -34,7 +34,7 @@ from custom_agents.task_human_interaction_blockers import (
 from custom_agents.task_manager import TaskManager
 from custom_agents.timed_waits import TIMED_WAIT_KIND, WAIT_TOOL_NAME
 from custom_agents.tool_setup_run_runtime import run_repository
-from custom_agents.tool_setup_runs import TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
+from custom_messages.records.tool_setup_runs import TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import ACCESS_REQUEST_ID_KEY, ACCESS_REQUEST_INTERRUPT_KIND, Task
 from custom_messages.enums import MessageMetaType, ProgressState

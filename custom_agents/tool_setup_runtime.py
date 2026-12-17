@@ -142,7 +142,7 @@ def tool_setup_context(agent: Any, meta: Any) -> str:
 
     from access_control.tool_setup_states import ToolSetupStates, describe_states
     from custom_agents.access_runtime import resolve_meta_identity, runtime_access
-    from secure_tools.auth_methods import tool_sign_in
+    from ua_kernel.auth_methods import tool_sign_in
     from storage.access_repository import AccessRepository
 
     if not getattr(agent, "is_team_lead", False):

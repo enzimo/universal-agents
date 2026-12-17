@@ -1,6 +1,6 @@
 """Which filesystem paths agent tools may open.
 
-Agent tools work inside ``workspaces/`` (runtime_settings.instance_layout):
+Agent tools work inside ``workspaces/`` (ua_kernel.instance_layout):
 the current task's person folder plus the shared ``team/`` and ``agents/``
 folders (custom_tools.workspace_scope), and in the data folders an
 administrator registers (``access_control.data_folders``). Everything else is

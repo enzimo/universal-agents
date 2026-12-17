@@ -20,7 +20,7 @@ from typing import Any, Literal, Mapping
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
-from custom_agents.governance.authorized_operations import sha256_bytes
+from ua_kernel.atomic_io import sha256_bytes
 from custom_messages.contracts.access_v2 import ChangeApprovalRecordV1
 from custom_messages.contracts.common_v1 import (
     ContractModel,

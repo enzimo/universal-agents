@@ -51,7 +51,7 @@ from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import TaskSteeringType
 from custom_tools.user_attachment_tools import inspect_user_attachment
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.task_work_support import use_agent
 from tests.conversation_attachment_support import (
     ANN,
@@ -201,17 +201,17 @@ def _focused_task(lead: Any, flag: str, *, root_id: str = CURRENT) -> Any:
     """A plan step or isolated recovery task of ``root_id``, as the lead starts one (its own conversation id, no turn)."""
 
     manager = lead.task_manager
-    assert manager.activate_plan_execution(
+    assert manager.plan_coordinator.activate_plan_execution(
         root_id,
         steps=[{"title": "Look", "objective": "Look at the photos."}, {"title": "Answer", "objective": "Answer."}],
         final_review=False,
     )
-    [step] = [info for info in manager.task_state.tasks.values() if manager.is_plan_step_task(info.task.task_id)]
+    [step] = [info for info in manager.task_state.tasks.values() if manager.plan_coordinator.is_plan_step_task(info.task.task_id)]
     if flag == "plan_step_task":
         return step
     root = manager.get_task_info(root_id)
     meta = root.meta.model_copy(update={"conversation_id": "recov_conv_1", "msg_correlation_id": "recovery_corr_1"})
-    return manager.start_isolated_recovery_task(
+    return manager.plan_coordinator.start_isolated_recovery_task(
         root_id,
         failure_type="tool_failure",
         failure_summary="The page did not load.",
@@ -231,7 +231,7 @@ async def test_a_focused_turn_lists_and_opens_its_requests_files(lead: Any, layo
     focused_id = focused.task.task_id
     # The step has a conversation id of its own and no turn; its request is found through the plan links.
     assert focused.meta.conversation_id != CONVERSATION and focused.task.parent_task_id is None
-    assert lead.task_manager.resolve_root_task_id(focused_id) == CURRENT
+    assert lead.task_manager.runtime_operations_coordinator.resolve_root_task_id(focused_id) == CURRENT
 
     assembly = _assemble(lead, focused_id, **{flag: True})
 
@@ -264,7 +264,7 @@ async def test_a_recovery_task_whose_plan_step_ended_still_uses_its_requests_fil
     manager = lead.task_manager
     step_id = _focused_task(lead, "plan_step_task").task.task_id
     root = manager.get_task_info(CURRENT)
-    recovery = manager.start_isolated_recovery_task(
+    recovery = manager.plan_coordinator.start_isolated_recovery_task(
         step_id,
         failure_type="tool_failure",
         failure_summary="The page did not load.",
@@ -285,7 +285,7 @@ async def test_a_recovery_task_whose_plan_step_ended_still_uses_its_requests_fil
         use_agent(lead, recovery_id)
         opened = inspect_user_attachment._tool_func(attachment_id=page.attachment_id)
 
-    assert manager.resolve_root_task_id(recovery_id) == CURRENT
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(recovery_id) == CURRENT
     assert all(page.attachment_id in ids for ids in listed)
     assert opened["status"] == "success"
     assert "step_request_files_not_usable" not in caplog.text

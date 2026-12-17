@@ -19,8 +19,8 @@ import os
 from pathlib import Path
 import stat
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 
 _LOG_OPEN_FLAGS = (
     os.O_WRONLY

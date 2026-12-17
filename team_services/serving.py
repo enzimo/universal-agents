@@ -20,7 +20,7 @@ from datetime import datetime
 from typing import Optional
 
 from custom_messages.wire.encoding import format_timestamp
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def mark_serving(layout: InstanceLayout, instance: str, now: datetime) -> None:

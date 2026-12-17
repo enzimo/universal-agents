@@ -301,7 +301,7 @@ class ToolIndexHook(HookProvider):
 def held_functions(agent: Any, parts: Any) -> set[str]:
     """The catalog functions the agent holds now: the sync's record, else the definition's tools."""
 
-    from custom_tools.provider_contract import tool_name
+    from ua_kernel.provider_contract import tool_name
 
     sync = getattr(parts, "sync", None)
     recorded = getattr(sync, "held_functions", None)

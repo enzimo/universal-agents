@@ -8,7 +8,7 @@ import pytest
 from pydantic import ValidationError
 
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     ArtifactKind,
     ArtifactReferenceV1,
@@ -236,7 +236,7 @@ def test_ssh_target_forbids_dash_leading_username_and_host_and_allows_windows_ac
 def test_ssh_delegation_bounds_validates_agent_type_and_target_digest_helper_matches() -> None:
     """C42 & C46: SSHDelegationBoundsV1 rejects free-text agent types; enrolled_ssh_target_digest matches."""
 
-    from runtime_hosting.execution_contracts import enrolled_ssh_target_digest
+    from custom_messages.contracts.execution_v1 import enrolled_ssh_target_digest
 
     with pytest.raises(ValidationError, match="delegated_agent_type"):
         SSHDelegationBoundsV1(
@@ -406,7 +406,7 @@ def test_bounded_ssh_interaction_record_requires_activation_expiry() -> None:
 def test_ssh_delegation_bounds_allows_recipe_only_and_rejects_empty_bounds() -> None:
     """#186 (A1, A5, F1, F4, F5): Recipe-only bounds work without allow_broker_sudo, forbid shell/typing/upload mixing, reject empty bounds, parse recipes cleanly, and preserve pinned 0.10 digests."""
 
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         SSHSecretRecipe,
         parse_ssh_secret_recipe,
         ssh_interaction_resource_digest,

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage, row_retention_findings_from_records
 from custom_messages.contracts.status_v1 import StatusSeverity
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -111,7 +111,7 @@ def test_declarative_rule_catalog_has_unique_ids_single_table_owners_and_advisor
     assert rule_by_id("delegated_tasks").postgres_write_lock_key == DELEGATED_TASKS_WRITE_LOCK_KEY
     assert len(rules_for_owner(RetentionProcess.MANAGER)) >= 15
     assert len(rules_for_owner(RetentionProcess.GATEWAY)) == 9
-    assert len(rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR)) == 1
+    assert len(rules_for_owner(RetentionProcess.ACTIVITY_COLLECTOR)) == 4
     assert len(rules_for_owner(RetentionProcess.ADAPTER_CLIENT)) == 2
 
 

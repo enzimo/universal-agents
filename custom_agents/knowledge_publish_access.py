@@ -36,7 +36,7 @@ from typing import Any, Callable
 from access_control.identity import IdentityRejected
 from access_control.knowledge_publish import holds_advance_approval
 from custom_agents.access_runtime import runtime_access, task_access
-from knowledge_base.records import KnowledgeActor
+from custom_messages.records.knowledge import KnowledgeActor
 
 logger = logging.getLogger(__name__)
 

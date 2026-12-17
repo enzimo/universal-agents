@@ -54,7 +54,6 @@ class Host(TurnHost):
     is_executing = UniversalAgent.is_executing
     main_lane_busy = UniversalAgent.main_lane_busy
     _execution_scope = UniversalAgent._execution_scope
-    _announce_execution_state = UniversalAgent._announce_execution_state
     process_llm_interaction = UniversalAgent.process_llm_interaction
 
 
@@ -71,7 +70,9 @@ def make_host(sdk: Agent) -> Host:
 
     async def turn(content, header, meta):
         # What LLMTurnExecutor does around the model call.
-        tool_stop = UniversalAgent._set_active_execution_context(host, content.task_id)
+        from custom_agents.turn_registry import end_turn, start_turn
+
+        tool_stop = start_turn(host, content.task_id)
         try:
             await invoke_with_tool_stop(
                 host._strands_agent,
@@ -83,7 +84,7 @@ def make_host(sdk: Agent) -> Host:
             )
             return Task(task_id=content.task_id, task_type=MessageMetaType.RESPONSE, answer="done")
         finally:
-            UniversalAgent._clear_active_execution_context(host)
+            end_turn(host)
 
     host.turn_executor = SimpleNamespace(process_llm_interaction=turn)
     return host
@@ -281,7 +282,7 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         leader.wait()
         return SimpleNamespace(stop_reason="end_turn")
 
-    async def dispatch(**kwargs):
+    async def dispatch(_agent, **kwargs):
         if during_error_handler:
             raise ValueError("Invalid result after the resumed command returned")
         await wait_for_stop()
@@ -304,6 +305,15 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         interrupt_responses=[{"interrupt_id": "interrupt_1", "response": {"access_request_id": "areq_1", "status": "granted"}}],
     )
     stops: list[ToolStop] = []
+    monkeypatch.setattr(
+        "custom_agents.turn_registry.start_turn",
+        lambda _agent, task_id: stops.append(ToolStop(agent_id="manager", task_id=task_id)) or stops[-1],
+    )
+    monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
+    monkeypatch.setattr(
+        "custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox",
+        dispatch,
+    )
     agent = SimpleNamespace(
         id="manager",
         name="Manager",
@@ -312,12 +322,8 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         _pending_interrupt_responses={task.task_id: steering},
         _strands_agent=None,
         _strands_agent_replacement_required=False,
-        _set_active_execution_context=lambda task_id: stops.append(ToolStop(agent_id="manager", task_id=task_id))
-        or stops[-1],
-        _clear_active_execution_context=lambda: None,
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),
-        _execute_turn_decision_outbox=dispatch,
         _logger=LOGGER,
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,

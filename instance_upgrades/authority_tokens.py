@@ -65,8 +65,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey,
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from access_control.people import PERSON_ROLE_ADMIN
-from custom_agents.schedule_management import effective_system_schedule_kind
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
+from storage.schedule_permits import effective_system_schedule_kind
 from custom_messages.contracts.access_v2 import (
     AccessNoticeKind,
     AccessNoticeV1,
@@ -92,19 +92,18 @@ from runtime_settings.security import (
 from storage.access_repository import AccessRepository
 from storage.change_ledger import (
     REQUEST_TERMINAL_STATE_VALUES,
-    RequestState,
     close_request,
-    ensure_ledger_tables,
     open_request,
     schedule_run_token_digest,
 )
+from storage.change_ledger_schema import RequestState, ensure_ledger_tables
 from storage.config import StorageSettings
 from storage.runtime_snapshot_layout import canonical_json, payload_digest
 from storage.sql_dialect import POSTGRES, SQLITE, SqlDialect
 from storage.table_columns import ensure_column, table_column_names
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 LOGGER = logging.getLogger(__name__)
 
@@ -1977,7 +1976,7 @@ def _marker_matches_team(path: Path, team_id: str) -> bool:
 
 
 def _write_marker(path: Path, *, team_id: str, counts: ConversionCounts, now: datetime) -> None:
-    from custom_agents.governance.authorized_operations import atomic_write_bytes
+    from ua_kernel.atomic_io import atomic_write_bytes
     from release_version import release_version
 
     body = {
@@ -2002,7 +2001,7 @@ async def _acquire_signing_identities_async(config: "GatewayInstanceConfig") -> 
     )
     from custom_transport.protocol1.host_runtime import MessageHost, TEAM_SERVICES_RUNTIME
     from custom_transport.protocol1.nats_operator import has_host_nats_credentials
-    from team_services.process import team_services_profile
+    from team_services.profile import team_services_profile
 
     team_id = str(config.manager.team_id)
     transport = config.transport

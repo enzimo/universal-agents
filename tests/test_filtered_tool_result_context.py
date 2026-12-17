@@ -15,7 +15,7 @@ from custom_agents.filtered_tool_result_context import (
     FilteredToolResultConversationManager,
 )
 from custom_agents.tool_result_offloader import TaskAwareWorkspaceStorage
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _storage(tmp_path, **identity):

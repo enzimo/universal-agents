@@ -30,7 +30,7 @@ from custom_transport.protocol1.mapping_check import OTHER_COUNT, UNMAPPED, Part
 from custom_transport.protocol1.nats_jwt import NatsSigningKey, encode_user_jwt
 from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
 from docker.nats_service import write_local_nats_server_config
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.own_nats_server import own_nats_server
 from tests.test_live_message_contract import nats_server
 

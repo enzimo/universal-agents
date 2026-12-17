@@ -31,10 +31,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Callable, Protocol
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
-from knowledge_base.records import HighRevisionPage, KnowledgePage
-from knowledge_base.vocabulary import (
+from custom_messages.records.knowledge import HighRevisionPage, KnowledgePage
+from ua_kernel.knowledge.vocabulary import (
     KNOWLEDGE_REVISION_MILESTONES,
     LOWEST_REVISION_MILESTONE,
     KnowledgeSpace,

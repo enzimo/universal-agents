@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field, replace
 from functools import partial
 import logging
+from uuid import uuid4
 from strands import Agent
 from custom_agents.context_engine import ContextEngine
 from custom_agents.model_turn import TurnDecisionOutcome
@@ -162,13 +163,34 @@ async def _apply_objective_work_invocation_limits(
 
 
 def _objective_work_invocation_usage(result: Any) -> tuple[dict[str, Any], list[Any]]:
-    latest_invocation = getattr(
-        getattr(result, "metrics", None), "latest_agent_invocation", None
-    )
-    return (
-        getattr(latest_invocation, "usage", {}) or {},
-        getattr(latest_invocation, "cycles", []) or [],
-    )
+    from custom_agents.telemetry_capture import latest_invocation_usage_and_cycles
+
+    return latest_invocation_usage_and_cycles(result)
+
+
+class _FirstTokenTracker:
+    """Measure time-to-first-streamed-chunk for one Strands model invocation (C88)."""
+
+    def __init__(self) -> None:
+        self._started_at: Optional[float] = None
+        self.first_token_ms: Optional[int] = None
+
+    def reset(self, started_at: float) -> None:
+        self._started_at = started_at
+        self.first_token_ms = None
+
+    def __call__(self, **kwargs: Any) -> None:
+        if self.first_token_ms is not None or self._started_at is None:
+            return
+        if (
+            kwargs.get("data")
+            or kwargs.get("reasoningText")
+            or kwargs.get("reasoning_text")
+            or kwargs.get("current_tool_use")
+        ):
+            self.first_token_ms = max(
+                0, int(round((time.monotonic() - self._started_at) * 1000.0))
+            )
 
 
 def _missing_skills_reason(missing_skills: list[str]) -> str:
@@ -767,6 +789,16 @@ class _TurnState:
     invocation_started: float = field(init=False)
     span_attributes: dict[str, Any] = field(init=False)
     provider_retry_attempt: int = field(init=False)
+    telemetry_turn_id: str = field(default_factory=lambda: f"turn_{uuid4().hex}")
+    telemetry_context: Any = None
+    first_token_tracker: Any = None
+    failover_occurred: bool = False
+    failover_from_model: str | None = None
+    failover_to_model: str | None = None
+    failover_reason: str | None = None
+    # C125: Hold a failed model call's telemetry payload until _recover_invocation decides
+    # whether to requeue, retry inline, or re-raise, so every model invocation emits exactly one row.
+    pending_failed_call_telemetry: dict[str, Any] | None = None
     strands_invocation_attempt: int = field(init=False)
     reasoning_summary_repair_attempted: bool = field(init=False)
     # The turn's stop for its tool commands, from set_active_execution_context.
@@ -1926,7 +1958,7 @@ class LLMTurnExecutor:
         if not instance_config_path:
             return None
         try:
-            from assistant_gateway.config import GatewayInstanceConfig
+            from runtime_settings.instance_config import GatewayInstanceConfig
 
             config = GatewayInstanceConfig.load_for_process(instance_config_path)
         except Exception as exc:
@@ -2056,6 +2088,7 @@ class LLMTurnExecutor:
         msg_header: MessageHeader,
         msg_meta: MessageMeta,
         tool_call_limit_handler: Any,
+        turn_state: Optional[_TurnState] = None,
     ) -> bool:
         """Apply a configured fallback and report whether the turn should retry inline."""
 
@@ -2064,6 +2097,24 @@ class LLMTurnExecutor:
         )
         if outcome is None:
             return False
+
+        if turn_state is not None:
+            # C125: For inline retries, flush the failed pre-failover call FIRST without
+            # failover_* so the subsequent retried call records the single failover event.
+            # For requeue failovers, attach failover_* onto the failed call itself and emit ONCE.
+            failover_from = getattr(outcome.from_candidate, "key", None)
+            failover_to = getattr(outcome.to_candidate, "key", None)
+            failover_reason = (
+                getattr(outcome, "selection_reason", None)
+                or getattr(outcome, "reason", None)
+                or getattr(outcome, "notice", None)
+            )
+            if outcome.retry_inline:
+                self._flush_pending_failed_call_telemetry(turn_state)
+            turn_state.failover_occurred = True
+            turn_state.failover_from_model = failover_from
+            turn_state.failover_to_model = failover_to
+            turn_state.failover_reason = failover_reason
 
         await self._notify_user_of_model_failover(
             outcome=outcome,
@@ -2085,6 +2136,29 @@ class LLMTurnExecutor:
         if await self.effects.requeue_task_after_failover(
             task_id=task_id, outcome=outcome, error=error
         ):
+            # F7/C125: Flush the failed model call's pending telemetry row ONCE with failover_*
+            # attached (never emitting a second phantom row); fall back only if called directly
+            # without _invoke_model populating pending_failed_call_telemetry.
+            if turn_state is not None:
+                if not self._flush_pending_failed_call_telemetry(turn_state):
+                    elapsed_ms = (
+                        (time.monotonic() - turn_state.invocation_started) * 1000.0
+                        if hasattr(turn_state, "invocation_started")
+                        else 0.0
+                    )
+                    self._emit_turn_telemetry(
+                        turn_state,
+                        turn_id=f"{turn_state.telemetry_turn_id}_requeue_{uuid4().hex[:8]}",
+                        metrics_source=None,
+                        metrics_before=None,
+                        elapsed_ms=elapsed_ms,
+                        first_token_ms=None,
+                        tool_seq_delta=None,
+                        outcome="failed",
+                        error_kind=type(error).__name__,
+                        provider=getattr(outcome.from_candidate, "provider", None),
+                        model_id=getattr(outcome.from_candidate, "model_id", None),
+                    )
             raise model_failover_runtime.ProviderFailoverRequeued(
                 outcome.notice
             ) from error
@@ -2637,6 +2711,9 @@ class LLMTurnExecutor:
                     task_id=turn.active_task_id,
                 )
             )
+        turn.telemetry_turn_id = f"turn_{uuid4().hex}"
+        turn.first_token_tracker = _FirstTokenTracker()
+        callbacks.append(turn.first_token_tracker)
         callbacks.append(
             ActivityPhaseCallbackHandler(
                 emit_activity=self.effects.emit_activity_event,
@@ -2646,6 +2723,8 @@ class LLMTurnExecutor:
             )
         )
         turn.callback_handler = CompositeCallbackHandler(*callbacks)
+        telemetry_ctx, ua_span_attrs = self._safe_telemetry_prep(turn)
+        turn.telemetry_context = telemetry_ctx
         turn.span_attributes = {
             "team_id": self.settings.team_id or "",
             "agent_id": self.settings.id,
@@ -2653,9 +2732,155 @@ class LLMTurnExecutor:
             "correlation_id": getattr(turn.msg_meta, "msg_correlation_id", None) or "",
             "task_id": getattr(turn.msg_content, "task_id", None) or "",
             "conversation_id": getattr(turn.msg_meta, "conversation_id", None) or "",
+            **ua_span_attrs,
         }
 
+    def _safe_telemetry_prep(self, turn: _TurnState) -> tuple[Any, dict[str, str]]:
+        """Resolve telemetry context & ``ua.*`` span attributes without ever failing a turn (C84, C86)."""
+
+        from custom_agents.telemetry_capture import (
+            TelemetryContext,
+            build_ua_trace_attributes_from_context,
+        )
+
+        task_id = getattr(turn.msg_content, "task_id", None) or turn.active_task_id
+        parent_task_id = getattr(turn.msg_content, "parent_task_id", None)
+        objective_id = getattr(turn.work_session, "objective_id", None) or getattr(
+            turn.msg_meta, "objective_id", None
+        )
+        fallback_ctx = TelemetryContext(
+            visibility_scope="private_unowned",
+            owner_canonical_user_id=None,
+            team_id=self.settings.team_id,
+            conversation_id=getattr(turn.msg_meta, "conversation_id", None),
+            top_level_task_id=task_id,
+            task_id=task_id,
+            parent_task_id=parent_task_id,
+            objective_id=objective_id,
+            agent_id=self.settings.id,
+            agent_name=self.settings.name,
+            named_agent_type=self.settings.named_agent_type,
+        )
+        try:
+            resolved = self.effects.resolve_telemetry_context(
+                task_id=task_id,
+                msg_meta=turn.msg_meta,
+                msg_content=turn.msg_content,
+                objective_id=objective_id,
+            )
+            if isinstance(resolved, TelemetryContext):
+                return resolved, build_ua_trace_attributes_from_context(
+                    resolved, turn_id=turn.telemetry_turn_id
+                )
+            return fallback_ctx, {}
+        except Exception:  # noqa: BLE001 - telemetry preparation must never alter turn outcomes
+            self.logger.warning(
+                "[%s] Failed to prepare telemetry context; falling back to private_unowned. "
+                "event=telemetry_turn_prep_error",
+                self.settings.id,
+                exc_info=True,
+            )
+            return fallback_ctx, {}
+
+    def _emit_turn_telemetry(
+        self,
+        turn: _TurnState,
+        *,
+        turn_id: str,
+        outcome: str,
+        error_kind: Optional[str] = None,
+        metrics_source: Any = None,
+        metrics_before: Any = None,
+        elapsed_ms: int = 0,
+        first_token_ms: Optional[int] = None,
+        tool_seq_delta: Optional[int] = None,
+        provider: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> None:
+        try:
+            from custom_agents.telemetry_capture import (
+                TelemetryContext,
+                build_turn_record,
+                extract_strands_turn_usage,
+            )
+
+            ctx = turn.telemetry_context
+            if not isinstance(ctx, TelemetryContext):
+                ctx, _ = self._safe_telemetry_prep(turn)
+            usage = extract_strands_turn_usage(metrics_source, before=metrics_before)
+            tool_count = usage["tool_call_count"]
+            if tool_count is None:
+                tool_count = tool_seq_delta
+            elif tool_seq_delta is not None and tool_count == 0 and tool_seq_delta > 0:
+                tool_count = tool_seq_delta
+            effective_first_token_ms = (
+                first_token_ms if first_token_ms is not None else usage["first_token_ms"]
+            )
+
+            record = build_turn_record(
+                turn_id=turn_id,
+                team_id=ctx.team_id or self.settings.team_id,
+                owner_canonical_user_id=ctx.owner_canonical_user_id,
+                visibility_scope=ctx.visibility_scope,
+                conversation_id=ctx.conversation_id,
+                top_level_task_id=ctx.top_level_task_id,
+                task_id=ctx.task_id,
+                parent_task_id=ctx.parent_task_id,
+                objective_id=ctx.objective_id,
+                schedule_id=ctx.schedule_id,
+                agent_id=ctx.agent_id or self.settings.id,
+                agent_name=ctx.agent_name or self.settings.name,
+                named_agent_type=ctx.named_agent_type or self.settings.named_agent_type,
+                provider=provider or self.settings.model_provider,
+                model_id=model_id or self.settings.model_id,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                total_tokens=usage["total_tokens"],
+                cache_read_tokens=usage["cache_read_tokens"],
+                cache_write_tokens=usage["cache_write_tokens"],
+                reasoning_tokens=usage["reasoning_tokens"],
+                latency_ms=(
+                    usage["sdk_latency_ms"]
+                    if usage["sdk_latency_ms"] is not None
+                    else max(0, int(elapsed_ms))
+                ),
+                first_token_ms=effective_first_token_ms,
+                cycle_count=usage["cycle_count"],
+                tool_call_count=tool_count,
+                failover_occurred=turn.failover_occurred,
+                failover_from_model=turn.failover_from_model,
+                failover_to_model=turn.failover_to_model,
+                failover_reason=turn.failover_reason,
+                outcome=outcome,
+                error_kind=error_kind,
+                capture_settings=self.effects.telemetry_capture_settings,
+            )
+            self.effects.emit_telemetry_turn(record)
+            # F7: Clear failover state right after emitting so later reinvocations on the same
+            # _TurnState (e.g. context recovery or repair retries) never double-count failover.
+            turn.failover_occurred = False
+            turn.failover_from_model = None
+            turn.failover_to_model = None
+            turn.failover_reason = None
+        except Exception:  # noqa: BLE001 - telemetry capture never alters turn outcomes
+            self.logger.debug(
+                "[%s] Ignored turn telemetry emission error. event=telemetry_turn_capture_error",
+                self.settings.id,
+                exc_info=True,
+            )
+
+    def _flush_pending_failed_call_telemetry(self, turn: _TurnState) -> bool:
+        """Emit and clear any deferred failed-call telemetry payload on ``turn`` (C125)."""
+        pending = turn.pending_failed_call_telemetry
+        if pending is None:
+            return False
+        turn.pending_failed_call_telemetry = None
+        self._emit_turn_telemetry(turn, **pending)
+        return True
+
     async def _invoke_model(self, turn: _TurnState) -> None:
+        from custom_agents.telemetry_capture import snapshot_strands_metrics
+
         with start_runtime_span(
             "process_llm_interaction",
             enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
@@ -2689,14 +2914,92 @@ class LLMTurnExecutor:
                     )
                     model = self._require_model()
                     tool_stop = self._require_tool_stop(turn)
-                    turn.result = await invoke_with_tool_stop(
-                        model,
-                        strands_prompt_input,
-                        tool_stop=tool_stop,
-                        invoke_kwargs=turn.invoke_kwargs,
-                        callback_handler=turn.callback_handler,
-                        logger=self.logger,
+                    call_turn_id = (
+                        turn.telemetry_turn_id
+                        if turn.strands_invocation_attempt == 0
+                        else f"turn_{uuid4().hex}"
                     )
+                    call_started = time.monotonic()
+                    if turn.first_token_tracker is not None:
+                        turn.first_token_tracker.reset(call_started)
+                    metrics_before = snapshot_strands_metrics(model)
+                    tool_seq_before = (
+                        len(turn.tool_call_limit_handler.tool_sequence)
+                        if turn.tool_call_limit_handler is not None
+                        else None
+                    )
+                    call_provider = self.settings.model_provider
+                    call_model_id = self.settings.model_id
+                    call_result: Any = None
+                    call_outcome = "completed"
+                    call_error_kind: Optional[str] = None
+                    invocation_span_attrs = {**turn.span_attributes, "ua.turn_id": call_turn_id}
+                    defer_failed_telemetry = False
+                    with start_runtime_span(
+                        "llm_invocation",
+                        enabled=self.settings.otel_enabled and self.settings.otel_enable_traces,
+                        attributes=invocation_span_attrs,
+                    ):
+                        try:
+                            call_result = await invoke_with_tool_stop(
+                                model,
+                                strands_prompt_input,
+                                tool_stop=tool_stop,
+                                invoke_kwargs=turn.invoke_kwargs,
+                                callback_handler=turn.callback_handler,
+                                logger=self.logger,
+                            )
+                            turn.result = call_result
+                            if call_paused(call_result):
+                                call_outcome = "paused"
+                        except BaseException as call_exc:
+                            if isinstance(call_exc, asyncio.CancelledError):
+                                call_outcome = "cancelled"
+                            else:
+                                call_outcome = "failed"
+                                defer_failed_telemetry = isinstance(call_exc, Exception)
+                            call_error_kind = type(call_exc).__name__
+                            raise
+                        finally:
+                            elapsed_ms = max(
+                                0, int(round((time.monotonic() - call_started) * 1000.0))
+                            )
+                            tool_seq_delta = (
+                                max(
+                                    0,
+                                    len(turn.tool_call_limit_handler.tool_sequence)
+                                    - tool_seq_before,
+                                )
+                                if (
+                                    turn.tool_call_limit_handler is not None
+                                    and tool_seq_before is not None
+                                )
+                                else None
+                            )
+                            telemetry_kwargs: dict[str, Any] = {
+                                "turn_id": call_turn_id,
+                                "outcome": call_outcome,
+                                "error_kind": call_error_kind,
+                                "metrics_source": (
+                                    call_result if call_result is not None else model
+                                ),
+                                "metrics_before": metrics_before,
+                                "elapsed_ms": elapsed_ms,
+                                "first_token_ms": (
+                                    turn.first_token_tracker.first_token_ms
+                                    if turn.first_token_tracker is not None
+                                    else None
+                                ),
+                                "tool_seq_delta": tool_seq_delta,
+                                "provider": call_provider,
+                                "model_id": call_model_id,
+                            }
+                            if defer_failed_telemetry:
+                                # C125: Wait for _recover_invocation so a requeue failover annotates
+                                # this exact failed call instead of writing a second phantom row.
+                                turn.pending_failed_call_telemetry = telemetry_kwargs
+                            else:
+                                self._emit_turn_telemetry(turn, **telemetry_kwargs)
                     if call_paused(turn.result):
                         # A paused Strands agent takes only interrupt answers:
                         # called again with text it raises TypeError and stays
@@ -2723,7 +3026,10 @@ class LLMTurnExecutor:
                         continue
                     break
                 except Exception as invoke_error:
-                    await self._recover_invocation(turn, invoke_error)
+                    try:
+                        await self._recover_invocation(turn, invoke_error)
+                    finally:
+                        self._flush_pending_failed_call_telemetry(turn)
 
     def _keep_new_turns_off_paused_agent(self, turn: _TurnState, model: Any) -> None:
         """Mark the agent whose call just paused for replacement before the next turn (``strands_parts.mark_paused``)."""
@@ -2929,6 +3235,7 @@ class LLMTurnExecutor:
             msg_header=turn.msg_header,
             msg_meta=turn.msg_meta,
             tool_call_limit_handler=turn.tool_call_limit_handler,
+            turn_state=turn,
         ):
             turn.provider_retry_attempt = 0
             turn.strands_invocation_attempt += 1

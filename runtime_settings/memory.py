@@ -5,14 +5,17 @@ from typing import Annotated, Any
 
 from pydantic import AfterValidator
 
+from ua_kernel.memory_defaults import (
+    DEFAULT_FACT_SUMMARY_MAX_CHARS,
+    DEFAULT_FACT_SUMMARY_MIN_CHARS,
+    FACT_SUMMARY_MAX_CHARS_KEY,
+    FACT_SUMMARY_MIN_CHARS_KEY,
+)
+
 
 BUILTIN_HYDRATION_PLUGIN_IDS = frozenset({"coremem", "usermem", "domain_topic_recall", "knowledge_recall"})
 
 MEMORY_REVIEW_SECTION = "review"
-FACT_SUMMARY_MIN_CHARS_KEY = "fact_summary_min_chars"
-FACT_SUMMARY_MAX_CHARS_KEY = "fact_summary_max_chars"
-DEFAULT_FACT_SUMMARY_MIN_CHARS = 400
-DEFAULT_FACT_SUMMARY_MAX_CHARS = 240
 MIN_FACT_SUMMARY_MIN_CHARS = 50
 MIN_FACT_SUMMARY_MAX_CHARS = 20
 MAX_FACT_SUMMARY_MAX_CHARS = 4000

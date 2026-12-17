@@ -80,7 +80,7 @@ from custom_messages.enums import MessageMetaType, ProgressState, RequesterType,
 from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_tools.user_attachment_tools import inspect_user_attachment
 from custom_transport.protocol1.work_blobs import decode_protocol1_attachments
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import forget_task_context_keys
 from tests.protocol1_work_support import CapturedProtocol1Frame
 from tests.task_work_support import use_agent
@@ -94,6 +94,7 @@ from tests.test_question_answer_files import (
     _sections,
 )
 from tests.test_turn_files_recording import _files_entries, _messages, _outside, _own, _upload
+from custom_agents import turn_action_outbox_runtime
 
 pytestmark = pytest.mark.integration
 
@@ -195,7 +196,8 @@ async def _turn(agent: Any, task_id: str, actions: list[Any]) -> Any:
     manager.update_main_task_state(task_id, ProgressState.IN_PROGRESS, NOW)
     use_agent(agent, task_id)
     info = manager.get_task_info(task_id)
-    return await agent._execute_turn_decision_outbox(
+    return await turn_action_outbox_runtime._execute_turn_decision_outbox(
+        agent,
         decision=StructuredAgentTurnDecision(actions=actions),
         incoming_content=info.task,
         incoming_header=info.header,
@@ -453,7 +455,8 @@ class _LeadTurns:
         self.prompts.append(_prompt(self.lead, msg_content, msg_header, msg_meta))
         p1_before = len(self.lead_p1.js.published) if self.lead_p1 is not None else 0
         sent_before = len(_sent(self.lead))
-        result = await self.lead._execute_turn_decision_outbox(
+        result = await turn_action_outbox_runtime._execute_turn_decision_outbox(
+            self.lead,
             decision=StructuredAgentTurnDecision(
                 actions=[
                     TaskResponseAction(
@@ -525,7 +528,7 @@ class _WorkerTurns:
 def _restarted_worker(worker: Any, tmp_path: Path) -> TaskManager:
     manager = TaskManager(db_path=worker.task_manager._db_path)
     manager.set_owner_identity(worker.id, "Researcher", TEAM, WORKER_TYPE)
-    assert manager.restore_runtime_state() is not None
+    assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     return manager
 
 
@@ -571,7 +574,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
     held = manager.get_task_info(escalation_id)
     assert (held.task.parent_task_id, held.owner_person_id) == ("task_run", ANN)
     assert held.meta.manager_escalation is not None
-    assert manager.resolve_root_task_id(escalation_id) == escalation_id
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(escalation_id) == escalation_id
     # The lead asks Ann in the escalation, and she answers with a file.
     assert manager.get_next_task_to_process() == escalation_id
     manager.update_main_task_state(escalation_id, ProgressState.IN_PROGRESS, NOW)
@@ -650,7 +653,7 @@ async def test_an_escalation_under_a_run_escalation_that_cannot_take_them_keeps_
         MessageMeta(conversation_id="conv_run"),
     )
     escalation = _escalation_held_by_under(lead, "task_work")
-    assert manager.resolve_root_task_id(escalation.task.task_id) == "task_run_escalation"
+    assert manager.runtime_operations_coordinator.resolve_root_task_id(escalation.task.task_id) == "task_run_escalation"
     object.__setattr__(lead, "process_llm_interaction", _ModelTurns(lead))
     notes = _upload(layout, "list.png")
     answer = _answer_to([notes], task_id="task_escalation")
@@ -892,7 +895,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
     from custom_messages.wire.trust import AuthorityKey, TrustStore, sign_state
     from custom_transport.protocol1 import host_keys
     from custom_transport.protocol1.blobs import sha256_unpadded
-    from custom_transport.protocol1.durable_outbox import sign_durable_frame
+    from protocol1_durable.durable_outbox import sign_durable_frame
     from custom_transport.protocol1.identity import HostIdentity
     from installation_authority.service import (
         CERTIFICATE_LIFETIME,
@@ -900,7 +903,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
         certificate_key,
         revocations_key,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_replay_ledger import ReplayAdmission, ReplayStatus
     from team_services.sessions import SESSION_LIFETIME, session_key

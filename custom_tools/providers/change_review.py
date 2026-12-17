@@ -30,7 +30,7 @@ from custom_messages.contracts.task_v1 import (
     CHANGE_REVIEW_INTERRUPT_KIND,
     CHANGE_REVIEW_REQUEST_ID_KEY,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.providers._runtime import _run_agent_coroutine
 from custom_tools.providers.access import _extract_wire_authority
 from custom_tools.runtime_context import active_task_context, get_agent_ref

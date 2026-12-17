@@ -22,9 +22,9 @@ import asyncio
 from collections import Counter
 from pathlib import Path
 
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import TransferKeyError
-from team_transfer.format import TransferManifestV1
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import TransferKeyError
+from ua_kernel.transfer.format import TransferManifestV1
 from team_transfer.sections import RecordOutcome
 from team_transfer.service import (
     ImportPlan,
@@ -93,7 +93,7 @@ def _export(args: argparse.Namespace) -> None:
 
 
 def _export_requested(args: argparse.Namespace) -> None:
-    from team_transfer.export_requests import section_lines
+    from ua_kernel.transfer.export_requests import section_lines
     from team_transfer.requested_export import run_requested_export, stop_on_signal
 
     stop_on_signal()
@@ -142,7 +142,7 @@ def _import(args: argparse.Namespace) -> None:
                 "Open `assistant_cli team review` first, then import with --review pointing to its folder."
             )
         else:
-            from runtime_settings.instance_layout import InstanceLayout
+            from ua_kernel.instance_layout import InstanceLayout
             from team_transfer.team_id_choice import target_team_ids
 
             ids = target_team_ids(opened.manifest, InstanceLayout.at(args.instance_root), args.new_team_id)
@@ -160,7 +160,7 @@ def _import_credentials(args: argparse.Namespace) -> None:
 
     passphrase = read_passphrase(args.passphrase_file, confirm=False)
     with TransferReader.open(args.input_path, passphrase) as reader:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
         from team_transfer.review import ReviewFiles
         from team_transfer.team_id_choice import recorded_team_ids
 

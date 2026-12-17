@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.onboarding_engine import (
     OnboardingTemplate,
     OnboardingWriteOptions,
@@ -27,7 +27,7 @@ from assistant_gateway.onboarding_engine import (
 )
 from docker.launch_headless import missing_secret_refusal
 from internal_credentials import parse_env_file
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE, SECRETS_SOURCE_ENVIRONMENT
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT, SECRETS_SOURCE_ENV_FILE
 from runtime_settings.security import SecurityLayerSettings
 
 BROKER_TOKEN = "SECURE_TOOL_BROKER_TOKEN"

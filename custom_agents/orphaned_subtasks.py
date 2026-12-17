@@ -127,9 +127,10 @@ async def _send_stops(agent: Any, parent_task_id: str, pending: list[Any]) -> No
     for subtask_info in pending:
         try:
             # The agent's stop method (control_runtime.request_subtask_stop);
-            # importing control_runtime here would close an import cycle
-            # through delegated_work_runtime.
-            await agent._request_subtask_stop(
+            from custom_agents.control_runtime import request_subtask_stop
+
+            await request_subtask_stop(
+                agent,
                 parent_task_id=parent_task_id,
                 subtask_info=subtask_info,
                 reason=PARENT_ENDED_REASON,
@@ -223,7 +224,10 @@ def _record_moved_barriers(manager: Any, items: Sequence[Any], *, command: str) 
 async def _send_moved_stops(agent: Any, items: Sequence[Any]) -> None:
     for item in items:
         try:
-            await agent._request_subtask_stop(
+            from custom_agents.control_runtime import request_subtask_stop
+
+            await request_subtask_stop(
+                agent,
                 parent_task_id=item.parent_task_id,
                 subtask_info=item.task_info,
                 reason=PARENT_MOVED_REASON,

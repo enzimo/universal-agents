@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from pydantic import Field, JsonValue, model_validator
 
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 
 if TYPE_CHECKING:
     from custom_messages.contracts.schedule_v1 import ScheduledMessage

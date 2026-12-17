@@ -21,7 +21,7 @@ from assistant_gateway.application.request_agents_service import AgentReport, Ga
 from assistant_gateway.application.web_chat_threads import thread_list_payload
 from assistant_gateway.application.website_application import web_chat_threads_revision
 from assistant_gateway.application.website_services import WebsiteSessionApplication
-from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.runtime_ports import OwnershipPrivateResourceAuthorizer
 from assistant_gateway.store import GatewayStateStore
 

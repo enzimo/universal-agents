@@ -50,10 +50,10 @@ from typing import Any, Iterable, Mapping
 
 import asyncio
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.people_directory import PersonNow
 from custom_agents.access_runtime import send_runtime_notice_once
-from custom_agents.schedule_management import is_system_managed_schedule
+from storage.schedule_permits import is_system_managed_schedule
 from custom_agents.schedule_store import owner_canonical_user_id_for_schedule
 from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind, PersonStanding
@@ -236,7 +236,7 @@ def _missing_agent_types(agent: Any, schedules: Iterable[ScheduleFacts]) -> froz
 def _closed_objectives(agent: Any, schedules: Iterable[ScheduleFacts]) -> frozenset[str]:
     closed: set[str] = set()
     for objective_id in {facts.objective_id for facts in schedules if facts.objective_id and not facts.system_managed}:
-        objective = agent.task_manager.get_objective(objective_id)
+        objective = agent.task_manager.objective_coordinator.get_objective(objective_id)
         status = getattr(objective, "status", None)
         if objective is None or str(getattr(status, "value", status)) not in _OPEN_OBJECTIVE_STATES:
             closed.add(objective_id)

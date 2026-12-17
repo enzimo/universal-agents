@@ -5,7 +5,7 @@ import os
 from typing import Any, Mapping, Optional
 from urllib.parse import urlparse
 from pydantic import BaseModel, field_validator
-from default_values import NETWORK_DEFAULTS
+from default_values import INTERACTIVE_APP_DEFAULTS, NETWORK_DEFAULTS
 from runtime_settings.common import REMOVED_PUBLIC_URL_ENV_VARS, _render_url_host
 
 
@@ -76,3 +76,19 @@ class NetworkSettings(BaseModel):
         )
         compose_public_base_url(normalized, None)
         return normalized
+
+
+def website_base_url() -> str:
+    """The internal website's address people open (workflow pages, generated sites)."""
+
+    return (
+        os.getenv("INTERNAL_WEBSITE_BASE_URL")
+        or compose_public_base_url(
+            os.getenv("NETWORK_PUBLIC_ORIGIN") or NETWORK_DEFAULTS.public_origin.value,
+            int(
+                os.getenv("INTERNAL_WEBSITE_PUBLIC_PORT")
+                or INTERACTIVE_APP_DEFAULTS.internal_website_public_port.value
+                or INTERACTIVE_APP_DEFAULTS.internal_website_bind_port.value
+            ),
+        )
+    ).rstrip("/")

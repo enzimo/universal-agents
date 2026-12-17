@@ -6,12 +6,15 @@ import os
 import secrets
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, MutableMapping
+from typing import TYPE_CHECKING, Mapping, MutableMapping
+
+if TYPE_CHECKING:
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from secure_tool_broker.defaults import (
+from ua_kernel.broker_defaults import (
     DEFAULT_SEALBOX_API_VERSION,
     DEFAULT_SEALBOX_AUTO_INITIALIZE,
     DEFAULT_SEALBOX_BIND_HOST,
@@ -292,3 +295,17 @@ def ensure_managed_sealbox_material(
 
     ensure_sealbox_token_file(runtime.root_token_file, rotate=rotate_token)
     return (runtime.root_token_file,)
+
+
+def ensure_instance_sealbox_material(
+    config: GatewayInstanceConfig, *, rotate_token: bool = False
+) -> tuple[Path, ...]:
+    """Create the broker's own Sealbox store material when the broker manages and initializes Sealbox."""
+
+    sealbox = config.security_layer.sealbox
+    if not (sealbox.enabled and sealbox.manage_service and sealbox.auto_initialize):
+        return ()
+    runtime = resolve_sealbox_runtime_config(
+        sealbox, broker_credentials_dir=config.broker_credentials_path
+    )
+    return ensure_managed_sealbox_material(runtime, rotate_token=rotate_token)

@@ -21,7 +21,7 @@ from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1, Targe
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.providers import tool_loading
 from custom_tools.providers.memory_read import MAX_READ_MEMORY_FACT_IDS, read_memory_facts
 from custom_tools.registry import ALL_PROVIDER_TOOLS

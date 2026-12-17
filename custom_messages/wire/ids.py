@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Final
+from pathlib import Path
+from typing import Final, Iterable
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -65,4 +66,57 @@ TEAM_ID: Final = IdRule("team id", 24, "TeamId")
 AGENT_TYPE: Final = IdRule("agent type", 25, "AgentType")
 AGENT_ID: Final = IdRule("agent id", 32, "AgentId")
 
-__all__ = ["AGENT_ID", "AGENT_TYPE", "TEAM_ID", "IdRule"]
+
+@dataclass(frozen=True)
+class IdOverCap:
+    """One id protocol 1 cannot carry, and where it was found."""
+
+    rule_what: str
+    value: str
+    problem: str
+    # Agent types: where it is defined and started, as phrases; stored agent ids: the records that hold it.
+    found_in: tuple[str, ...] = ()
+
+
+def team_id_over_cap(team_id: str) -> list[IdOverCap]:
+    problem = TEAM_ID.problem(team_id)
+    return [] if problem is None else [IdOverCap(TEAM_ID.what, team_id, problem)]
+
+
+def agent_types_over_cap(
+    definitions: Iterable[tuple[str, str]],
+    startup_types: Iterable[str] = (),
+    config_path: Path | None = None,
+    roster_types: Iterable[tuple[str, str]] = (),
+) -> list[IdOverCap]:
+    """Agent types protocol 1 cannot carry, each once with where it is defined, named and started.
+
+    ``definitions`` are the catalog's ``(type, defining file)`` pairs; ``roster_types`` are
+    ``(type, roster file)`` pairs from ``control/TEAM_AGENTS.yaml``; ``startup_types``
+    the types ``gateway.startup_agents`` in ``config_path`` names that do not fit.
+    """
+
+    places: dict[str, list[str]] = {}
+    for agent_type, source in sorted(definitions):
+        if not AGENT_TYPE.fits(agent_type):
+            places.setdefault(agent_type, []).extend([f"defined in {source}"] if source else [])
+    for agent_type, source in sorted(set(roster_types)):
+        if not AGENT_TYPE.fits(agent_type):
+            places.setdefault(agent_type, []).extend([f"named in {source}"] if source else [])
+    for agent_type in sorted(set(startup_types)):
+        places.setdefault(agent_type, []).append(f"started by gateway.startup_agents in {config_path}")
+    return [
+        IdOverCap(AGENT_TYPE.what, agent_type, AGENT_TYPE.problem(agent_type) or "", tuple(found_in))
+        for agent_type, found_in in sorted(places.items())
+    ]
+
+
+__all__ = [
+    "AGENT_ID",
+    "AGENT_TYPE",
+    "TEAM_ID",
+    "IdOverCap",
+    "IdRule",
+    "agent_types_over_cap",
+    "team_id_over_cap",
+]

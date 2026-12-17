@@ -30,7 +30,7 @@ from access_control.entities import (
     role_id,
 )
 from access_control.folders import FolderIdError, grantable_folder_id
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.grant_entries import entry_key, lasting_order
 from custom_messages.contracts.access_v2 import (
     AccessLevel,

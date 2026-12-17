@@ -86,15 +86,7 @@ def _make_context_engine(
     ledger_adapter: Any,
     verified_person: str | None = "person-a",
 ) -> DefaultContextEngine:
-    fake_tm = SimpleNamespace(
-        render_earlier_turn_work_markdown=lambda *_a, **_k: "",
-        render_task_query_history_markdown=lambda *_a, **_k: "",
-        render_execution_digest_markdown=lambda *_a, **_k: "",
-        summarize_task_history_markdown=lambda *_a, **_k: "",
-        render_task_runtime_timing_markdown=lambda *_a, **_k: "",
-        get_task_info=lambda _tid: None,
-        resolve_root_task_id=lambda tid: tid,
-    )
+    fake_tm = SimpleNamespace(render_earlier_turn_work_markdown=lambda *_a, **_k: "", render_task_query_history_markdown=lambda *_a, **_k: "", render_execution_digest_markdown=lambda *_a, **_k: "", summarize_task_history_markdown=lambda *_a, **_k: "", render_task_runtime_timing_markdown=lambda *_a, **_k: "", get_task_info=lambda _tid: None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid))
     adapters = ContextEngineAdapters(
         build_request_time_context=lambda _m: "",
         build_request_conversation_context=lambda _m, _t: "",
@@ -530,10 +522,7 @@ def test_inspect_work_ledger_catalog_registration_and_strict_scoped_lookup(
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(
-            runtime_state_store=store,
-            resolve_root_task_id=lambda tid: tid,
-        ),
+        task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid)),
         _logger=logging.getLogger("test.inspect"),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
@@ -606,14 +595,7 @@ async def test_label_intent_resolution_tool_boundaries_and_idempotent_outbox_all
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        operations_runtime=_SyncOps(),
-        resolve_root_task_id=lambda tid: "root-1" if tid == "child-sub-1" else tid,
-        get_task_info=lambda tid: SimpleNamespace(owner_person_id="person-a") if tid in {"root-1", "root-2", "child-sub-1"} else None,
-        get_parent_task_id=lambda tid: "root-1" if tid == "child-sub-1" else None,
-        is_terminal_state=lambda st: st == ProgressState.CANCELLED,
-    )
+    fake_tm = SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), get_task_info=lambda tid: SimpleNamespace(owner_person_id="person-a") if tid in {"root-1", "root-2", "child-sub-1"} else None, get_parent_task_id=lambda tid: "root-1" if tid == "child-sub-1" else None, is_terminal_state=lambda st: st == ProgressState.CANCELLED, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1" if tid == "child-sub-1" else tid))
     fake_agent = SimpleNamespace(
         id="lead-1",
         name="TeamLead",
@@ -888,7 +870,10 @@ def test_c30_new_task_cursor_anchoring_newest_first_display_and_sql_scoped_event
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        task_manager=SimpleNamespace(
+            runtime_state_store=store,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+        ),
         _logger=logging.getLogger("test.c30"),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
@@ -967,19 +952,9 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
         async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
             return fn(*args, **kwargs)
 
-    fake_tm = SimpleNamespace(
-        runtime_state_store=store,
-        operations_runtime=_SyncOps(),
-        resolve_root_task_id=lambda tid: "root-c31",
-        get_parent_task_id=lambda tid: "root-c31" if tid == "child-can-2" else None,
-        get_task_info=lambda tid: SimpleNamespace(state=ProgressState.IN_PROGRESS, owner_person_id="person-a")
+    fake_tm = SimpleNamespace(runtime_state_store=store, operations_runtime=_SyncOps(), get_parent_task_id=lambda tid: "root-c31" if tid == "child-can-2" else None, get_task_info=lambda tid: SimpleNamespace(state=ProgressState.IN_PROGRESS, owner_person_id="person-a")
         if tid == "child-can-2"
-        else None,
-        is_terminal_state=lambda st: st == ProgressState.CANCELLED,
-        record_execution_graph_cancelled=lambda **_k: None,
-        try_transition_task_state=lambda *_a, **_k: True,
-        bubble_subtask_result=lambda *_a, **_k: None,
-    )
+        else None, is_terminal_state=lambda st: st == ProgressState.CANCELLED, record_execution_graph_cancelled=lambda **_k: None, bubble_subtask_result=lambda *_a, **_k: None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-c31", try_transition_task_state=lambda *_a, **_k: True))
     fake_agent = SimpleNamespace(
         id="lead-1",
         team_id="team-1",
@@ -1009,7 +984,7 @@ async def test_c31_owed_question_wait_closes_when_subtask_finishes_or_is_cancell
     # 4. C36: Outbound ledger effect failure after publish NEVER raises (prevents duplicate wire sends);
     # it retries once, logs agent_work_ledger_outbound_effect_failed at ERROR, and returns the real PublishAttemptResult.
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import PublishAttemptResult
+    from protocol1_durable.durable_outbox import PublishAttemptResult
 
     ledger.apply_changes(
         build_ledger_effect_changes(
@@ -1086,7 +1061,10 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        task_manager=SimpleNamespace(
+            runtime_state_store=store,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+        ),
         _protocol1_work_bridge=SimpleNamespace(
             digest_sources=lambda: {
                 "team_view_reader": SimpleNamespace(
@@ -1163,7 +1141,7 @@ def test_c32_and_c33_media_tool_delegation_attachments_answer_q_assembly_token_a
     def _boom(_tid: str) -> str:
         raise RuntimeError("boom_root")
 
-    fake_agent.task_manager.resolve_root_task_id = _boom
+    monkeypatch.setattr(fake_agent.task_manager.runtime_operations_coordinator, "resolve_root_task_id", _boom)
     with caplog.at_level(logging.WARNING):
         build_work_ledger_digest_for_agent(fake_agent, req_obj)
     assert "work_ledger_root_task_resolve_failed" in caplog.text
@@ -1252,13 +1230,16 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
     fake_tm = SimpleNamespace(
         runtime_state_store=store,
         operations_runtime=_SyncOps(),
-        resolve_root_task_id=lambda tid: tid,
-        mark_turn_action_record=lambda *a, **k: captured_failure_reports.append(k.get("failure_report"))
-        if k.get("failure_report") is not None
-        else None,
-        get_turn_action_record=lambda _aid: _make_record(action_ok),
-        block_turn_actions_after=lambda *_a, **_k: None,
-        mark_turn_action_batch_status=lambda *_a, **_k: None,
+        runtime_operations_coordinator=SimpleNamespace(
+            resolve_root_task_id=lambda tid: tid,
+            mark_turn_action_record=lambda *a, **k: captured_failure_reports.append(k.get("failure_report"))
+            if k.get("failure_report") is not None
+            else None,
+            get_turn_action_record=lambda _aid: _make_record(action_ok),
+            block_turn_actions_after=lambda *_a, **_k: None,
+            mark_turn_action_batch_status=lambda *_a, **_k: None,
+        ),
+        plan_coordinator=SimpleNamespace(get_task_plan_id=lambda _tid: None),
         append_history_entry=lambda *_a, **_k: None,
         update_main_task_state=lambda *_a, **_k: None,
         enqueue_turn_action_recovery_prompt=lambda *_a, **_k: None,
@@ -1274,14 +1255,23 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
         _agent_id_by_name={},
         task_manager=fake_tm,
         _logger=logging.getLogger("test.c37"),
-        _comms_message_from_turn_action=lambda _act: comms,
         _apply_runtime_content_defaults=_identity_defaults,
         _validate_task_turn_llm_output=lambda **_k: None,
-        _parsed_comms_routing_snapshot=lambda _c, _h: {},
         _validate_outbound_request_routing=lambda **_k: None,
         _suppress_post_activation_plan_bypass=_noop_suppress,
-        _create_subtask_request=_fake_create_subtask,
         _turn_action_outbox_int=lambda _k, default: default,
+    )
+    monkeypatch.setattr(
+        "custom_agents.turn_action_outbox_runtime._comms_message_from_turn_action",
+        lambda _agent, _act: comms,
+    )
+    monkeypatch.setattr(
+        "custom_agents.sdk.strands.turn._parsed_comms_routing_snapshot",
+        lambda _c, _h: {},
+    )
+    monkeypatch.setattr(
+        "custom_agents.delegation_runtime._create_subtask_request",
+        lambda _agent, *args, **kwargs: _fake_create_subtask(*args, **kwargs),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
 
@@ -1327,11 +1317,21 @@ async def test_c37_turn_action_delegate_attachment_a1_resolution_and_no_auto_ret
         if "failure_report" in k:
             captured_failure_reports.append(k["failure_report"])
 
-    fake_tm.mark_turn_action_record = _record_turn_action
-    fake_tm.get_turn_action_batch = lambda _bid: SimpleNamespace(inline_recovery_attempt_count=0)
-    fake_tm.build_turn_action_recovery_brief = lambda _bid: "recovery brief"
+    monkeypatch.setattr(fake_tm.runtime_operations_coordinator, "mark_turn_action_record", _record_turn_action)
+    monkeypatch.setattr(
+        fake_tm.runtime_operations_coordinator,
+        "get_turn_action_batch",
+        lambda _bid: SimpleNamespace(inline_recovery_attempt_count=0),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_tm.runtime_operations_coordinator,
+        "build_turn_action_recovery_brief",
+        lambda _bid: "recovery brief",
+        raising=False,
+    )
     fake_tm.append_runtime_resume_directive = lambda *_a, **_k: None
-    fake_tm.get_task_plan_id = lambda _tid: None
+    monkeypatch.setattr(fake_tm.plan_coordinator, "get_task_plan_id", lambda _tid: None)
     fake_tm.enqueue_task = lambda *_a, **_k: None
     with pytest.raises(TurnActionRecoveryScheduled):
         await _schedule_turn_action_recovery(
@@ -1357,7 +1357,7 @@ def test_f3_bridge_digest_sources_reads_real_outbox_repository_and_owner_scope(
     real Protocol1DurableOutbox so Your Work shows pending outbound message counts."""
 
     from custom_agents.protocol1_work import AgentProtocol1WorkBridge
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from storage.config import SqliteStorageSettings, StorageSettings
     from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
     from tests.test_protocol1_trust_kernel import example_identity
@@ -1404,7 +1404,10 @@ def test_f3_bridge_digest_sources_reads_real_outbox_repository_and_owner_scope(
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda tid: tid),
+        task_manager=SimpleNamespace(
+            runtime_state_store=store,
+            runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: tid),
+        ),
         _protocol1_work_bridge=br,
         _logger=logging.getLogger("test.f3"),
     )
@@ -1456,7 +1459,7 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
         id="lead-1",
         team_id="team-1",
         is_team_lead=True,
-        task_manager=SimpleNamespace(runtime_state_store=store, resolve_root_task_id=lambda _tid: "root-1"),
+        task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-1")),
         _logger=logging.getLogger("test.f4_f6_f9"),
     )
     monkeypatch.setattr("custom_agents.access_runtime.verified_person_id", lambda _a: "person-a")
@@ -1608,11 +1611,7 @@ def test_f4_f6_f9_lead_task_query_child_scope_inbound_q_label_and_resumed_reques
         id="worker-1",
         team_id="team-1",
         is_team_lead=False,
-        task_manager=SimpleNamespace(
-            runtime_state_store=restarted_store,
-            resolve_root_task_id=lambda _tid: "root-1",
-            get_task_info=lambda tid: SimpleNamespace(header=reloaded_hdr) if tid == "w-task-1" else None,
-        ),
+        task_manager=SimpleNamespace(runtime_state_store=restarted_store, get_task_info=lambda tid: SimpleNamespace(header=reloaded_hdr) if tid == "w-task-1" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-1")),
         _protocol1_work_bridge=SimpleNamespace(
             digest_sources=lambda: {
                 "team_view_reader": SimpleNamespace(

@@ -52,7 +52,7 @@ def test_unsigned_current_task_cannot_create_an_objective(_people_and_objectives
     before = manager.objective_repository.list_objectives(limit=100, owner_agent_id=manager.durable_manager_scope_id())
     result = tool_json(create_objective(title="Unsigned", desired_outcome="x", why="y"))
     assert "no verified identity" in result["error"]
-    assert manager.get_task_plan_id(task.task_id) is None
+    assert manager.plan_coordinator.get_task_plan_id(task.task_id) is None
     assert manager.objective_repository.list_objectives(limit=100, owner_agent_id=manager.durable_manager_scope_id()) == before
 
 
@@ -72,7 +72,7 @@ def _team_timer(manager, tasks, team, *, roles: tuple[str, ...] = ("member",)) -
     run = Task(task_id="demoted_timer_run", task_type=MessageMetaType.REQUEST, problem_statement="Check team work.")
     assert manager.add_task(run, schedule.payload_header, meta, owner_person_id="usr_admin")
     _act_as(manager, run)
-    assert manager.get_task_plan_id(run.task_id) == team.current_plan_id
+    assert manager.plan_coordinator.get_task_plan_id(run.task_id) == team.current_plan_id
     return run
 
 
@@ -81,17 +81,17 @@ def test_creation_cannot_move_a_team_plan_into_personal_ownership(_people_and_ob
     manager, tasks, made = _people_and_objectives
     team = made["team"]
     run = _team_timer(manager, tasks, team, roles=roles)
-    before = manager.get_plan(team.current_plan_id).model_dump(mode="json")
+    before = manager.plan_coordinator.get_plan(team.current_plan_id).model_dump(mode="json")
     result = tool_json(create_objective(title="Personal", desired_outcome="x", why="y"))
     assert "error" in result
-    assert manager.get_plan(team.current_plan_id).model_dump(mode="json") == before
+    assert manager.plan_coordinator.get_plan(team.current_plan_id).model_dump(mode="json") == before
     # Future member work still cannot control the team's original Plan.
     manager.get_task_info(run.task_id).meta.gateway_context.task_context = signed_task_token(
         "usr_admin", team_id="team_1", roles=("member",), root_task_id=run.task_id,
     )
     cancelled = tool_json(update_execution_plan_status("cancelled", "x", plan_id=team.current_plan_id))
     assert "error" in cancelled
-    assert manager.get_plan(team.current_plan_id).status.value == "active"
+    assert manager.plan_coordinator.get_plan(team.current_plan_id).status.value == "active"
 
 
 def test_team_heartbeat_is_readable_but_only_administrators_change_it(_people_and_objectives) -> None:

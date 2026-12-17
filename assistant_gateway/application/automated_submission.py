@@ -9,7 +9,7 @@ import logging
 from access_control.ownership import request_context_id
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayIdGenerator
-from assistant_gateway.domain.protocol1_ports import (
+from ua_kernel.gateway_domain.protocol1_ports import (
     GatewayProtocol1WorkPort,
     GatewayTaskRequestDispatch,
 )
@@ -23,7 +23,7 @@ from assistant_gateway.application.session_service import (
     GatewaySessionRoute,
     GatewaySessionService,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 

@@ -13,7 +13,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from assistant_gateway.config import _INSTANCE_CONFIG_COMMENTS, StorageWarningSettings
+from runtime_settings.instance_config import _INSTANCE_CONFIG_COMMENTS, StorageWarningSettings
 from custom_transport.protocol1.contract_files import transport
 from default_values import (
     MAX_QUEUE_MESSAGE_BYTES,
@@ -232,7 +232,7 @@ def test_a_file_without_queue_settings_loads_their_defaults_and_saves_them(tmp_p
     configuration's step 14 -> 15 instead (tests/test_transport_config_migrations.py), because the
     launcher's upgrade writes the upgraded settings without saving through the model."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     path, _config = new_instance(tmp_path, "alpha", "team_a")
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))

@@ -37,11 +37,11 @@ from assistant_gateway.application.delivery_presentation import (
 )
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.ports import GatewayClock, GatewayEventOutput
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     PendingQueryRecord,
     PendingQueryStatus,
 )
-from assistant_gateway.ports.repositories import RequestRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import RequestRepository, SessionRepository
 from custom_messages.contracts.task_v1 import TaskQuery
 from custom_messages.enums import MessageMetaType
 

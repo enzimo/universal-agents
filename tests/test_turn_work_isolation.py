@@ -16,18 +16,15 @@ import pytest
 
 from custom_agents import control_runtime
 from custom_agents.person_model_runtime import active_bundle
-from custom_agents.strands_agent import UniversalAgent
 from custom_agents.strands_parts import StrandsParts
 from custom_agents.tool_loading import LoadedTools
 from custom_agents.turn_registry import running_turn_task_ids, running_turn_works
 from custom_tools.runtime_context import active_task_context, bound_task_id, task_work
+from custom_agents.turn_registry import end_turn, start_turn
 
 
 class TurnHost(SimpleNamespace):
     """The agent's own turn bookkeeping, without a model or transport."""
-
-    _set_active_execution_context = UniversalAgent._set_active_execution_context
-    _clear_active_execution_context = UniversalAgent._clear_active_execution_context
 
     def running_turn_works(self):
         return running_turn_works(self)
@@ -93,13 +90,13 @@ async def test_a_stop_reaches_only_the_turns_of_its_task_graph():
 
     async def turn(task_id: str, release: asyncio.Event) -> str:
         with task_work(task_id):
-            host._set_active_execution_context(task_id)
+            start_turn(host, task_id)
             try:
                 started[task_id].set()
                 await release.wait()
                 return "finished"
             finally:
-                host._clear_active_execution_context()
+                end_turn(host)
 
     turn_a = asyncio.create_task(turn("task-a", asyncio.Event()))
     turn_b = asyncio.create_task(turn("task-b", release_b))

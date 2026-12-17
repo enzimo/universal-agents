@@ -43,7 +43,7 @@ from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task, TaskHistoryEntry
 from custom_messages.enums import MessageMetaType, TaskHistoryImportance
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobDeleted, BlobTooLarge
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.sqlite_connection import connect_sqlite
 from storage.turn_attachments import TURN_ATTACHMENT_SUMMARY_FIELDS
 

@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from assistant_gateway import gateway as gateway_module
-from assistant_gateway.domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
+from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from tests.test_gateway_parallel_threads import _gateway as answering_gateway
 from tests.test_gateway_team_view import Reader, _gateway as hosted_gateway, _publish_when_read, member, until
 

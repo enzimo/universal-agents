@@ -60,7 +60,7 @@ from custom_messages.wire.kinds import DEFAULT_PARTITION_COUNT
 from custom_transport.nats_adapter import NatsTransportAdapter
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.blobs import BlobCorrupted, BlobNotFound, BlobOwner, sha256_unpadded
-from custom_transport.protocol1.durable_receiver import DeliveryRefused, DurableDelivery
+from protocol1_durable.durable_receiver import DeliveryRefused, DurableDelivery
 from custom_transport.protocol1.live import build_frame
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
 from storage.config import StorageSettings
@@ -200,7 +200,18 @@ class _MiniTaskManager:
             return str(info.task.parent_task_id)
         return self._parents.get(task_id)
 
-    def resolve_root_task_id(self, task_id: str) -> str:
+    @property
+    def runtime_operations_coordinator(self) -> Any:
+        return SimpleNamespace(
+            resolve_root_task_id=self._resolve_root_task_id,
+            get_turn_action_batch=lambda _batch_id: None,
+        )
+
+    @property
+    def runtime_snapshot_coordinator(self) -> Any:
+        return SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
+
+    def _resolve_root_task_id(self, task_id: str) -> str:
         cur = task_id
         while cur in self._parents and self._parents[cur] in self.task_state.tasks:
             cur = self._parents[cur]
@@ -241,9 +252,6 @@ class _MiniTaskManager:
         _ = task_id
         return None
 
-    def _persist_runtime_state(self) -> None:
-        return None
-
     def _check_queue_backlog_warning(self) -> None:
         return None
 
@@ -281,10 +289,6 @@ class _MiniTaskManager:
     def get_task_from_db(self, task_id: str, **kwargs: Any) -> Any:
         _ = kwargs
         return self._archived.get(task_id)
-
-    def get_turn_action_batch(self, batch_id: str) -> Any:
-        _ = batch_id
-        return None
 
 
 def _make_agent(
@@ -2256,8 +2260,26 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
             None,
         ),
     ]
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+    from custom_messages.wire.models import (
+        RepliedMessage as WireRepliedMessage,
+        TaskSteerBody,
+        TaskSteerBodyActionGuidance,
+    )
+
     for raw_replied, expected_decoded in decode_cases:
-        raw_frame = SimpleNamespace(
+        steer_body = TaskSteerBody.model_construct(
+            task_id="sub_codec",
+            steer_id="steer_codec_dec",
+            action=TaskSteerBodyActionGuidance.model_construct(
+                type="guidance",
+                source="lead",
+                text="Still delivered",
+                replied_message=WireRepliedMessage.model_construct(**raw_replied),
+            ),
+        )
+        raw_frame = VerifiedFrame(
+            body=steer_body,
             raw={
                 "body": {
                     "task_id": "sub_codec",
@@ -2273,6 +2295,9 @@ def test_task_steer_replied_message_uses_shared_canonical_codec(tmp_path: Path) 
             certificate=delivery.verified.certificate,
             session=delivery.verified.session,
             frame=delivery.verified.frame,
+            authority=None,
+            replay_key=ReplayKey(installation="inst", runtime="rt", membership_epoch=1, message_id="m-codec"),
+            frame_digest="0" * 64,
         )
-        decoded_case = decode_task_steer(raw_frame)  # type: ignore[arg-type]
+        decoded_case = decode_task_steer(raw_frame)
         assert decoded_case.replied_message == expected_decoded, raw_replied

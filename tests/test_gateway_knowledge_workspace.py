@@ -59,9 +59,9 @@ from knowledge_base.exporter import (
     build_export_zip_bytes,
     render_export_files,
 )
-from knowledge_base.records import KnowledgeActor, PageDraft
+from custom_messages.records.knowledge import KnowledgeActor, PageDraft
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import DEFAULT_STALE_DAYS, OPEN_NOTES_READ_LIMIT, ActorKind
+from ua_kernel.knowledge.vocabulary import DEFAULT_STALE_DAYS, OPEN_NOTES_READ_LIMIT, ActorKind
 from runtime_hosting.aiohttp import start_aiohttp_site
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.config import SqliteStorageSettings, StorageSettings
@@ -774,7 +774,7 @@ async def test_client_disconnect_during_export_render_stops_thread_and_holds_slo
 
     # Verify the real exporter honors cancel_event promptly for both Markdown and HTML.
     from knowledge_base.exporter import ExportBundle, ExportPage
-    from knowledge_base.vocabulary import KnowledgeSpace, PageStatus
+    from ua_kernel.knowledge.vocabulary import KnowledgeSpace, PageStatus
 
     sample_pages = tuple(
         ExportPage(

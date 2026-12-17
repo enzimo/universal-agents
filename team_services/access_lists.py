@@ -39,7 +39,7 @@ from custom_messages.contracts.access_v2 import (
     TargetRefV1,
 )
 from custom_messages.wire.encoding import format_timestamp
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from storage.protocol1_durable_repository import NewDurableOutboxEntry
 from storage.team_custody_repository import (
