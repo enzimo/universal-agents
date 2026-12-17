@@ -111,6 +111,18 @@ For each change, define a verification plan that matches that strategy. Generate
     - `size:XL`: under 2,500
     - `size:XXL`: 2,500 or more
 
+### Check legal compliance
+- Ensure code and features adhere to all applicable US federal and state legal requirements for US deployments. Fix technical compliance gaps in code and flag required operational steps (such as registering a DMCA agent with the U.S. Copyright Office) to the user before launch.
+- When you notice code or a planned change that may violate European laws (such as GDPR or ePrivacy), warn the user clearly and log the finding in `TODO.md` under `Deferred work` (or the project's compliance log). Do not assume you should fix European-only issues automatically unless the user asks.
+- When auditing the codebase or touching signup, frontend assets, analytics, email, billing, or user uploads, check at minimum the 6 baseline legal risks documented in `docs/legal-compliance.md`:
+  1. Missing age gate at signup (COPPA — US)
+  2. Google Fonts or similar third-party assets loaded from external servers instead of self-hosted (GDPR — Europe; warn and log only)
+  3. Session replay recording user inputs without prior consent (CIPA — US / California)
+  4. Marketing emails missing an unsubscribe link or physical postal address (CAN-SPAM — US)
+  5. Subscription renewal terms not shown clearly next to the checkout button (California Automatic Renewal Law — US)
+  6. No registered DMCA designated agent and takedown notice path for user uploads (DMCA — US)
+- See `docs/legal-compliance.md` for the full checklist, expected actions, and logging format.
+
 ### Capture durable lessons in the right place
 - Convert repeated mistakes or tricky repo-specific constraints into documentation, tests, or automation.
 - Prefer reusable system improvements over one-off reminders in task output.
