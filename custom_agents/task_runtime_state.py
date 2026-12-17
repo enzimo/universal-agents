@@ -275,6 +275,47 @@ class RuntimeOwnerIdentity:
     owner_named_agent_type: Optional[str] = None
 
 
+@dataclass(slots=True, repr=False)
+class TaskLifecycleCallbackRegistry:
+    """In-process task lifecycle callbacks owned by a TaskManager instance."""
+
+    task_archive_callbacks: list[Callable[[str, str], None]] = field(default_factory=list)
+    task_custody_confirmed_callbacks: list[Callable[[str], None]] = field(default_factory=list)
+    task_terminal_callbacks: list[Callable[[str, Any, str], None]] = field(default_factory=list)
+    task_release_callbacks: list[Callable[[str, Optional[str]], None]] = field(default_factory=list)
+
+    def add_archive_callback(self, callback: Callable[[str, str], None]) -> None:
+        if callback not in self.task_archive_callbacks:
+            self.task_archive_callbacks.append(callback)
+
+    def add_custody_confirmed_callback(self, callback: Callable[[str], None]) -> None:
+        if callback not in self.task_custody_confirmed_callbacks:
+            self.task_custody_confirmed_callbacks.append(callback)
+
+
+@dataclass(slots=True, repr=False)
+class ArchivedLineageCache:
+    """Bounded in-process cache of archive row ids for skipped duplicate archives (not persisted)."""
+
+    maxsize: int = 1024
+    _entries: dict[str, str] = field(default_factory=dict)
+
+    def remember(self, task_id: str, archive_id: str) -> None:
+        """Record ``archive_id`` for ``task_id`` and evict the oldest entry past ``maxsize``."""
+        self._entries.pop(task_id, None)
+        self._entries[task_id] = archive_id
+        while len(self._entries) > self.maxsize:
+            self._entries.pop(next(iter(self._entries)))
+
+    def lookup(self, task_id: str) -> str | None:
+        """Return the remembered ``archive_id`` for ``task_id``, if any."""
+        archive_id = self._entries.get(task_id)
+        return archive_id if isinstance(archive_id, str) and archive_id else None
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
 @dataclass(frozen=True)
 class WorkflowRuntimeState:
     """The snapshot owner coordinates these records as one persistence unit."""

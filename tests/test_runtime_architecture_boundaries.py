@@ -2784,6 +2784,73 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
         ("runtime_settings.sneaky", "access_control.decisions"),
     }
 
+    # 18. ua_kernel/agent_roles Protocol AST guard catches >10 own members, >10 combined inherited
+    #     members, and any leading-underscore private attribute or method name.
+    planted_roles = {
+        "ua_kernel/agent_roles/sneaky.py": ast.parse(
+            "from typing import Protocol\n"
+            "class TooWide(Protocol):\n"
+            "    a1: int\n    a2: int\n    a3: int\n    a4: int\n    a5: int\n"
+            "    a6: int\n    a7: int\n    a8: int\n    a9: int\n    a10: int\n    a11: int\n"
+            "class BaseSix(Protocol):\n"
+            "    b1: int\n    b2: int\n    b3: int\n    b4: int\n    b5: int\n    b6: int\n"
+            "class InheritedEleven(BaseSix, Protocol):\n"
+            "    c1: int\n    c2: int\n    c3: int\n    c4: int\n    c5: int\n"
+            "class HasPrivate(Protocol):\n"
+            "    _secret: int\n"
+            "    def _hidden(self) -> None: ...\n"
+            "class GoodRole(Protocol):\n"
+            "    ok: int\n"
+            "    def run(self) -> None: ...\n"
+        )
+    }
+    role_violations = _find_ua_kernel_agent_role_protocol_violations(planted_roles)
+    assert any("TooWide" in item and "11" in item for item in role_violations), role_violations
+    assert any("InheritedEleven" in item and "11" in item for item in role_violations), role_violations
+    assert any("HasPrivate._secret" in item for item in role_violations), role_violations
+    assert any("HasPrivate._hidden" in item for item in role_violations), role_violations
+    assert not any("GoodRole" in item for item in role_violations), role_violations
+
+    # 19. Removed agent-context private-name guard catches attribute access, getattr/hasattr/setattr,
+    #     monkeypatch.setattr, patch.object, object.__setattr__, and fake-constructor kwargs on ANY receiver,
+    #     while respecting unrelated-class (rel_path, name) allowlist entries.
+    planted_removed = ast.parse(
+        "def f(lead, hosted, monkeypatch):\n"
+        "    a = lead._protocol1_work_bridge\n"
+        "    b = getattr(hosted.agent, '_protocol1_work_bridge', None)\n"
+        "    c = hasattr(lead, '_should_exit')\n"
+        "    setattr(lead, '_conversation_store', None)\n"
+        "    object.__setattr__(lead, '_agent_host', None)\n"
+        "    monkeypatch.setattr(lead, '_runtime_loop', None)\n"
+        "    patch.object(lead, '_joined', None)\n"
+        "    x = SimpleNamespace(_strands_agent=None)\n"
+        "    y = MagicMock(_schedule_store=None)\n"
+        "    z = stand_in_agent(_worker_launch=None)\n"
+        "    ok = lead._allowed_unrelated\n"
+        "    return a, b, c, x, y, z, ok\n"
+    )
+    removed_hits = _find_removed_agent_context_private_name_violations(
+        planted_removed,
+        "custom_agents/sneaky.py",
+        frozenset(
+            {
+                "_protocol1_work_bridge",
+                "_should_exit",
+                "_conversation_store",
+                "_agent_host",
+                "_runtime_loop",
+                "_joined",
+                "_strands_agent",
+                "_schedule_store",
+                "_worker_launch",
+                "_allowed_unrelated",
+            }
+        ),
+        allowed_pairs=frozenset({("custom_agents/sneaky.py", "_allowed_unrelated")}),
+    )
+    assert len(removed_hits) == 10, removed_hits
+    assert not any("_allowed_unrelated" in item for item in removed_hits), removed_hits
+
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
     {
@@ -3309,3 +3376,371 @@ def test_removed_universal_agent_forwarders_are_not_referenced() -> None:
     assert not test_violations, "Removed UniversalAgent forwarders assigned on agent handles in tests:\n" + "\n".join(
         test_violations
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 3A: ua_kernel/agent_roles Protocol AST guard & removed private-name guard
+# ---------------------------------------------------------------------------
+
+_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS = 10
+_REQUIRED_UA_KERNEL_AGENT_ROLE_PROTOCOLS: frozenset[str] = frozenset(
+    {
+        "AgentIdentity",
+        "AgentSettingsView",
+        "AgentStores",
+        "PendingWorkState",
+        "TurnExecutionState",
+        "StrandsRuntimeParts",
+        "Protocol1Collaborators",
+        "ScheduleSettingsView",
+        "TaskLookup",
+        "TaskQueueStats",
+        "TaskStatePredicates",
+        "TaskCommands",
+        "TaskPlanLinks",
+        "TaskLifecycleCallbacks",
+        "HostRuntime",
+    }
+)
+
+
+def _is_protocol_class(node: ast.ClassDef) -> bool:
+    for base in node.bases:
+        rendered = ast.unparse(base)
+        if rendered == "Protocol" or rendered.endswith(".Protocol") or rendered.startswith(("Protocol[", "typing.Protocol[")):
+            return True
+    return False
+
+
+def _direct_class_member_names(cls_node: ast.ClassDef) -> list[tuple[str, int]]:
+    members: list[tuple[str, int]] = []
+    seen: set[str] = set()
+    for stmt in cls_node.body:
+        name: str | None = None
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            name = stmt.name
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            name = stmt.target.id
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id not in seen:
+                    seen.add(target.id)
+                    members.append((target.id, stmt.lineno))
+            continue
+        if name is not None and name not in seen:
+            seen.add(name)
+            members.append((name, stmt.lineno))
+    return members
+
+
+def _find_ua_kernel_agent_role_protocol_violations(
+    trees_by_rel: dict[str, ast.AST],
+) -> list[str]:
+    """Enforce <=10 combined members (own + inherited) and zero leading-underscore private names."""
+    classes: dict[str, tuple[str, ast.ClassDef]] = {}
+    for rel, tree in sorted(trees_by_rel.items()):
+        for node in getattr(tree, "body", ()):
+            if isinstance(node, ast.ClassDef):
+                classes[node.name] = (rel, node)
+
+    def _combined_members(cls_name: str, visiting: set[str]) -> set[str]:
+        if cls_name in visiting or cls_name not in classes:
+            return set()
+        visiting.add(cls_name)
+        _, cls_node = classes[cls_name]
+        members = {name for name, _ in _direct_class_member_names(cls_node)}
+        for base in cls_node.bases:
+            base_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+            if base_name and base_name in classes:
+                members |= _combined_members(base_name, visiting)
+        visiting.discard(cls_name)
+        return members
+
+    violations: list[str] = []
+    for rel, tree in sorted(trees_by_rel.items()):
+        for node in getattr(tree, "body", ()):
+            if not isinstance(node, ast.ClassDef) or not _is_protocol_class(node):
+                continue
+            for member_name, lineno in _direct_class_member_names(node):
+                if member_name.startswith("_") and not member_name.startswith("__"):
+                    violations.append(
+                        f"{rel}:{lineno} Protocol {node.name}.{member_name} uses a leading-underscore private name"
+                    )
+            combined = _combined_members(node.name, set())
+            if len(combined) > _MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS:
+                violations.append(
+                    f"{rel}:{node.lineno} Protocol {node.name} has {len(combined)} combined members "
+                    f"(max {_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS}): {sorted(combined)}"
+                )
+    return violations
+
+
+def test_ua_kernel_agent_role_protocols_stay_narrow_and_public() -> None:
+    """Every Protocol under ua_kernel/agent_roles/ has <=10 combined members and zero private names."""
+    role_dir = REPO_ROOT / "ua_kernel" / "agent_roles"
+    assert role_dir.is_dir(), "ua_kernel/agent_roles/ package missing"
+    trees_by_rel = {
+        path.relative_to(REPO_ROOT).as_posix(): _parsed_ast(path)
+        for path in sorted(role_dir.rglob("*.py"))
+    }
+    defined_protocols = {
+        node.name
+        for tree in trees_by_rel.values()
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and _is_protocol_class(node)
+    }
+    missing = sorted(_REQUIRED_UA_KERNEL_AGENT_ROLE_PROTOCOLS - defined_protocols)
+    assert not missing, f"Required ua_kernel/agent_roles Protocol(s) missing: {missing}"
+    violations = _find_ua_kernel_agent_role_protocol_violations(trees_by_rel)
+    assert violations == [], "ua_kernel/agent_roles Protocol violation(s):\n" + "\n".join(violations)
+
+
+# Full Phase 3A catalog of 122 distinct private names being replaced across
+# UniversalAgent (107), TaskManager (9), AgentProcessHost (4), and dynamically
+# attached Protocol 1 attributes (_agent_host, _protocol1_work_bridge,
+# _protocol1_custody_coordinator).
+_PHASE3A_ALL_PRIVATE_NAMES: frozenset[str] = frozenset(
+    {
+        "_adopt_agent_id",
+        "_agent_host",
+        "_agent_id_by_name",
+        "_agent_row_prune_after",
+        "_agent_state_store",
+        "_ambiguous_team_names",
+        "_apply_task_processing_result",
+        "_archived_lineage_ids",
+        "_build_history_entry",
+        "_build_team_routing_prompt_context",
+        "_can_continue_pending_work",
+        "_check_and_process_next_task",
+        "_check_queue_backlog_warning",
+        "_configure_model",
+        "_configure_model_for_profile",
+        "_configured_model_id",
+        "_configured_model_provider",
+        "_consume_stop_reason",
+        "_consumed_task_steering_ids",
+        "_context_debug_dump_plugin",
+        "_context_engine",
+        "_continue_pending_work",
+        "_conversation_artifact_offloader",
+        "_conversation_compactor",
+        "_conversation_store",
+        "_conversation_summary_generator",
+        "_create_strands_agent",
+        "_custody_release",
+        "_db_path",
+        "_decided_access_check_after",
+        "_dispatch_deferred_envelope",
+        "_drain_due_turn_action_outbox",
+        "_drain_started",
+        "_ensure_nats_transport_adapter",
+        "_ensure_request_timezone",
+        "_ensure_schedule_store",
+        "_execution_lanes",
+        "_execution_scope",
+        "_finalize_conversation_turn",
+        "_get_top_level_task_id",
+        "_handle_after_action_report",
+        "_handle_secure_credential_collection_result",
+        "_handle_task_request",
+        "_interrupted_turn_sessions",
+        "_joined",
+        "_knowledge_repository",
+        "_lead_steering_coordinator",
+        "_lease_loss_wind_down",
+        "_liveness_observation",
+        "_local_team_runtime",
+        "_logger",
+        "_mcp_server_failures",
+        "_memory_graph_degraded_reason",
+        "_memory_graph_repository",
+        "_memory_review_store",
+        "_new_strands_parts",
+        "_notify_context_after_turn",
+        "_on_host_loop",
+        "_orphaned_work_check_after",
+        "_orphaned_work_takeovers",
+        "_owned_tasks",
+        "_parallel_lanes",
+        "_parse_iso_timestamp",
+        "_pending_interrupt_responses",
+        "_pending_proactive_task_steering",
+        "_pending_work_failures",
+        "_pending_work_requested",
+        "_pending_work_retry",
+        "_pending_work_task",
+        "_pending_work_timers",
+        "_persistent_model_capabilities",
+        "_person_models",
+        "_pinned_memory_repository",
+        "_pool_draining",
+        "_pool_missing_consumers_in_row",
+        "_pool_rate_limited_types",
+        "_pool_refusals_in_row",
+        "_pool_wait_started_at",
+        "_processed_task_steering_ids",
+        "_protocol1_custody_coordinator",
+        "_protocol1_work_bridge",
+        "_provider_cooldown",
+        "_provider_cooldown_until",
+        "_queue_pressure_notifications",
+        "_rebuild_runtime_llm_components",
+        "_recovery_retry_deadline_seconds",
+        "_refresh_self_agent_state",
+        "_refresh_skills_plugins",
+        "_report_record_state",
+        "_resolved_context_window_tokens",
+        "_resolved_max_tool_calls_per_task",
+        "_resume_interrupted_task_turn",
+        "_resume_parent_task_if_ready",
+        "_running_turns",
+        "_runtime_coordinator",
+        "_runtime_loop",
+        "_runtime_resume_directive",
+        "_schedule_after_action_report_batch_review",
+        "_schedule_provider_cooldown_retry",
+        "_schedule_store",
+        "_scheduler_wake",
+        "_send_task_error_response",
+        "_should_exit",
+        "_skill_catalog_runtime_state",
+        "_skills_fingerprint",
+        "_start_parallel_lanes",
+        "_started_at",
+        "_stop",
+        "_stop_reasons_by_task_id",
+        "_stop_reply_owner_counts",
+        "_strands_agent",
+        "_strands_generation",
+        "_strands_model",
+        "_strands_parts",
+        "_take_main_slot",
+        "_task_archive_callbacks",
+        "_task_custody_confirmed_callbacks",
+        "_untracked_subtask_warnings",
+        "_worker_hold_registry",
+        "_worker_launch",
+        "_worker_pool_snapshot",
+        "_worker_ready",
+    }
+)
+
+# Names not yet migrated in the current checkpoint; shrinks per checkpoint to empty by Checkpoint 5.
+_FROZEN_PENDING_MIGRATION_PRIVATE_NAMES: frozenset[str] = _PHASE3A_ALL_PRIVATE_NAMES
+
+# Exact shrink-only (rel_path, name) allowlist for unrelated classes sharing generic private names
+# such as _logger, _stop, or _db_path once those names leave _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES.
+_FROZEN_UNRELATED_PRIVATE_NAME_USES: frozenset[tuple[str, str]] = frozenset()
+
+
+def _find_removed_agent_context_private_name_violations(
+    tree: ast.AST,
+    rel_path: str,
+    removed_names: frozenset[str],
+    *,
+    allowed_pairs: frozenset[tuple[str, str]] = frozenset(),
+    seen_allowed: set[tuple[str, str]] | None = None,
+) -> list[str]:
+    """Flag removed agent/manager/host private names on ANY receiver in prod or tests (C01)."""
+    if not removed_names:
+        return []
+    violations: list[str] = []
+
+    def _record(name: str, lineno: int, detail: str) -> None:
+        if (rel_path, name) in allowed_pairs:
+            if seen_allowed is not None:
+                seen_allowed.add((rel_path, name))
+            return
+        violations.append(f"{rel_path}:{lineno} {detail}")
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in removed_names:
+            _record(node.attr, node.lineno, f"accesses removed private attribute .{node.attr}")
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"getattr", "hasattr", "setattr"}
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value in removed_names
+            ):
+                _record(
+                    node.args[1].value,
+                    node.lineno,
+                    f"{node.func.id}(..., {node.args[1].value!r}) references removed private name",
+                )
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in {"setattr", "__setattr__", "object"}
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value in removed_names
+            ):
+                _record(
+                    node.args[1].value,
+                    node.lineno,
+                    f".{node.func.attr}(..., {node.args[1].value!r}) references removed private name",
+                )
+            elif (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "patch"
+                and len(node.args) >= 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value in removed_names
+            ):
+                _record(
+                    node.args[1].value,
+                    node.lineno,
+                    f"patch(..., {node.args[1].value!r}) references removed private name",
+                )
+            else:
+                ctor = _is_test_fake_constructor_call(node)
+                if ctor is not None:
+                    for kw in node.keywords:
+                        if kw.arg and kw.arg in removed_names:
+                            _record(
+                                kw.arg,
+                                node.lineno,
+                                f"{ctor}({kw.arg}=...) stubs removed private name",
+                            )
+    return violations
+
+
+def test_removed_agent_context_private_names_are_not_referenced() -> None:
+    """Removed Phase 3A private names stay unreferenced across prod and tests on any receiver (C01)."""
+    assert _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES <= _PHASE3A_ALL_PRIVATE_NAMES
+    removed_names = _PHASE3A_ALL_PRIVATE_NAMES - _FROZEN_PENDING_MIGRATION_PRIVATE_NAMES
+    if not removed_names:
+        assert _FROZEN_UNRELATED_PRIVATE_NAME_USES == frozenset()
+        return
+
+    prefilter = _compile_forwarder_prefilter(removed_names)
+    violations: list[str] = []
+    seen_allowed: set[tuple[str, str]] = set()
+    scan_paths = sorted(
+        set(_production_module_map().values()) | set((REPO_ROOT / "tests").rglob("*.py"))
+    )
+    for path in scan_paths:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel == "tests/test_runtime_architecture_boundaries.py":
+            continue
+        if not prefilter.search(path.read_text(encoding="utf-8")):
+            continue
+        violations.extend(
+            _find_removed_agent_context_private_name_violations(
+                _parsed_ast(path),
+                rel,
+                removed_names,
+                allowed_pairs=_FROZEN_UNRELATED_PRIVATE_NAME_USES,
+                seen_allowed=seen_allowed,
+            )
+        )
+    assert not violations, "Removed agent-context private name(s) still referenced:\n" + "\n".join(
+        violations
+    )
+    stale = sorted(_FROZEN_UNRELATED_PRIVATE_NAME_USES - seen_allowed)
+    assert not stale, f"Stale _FROZEN_UNRELATED_PRIVATE_NAME_USES entries — remove: {stale}"
