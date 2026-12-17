@@ -45,12 +45,14 @@ from knowledge_base.export_links import (
     protect_table_wikilinks,
     resolve_redirect_target,
 )
+from knowledge_base.text import link_targets
 from ua_kernel.knowledge.vocabulary import KnowledgeSpace, PageStatus
 from visual_language import (
     ComponentValidationError,
     YamlSubsetError,
     load_registry,
     parse_component_yaml,
+    parse_front_matter,
     render_component_html,
     strip_front_matter,
 )
@@ -574,6 +576,24 @@ def render_markdown_to_static_html(
     return _MD_RENDERER.render(source, env)
 
 
+def _page_backlink_targets(
+    page: ExportPage,
+    stripped_body: str,
+    page_layout: MarkdownBlockLayout | None,
+) -> list[PageTarget]:
+    """Return every backlink target referenced by ``page``, including leading front matter (C31)."""
+
+    targets: list[PageTarget] = []
+    parsed_fm = parse_front_matter(page.body)
+    if parsed_fm.has_front_matter and "[[" in parsed_fm.raw_front_matter:
+        targets.extend(link_targets(page.space, parsed_fm.raw_front_matter))
+    targets.extend(
+        (link.target_space, link.target_slug)
+        for link in extract_wikilinks(page.space, stripped_body, layout=page_layout)
+    )
+    return targets
+
+
 def _compute_backlinks(
     bundle: ExportBundle,
     html_paths: Mapping[PageTarget, str],
@@ -593,10 +613,10 @@ def _compute_backlinks(
             if stripped_bodies is not None and source_key in stripped_bodies
             else strip_front_matter(page.body)
         )
-        for link in extract_wikilinks(page.space, page_body, layout=page_layout):
+        for target in _page_backlink_targets(page, page_body, page_layout):
             resolved = resolve_redirect_target(
                 page.space,
-                (link.target_space, link.target_slug),
+                target,
                 bundle.redirects,
             )
             if resolved == source_key or resolved in seen_targets or resolved not in html_paths:

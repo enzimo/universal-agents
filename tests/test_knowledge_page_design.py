@@ -606,18 +606,48 @@ def test_knowledge_service_keeps_legacy_unreadable_front_matter_editable_and_not
     assert "Embedded images count toward the page limit" in exc_info.value.message
 
 
-def test_knowledge_text_link_extraction_ignores_front_matter() -> None:
+def test_knowledge_text_link_extraction_preserves_front_matter_links(tmp_path: Path) -> None:
+    """C31: Links written inside front matter keep counting as links (the old rule).
+
+    Stored rows, backlinks, Wiki Health, offline HTML backlinks, and team transfer
+    validation all agree without an upgrade step, while rendered display hides the
+    front-matter block.
+    """
     from knowledge_base.text import link_targets, parse_links, written_links
     from ua_kernel.knowledge.vocabulary import KnowledgeSpace
 
     body = (
         "---\n"
-        "related: \"[[front-matter-only]]\"\n"
+        "related: \"[[team/release-process]]\"\n"
+        "owner: Platform\n"
         "design:\n"
         "  style: studio\n"
         "---\n\n"
-        "Real link to [[release-process]].\n"
+        "See the runbook.\n"
     )
-    assert parse_links(body) == ["release-process"]
-    assert written_links(body) == [("release-process", "release-process")]
+    assert parse_links(body) == ["team/release-process"]
+    assert written_links(body) == [("team/release-process", "team/release-process")]
     assert link_targets(KnowledgeSpace.TEAM, body) == ((KnowledgeSpace.TEAM, "release-process"),)
+    assert strip_front_matter(body) == "See the runbook.\n"
+
+    from knowledge_base.service import DraftInput
+    from tests.knowledge_support import person as make_person
+
+    service = _make_knowledge_service(tmp_path)
+    alice = make_person("person_alice")
+    service.write(
+        alice,
+        "team/release-process",
+        DraftInput(title="Release Process", body="Steps to ship."),
+    )
+    source = service.write(
+        alice,
+        "team/deploy-notes",
+        DraftInput(title="Deploy Notes", body=body),
+    ).page
+    assert source is not None
+    assert [(link.space, link.slug, link.exists) for link in service.page_links(source, source.body)] == [
+        ("team", "release-process", True)
+    ]
+    target_detail = service.read(alice, "team/release-process")
+    assert [backlink.slug for backlink in target_detail.backlinks] == ["deploy-notes"]

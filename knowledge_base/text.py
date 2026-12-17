@@ -17,10 +17,9 @@ import hashlib
 import re
 import unicodedata
 
-from ua_kernel.knowledge.vocabulary import KnowledgeSpace
-from visual_language.design import strip_front_matter
+from ua_kernel.knowledge.vocabulary import KNOWLEDGE_SLUG_MAX_CHARS, KnowledgeSpace
 
-SLUG_MAX_CHARS = 80
+SLUG_MAX_CHARS = KNOWLEDGE_SLUG_MAX_CHARS
 _SLUG_SEPARATORS_RE = re.compile(r"[^a-z0-9]+")
 _LINK_RE = re.compile(r"\[\[([^\[\]|\n]{1,200})(?:\|[^\[\]\n]{0,200})?\]\]")
 _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
@@ -42,10 +41,15 @@ def slugify(value: str) -> str:
 
 
 def written_links(body: str) -> list[tuple[str, str]]:
-    """Each distinct ``[[link]]`` target as written (before any ``|label``) and as ``parse_links`` names it."""
+    """Each distinct ``[[link]]`` target as written (before any ``|label``) and as ``parse_links`` names it.
+
+    Links written inside leading YAML front matter (for example ``related: "[[team/release]]"``)
+    continue to count as links so stored rows, backlinks, Wiki Health, and team transfer imports
+    remain consistent across upgrades.
+    """
 
     found: dict[str, str] = {}
-    for raw in _LINK_RE.findall(strip_front_matter(body or "")):
+    for raw in _LINK_RE.findall(body or ""):
         written = raw.strip()
         named = parse_links(f"[[{written}]]")
         if written not in found and named:
@@ -54,10 +58,14 @@ def written_links(body: str) -> list[tuple[str, str]]:
 
 
 def parse_links(body: str) -> list[str]:
-    """Link targets in order of first appearance, as ``slug`` or ``team/slug``."""
+    """Link targets in order of first appearance, as ``slug`` or ``team/slug``.
+
+    Preserves links written inside leading YAML front matter for compatibility
+    with existing stored link rows and team transfer validation.
+    """
 
     targets: list[str] = []
-    for raw in _LINK_RE.findall(strip_front_matter(body or "")):
+    for raw in _LINK_RE.findall(body or ""):
         target = raw.strip()
         prefix = ""
         if "/" in target:

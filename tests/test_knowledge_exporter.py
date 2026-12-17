@@ -2028,9 +2028,10 @@ def test_static_html_export_strips_design_front_matter_and_renders_ua_components
     page_html = files["pages/team/editorial-note.html"].decode("utf-8")
     target_html = files["pages/team/target-page.html"].decode("utf-8")
 
-    # Design front matter is never displayed as text.
+    # Design and metadata front matter are never displayed as text.
     assert "style: editorial" not in page_html
     assert "accent: vermilion" not in page_html
+    assert "related:" not in page_html
     # Valid ua-callout and ua-figure render cleanly; offline figure emits no <img> under img-src 'none'.
     assert 'data-vl-component="callout"' in page_html
     assert "Offline safe" in page_html
@@ -2039,8 +2040,9 @@ def test_static_html_export_strips_design_front_matter_and_renders_ua_components
     assert "<img" not in page_html.lower()
     # Unknown ua-* block falls back cleanly to an escaped code block.
     assert "falls back to code block" in page_html
-    # Front-matter [[target-page]] did not create a spurious backlink on target-page.
-    assert "Editorial Note" not in target_html
+    # C31: Front-matter [[target-page]] still counts as a backlink on target-page
+    # while staying hidden in editorial-note's rendered HTML.
+    assert "Editorial Note" in target_html
 
 
 def test_static_html_export_renders_checklist_and_status_in_text_with_valid_css_parts() -> None:

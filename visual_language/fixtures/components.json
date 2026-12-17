@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "sanitizer_note": "In /knowledge (checkpoint 6c), sanitizer.mjs must keep ALLOW_ARIA_ATTR false globally and allowlist only aria-hidden=\"true\" on elements carrying data-vl-part=\"mark\" (checklist marks), then compare expected_html after sanitizing (C32).",
   "valid_cases": [
     {
       "id": "callout-warning-escaped",

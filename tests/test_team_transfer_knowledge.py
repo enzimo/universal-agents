@@ -208,3 +208,49 @@ def test_knowledge_longer_than_inline_limit_travels_whole(tmp_path: Path) -> Non
         "knowledge_pages": 2, "knowledge_revisions": 3, "knowledge_notes": 1, "knowledge_contributions": 1,
     }
     assert imported == exported
+
+
+def test_knowledge_transfer_accepts_links_written_only_in_front_matter(tmp_path: Path) -> None:
+    """C31: Links written only inside leading YAML front matter still export and import cleanly."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    config_path = _old_instance(tmp_path)
+    source_store = create_knowledge_repository(GatewayInstanceConfig.load(config_path).manager_storage_settings)
+    source = KnowledgeService(source_store, settings=KnowledgeSettings())
+    system = _actor("sys_fm")
+
+    source.write(system, "team/release-process", DraftInput(title="Release Process", body="Steps to ship."))
+    deploy_page = source.write(
+        system,
+        "team/deploy-notes",
+        DraftInput(
+            title="Deploy Notes",
+            body=(
+                "---\n"
+                "related: \"[[team/release-process]]\"\n"
+                "owner: Platform\n"
+                "---\n\n"
+                "See the runbook.\n"
+            ),
+        ),
+    ).page
+    assert deploy_page is not None
+
+    plan, target = _transfer(tmp_path, config_path)
+    deploy_records = {
+        item.key: item
+        for item in plan.records
+        if item.section == "knowledge" and deploy_page.page_id in item.key
+    }
+    assert deploy_records, "Expected page and link records for deploy-notes"
+    assert any(key.startswith("link/") for key in deploy_records), list(deploy_records)
+    assert all(item.outcome is RecordOutcome.IMPORT for item in deploy_records.values()), [
+        (item.key, item.outcome, item.reason) for item in deploy_records.values()
+    ]
+
+    target_store = create_knowledge_repository(
+        GatewayInstanceConfig.load(target / "instance_config.yaml").manager_storage_settings
+    )
+    target_service = KnowledgeService(target_store, settings=KnowledgeSettings())
+    imported_target = target_service.read(system, "team/release-process")
+    assert [backlink.slug for backlink in imported_target.backlinks] == ["deploy-notes"]
