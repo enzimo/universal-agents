@@ -1,33 +1,39 @@
-"""Pure bundled-NATS configuration constants, store-dir resolution, monitoring probe, and startup-log parsing.
+"""Bundled-NATS configuration constants, store-dir resolution, and startup-log parsing.
 
 Extracted from ``docker.nats_service`` so lower-layer packages
 (``assistant_gateway.storage_capacity``, ``instance_upgrades.*``,
 ``team_transfer.operator_secrets``) never import ``docker`` while OS subprocess
-spawning and supervision stay in ``docker/nats_service.py`` (A4).
+spawning and supervision stay in ``docker/nats_service.py`` (A4) and the loopback
+``/varz`` monitoring probe lives in ``custom_transport/bundled_nats_monitor.py``.
 """
 
 from __future__ import annotations
 
-import http.client
-import io
-import json
 import logging
 import os
 import re
-import socket
-import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import NamedTuple
 
 INTERNAL_NATS_HOST = "127.0.0.1"
 INTERNAL_NATS_PORT = 4222
 INTERNAL_NATS_MONITOR_PORT = 8222
-MONITOR_TIMEOUT_SECONDS = 2.0
-MONITOR_REPLY_LIMIT_BYTES = 1 << 20
 LOCAL_NATS_ENABLED_ENV = "TEAM_LOCAL_NATS_ENABLED"
 NATS_URL_ENV = "NATS_URL"
 NATS_SERVERS_ENV = "NATS_SERVERS"
+# The bundled server's JetStream store folder (its ``-sd``), which ``docker.nats_service.start_local_nats``,
+# and nothing else, sets in the environment it is given, the one the runtime's processes get. The
+# bundled server sets no max_file_store, so at each start it takes three quarters of the free
+# space on that folder's disk, plus three quarters of what its streams already store there, as
+# its room, and the Status page measures that disk (``assistant_gateway.storage_capacity``). A hand-off
+# to child processes, not a setting: both launchers call ``start_local_nats``
+# (``docker/launch_headless.py``, and the bundle's ``docker/run_bundle.py``, which then hands the
+# headless launcher TEAM_LOCAL_NATS_ENABLED=false), so it is the one place that knows the server is
+# the bundled one and where its store is. A value from team.env, or from the bundle container's own
+# environment, is dropped (``docker.nats_service.drop_supplied_bundled_store_dir``). A headless
+# launcher started directly cannot tell a value its container set from one the bundle handed it, so
+# ``bundled_nats_store_dir`` accepts one only beside the bundled server's address; its own start of
+# the server replaces any value. The ``_DIR`` ending keeps it clear of the secret-name check.
 BUNDLED_NATS_STORE_DIR_ENV = "TEAM_BUNDLED_NATS_STORE_DIR"
 
 NATS_LISTENING_MARKER = "Listening for client connections on"
@@ -63,7 +69,15 @@ def bundled_nats_store_dir(
     *,
     logger: logging.Logger | None = None,
 ) -> Path | None:
-    """The bundled NATS server's store folder when this process uses that server; None otherwise."""
+    """The bundled NATS server's store folder when this process uses that server; None otherwise.
+
+    The folder counts only beside the bundled server's own address in both NATS_URL and
+    NATS_SERVERS, which both launchers set when they start that server. A folder beside any
+    other address, or one that is not an absolute path, is ignored with a warning, so the
+    Status page never measures a folder the server it uses does not keep its store in. The
+    addresses are not logged: an operator's address can carry a password. Absent, it gives
+    None without a log line; the caller says once that the room is not checked.
+    """
 
     raw = str(env.get(BUNDLED_NATS_STORE_DIR_ENV) or "").strip()
     if not raw:
@@ -88,80 +102,16 @@ def bundled_nats_store_dir(
     return None
 
 
-class RunningRoom(NamedTuple):
-    """The bundled server's room as it runs and what its streams store, from one ``/varz`` reply."""
-
-    room: int
-    stored: int
-
-
-def _varz_bytes(jetstream: object, part: str, key: str) -> int:
-    section = jetstream.get(part) if isinstance(jetstream, dict) else None
-    value = section.get(key) if isinstance(section, dict) else None
-    if type(value) is not int or value < 0:  # a JSON true is refused too
-        raise ValueError(f"the monitoring endpoint reports no jetstream.{part}.{key} (got {value!r})")
-    return value
-
-
-class _ReadReply:
-    """A reply already read in full, in the shape ``http.client.HTTPResponse`` reads from."""
-
-    def __init__(self, raw: bytes) -> None:
-        self._raw = raw
-
-    def makefile(self, *_args: object, **_kwargs: object) -> io.BytesIO:
-        return io.BytesIO(self._raw)
-
-
-def _time_left(deadline: float) -> float:
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise TimeoutError("the monitoring endpoint did not finish its reply in time")
-    return left
-
-
-def _monitor_get(port: int, path: str, *, timeout: float) -> bytes:
-    deadline = time.monotonic() + timeout
-    raw = bytearray()
-    with socket.create_connection((INTERNAL_NATS_HOST, port), timeout=timeout) as connection:
-        connection.settimeout(_time_left(deadline))
-        connection.sendall(
-            f"GET {path} HTTP/1.1\r\nHost: {INTERNAL_NATS_HOST}:{port}\r\nConnection: close\r\n\r\n".encode("ascii")
-        )
-        while True:
-            connection.settimeout(_time_left(deadline))
-            chunk = connection.recv(65536)
-            if not chunk:
-                break
-            raw += chunk
-            if len(raw) > MONITOR_REPLY_LIMIT_BYTES:
-                raise OSError(f"the monitoring endpoint's reply is longer than {MONITOR_REPLY_LIMIT_BYTES} bytes")
-    response = http.client.HTTPResponse(_ReadReply(bytes(raw)), method="GET")  # type: ignore[arg-type]
-    try:
-        response.begin()
-        body = response.read()
-    except http.client.HTTPException as exc:
-        raise OSError(f"the monitoring endpoint's reply is not valid HTTP: {type(exc).__name__}: {exc}") from exc
-    if response.status != 200:
-        raise OSError(f"the monitoring endpoint answered {response.status} {response.reason}")
-    return body
-
-
-def bundled_running_room(port: int | None = None, *, timeout: float = MONITOR_TIMEOUT_SECONDS) -> RunningRoom:
-    """The bundled server's room as it runs and what its streams store, from its loopback ``/varz``."""
-
-    reply = json.loads(
-        _monitor_get(INTERNAL_NATS_MONITOR_PORT if port is None else port, "/varz", timeout=timeout)
-    )
-    jetstream = reply.get("jetstream") if isinstance(reply, dict) else None
-    return RunningRoom(
-        room=_varz_bytes(jetstream, "config", "max_storage"),
-        stored=_varz_bytes(jetstream, "stats", "storage"),
-    )
-
-
 def read_nats_startup_output(startup_log_path: Path, offset: int, pid: int) -> str:
-    """Read lines written by ``pid`` from ``startup_log_path`` starting at byte ``offset``."""
+    """The lines the server of this start wrote to the startup log every start appends to.
+
+    The offset drops what earlier starts wrote. A start of the same instance that overlaps
+    this one appends to the file at the same time, so its server's ready or "address
+    already in use" lines can follow the offset too. nats-server begins every log line
+    with ``[<pid>] ``, so only the lines of this start's server count. Lines without the
+    prefix (an error printed before the server's logger starts) matter only once the
+    server has exited, and that message carries the whole log tail.
+    """
 
     prefix = f"[{pid}] "
     with startup_log_path.open("rb") as log:
@@ -176,16 +126,12 @@ __all__ = [
     "INTERNAL_NATS_MONITOR_PORT",
     "INTERNAL_NATS_PORT",
     "LOCAL_NATS_ENABLED_ENV",
-    "MONITOR_REPLY_LIMIT_BYTES",
-    "MONITOR_TIMEOUT_SECONDS",
     "NATS_LISTENING_MARKER",
     "NATS_PORT_TAKEN_RE",
     "NATS_READY_MARKER",
     "NATS_SERVERS_ENV",
     "NATS_URL_ENV",
-    "RunningRoom",
     "bundled_nats_store_dir",
-    "bundled_running_room",
     "env_bool",
     "local_nats_enabled_from_env",
     "local_nats_url",

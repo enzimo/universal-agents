@@ -1444,12 +1444,6 @@ class LLMTurnExecutor:
         ]
         return any(marker in text for marker in markers)
 
-    def _is_provider_overload_error(self, error: BaseException) -> bool:
-        return classify_provider_error(error).overload
-
-    def _is_provider_connectivity_error(self, error: BaseException) -> bool:
-        return classify_provider_error(error).connectivity
-
     def _configured_provider_endpoint_host(self) -> Optional[str]:
         if str(self.settings.model_provider or "").strip().lower() != "litellm":
             return None

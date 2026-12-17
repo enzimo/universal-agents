@@ -920,7 +920,7 @@ def test_bundle_closes_postgres_pools_after_id_check_and_before_stopping_postgre
 
     events: list[str] = []
     monkeypatch.setattr(pg_conn, "close_postgres_pools", lambda *_a, **_kw: events.append("close_pools"))
-    monkeypatch.setattr(run_bundle_module, "check_due", lambda *_a, **_kw: True)
+    monkeypatch.setattr("instance_upgrades.protocol1_ids.check_due", lambda *_a, **_kw: True)
     monkeypatch.setattr(run_bundle_module, "ensure_instance_config_ready_for_headless_launch", lambda *_a, **_kw: None)
 
     # 1. check_ids_then_upgrade_config closes pools on normal completion when due.

@@ -91,7 +91,7 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.status_v1 import StatusSeverity
 from custom_transport.nats_adapter import JetStreamAccountUsage, NatsTransportAdapter, NatsTransportConfig
 from custom_transport.jetstream_account import BUNDLED_STORAGE_SHARE, request_account_info
-from ua_kernel.nats_service_config import (
+from custom_transport.bundled_nats_monitor import (
     RunningRoom,
     bundled_running_room,
 )

@@ -1,4 +1,4 @@
-"""The bundled NATS server's room as it runs and what its streams store, read from its monitoring endpoint (docker.nats_service).
+"""The bundled NATS server's room as it runs and what its streams store, read from its monitoring endpoint (custom_transport.bundled_nats_monitor).
 
 The server takes its room once, when it starts, so the Status page reads these figures to tell
 whether the server refuses new streams or new messages now (assistant_gateway.storage_capacity).
@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from ua_kernel.nats_service_config import (
+from custom_transport.bundled_nats_monitor import (
     MONITOR_REPLY_LIMIT_BYTES,
     RunningRoom,
     bundled_running_room,

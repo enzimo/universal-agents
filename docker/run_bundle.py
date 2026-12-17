@@ -47,22 +47,19 @@ from docker.launch_headless import (
     validate_runtime_layout,
 )
 from env_secrets import PROCESS_POSTGRES, environment_for, materialize_secret_file_envs
-from instance_upgrades.nats_auth_cleanup import (
-    cleanup_bundled_nats_auth_env_file,
-    inspect_early_nats_auth,
-    precheck_early_nats_auth,
-    strip_bundled_ambient_nats_auth_env,
+from instance_upgrades.registry import (
+    default_upgrade_registry,
+    load_saved_config_for_protocol1_check,
+    precheck_bundle_early_nats_auth,
+    protocol1_id_check_failed_event,
+    self_heal_completed_authority_signing_keys,
 )
 from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
     reject_removed_nats_auth_env_vars,
 )
 from ua_kernel.nats_endpoints import validate_nats_endpoints_tls_policy
-from instance_upgrades.protocol1_ids import (
-    CHECK_FAILED_EVENT,
-    check_due,
-    load_saved_for_check,
-)
+from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
 from team_transfer.id_caps import Protocol1IdCheckFailed
 from storage.config import PostgresStorageSettings, StorageSettings
 from storage.postgres_connection import (
@@ -578,47 +575,60 @@ def check_ids_then_upgrade_config(
     0.9 signing-key variables that 0.10 never reads.
     """
 
-    try:
-        due = check_due(
-            config,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
-    except ValueError as exc:
-        return (
-            f"The check that every id fits protocol 1 could not read the settings in {config.config_path}, so "
-            f"nothing was changed (event={CHECK_FAILED_EVENT}): {exc}"
-        )
-    if due:
-
-        def find_store() -> StorageSettings | None:
+    upgrade_registry = default_upgrade_registry()
+    for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.EARLY_PREFLIGHT):
+        if upgrade_step.step_id == "protocol1_ids":
             try:
-                return id_check_storage(config, runtime_env)
-            except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
-                raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
+                due = upgrade_step.is_pending(
+                    UpgradeStepContext(
+                        config=config,
+                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                        logger=LOGGER,
+                    )
+                )
+            except ValueError as exc:
+                return (
+                    f"The check that every id fits protocol 1 could not read the settings in {config.config_path}, so "
+                    f"nothing was changed (event={protocol1_id_check_failed_event()}): {exc}"
+                )
+            if due:
 
-        try:
-            refusal = protocol1_id_check_refusal(
-                config,
-                find_store,
-                allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-            )
-        finally:
-            # Release any idle pooled connection opened during the startup check
-            # so the bundle process does not hold a session open on bundled Postgres (C60).
-            from storage.postgres_connection import close_postgres_pools
+                def find_store() -> StorageSettings | None:
+                    try:
+                        return id_check_storage(config, runtime_env)
+                    except Exception as exc:  # noqa: BLE001 - fail closed: the check cannot read the store
+                        raise Protocol1IdCheckFailed(f"The bundled PostgreSQL could not be reached: {exc}") from exc
 
-            close_postgres_pools()
-        if refusal:
-            return refusal
-    try:
-        if allow_bundled_nats_auth_cleanup:
-            cleanup_bundled_nats_auth_env_file(env_path, logger=LOGGER)
-        ensure_instance_config_ready_for_headless_launch(
-            config.config_path,
-            allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-        )
-    except (InstanceConfigFileError, ValueError) as exc:
-        return str(exc)
+                try:
+                    refusal = protocol1_id_check_refusal(
+                        config,
+                        find_store,
+                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                    )
+                finally:
+                    # Release any idle pooled connection opened during the startup check
+                    # so the bundle process does not hold a session open on bundled Postgres (C60).
+                    from storage.postgres_connection import close_postgres_pools
+
+                    close_postgres_pools()
+                if refusal:
+                    return refusal
+        elif upgrade_step.step_id == "nats_auth_cleanup":
+            try:
+                upgrade_step.run(
+                    UpgradeStepContext(
+                        env_path=env_path,
+                        inherited_env=None,
+                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                        logger=LOGGER,
+                    )
+                )
+                ensure_instance_config_ready_for_headless_launch(
+                    config.config_path,
+                    allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                )
+            except (InstanceConfigFileError, ValueError) as exc:
+                return str(exc)
     return None
 
 
@@ -887,7 +897,7 @@ def main() -> int:
         # Check raw saved YAML and env NATS auth/TLS policy before building the config model
         # so external NATS refusals print one clean sentence (never a raw Pydantic dump) and
         # preserve external legacy-auth refusal ordering before any disk mutation.
-        precheck_early_nats_auth(
+        precheck_bundle_early_nats_auth(
             config_path,
             args.env,
             env_loader=load_env_file_values,
@@ -901,23 +911,27 @@ def main() -> int:
         # are set aside so that check names them with every other id and refuses; nothing
         # starts with them missing (protocol1_ids.load_saved_for_check). The bundle adds its
         # own details to the launcher's environment below and never writes them into any file.
-        config = load_saved_for_check(config_path, allow_bundled_nats_auth_cleanup=True)
+        config = load_saved_config_for_protocol1_check(config_path, allow_bundled_nats_auth_cleanup=True)
     except ValueError as exc:  # the file or settings this version refuses, with their reason
         LOGGER.error("Bundle launch refused. The settings in %s cannot be read: %s", config_path, exc)
         return 2
+    upgrade_registry = default_upgrade_registry()
     try:
         # Classify bundled vs external NATS before any disk mutation (external NATS refuses
         # legacy auth vars/settings fail-closed here; bundled NATS cleans team.env and 0.9
         # config after protocol1_ids passes in run_supervised_bundle).
-        early = inspect_early_nats_auth(
-            config_path,
-            args.env,
-            config=config,
-            env_resolver=lambda cfg, explicit: resolve_env_file_path(
-                cfg, explicit, report_ignored_env_file=False
-            ),
-            env_loader=load_env_file_values,
-        )
+        early = upgrade_registry.step_by_id("nats_auth_inspect").run(
+            UpgradeStepContext(
+                config=config,
+                config_path=config_path,
+                explicit_env_path=args.env,
+                env_resolver=lambda cfg, explicit: resolve_env_file_path(
+                    cfg, explicit, report_ignored_env_file=False
+                ),
+                env_loader=load_env_file_values,
+                logger=LOGGER,
+            )
+        ).data
     except (ValueError, FileNotFoundError) as exc:
         LOGGER.error("Bundle launch refused. %s", exc)
         return 2
@@ -932,29 +946,27 @@ def main() -> int:
     if gateway_args and gateway_args[0] == "--":
         gateway_args = gateway_args[1:]
 
-    from instance_upgrades.authority_tokens import (
-        authority_tokens_upgrade_done,
-        cleanup_removed_signing_key_env_file,
-        has_pending_authority_token_report,
-        strip_ambient_removed_signing_key_env,
-    )
-
     ambient_env = dict(os.environ)
-    if early.bundled_local_nats:
-        strip_bundled_ambient_nats_auth_env(ambient_env, logger=LOGGER)
-    authority_upgrade_complete = (
-        authority_tokens_upgrade_done(config)
-        and not has_pending_authority_token_report(config)
+    upgrade_registry.step_by_id("nats_auth_cleanup").run(
+        UpgradeStepContext(
+            env_path=None,
+            inherited_env=ambient_env,
+            allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
+            logger=LOGGER,
+        )
     )
     try:
-        if authority_upgrade_complete:
-            # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
-            # runs before protocol1_ids/Postgres only after a recorded 0.10 authority-tokens
-            # upgrade (which runs only after an earlier 0.10 launch passed the id check),
-            # removes only retired signing-key lines 0.10 never reads, and strips ambient
-            # container / Docker-secret signing-key vars with a warning before child handoff.
-            cleanup_removed_signing_key_env_file(env_path, logger=LOGGER)
-            strip_ambient_removed_signing_key_env(ambient_env, logger=LOGGER)
+        # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
+        # runs before protocol1_ids/Postgres only after a recorded 0.10 authority-tokens
+        # upgrade (which runs only after an earlier 0.10 launch passed the id check),
+        # removes only retired signing-key lines 0.10 never reads, and strips ambient
+        # container / Docker-secret signing-key vars with a warning before child handoff.
+        authority_upgrade_complete = self_heal_completed_authority_signing_keys(
+            config,
+            env_path,
+            ambient_env,
+            logger=LOGGER,
+        )
         effective_env = build_process_env(
             config,
             env_path=env_path,

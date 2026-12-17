@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -34,10 +34,17 @@ class UpgradeStepContext:
     config: Any = None
     config_path: Path | None = None
     env_path: Path | None = None
+    explicit_env_path: str | None = None
     inherited_env: MutableMapping[str, str] | None = None
     gateway_env: Mapping[str, str] | None = None
     python_executable: str | None = None
+    cli_entrypoint: Path | None = None
     allow_unverifiable: bool = False
+    allow_bundled_nats_auth_cleanup: bool = False
+    env_resolver: Callable[[Any, str | None], Path | None] | None = None
+    env_loader: Callable[[Path | None], dict[str, str]] | None = None
+    find_store: Callable[[], Any] | None = None
+    run_child: Callable[[Sequence[str], Mapping[str, str]], int] | None = None
     logger: logging.Logger | None = None
 
 
@@ -53,6 +60,7 @@ class UpgradeStepResult:
     child_env: Mapping[str, str] | None = None
     hook: Callable[[], None] | None = None
     refusal: str | None = None
+    data: Any = None
 
 
 class UpgradeStep(Protocol):

@@ -11,7 +11,6 @@ from custom_agents import model_failover_runtime
 from custom_agents.model_keys import HttpModelKeyBroker, ModelKeys, ModelKeyUnavailableError
 from custom_agents.turn_failure_runtime import task_runtime_error_message
 from model_providers.endpoints import openai_compatible_endpoint
-from tests.llm_turn_fixtures import turn_executor_for
 from ua_kernel.provider_errors import (
     MODEL_STREAM_IDLE_LIMIT,
     ModelKeyError,
@@ -39,8 +38,7 @@ def test_litellm_refused_connection_is_connectivity_not_overload() -> None:
 
     assert classified.connectivity is True
     assert classified.overload is False
-    assert turn_executor_for(None)._is_provider_connectivity_error(error) is True
-    assert turn_executor_for(None)._is_provider_overload_error(error) is False
+    assert classified.failover_eligible is True
 
 
 @pytest.mark.parametrize("status", [500, 503, 504])

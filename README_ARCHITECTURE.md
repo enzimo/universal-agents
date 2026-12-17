@@ -6879,7 +6879,7 @@ expressed as a reading of 100 at the line so `StorageLevels.track_one` applies
 unchanged. The problem (`storage_message_room_now:<entered at>`) reads the room
 the server runs with and what its streams store from one reply of its loopback
 monitoring endpoint (`/varz` `jetstream.config.max_storage` and
-`jetstream.stats.storage`, `docker.nats_service.bundled_running_room`, read
+`jetstream.stats.storage`, `custom_transport.bundled_nats_monitor.bundled_running_room`, read
 under one deadline, at most 1 MiB, following no redirect), because only a
 start of the whole instance changes that room: freeing space does not end the
 problem, and a team-wide restart keeps the server running. When the streams
@@ -6898,7 +6898,7 @@ the problem instead of announcing it again. The check runs only where a
 launcher started the bundled server: `start_local_nats` puts the store folder
 in `TEAM_BUNDLED_NATS_STORE_DIR` for the processes it starts, the bundle drops
 a value the container supplied and `build_process_env` one from `team.env`,
-and `bundled_nats_store_dir` accepts it only beside the bundled server's own
+and `ua_kernel.nats_service_config.bundled_nats_store_dir` accepts it only beside the bundled server's own
 address in both `NATS_URL` and `NATS_SERVERS` (otherwise it is ignored with a
 warning). This is a hand-off to child processes, not a setting: the launcher's
 start of the server is the one place that knows the server is the bundled one
