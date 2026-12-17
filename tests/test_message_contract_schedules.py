@@ -78,7 +78,7 @@ def unavailable(*_args: Any, **_kwargs: Any) -> None:
 def run_tool(agent: Any, tool: Any, inputs: dict[str, Any]) -> dict[str, Any]:
     async def scenario() -> dict[str, Any]:
         agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit = asyncio.Event()
+        agent.should_exit = asyncio.Event()
         agent._owned_tasks = set()
         try:
             result = await sdk_tool_result(tool, inputs)
@@ -149,7 +149,7 @@ def test_exact_detail_preserves_instruction_ledger_and_owner_scope(agent: Any, t
         saved_memory.ledger.recent_notifications = [{"result": "Build R2 is saved."}]
         return True
 
-    agent._schedule_store.edit_schedule_memory(created["schedule_id"], record_prior_runs)
+    agent.stores.schedule_store.edit_schedule_memory(created["schedule_id"], record_prior_runs)
     raw = read_runtime_detail(created["schedule_id"])
     assert set(raw) == DETAIL_FIELDS | {"gateway_context"}, "Review new runtime fields before allowing them into detail."
     assert raw["gateway_context"]["canonical_user_id"], "The raw runtime context must exercise the privacy exclusion."
@@ -201,7 +201,7 @@ def test_run_history_changes_detail_identity_without_changing_listing_version(ag
         memory.ledger.recent_runs.append({"task_id": "run_next", "result": "Build R3 is saved."})
         return True
 
-    agent._schedule_store.edit_schedule_memory(created["schedule_id"], record_run)
+    agent.stores.schedule_store.edit_schedule_memory(created["schedule_id"], record_run)
     after = read_runtime_detail(created["schedule_id"])
     assert before["record_digest"] == after["record_digest"]
     before_text = json.dumps({key: before[key] for key in DETAIL_FIELDS}, ensure_ascii=False, sort_keys=True)
@@ -227,7 +227,7 @@ def test_committed_changes_keep_wake_warnings(agent: Any, monkeypatch: pytest.Mo
     assert body["outcome"] == "ok"
     assert "Do not repeat the change" in body["warnings"]["text"]
     assert "waking the scheduler failed" in body["warnings"]["text"]
-    saved = agent._schedule_store.get_scheduled_message(payload["schedule_id"])
+    saved = agent.stores.schedule_store.get_scheduled_message(payload["schedule_id"])
     if operation == "remove":
         assert saved is None
         assert "version" not in body
@@ -248,7 +248,7 @@ def test_committed_changes_keep_wake_warnings(agent: Any, monkeypatch: pytest.Mo
 def test_saved_change_without_readable_version_is_successful(
     agent: Any, monkeypatch: pytest.MonkeyPatch, operation: str,
 ) -> None:
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     if operation == "install":
         inputs = {"instruction": "Saved despite read failure.", "interval_seconds": 60}
         method = "install"
@@ -287,7 +287,7 @@ def test_expired_update_reports_successful_removal_without_transient_digest(agen
     })
     assert payload["updated"] and payload["removed_by_expiration"]
     assert payload["record_digest"] is None
-    assert agent._schedule_store.get_scheduled_message(created["schedule_id"]) is None
+    assert agent.stores.schedule_store.get_scheduled_message(created["schedule_id"]) is None
     body = saved_body("update", payload)
     assert body["version"] == {"state": "removed_by_expiration"}
     with pytest.raises(SchemaError):
@@ -306,12 +306,12 @@ def test_sent_report_history_warning_is_preserved(agent: Any, monkeypatch: pytes
     assert payload["manager_report"]["reported"] is True
     body = saved_body("update", payload)
     assert body["warnings"]["text"] == payload["manager_report"]["warning"]
-    assert agent._schedule_store.get_scheduled_message(created["schedule_id"]).payload.problem_statement == "The report was sent."
+    assert agent.stores.schedule_store.get_scheduled_message(created["schedule_id"]).payload.problem_statement == "The report was sent."
 
 
 def test_independent_followup_failures_preserve_every_warning_in_order(agent: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     created = run_tool(agent, create_scheduled_job, {"instruction": "Before the edit.", "interval_seconds": 60})
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     original_update = store.update
     with monkeypatch.context() as patch:
         def save_then_fail_read(*args: Any, **kwargs: Any) -> Any:

@@ -251,7 +251,7 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
 
 
 def _turn_files(agent) -> list[str]:
-    return [item["attachment_id"] for item in agent._conversation_store.get_turn_by_task_id(TASK)["attachments"]]
+    return [item["attachment_id"] for item in agent.stores.conversation_store.get_turn_by_task_id(TASK)["attachments"]]
 
 
 def _files_entries(task_manager: TaskManager, task_id: str = TASK) -> list[Any]:
@@ -293,8 +293,8 @@ async def test_admission_keeps_the_requests_files_but_not_records_outside_the_up
 
     assert _turn_files(agent) == [page.attachment_id]
     assert agent.task_manager.get_task_info(TASK).task.attachments == [page]  # the task keeps what its turn keeps
-    assert agent._conversation_store.get_turn_by_task_id(TASK)["attachments_recorded"] is False
-    listed = agent._conversation_store.list_turn_attachments(CONVERSATION)
+    assert agent.stores.conversation_store.get_turn_by_task_id(TASK)["attachments_recorded"] is False
+    listed = agent.stores.conversation_store.list_turn_attachments(CONVERSATION)
     assert [entry.attachment for entry in listed] == [page]
     assert _messages(caplog, "attachment_missing_blob_ref")[0].endswith(
         f"attachment_id={OUTSIDE} task_id={TASK} conversation_id={CONVERSATION}"
@@ -320,7 +320,7 @@ async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_rea
     [entry] = _files_entries(lead.task_manager)
     assert entry.details["message_id"] == steering.steering_id
     assert [item["attachment_id"] for item in entry.details["task_files"]] == [page_two.attachment_id]
-    assert _own(lead.task_manager, lead._conversation_store) == [first_page, page_two.attachment_id]
+    assert _own(lead.task_manager, lead.stores.conversation_store) == [first_page, page_two.attachment_id]
     assert [att.attachment_id for att in lead._pending_proactive_task_steering[TASK][0].attachments] == [
         page_two.attachment_id
     ]
@@ -331,7 +331,7 @@ async def test_guidance_files_are_kept_before_it_is_acknowledged_and_survive_rea
         with pytest.raises(DeliveryRefused):
             await _send(lead, _steering(TaskSteeringType.PROACTIVE_GUIDANCE, [_outside(layout)], "guide_bad", "Bad."))
     assert _messages(caplog, "task_steer_blob_refused")
-    assert OUTSIDE not in _own(lead.task_manager, lead._conversation_store)
+    assert OUTSIDE not in _own(lead.task_manager, lead.stores.conversation_store)
 
     # The model reads the guidance with its files named by id, never by path.
     text = await consume_pending_proactive_guidance_message(lead, TASK)
@@ -452,7 +452,7 @@ async def test_answer_files_without_a_conversation_record_stay_the_tasks_own_aft
     lead, layout: InstanceLayout, tmp_path: Path
 ) -> None:
     # No conversation store: the task's history is the only place the answer's files are kept.
-    lead._conversation_store = None
+    lead.stores.conversation_store = None
     _mark_waiting_for_requester(lead)
     photo = _upload(layout, "pan.png")
     answer = _steering(TaskSteeringType.INTERRUPT_RESPONSE, [photo], "answer_1", "This pan.")
@@ -553,8 +553,8 @@ async def test_a_request_keeps_only_files_the_gateway_sent_for_it(
         )
 
     assert lead.task_manager.get_task_info("task_forged") is None
-    assert lead._conversation_store.get_turn_by_task_id("task_forged") is None
-    listed = lead._conversation_store.list_turn_attachments(CONVERSATION)
+    assert lead.stores.conversation_store.get_turn_by_task_id("task_forged") is None
+    listed = lead.stores.conversation_store.list_turn_attachments(CONVERSATION)
     assert bobs.attachment_id not in [entry.attachment.attachment_id for entry in listed]
     assert "event=task_request_context_rejected" in caplog.text
     assert "task_id=task_forged" in caplog.text
@@ -612,7 +612,7 @@ async def test_a_request_with_another_tasks_token_is_refused_at_admission(
         )
 
     assert agent.task_manager.get_task_info(TASK) is None
-    assert agent._conversation_store.get_turn_by_task_id(TASK) is None
+    assert agent.stores.conversation_store.get_turn_by_task_id(TASK) is None
     assert "event=task_request_context_rejected" in caplog.text
     assert f"task_id={TASK}" in caplog.text
     assert "reason=another_task" in caplog.text
@@ -627,7 +627,7 @@ async def test_an_answer_refused_as_stale_keeps_none_of_its_files(
 ) -> None:
     monkeypatch.setattr(task_steering_runtime, "mid_turn_steering_config", lambda _agent: {"allow_restart_fallback": False})
     _mark_waiting_for_requester(lead)
-    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead._conversation_store)
+    before_turn, before_own = _turn_files(lead), _own(lead.task_manager, lead.stores.conversation_store)
     photo = _upload(layout, "pan.png")
 
     with caplog.at_level(logging.WARNING):
@@ -637,7 +637,7 @@ async def test_an_answer_refused_as_stale_keeps_none_of_its_files(
     assert exc_info.value.reason == "task_closed"
     assert _turn_files(lead) == before_turn
     assert _files_entries(lead.task_manager) == []
-    assert _own(lead.task_manager, lead._conversation_store) == before_own
+    assert _own(lead.task_manager, lead.stores.conversation_store) == before_own
     assert _messages(caplog, "sent_files_kept_message_refused") == []  # nothing was kept
 
 

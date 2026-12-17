@@ -30,6 +30,14 @@ class AgentStoreRegistry:
     memory_graph_repository: Any = None
     memory_graph_degraded_reason: str | None = None
 
+    def snapshot_llm_components(self) -> tuple[Any, Any]:
+        """Capture store-owned LLM components rebuilt on model/endpoint changes (C07)."""
+        return (self.conversation_compactor, self.conversation_summary_generator)
+
+    def restore_llm_components(self, snapshot: tuple[Any, Any]) -> None:
+        """Restore store-owned LLM components after a failed model/endpoint rebuild (C07)."""
+        self.conversation_compactor, self.conversation_summary_generator = snapshot
+
 
 @dataclass(slots=True, repr=False)
 class AgentPendingWorkState:
@@ -80,6 +88,30 @@ class AgentStrandsRuntimeState:
     configured_model_provider: str | None = None
     configured_model_id: str | None = None
     persistent_model_capabilities: Any = None
+
+    def snapshot_llm_components(self) -> tuple[Any, ...]:
+        """Capture Strands runtime parts rebuilt on model/endpoint changes (C07)."""
+        return (
+            self.strands_model,
+            self.context_engine,
+            self.strands_agent,
+            self.strands_parts,
+            self.strands_generation,
+            self.context_debug_dump_plugin,
+            self.skills_fingerprint,
+        )
+
+    def restore_llm_components(self, snapshot: tuple[Any, ...]) -> None:
+        """Restore Strands runtime parts after a failed model/endpoint rebuild (C07)."""
+        (
+            self.strands_model,
+            self.context_engine,
+            self.strands_agent,
+            self.strands_parts,
+            self.strands_generation,
+            self.context_debug_dump_plugin,
+            self.skills_fingerprint,
+        ) = snapshot
 
 
 @dataclass(slots=True, repr=False)

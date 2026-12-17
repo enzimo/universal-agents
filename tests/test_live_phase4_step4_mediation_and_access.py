@@ -494,7 +494,7 @@ async def _phase4_step4_live_env(
             named_agent_type=LEAD_TYPE,
             is_team_lead=True,
             task_manager=lead_tm,
-            _logger=LOGGER,
+            logger=LOGGER,
             _protocol1_work_bridge=None,
         )
 

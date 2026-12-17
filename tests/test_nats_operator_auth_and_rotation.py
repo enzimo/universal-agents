@@ -537,10 +537,10 @@ def test_c02_spawned_thread_worker_reuses_host_adapter_without_connecting_or_clo
             def _fake_attach(agent: Any, adapter: Any) -> None:
                 worker_seen["attached_adapter"] = adapter
                 # Signal immediate clean exit right after attach_agent runs.
-                agent._should_exit.set()
+                agent.should_exit.set()
 
             async def _wait_exit(agent_obj: Any) -> None:
-                await agent_obj._should_exit.wait()
+                await agent_obj.should_exit.wait()
 
             monkeypatch.setattr("custom_agents.strands_agent.scheduler_loop", _wait_exit)
             monkeypatch.setattr("custom_agents.strands_agent.assign_partition_agent_id", AsyncMock())

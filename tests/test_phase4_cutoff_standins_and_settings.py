@@ -477,6 +477,8 @@ def _make_watchdog_harness(
         async with lanes.hold(lane):
             yield
 
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     host_kw: dict[str, Any] = {
         "id": lead_id,
         "name": lead_id,
@@ -484,10 +486,9 @@ def _make_watchdog_harness(
         "is_team_lead": True,
         "task_manager": manager,
         "agent_settings": {"unreachable_overdue_seconds": overdue_seconds},
-        "_logger": logging.getLogger(f"{lead_id}-test"),
+        "logger": logging.getLogger(f"{lead_id}-test"),
+        "stores": AgentStoreRegistry(agent_state_store=agent_state_store),
     }
-    if agent_state_store is not None:
-        host_kw["_agent_state_store"] = agent_state_store
     agent = TurnHost(**host_kw)
     agent._execution_lanes = lanes
     agent._execution_scope = _scope
@@ -1222,7 +1223,7 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=repo),
         agent_settings={"unreachable_overdue_seconds": 86_400},
-        _logger=logging.getLogger("c14-test"),
+        logger=logging.getLogger("c14-test"),
     )
 
     # 1. Uncaught-up TeamViewReader -> NO false unreachable_since.
@@ -1241,7 +1242,7 @@ async def test_reachability_uncaught_up_and_missing_roster_and_heartbeat_fallbac
 
     # 3. Missing TeamViewReader falls back to local AgentStateStore stale heartbeat -> marks unreachable!
     stale_status = _make_agent_status("team-cut", "remote-worker")
-    agent._agent_state_store = SimpleNamespace(get_by_id=lambda aid: stale_status if aid == "remote-worker" else None)
+    agent.stores.agent_state_store = SimpleNamespace(get_by_id=lambda aid: stale_status if aid == "remote-worker" else None)
     await evaluate_subtask_standins(agent, now=T0 + timedelta(hours=1), team_view_reader=None)
     lbl3 = _get_subtask(ledger, "root-c14", "sub-c14")
     assert lbl3.metadata["standin_state"] == STANDIN_STATE_UNREACHABLE

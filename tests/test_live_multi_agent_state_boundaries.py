@@ -1834,10 +1834,10 @@ async def test_live_manager_two_specialists_keep_state_separate_and_record_aar(
                     lambda: any(
                         row["schedule_name"]
                         == f"after_action_report_batch_review:{pending_aar_reviews[0].batch_id}"
-                        for row in manager._schedule_store.get_all()
+                        for row in manager.stores.schedule_store.get_all()
                     )
                 )
-                schedules = manager._schedule_store.get_all()
+                schedules = manager.stores.schedule_store.get_all()
                 assert any(
                     row["schedule_name"]
                     == f"after_action_report_batch_review:{pending_aar_reviews[0].batch_id}"

@@ -487,7 +487,7 @@ def test_model_and_runtime_delegation_decisions_ahead_gating() -> None:
     fake_lead = SimpleNamespace(
         id="lead_1",
         named_agent_type="TeamArchitect",
-        _logger=SimpleNamespace(info=lambda *a, **k: None),
+        logger=SimpleNamespace(info=lambda *a, **k: None),
     )
     _validate_manager_mediated_worker_delegation(fake_lead, runtime_action)
     comms = _comms_message_from_turn_action(fake_lead, runtime_action)

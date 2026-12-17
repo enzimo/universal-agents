@@ -89,7 +89,7 @@ def _lead(storage, *, directory: Optional[dict[str, str]] = None, asked_by_name:
         named_agent_type_queue_map={WORKER_TYPE: f"{TEAM}_{WORKER_TYPE}"},
         team_comms=comms,
         _protocol1_work_bridge=comms,
-        _logger=logging.getLogger("test.guidance.lead"),
+        logger=logging.getLogger("test.guidance.lead"),
     )
 
 

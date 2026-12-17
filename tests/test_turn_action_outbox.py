@@ -1554,7 +1554,7 @@ def test_a_resumed_approval_turn_cancelled_at_shutdown_ends_its_tool_work_and_ke
             _strands_agent=None,
             _strands_agent_replacement_required=False,
             _refresh_self_agent_state=AsyncMock(),
-            _logger=logging.getLogger("test_turn_action_outbox"),
+            logger=logging.getLogger("test_turn_action_outbox"),
         )
         with (
             patch(

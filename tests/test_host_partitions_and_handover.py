@@ -336,8 +336,8 @@ async def _make_process(
     process = AgentProcessHost(cluster.layout, host.profile, TEAM, **kwargs)
     process.host = host  # type: ignore[assignment]
     process.loop = asyncio.get_running_loop()
-    process._joined, process._stop = asyncio.Event(), asyncio.Event()
-    process._joined.set()
+    process.joined_event, process.stop_event = asyncio.Event(), asyncio.Event()
+    process.joined_event.set()
     process._partition_wake = asyncio.Event()
     if credential_event:
         process._credential_changed = asyncio.Event()
@@ -757,7 +757,7 @@ def test_universal_agent_adopt_agent_id_preserves_process_scope_and_updates_subs
         _worker_launch=None,
         task_manager=tm,
         _context_engine=ctx,
-        _logger=None,
+        logger=None,
     )
 
     UniversalAgent._adopt_agent_id(fake, "agent_998877665544")  # type: ignore[arg-type]
@@ -821,7 +821,7 @@ def test_adopt_agent_id_rebuilds_strands_offloader_and_passes_owns_artifact(tmp_
         task_manager=tm,
         _context_engine=_DummyContextEngine("agent_old00001"),
         _context_debug_dump_plugin=None,
-        _logger=None,
+        logger=None,
         _strands_model=object(),
         _strands_generation=1,
         _strands_parts=None,
@@ -1733,7 +1733,7 @@ async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rena
 
     fut_ok: concurrent.futures.Future[None] = concurrent.futures.Future()
     waiting_agent = SimpleNamespace(
-        _protocol1_pending_unowned_claim=True, _protocol1_identity_settled=fut_ok, _should_exit=asyncio.Event()
+        _protocol1_pending_unowned_claim=True, _protocol1_identity_settled=fut_ok, should_exit=asyncio.Event()
     )
     asyncio.get_running_loop().call_later(0.03, fut_ok.set_result, None)
     await asyncio.wait_for(wait_for_initial_identity_settlement(waiting_agent, timeout_seconds=5.0), timeout=0.5)
@@ -1742,7 +1742,7 @@ async def test_c09_populated_task_manager_or_frozen_identity_skips_in_place_rena
     fut_exit: concurrent.futures.Future[None] = concurrent.futures.Future()
     exit_ev = asyncio.Event()
     exiting_agent = SimpleNamespace(
-        _protocol1_pending_unowned_claim=True, _protocol1_identity_settled=fut_exit, _should_exit=exit_ev
+        _protocol1_pending_unowned_claim=True, _protocol1_identity_settled=fut_exit, should_exit=exit_ev
     )
     asyncio.get_running_loop().call_later(0.03, exit_ev.set)
     await asyncio.wait_for(wait_for_initial_identity_settlement(exiting_agent, timeout_seconds=5.0), timeout=0.5)
@@ -1815,13 +1815,13 @@ async def test_f1_f3_hold_session_waits_for_jwt_rotation_and_kv_refresh_with_ato
     process._start_work_bridge = lambda h: events.append(f"start_bridge:{h.agent.id}")  # type: ignore[method-assign]
 
     # 1. _hold_session MUST wake _partition_coordinator to renew for [0, 5] BEFORE serve, write_record, and start_bridge!
-    coordinator = asyncio.create_task(process._partition_coordinator(process._stop))
+    coordinator = asyncio.create_task(process._partition_coordinator(process.stop_event))
     try:
         await process._hold_session(hosted)
     finally:
-        process._stop.set()
+        process.stop_event.set()
         await asyncio.gather(coordinator, return_exceptions=True)
-        process._stop.clear()
+        process.stop_event.clear()
     assert events == [
         "open_ok",
         "renew:[0, 5]",

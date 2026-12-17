@@ -1531,7 +1531,7 @@ def test_real_bridge_custody_handlers_only_update_holder_from_authoritative_verd
         is_team_lead=True,
         named_agent_type="TeamLead",
         task_manager=tm,
-        _logger=logging.getLogger("test.c16"),
+        logger=logging.getLogger("test.c16"),
     )
     fake_host = SimpleNamespace(
         team="team-1",

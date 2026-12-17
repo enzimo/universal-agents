@@ -206,7 +206,7 @@ def schedule_facts(schedule: ScheduledMessage) -> ScheduleFacts:
 
 
 def _stored_schedules(agent: Any) -> list[ScheduleFacts]:
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     schedules = (store.get_scheduled_message(str(row.get("schedule_id") or "")) for row in store.all_rows())
     return [schedule_facts(schedule) for schedule in schedules if schedule is not None]
 

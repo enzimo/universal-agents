@@ -69,6 +69,7 @@ from tests.broker_access_support import (
 )
 from tests.knowledge_support import BACKENDS, knowledge_storage
 from tests.scheduled_run_support import NOW, bind_test_scheduler
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -87,30 +88,7 @@ def _build_world(db_path: str, monkeypatch: pytest.MonkeyPatch | None = None) ->
     tasks = TaskManager(db_path=db_path)
     tasks.set_owner_identity(agent_id=MANAGER_ID, agent_name="lead", team_id=TEAM, named_agent_type=LEAD_TYPE)
     store = ScheduleStore(db_path=db_path, storage_settings=tasks.storage_settings)
-    manager = SimpleNamespace(
-        id=MANAGER_ID,
-        name="lead",
-        team_id=TEAM,
-        named_agent_type=LEAD_TYPE,
-        is_team_lead=True,
-        access_role="team_lead",
-        authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)},
-        instance_root=None,
-        instance_timezone="UTC",
-        task_manager=tasks,
-        _schedule_store=store,
-        _scheduler_wake=None,
-        paused=False,
-        is_executing=True,  # queue the review instead of starting a model turn
-        main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
-        # The review's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the review stays queued.
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.lead"),
-    )
+    manager = SimpleNamespace(id=MANAGER_ID, name="lead", team_id=TEAM, named_agent_type=LEAD_TYPE, is_team_lead=True, access_role="team_lead", authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)}, instance_root=None, instance_timezone="UTC", task_manager=tasks, _scheduler_wake=None, paused=False, is_executing=True, main_lane_busy=True, should_exit=asyncio.Event(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.lead"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=None))
     manager._schedule_after_action_report_batch_review = lambda batch: UniversalAgent._schedule_after_action_report_batch_review(
         manager, batch
     )
@@ -570,7 +548,7 @@ def _old_review_schedule(batch_id: str, schedule_id: str) -> ScheduledMessage:
 
 def _knowledge_agent(world, task_id: str) -> SimpleNamespace:
     agent = _access_agent(world, task_id)
-    agent._knowledge_repository = create_knowledge_repository(world.tasks.storage_settings)
+    agent.stores.knowledge_repository = create_knowledge_repository(world.tasks.storage_settings)
     agent.knowledge_config = {}
     return agent
 
@@ -625,7 +603,7 @@ def test_a_lesson_from_a_persons_review_is_proposed_for_the_curator(world) -> No
     )
     review = saved["review"]
     assert review["status"] == "saved_to_knowledge"
-    repository = agent._knowledge_repository
+    repository = agent.stores.knowledge_repository
     [contribution] = repository.list_contributions(
         team_id=TEAM, owner_person_id=ANN, status=ContributionStatus.PENDING, limit=5
     )
@@ -653,4 +631,4 @@ def test_a_lesson_is_refused_for_another_persons_review(world, caplog) -> None:
         save_review_lesson(agent, bobs, KnowledgeLesson(page="team/x", title="X", body="Text."))
     assert refused.value.payload["error_code"] == CODE_PERSON_MISMATCH
     assert "event=aar_knowledge_person_mismatch" in caplog.text and BOB not in caplog.text
-    assert agent._knowledge_repository.export_rows("knowledge_contributions") == []
+    assert agent.stores.knowledge_repository.export_rows("knowledge_contributions") == []

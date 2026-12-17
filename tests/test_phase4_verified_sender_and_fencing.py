@@ -450,7 +450,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         is_team_lead=False,
         _protocol1_work_bridge=None,
         allowed_topologies=("hub_and_spoke",),
-        _logger=logging.getLogger("test.a3.identity"),
+        logger=logging.getLogger("test.a3.identity"),
     )
     prompt_v1 = ensure_agent_identity_and_topology_prompt(stub_agent, "Base instructions.")
     assert "- Agent ID: auto-tmp-1111" in prompt_v1
@@ -490,7 +490,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         structured_output_failure_threshold=3,
         max_tool_calls_per_task=10,
         max_tool_result_tokens_per_call=2000,
-        _logger=logging.getLogger("test.a3.builder"),
+        logger=logging.getLogger("test.a3.builder"),
         _strands_generation=1,
         task_manager=tm,
         _context_engine=None,
@@ -524,7 +524,7 @@ def test_agent_system_prompt_carries_verified_self_identity_and_generated_contac
         backstory="Team {{team_id_undefined}}",
         system_prompt="",
         model_fields_set=set(),
-        _logger=logging.getLogger("test.a3.ua"),
+        logger=logging.getLogger("test.a3.ua"),
         task_manager=tm,
         _context_engine=SimpleNamespace(agent_id="auto-id-1234", system_prompt="", memory_plugin_manager=None),
         _strands_agent=None,
@@ -1035,7 +1035,7 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
             _protocol1_work_bridge=SimpleNamespace(
                 _current_allowed_topologies=lambda: (_ for _ in ()).throw(RuntimeError("bridge broken"))
             ),
-            _logger=logging.getLogger("custom_agents.verified_sender"),
+            logger=logging.getLogger("custom_agents.verified_sender"),
         )
         ensure_agent_identity_and_topology_prompt(broken_bridge_agent, "Base")
     assert any("verified_sender_team_view_lookup_failed" in rec.getMessage() for rec in caplog.records)
@@ -1130,7 +1130,7 @@ def test_c24_verified_sender_logs_warnings_caches_people_store_and_resolves_once
         task_manager=tm,
         _team_view_reader=None,
         _protocol1_work_bridge=None,
-        _logger=logging.getLogger("test.c24.cache"),
+        logger=logging.getLogger("test.c24.cache"),
     )
     for _ in range(3):
         out_line = build_verified_sender_line_for_agent(
@@ -1474,7 +1474,7 @@ def test_f6_build_verified_sender_line_reads_task_query_id_and_question_row(tmp_
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store),
         _protocol1_work_bridge=SimpleNamespace(_current_team_view_reader=lambda: fake_reader),
-        _logger=logging.getLogger("test.f6"),
+        logger=logging.getLogger("test.f6"),
     )
     line = build_verified_sender_line_for_agent(
         fake_agent,

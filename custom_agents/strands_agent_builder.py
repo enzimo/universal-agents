@@ -51,7 +51,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
     guardrails = RuntimeGuardrailsPlugin(
         structured_output_failure_threshold=agent.structured_output_failure_threshold,
         max_tool_calls=agent.max_tool_calls_per_task,
-        logger_=agent._logger,
+        logger_=agent.logger,
     )
     from custom_agents.access_runtime import AccessDecisionHook
 
@@ -98,7 +98,7 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         team_id=agent.team_id,
         agent_id=agent.id,
         named_agent_type=agent.named_agent_type,
-        logger_=agent._logger,
+        logger_=agent.logger,
     )
     conversation_manager = (
         agent._context_engine.build_inner_loop_conversation_manager(
@@ -165,6 +165,6 @@ def build_strands_parts(agent: Any, *, agent_class: Any, loaded: Optional[Loaded
         register_context_debug_model_observer(
             parts.agent,
             agent._context_debug_dump_plugin,
-            logger=agent._logger,
+            logger=agent.logger,
         )
     return parts

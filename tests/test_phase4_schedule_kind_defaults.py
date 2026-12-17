@@ -39,6 +39,7 @@ from storage.schedule_repository import (
     create_schedule_repository,
     normalize_schedule_kind,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def _pg_dsn() -> str:
@@ -159,18 +160,7 @@ def _make_schedule_agent(
         def get_task_info(self, task_id: str) -> Any:
             return task_info if task_id == "task_phase_s" else None
 
-    agent = SimpleNamespace(
-        id=agent_id,
-        name=agent_id,
-        team_id="team_phase_s",
-        is_team_lead=is_team_lead,
-        named_agent_type=named_agent_type,
-        task_manager=_FakeTM(),
-        schedule_store=sched_store,
-        _schedule_store=sched_store,
-        authorization_config={"enabled": False},
-        _logger=SimpleNamespace(info=lambda *_a, **_k: None, warning=lambda *_a, **_k: None),
-    )
+    agent = SimpleNamespace(id=agent_id, name=agent_id, team_id="team_phase_s", is_team_lead=is_team_lead, named_agent_type=named_agent_type, task_manager=_FakeTM(), schedule_store=sched_store, authorization_config={"enabled": False}, logger=SimpleNamespace(info=lambda *_a, **_k: None, warning=lambda *_a, **_k: None), stores=AgentStoreRegistry(schedule_store=sched_store))
     return agent, sched_store, installed_schedules
 
 

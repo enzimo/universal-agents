@@ -266,7 +266,7 @@ def _rotate_main_strands_agent(agent: Any, *, task_id: Optional[str], session_ow
         )
     # No interrupted task ids: the old agent holds a pause no session will
     # resume (a turn ended before saving it, or its task ended while it waited).
-    agent._logger.warning(
+    agent.logger.warning(
         "[%s] Rotated the default Strands agent before a new turn because the "
         "prior instance still holds an interrupt, kept by a paused session or "
         "left by a pause no session will resume. "
@@ -324,7 +324,7 @@ def _discard_task_steering_memory(
         session.strands.replace_before_next_turn = True
     discarded = bool(session is not None or pending_response is not None or proactive)
     if discarded:
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Discarded task steering state for terminal task. "
             "event=task_steering_state_discarded task_id=%s reason=%s "
             "had_interrupt_session=%s had_pending_interrupt_response=%s "
@@ -509,7 +509,7 @@ def _warn_files_kept_for_refused_message(
         return
     if not kept_now and _message_was_taken(task_info, steering):
         # A resend of a message that was used: its files are the task's as they should be.
-        agent._logger.info(
+        agent.logger.info(
             "A resend of a message the task already took was refused; its files stay with the task. "
             "event=sent_files_taken_message_resend_refused task_id=%s steering_id=%s attachment_ids=%s",
             task_info.task.task_id,
@@ -517,7 +517,7 @@ def _warn_files_kept_for_refused_message(
             ",".join(kept),
         )
         return
-    agent._logger.warning(
+    agent.logger.warning(
         "A message was refused after its files were kept: they stay on the task's conversation turn and "
         "among its files, but the person is told the message was not used. "
         "event=sent_files_kept_message_refused task_id=%s steering_id=%s steering_type=%s attachment_ids=%s",
@@ -742,7 +742,7 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
         if isinstance(item.get("response"), dict)
     ]
     if any(resp.get("kind") == TOOL_SETUP_RUN_RESPONSE_KIND for resp in responses):
-        agent._logger.warning(
+        agent.logger.warning(
             "An answer replaced a held setup answer before the paused turn took it. "
             "event=tool_setup_answer_replaced task_id=%s steering_id=%s replaced_steering_id=%s",
             task_id,
@@ -750,7 +750,7 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
             pending.steering_id,
         )
     elif any(resp.get("kind") == TIMED_WAIT_RESPONSE_KIND for resp in responses):
-        agent._logger.warning(
+        agent.logger.warning(
             "An answer replaced a held timed-wait answer before the paused turn took it. "
             "event=timed_wait_answer_replaced task_id=%s steering_id=%s replaced_steering_id=%s",
             task_id,
@@ -758,7 +758,7 @@ def _note_replaced_setup_answer(agent: Any, task_id: str, steering: TaskSteering
             pending.steering_id,
         )
     elif any(resp.get("kind") == SHARED_WORK_WAIT_RESPONSE_KIND for resp in responses):
-        agent._logger.warning(
+        agent.logger.warning(
             "An answer replaced a held shared-work wait answer before the paused turn took it. "
             "event=shared_work_wait_answer_replaced task_id=%s steering_id=%s replaced_steering_id=%s",
             task_id,
@@ -972,7 +972,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
             # The task holds the execution slot (IN_PROGRESS above). Unhandled, it
             # kept it and no queued task ever started again (turn_failure_runtime).
             agent._interrupted_turn_sessions.pop(task_id, None)
-            agent._logger.warning(
+            agent.logger.warning(
                 "A resumed turn failed; ending its task. event=resumed_turn_failed "
                 "task_id=%s steering_id=%s error_type=%s",
                 task_id,
@@ -985,7 +985,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         shutdown_cancelled = True
         # Like a fresh turn (sdk.strands.turn): end the turn's tool work
         # wherever the stop landed, including while settling a failure.
-        await stop_tool_calls(tool_stop, agent._logger, reason=TURN_CANCELLED_REASON)
+        await stop_tool_calls(tool_stop, agent.logger, reason=TURN_CANCELLED_REASON)
         raise
     finally:
         end_turn(agent)
@@ -993,7 +993,7 @@ async def _resume_interrupted_task_turn(agent: Any, task_id: str, work: TaskWork
         if not shutdown_cancelled:
             from custom_agents.lead_steering_runtime import maybe_run_post_steering_turn_check
 
-            await maybe_run_post_steering_turn_check(agent, task_id, logger=agent._logger)
+            await maybe_run_post_steering_turn_check(agent, task_id, logger=agent.logger)
 
 
 def _as_provider_timeout(error: Exception) -> Exception:
@@ -1042,7 +1042,7 @@ async def _call_until_guidance_read(
                 tool_stop=tool_stop,
                 invoke_kwargs=session.invoke_kwargs,
                 callback_handler=session.callback_handler,
-                logger=agent._logger,
+                logger=agent.logger,
             )
             if call_paused(result):
                 return result
@@ -1060,7 +1060,7 @@ async def _call_until_guidance_read(
             guidance = await consume_pending_proactive_guidance_message(agent, session.task_id)
             if not guidance:
                 return result
-            agent._logger.info(
+            agent.logger.info(
                 "[%s] Calling the resumed turn's model again because guidance arrived before its decision was "
                 "carried out. event=task_steering_resumed_turn_guidance_rerun task_id=%s",
                 agent.id,
@@ -1606,7 +1606,7 @@ def _log_resumed_tool_call(agent: Any, task_id: Optional[str], event: BeforeTool
     """
 
     waiting = len(agent._pending_proactive_task_steering.get(task_id, ())) if task_id else 0
-    agent._logger.info(
+    agent.logger.info(
         "[%s] A resumed tool call keeps its result; any pending guidance waits for the next call. "
         "event=task_steering_resumed_tool_call task_id=%s tool=%s tool_use_id=%s guidance_waiting=%s",
         agent.id,
@@ -1716,15 +1716,15 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         if verified:
             await asyncio.to_thread(
                 record_turn_attachments,
-                getattr(agent, "_conversation_store", None),
+                agent.stores.conversation_store,
                 task_info,
                 list(verified),
-                logger=agent._logger,
+                logger=agent.logger,
             )
         return steering.model_copy(update={"attachments": list(verified)})
 
     async def accepted(steering: TaskSteering, reason: str) -> None:
-        agent._logger.info(
+        agent.logger.info(
             "[%s] A person's task.steer was taken. event=task_steer_person_taken task_id=%s steer_id=%s reason=%s",
             agent.id, steering.target_task_id, steering.steering_id, reason,
         )
@@ -1740,7 +1740,7 @@ def _task_steer_answer_channel(agent: Any, keep_files: ProtocolFilesKeeper, raw_
         from protocol1_durable.durable_receiver import DeliveryRefused
 
         _warn_files_kept_for_refused_message(agent, task_info, steering, kept_now)
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Refused a person's task.steer; the team services tell the person. "
             "event=task_steer_person_refused task_id=%s steer_id=%s status=%s status_code=%s reason=%s",
             agent.id, steering.target_task_id, steering.steering_id, status.value,
@@ -1821,7 +1821,7 @@ async def apply_person_task_steer(
                     idempotency_key=decoded.steer_id,
                 ),
             )
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Refused a person's guidance because mid-turn steering is off for this agent. "
             "event=holder_task_steer_disabled task_id=%s steer_id=%s",
             agent.id, task_id, decoded.steer_id,

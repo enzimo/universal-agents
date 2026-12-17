@@ -151,7 +151,7 @@ def _make_agent(
         _pool_wait_started_at={},
         _pool_missing_consumers_in_row={},
         _worker_pool_snapshot={},
-        _logger=logging.getLogger("test-p1-pool-ctl"),
+        logger=logging.getLogger("test-p1-pool-ctl"),
         _ensure_nats_transport_adapter=_forbidden_adapter,
     )
 
@@ -320,11 +320,11 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
 
     class _UnjoinedAgentHost:
         team = TEAM
-        _joined = unjoined_event
+        joined_event = unjoined_event
         host = msg_host
         rejoin_calls: list[str] = []
 
-        async def _on_host_loop(self, coro: Any) -> Any:
+        async def run_on_host_loop(self, coro: Any) -> Any:
             return await coro
 
         async def ensure_pool_type_granted(self, agent_type: str) -> bool:
@@ -368,7 +368,7 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
         team=TEAM,
     )
     real_host.loop = asyncio.get_running_loop()
-    real_host._joined = asyncio.Event()
+    real_host.joined_event = asyncio.Event()
     real_host.host = _AssertingMessageHost(_FakeNC(js))  # type: ignore[assignment]
     assert await real_host.ensure_pool_type_granted(SPECIALIST_TYPE) is False
 

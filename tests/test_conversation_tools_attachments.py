@@ -34,6 +34,7 @@ from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.task_work_support import set_agent_ref
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_tools"
 PERSON = "alice"
@@ -102,16 +103,7 @@ def _conversation_with(layout: InstanceLayout, files: list[UserTaskAttachment]) 
         owner_person_id=PERSON,
     )
     set_agent_ref(
-        SimpleNamespace(
-            id="lead",
-            team_id=TEAM,
-            is_team_lead=True,
-            authorization_config={"enabled": False},
-            task_manager=task_manager,
-            _conversation_store=store,
-            instance_root=str(layout.root),
-            test_task_id=TASK,
-        )
+        SimpleNamespace(id="lead", team_id=TEAM, is_team_lead=True, authorization_config={"enabled": False}, task_manager=task_manager, instance_root=str(layout.root), test_task_id=TASK, stores=AgentStoreRegistry(conversation_store=store))
     )
 
 

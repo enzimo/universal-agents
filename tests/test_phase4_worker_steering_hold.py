@@ -312,10 +312,10 @@ def _make_worker_agent(
         _guidance_pass_on_failures={},
         mid_turn_steering={"enabled": mid_turn_enabled, "apply_proactive_guidance_before_tools": True},
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_requested=False,
         _pending_work_task=None,
-        _logger=logging.getLogger("test.a3.worker"),
+        logger=logging.getLogger("test.a3.worker"),
     )
     return agent, bridge, tm
 
@@ -1814,7 +1814,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         _stop_reply_owner_counts={},
         _active_task_works={},
         _running_turns={},
-        _logger=logging.getLogger("test.c33"),
+        logger=logging.getLogger("test.c33"),
     )
 
     def _consume_stop_reason(tid: str) -> Optional[str]:
@@ -1974,7 +1974,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
         model=lambda: cast(Any, SimpleNamespace(invoke_async=_invoke, messages=[])),
         context=lambda: cast(Any, context_c33),
         debug_dump=lambda: None,
-        logger=worker._logger,
+        logger=worker.logger,
         tasks=TurnTaskOperations(**tasks_ops),
         effects=TurnRuntimeEffects(**_bind_async(TurnRuntimeEffects, effects)),
     )
@@ -1988,7 +1988,7 @@ async def test_c33_handle_task_stop_preserves_stop_reason_and_single_reply_for_c
     turn_host_task = asyncio.create_task(_run_turn_host())
     await asyncio.wait_for(entered_commit_wait.wait(), timeout=2.0)
 
-    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker._logger)
+    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker.logger)
     decoded_stop = DecodedTaskStop(
         task_id="sub_c33",
         stop_id="stop_c33",
@@ -2098,7 +2098,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
         _running_turns={},
-        _logger=logging.getLogger("test.c38"),
+        logger=logging.getLogger("test.c38"),
     )
     worker._consume_stop_reason = lambda tid: worker._stop_reasons_by_task_id.pop(tid, None)
     worker._finalize_conversation_turn = AsyncMock(return_value=None)
@@ -2135,7 +2135,7 @@ async def test_c38_slow_unwinding_turn_past_stop_grace_keeps_stop_reason_and_nev
     host_task = asyncio.create_task(_turn_host())
     await asyncio.wait_for(turn_started.wait(), timeout=2.0)
 
-    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker._logger)
+    coord = Protocol1ControlCoordinator(agent_id="worker_1", logger=worker.logger)
     decoded_stop = DecodedTaskStop(
         task_id="sub_c38",
         stop_id="stop_c38",

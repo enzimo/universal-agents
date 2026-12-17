@@ -34,6 +34,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass, SystemScheduleKind
 from runtime_settings.stale_schedules import StaleScheduleSettings
 from storage.access_repository import AccessRepository
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_1"
 NOW = datetime(2026, 9, 25, 12, 0, tzinfo=timezone.utc)
@@ -59,20 +60,9 @@ def world(tmp_path: Path):
     tasks = TaskManager(db_path=str(tmp_path / "tasks.db"))
     tasks.set_owner_identity(agent_id="manager_1", agent_name="manager", team_id=TEAM, named_agent_type="TeamArchitect")
     store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
-    agent = SimpleNamespace(
-        id="manager_1",
-        team_id=TEAM,
-        task_manager=tasks,
-        _schedule_store=store,
-        _ensure_schedule_store=lambda: store,
-        is_team_lead=True,
-        schedule_maintenance={},
-        # The definition lookup the team's composition gives the manager.
-        _local_team_runtime=SimpleNamespace(
+    agent = SimpleNamespace(id="manager_1", team_id=TEAM, task_manager=tasks, ensure_schedule_store=lambda: store, is_team_lead=True, schedule_maintenance={}, _local_team_runtime=SimpleNamespace(
             resolve_definition=lambda agent_type: None if agent_type == "GoneAgent" else {"agent_type": agent_type}
-        ),
-        _logger=logging.getLogger("test.stale.manager"),
-    )
+        ), logger=logging.getLogger("test.stale.manager"), stores=AgentStoreRegistry(schedule_store=store))
     access = AccessRepository(tasks.storage_settings)
     return SimpleNamespace(agent=agent, store=store, access=access)
 

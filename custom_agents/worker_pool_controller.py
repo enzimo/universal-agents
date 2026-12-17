@@ -81,6 +81,8 @@ from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import Any, Iterable, Optional
 
+from ua_kernel.agent_roles import HostRuntime
+
 from custom_agents.agent_instantiation_service import (
     LAUNCHER_REJECTED_START,
     WORKER_QUEUE_UNAVAILABLE,
@@ -650,15 +652,15 @@ class _HostNotJoinedError(RuntimeError):
     """Raised internally when a process's protocol 1 host is not connected yet."""
 
 
-def _host_is_joined(host: Any) -> bool:
+def _host_is_joined(host: HostRuntime | Any) -> bool:
     """Whether ``host`` has completed ``host.join`` and holds a live NATS connection.
 
-    Matches ``AgentProcessHost.cannot_ask`` so startup passes before ``_joined`` is set
+    Matches ``AgentProcessHost.cannot_ask`` so startup passes before ``joined_event`` is set
     or while ``MessageHost.live`` is still ``None`` defer cleanly instead of querying
     unprovisioned consumers or invoking ``MessageHost.identity``'s ``live is not None`` assertion.
     """
 
-    joined_event = getattr(host, "_joined", None)
+    joined_event = host.joined_event if hasattr(host, "joined_event") else None
     if joined_event is not None and not joined_event.is_set():
         return False
     msg_host = getattr(host, "host", None) if hasattr(host, "host") else host

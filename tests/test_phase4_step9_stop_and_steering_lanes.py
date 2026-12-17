@@ -694,13 +694,13 @@ async def test_c01_steering_keeps_main_lane_serialized_and_orders_parallel_steer
         id="lead_1",
         is_team_lead=True,
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         task_manager=tm,
         deferred_inbox=None,
         _pending_interrupt_responses={},
         _parallel_lanes=ParallelLanes(),
         _execution_lanes=AgentExecutionLanes(),
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
         _owned_tasks=set(),
     )
     lead._runtime_coordinator = lambda: SimpleNamespace(enabled=lambda: False, available=lambda: False)

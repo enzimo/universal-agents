@@ -145,7 +145,7 @@ async def drain_agent(
             else "This agent's process runs another message contract than its installation: it takes no new work and "
             "finishes or hands back what it holds."
         )
-        logger_obj = getattr(agent, "_logger", None)
+        logger_obj = agent.logger
         if logger_obj is not None:
             logger_obj.warning(
                 "%s event=agent_contract_drain_started agent_id=%s cause=%s pool_worker=%s "
@@ -192,9 +192,9 @@ async def _wind_down_after_running_turns(
         not getattr(agent, "_worker_ready", False)
         or executing_task_ids(agent)
         or _has_in_flight_takeovers()
-    ) and not agent._should_exit.is_set():
+    ) and not agent.should_exit.is_set():
         await asyncio.sleep(TURN_POLL_SECONDS)
-    if not agent._should_exit.is_set():
+    if not agent.should_exit.is_set():
         wind_down_cause: WindDownCause = (
             WIND_DOWN_PARTITION_HANDOVER
             if state.cause == WIND_DOWN_PARTITION_HANDOVER
@@ -266,7 +266,7 @@ async def holds_work(agent: Any) -> bool:
             and finished_at is not None
             and (time.monotonic() - finished_at) >= retry_delay
         )
-        should_exit = getattr(agent, "_should_exit", None)
+        should_exit = agent.should_exit
         exiting = bool(should_exit is not None and should_exit.is_set())
         if (
             (has_new_unfinished or has_new_deferred or retry_due)

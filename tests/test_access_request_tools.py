@@ -153,7 +153,7 @@ def make_agent(
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _continue_pending_work=AsyncMock(),
     )
@@ -234,7 +234,7 @@ async def test_an_access_interrupt_waits_here_and_a_decision_resumes_the_task(st
     worker.mid_turn_steering = {}
     worker._agent_id_by_name = {}
     worker.named_agent_type_queue_map = {}
-    worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    worker.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
     set_agent_ref(worker)
     context = Context()
@@ -354,7 +354,7 @@ async def _waiting_on_request(storage, tmp_path):
     worker.mid_turn_steering = {}
     worker._agent_id_by_name = {}
     worker.named_agent_type_queue_map = {}
-    worker._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    worker.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     worker.team_comms = SimpleNamespace(send_message=AsyncMock())
     set_agent_ref(worker)
     context = Context()
@@ -379,7 +379,7 @@ def _restarted(worker):
     restarted = SimpleNamespace(**vars(worker))
     restarted.id = "agent-WebResearchAgent-after-restart"
     restarted._interrupted_turn_sessions = {}
-    restarted._should_exit = asyncio.Event()
+    restarted.should_exit = asyncio.Event()
     restarted._pending_work_task = None
     restarted._continue_pending_work = AsyncMock()
     return restarted

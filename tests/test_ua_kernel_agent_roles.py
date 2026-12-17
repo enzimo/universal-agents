@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import cast
 
+from custom_agents.agent_host import AgentProcessHost
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
     AgentProtocol1Collaborators,
@@ -13,19 +16,21 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
+from custom_agents.strands_agent import UniversalAgent
+from custom_agents.task_manager import TaskManager
 from custom_agents.task_runtime_state import (
     ArchivedLineageCache,
-    ExecutionRuntimeState,
-    ObjectiveRuntimeState,
-    PlanRuntimeState,
     TaskLifecycleCallbackRegistry,
-    TaskRuntimeState,
-    WorkflowRuntimeState,
 )
 from ua_kernel.agent_roles import (
+    AgentIdentity,
+    AgentSettingsView,
     AgentStores,
+    AgentStoresHost,
+    HostRuntime,
     PendingWorkState,
     Protocol1Collaborators,
+    ScheduleSettingsView,
     StrandsRuntimeParts,
     TaskLifecycleCallbacks,
     TurnExecutionState,
@@ -33,10 +38,10 @@ from ua_kernel.agent_roles import (
 
 
 def _static_protocol_conformance_checks() -> None:
-    """Mypy-checked static conformance assignments (never called at runtime).
+    """Mypy-checked static conformance assignments (never called at runtime; C02, C09).
 
-    AgentProcessHost, UniversalAgent, and TaskManager assignments are added in
-    Checkpoints 2-5 as each facade adopts the typed public role interfaces.
+    Remaining UniversalAgent composite roles and TaskManager assignments are added
+    in Checkpoints 3-5 as each facade adopts the typed public role interfaces.
     """
     _stores: AgentStores = cast(AgentStoreRegistry, None)
     _pending: PendingWorkState = cast(AgentPendingWorkState, None)
@@ -44,7 +49,24 @@ def _static_protocol_conformance_checks() -> None:
     _strands: StrandsRuntimeParts = cast(AgentStrandsRuntimeState, None)
     _p1: Protocol1Collaborators = cast(AgentProtocol1Collaborators, None)
     _callbacks: TaskLifecycleCallbacks = cast(TaskLifecycleCallbackRegistry, None)
-    del _stores, _pending, _turn, _strands, _p1, _callbacks
+    _identity: AgentIdentity = cast(UniversalAgent, None)
+    _settings: AgentSettingsView = cast(UniversalAgent, None)
+    _schedule_settings: ScheduleSettingsView = cast(UniversalAgent, None)
+    _stores_host: AgentStoresHost = cast(UniversalAgent, None)
+    _host: HostRuntime = cast(AgentProcessHost, None)
+    del (
+        _stores,
+        _pending,
+        _turn,
+        _strands,
+        _p1,
+        _callbacks,
+        _identity,
+        _settings,
+        _schedule_settings,
+        _stores_host,
+        _host,
+    )
 
 
 def test_state_holder_repr_does_not_dump_internal_fields() -> None:
@@ -69,8 +91,8 @@ def test_state_holder_repr_does_not_dump_internal_fields() -> None:
         assert "work_bridge" not in rendered
 
 
-def test_archived_lineage_cache_eviction_and_restore_isolation() -> None:
-    """ArchivedLineageCache evicts oldest entries past maxsize and survives WorkflowRuntimeState restore (C03)."""
+def test_archived_lineage_cache_eviction() -> None:
+    """ArchivedLineageCache evicts oldest entries past maxsize and refreshes recency on overwrite (C03, C10)."""
     cache = ArchivedLineageCache(maxsize=3)
     cache.remember("t1", "arch-1")
     cache.remember("t2", "arch-2")
@@ -87,35 +109,59 @@ def test_archived_lineage_cache_eviction_and_restore_isolation() -> None:
     assert cache.lookup("t3") == "arch-3"
     assert cache.lookup("t4") == "arch-4"
 
-    # WorkflowRuntimeState checkpoint/restore operates only on persisted workflow units,
-    # leaving the in-process ArchivedLineageCache untouched.
-    workflow = WorkflowRuntimeState(
-        task_state=TaskRuntimeState(),
-        plan_state=PlanRuntimeState(),
-        objective_state=ObjectiveRuntimeState(),
-        execution_state=ExecutionRuntimeState(),
-    )
-    snap = workflow.checkpoint()
-    workflow.restore(snap)
-    assert cache.lookup("t1") == "arch-1b"
-    assert cache.lookup("t4") == "arch-4"
 
-
-def test_lifecycle_callback_registry_deduplicates_registrations() -> None:
+def test_lifecycle_callback_registry_deduplicates_and_isolates_failures() -> None:
+    """TaskLifecycleCallbackRegistry deduplicates registrations and isolates callback errors (C11)."""
     registry = TaskLifecycleCallbackRegistry()
-    archive_cb = lambda task_id, status: None  # noqa: E731
-    custody_cb = lambda task_id: None  # noqa: E731
+    seen: list[tuple[str, str]] = []
 
-    registry.add_archive_callback(archive_cb)
-    registry.add_archive_callback(archive_cb)
-    registry.add_custody_confirmed_callback(custody_cb)
-    registry.add_custody_confirmed_callback(custody_cb)
+    def bad_archive(_task_id: str, _status: str) -> None:
+        raise RuntimeError("boom")
 
-    assert registry.task_archive_callbacks == [archive_cb]
-    assert registry.task_custody_confirmed_callbacks == [custody_cb]
+    def good_archive(task_id: str, status: str) -> None:
+        seen.append((task_id, status))
+
+    registry.add_archive_callback(bad_archive)
+    registry.add_archive_callback(good_archive)
+    registry.add_archive_callback(good_archive)
+    registry.run_archive_callbacks("t1", "completed", logger=logging.getLogger("test.cb"))
+    assert seen == [("t1", "completed")]
+
+    custody_seen: list[str] = []
+    registry.add_custody_confirmed_callback(custody_seen.append)
+    registry.add_custody_confirmed_callback(custody_seen.append)
+    registry.run_custody_confirmed_callbacks("t2", logger=logging.getLogger("test.cb"))
+    assert custody_seen == ["t2"]
+
+    terminal_seen: list[tuple[str, str, str]] = []
+    registry.add_terminal_callback(lambda tid, st, ts: terminal_seen.append((tid, str(st), ts)))
+    registry.run_terminal_callbacks("t3", "failed", "2026-01-01T00:00:00Z")
+    assert terminal_seen == [("t3", "failed", "2026-01-01T00:00:00Z")]
+
+    release_seen: list[tuple[str, str | None]] = []
+    registry.add_release_callback(lambda tid, rep: release_seen.append((tid, rep)))
+    registry.run_release_callbacks("t4", "agent-next")
+    assert release_seen == [("t4", "agent-next")]
 
 
 def test_housekeeping_state_consume_stop_reason() -> None:
     state = AgentRuntimeHousekeepingState(stop_reasons_by_task_id={"task-1": "user_cancelled"})
     assert state.consume_stop_reason("task-1") == "user_cancelled"
     assert state.consume_stop_reason("task-1") is None
+
+
+def test_universal_agent_repr_and_model_dump_exclude_runtime_holders(tmp_path: Path) -> None:
+    """New public runtime fields on UniversalAgent are excluded from repr() and model_dump() (C05)."""
+    secret_sentinel = "SECRET_CONVERSATION_STORE_VALUE_999"
+    agent = UniversalAgent.model_construct(
+        id="agent_repr_check",
+        name="repr-check",
+        task_manager=TaskManager(db_path=str(tmp_path / "tasks.db")),
+        stores=AgentStoreRegistry(conversation_store=secret_sentinel),
+    )
+    rendered = repr(agent)
+    for forbidden in (secret_sentinel, "stores=", "logger=", "started_at=", "should_exit="):
+        assert forbidden not in rendered
+    dumped = agent.model_dump()
+    for field_name in ("stores", "logger", "started_at", "should_exit"):
+        assert field_name not in dumped

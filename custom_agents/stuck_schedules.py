@@ -164,7 +164,7 @@ class StuckSchedules:
 
     def __init__(self, agent: Any) -> None:
         self.agent = agent
-        self.store = agent._schedule_store
+        self.store = agent.stores.schedule_store
 
     def when(self, schedule: Any, value: Any) -> str:
         """A time in the schedule's own time zone, for people."""
@@ -313,7 +313,7 @@ async def _turn_off_missed_final_runs(agent: Any, source: StuckSchedules, now: d
     runtime = agent.task_manager.operations_runtime
     for missed in await runtime.run(partial(source.missed_final_runs, now, late_after)):
         if not await runtime.run(_turn_off, source.store, missed, now):
-            agent._logger.info(
+            agent.logger.info(
                 "A missed final run was not turned off: it is running or changed meanwhile. "
                 "event=schedule_final_run_turn_off_skipped schedule_id=%s due=%s",
                 missed.schedule_id,
@@ -342,7 +342,7 @@ async def _turn_off_missed_final_runs(agent: Any, source: StuckSchedules, now: d
             correlation_id=notice_id,
             source_task_id=None,
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "Turned off a schedule whose last run was missed, and told its owner. "
             "event=schedule_final_run_missed schedule_id=%s due=%s owner=%s chat=%s",
             missed.schedule_id,
@@ -372,7 +372,7 @@ async def report_stuck_schedules(agent: Any, *, now: datetime | None = None) -> 
             now=now,
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not check for stuck schedules; retrying on the next pass. "
             "event=stuck_schedule_scan_failed team_id=%s",
             agent.team_id,

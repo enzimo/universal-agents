@@ -228,7 +228,7 @@ async def refresh_agent_skill_catalog(
     refresh_state = getattr(agent, "_refresh_self_agent_state", None)
     if callable(refresh_state):
         await refresh_state()
-    getattr(agent, "_logger", logger).info(
+    (agent.logger or logger).info(
         "[%s] Reloaded %s AgentSkills plugin(s). "
         "event=managed_skill_catalog_reloaded reason=%s available_skill_count=%s",
         getattr(agent, "id", "unknown"),
@@ -301,7 +301,7 @@ async def apply_managed_skill_catalog_change(
     authority, so the receipt it names is verified from this instance's storage first.
     """
 
-    agent_logger = getattr(agent, "_logger", logger)
+    agent_logger = (agent.logger or logger)
     mutation_key = _mutation_key(notification)
     seen = _seen_mutations(agent)
     if mutation_key in seen:
@@ -363,7 +363,7 @@ async def repair_agent_skill_catalog(agent: Any, *, reason: str) -> bool:
             reason=reason,
         )
     except Exception as exc:
-        getattr(agent, "_logger", logger).warning(
+        (agent.logger or logger).warning(
             "Managed skill catalog repair failed; the agent keeps its earlier skills until the next check. "
             "event=managed_skill_catalog_repair_failed agent_id=%s reason=%s "
             "error_type=%s error=%s",

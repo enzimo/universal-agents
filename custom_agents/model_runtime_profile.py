@@ -48,8 +48,6 @@ PROVIDER_ROUTE_FIELDS = ("litellm_api_mode",)
 # put back when a rebuild fails (apply_runtime_llm_profile, endpoint_refresh).
 RUNTIME_LLM_REFERENCES = (
     "_strands_model",
-    "_conversation_compactor",
-    "_conversation_summary_generator",
     "_context_engine",
     "_strands_agent",
     "_strands_parts",

@@ -72,7 +72,7 @@ def scan_review_cleanup(
             )
             if schedule is not None:
                 schedule.next_fire_at = now.isoformat()
-                agent._schedule_store.add_if_absent(schedule)
+                agent.stores.schedule_store.add_if_absent(schedule)
     return {"retired": retired, "maintenance_pending": bool(pending)}
 
 

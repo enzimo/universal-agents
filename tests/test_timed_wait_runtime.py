@@ -89,6 +89,7 @@ from tests.broker_access_support import (
     forget_task_context_keys,
     use_scheduler_key,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 AGENT_ID = "agent-worker-tw"
@@ -192,39 +193,7 @@ def _make_runtime_agent(
     exit_event = asyncio.Event()
     wake = _FakeWake()
     fake_store = schedule_store or SimpleNamespace(get_earliest_fire_time=lambda **_k: None)
-    agent = SimpleNamespace(
-        id=AGENT_ID,
-        name="Worker",
-        team_id=TEST_TEAM,
-        named_agent_type="Worker",
-        is_team_lead=False,
-        task_manager=manager,
-        timed_wait_limits=TimedWaitLimits(),
-        authorization_config={"enabled": True},
-        tools=[wait],
-        _interrupted_turn_sessions={},
-        _pending_interrupt_responses={},
-        _processed_task_steering_ids=set(),
-        _pending_proactive_task_steering={},
-        _scheduler_wake=wake,
-        _schedule_store=fake_store,
-        _worker_ready=True,
-        _pool_draining=False,
-        _provider_cooldown_until=None,
-        paused=False,
-        is_executing=False,
-        same_role_runtime_takeover_enabled=False,
-        deferred_inbox=_EmptyInbox(),
-        get_exit_event=lambda: exit_event,
-        subtask_watchdog_interval_seconds=60.0,
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _running_turns={},
-        schedule_workers={},
-        _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.timed_wait_runtime"),
-    )
+    agent = SimpleNamespace(id=AGENT_ID, name="Worker", team_id=TEST_TEAM, named_agent_type="Worker", is_team_lead=False, task_manager=manager, timed_wait_limits=TimedWaitLimits(), authorization_config={"enabled": True}, tools=[wait], _interrupted_turn_sessions={}, _pending_interrupt_responses={}, _processed_task_steering_ids=set(), _pending_proactive_task_steering={}, _scheduler_wake=wake, _worker_ready=True, _pool_draining=False, _provider_cooldown_until=None, paused=False, is_executing=False, same_role_runtime_takeover_enabled=False, deferred_inbox=_EmptyInbox(), get_exit_event=lambda: exit_event, subtask_watchdog_interval_seconds=60.0, _agent_id_by_name={}, named_agent_type_queue_map={}, team_comms=SimpleNamespace(send_message=AsyncMock()), _running_turns={}, schedule_workers={}, _refresh_self_agent_state=AsyncMock(), logger=logging.getLogger("test.timed_wait_runtime"), stores=AgentStoreRegistry(schedule_store=fake_store))
     return agent
 
 

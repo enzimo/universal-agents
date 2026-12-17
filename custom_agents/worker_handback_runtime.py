@@ -142,7 +142,7 @@ async def _close_handback_custody(
     from custom_agents import protocol1_control_work
 
     if not protocol1_control_work.can_send_team_stop(agent):
-        agent._logger.warning(
+        agent.logger.warning(
             "Agent is not authorized to send task.stop to close handed-back task custody; "
             "leaving custody closure to the TeamLead or team_services. "
             "event=worker_handback_custody_close_not_authorized agent_id=%s task_id=%s handback_id=%s status=%s",
@@ -223,7 +223,7 @@ def _reconstruct_from_local_task(
         or getattr(launch, "named_agent_type", None)
     )
     if not agent_type or not str(agent_type).strip():
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused protocol 1 task.handback because no target worker agent_type could be resolved. "
             "event=worker_handback_missing_agent_type agent_id=%s task_id=%s handback_id=%s",
             agent.id,
@@ -247,7 +247,7 @@ def _reconstruct_from_schedule_store(
 ) -> Optional[tuple[Task, MessageHeader, MessageMeta, str, Optional[str], str]]:
     """Reconstruct handed-back task payload from ``_schedule_store`` + ``team_services`` custody."""
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     records = getattr(store, "worker_records", None)
     if store is None or records is None:
         return None
@@ -259,7 +259,7 @@ def _reconstruct_from_schedule_store(
     row = store.get_row(schedule_id)
     if row is None:
         # C21: Never fabricate placeholder instructions when the schedule row is gone.
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused to rebuild a handed-back scheduled run because its schedule row no longer exists. "
             "event=worker_handback_schedule_missing agent_id=%s task_id=%s schedule_id=%s handback_id=%s",
             agent.id,
@@ -274,7 +274,7 @@ def _reconstruct_from_schedule_store(
         sched = schedule_from_row(row)
         payload_task = sched.payload.model_copy(deep=True)
     except Exception:  # noqa: BLE001 - refuse unreadable schedule row instead of sending a placeholder
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused to rebuild a handed-back scheduled run because its schedule row could not be parsed. "
             "event=worker_handback_schedule_unreadable agent_id=%s task_id=%s schedule_id=%s handback_id=%s",
             agent.id,
@@ -328,7 +328,7 @@ def _reconstruct_from_schedule_store(
         or getattr(launch, "named_agent_type", None)
     )
     if not agent_type or not str(agent_type).strip():
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused protocol 1 scheduled task.handback because no target worker agent_type could be resolved. "
             "event=worker_handback_missing_agent_type agent_id=%s task_id=%s schedule_id=%s handback_id=%s",
             agent.id,
@@ -427,7 +427,7 @@ def _reconstruct_from_stored_or_snapshot(
                         )
                     )
                     if not agent_type or not str(agent_type).strip():
-                        agent._logger.warning(
+                        agent.logger.warning(
                             "Refused snapshot handback reconstruction because no target worker agent_type could be resolved. "
                             "event=worker_handback_missing_agent_type agent_id=%s task_id=%s handback_id=%s",
                             agent.id,
@@ -469,10 +469,10 @@ async def _ensure_scheduled_redispatch_authority(
     if _is_valid_unexpired_root_task_token(existing_token, task_id=task_id):
         return meta
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     if store is None:
         reason = "schedule_store_missing"
-        agent._logger.warning(
+        agent.logger.warning(
             "Cannot redispatch scheduled task without a signed authority token because schedule_store is unavailable. "
             "event=worker_handback_scheduled_authority_failed agent_id=%s task_id=%s schedule_id=%s reason=%s",
             agent.id,
@@ -485,7 +485,7 @@ async def _ensure_scheduled_redispatch_authority(
     row = await run_tm_op(agent.task_manager, store.get_row, schedule_id)
     if row is None:
         reason = "schedule_row_missing"
-        agent._logger.warning(
+        agent.logger.warning(
             "Cannot redispatch scheduled task without a signed authority token because its schedule row is gone; "
             "closing handback. event=worker_handback_scheduled_authority_failed "
             "agent_id=%s task_id=%s schedule_id=%s reason=%s",
@@ -515,7 +515,7 @@ async def _ensure_scheduled_redispatch_authority(
     signed_token = getattr(getattr(updated_meta, "gateway_context", None), "task_context", None)
     if not ok or signed_token is None:
         reason = failure_reason or "unsigned_token"
-        agent._logger.warning(
+        agent.logger.warning(
             "Refused to publish scheduled handback redispatch because svc.scheduler did not return a valid token. "
             "event=worker_handback_scheduled_authority_failed agent_id=%s task_id=%s schedule_id=%s reason=%s",
             agent.id,
@@ -665,7 +665,7 @@ async def record_and_process_handback(
 
     repository = _handback_repository(agent)
     saved: bool = await run_tm_op(agent.task_manager, repository.record, handback)
-    agent._logger.warning(
+    agent.logger.warning(
         "Worker returned a task %s. "
         "event=worker_task_handback_received agent_id=%s handback_id=%s "
         "worker_agent_id=%s launch_id=%s task_id=%s disposition=%s schedule_id=%s "
@@ -715,7 +715,7 @@ async def handle_protocol1_task_handback(
         if not can_send_team_stop(agent):
             # C27: A worker that cannot send task.stop must refuse a misrouted handback rather than
             # silently recording closed_misrouted while leaving team_services custody in handed_back.
-            agent._logger.warning(
+            agent.logger.warning(
                 "Refused misrouted protocol 1 task.handback on an agent that is neither the TeamLead "
                 "nor the task's requester and cannot close custody. "
                 "event=worker_handback_misrouted_refused agent_id=%s handback_id=%s task_id=%s",
@@ -724,7 +724,7 @@ async def handle_protocol1_task_handback(
                 task_id,
             )
             raise DeliveryRefused("not_holder", task_id=task_id)
-        agent._logger.warning(
+        agent.logger.warning(
             "A protocol 1 task.handback reached an agent that is neither the TeamLead nor the task's requester; closing. "
             "event=worker_handback_misrouted agent_id=%s handback_id=%s task_id=%s",
             agent.id,
@@ -749,7 +749,7 @@ async def handle_protocol1_task_handback(
             lambda: AgentLaunchRepository(storage_settings).get(decoded.launch_id, team_id),
         )
         if launch is not None and launch.agent_id != decoded.sender_agent_id:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Protocol 1 task.handback rejected because launch_id belongs to another worker. "
                 "event=worker_handback_rejected agent_id=%s handback_id=%s worker_agent_id=%s "
                 "task_id=%s reason=launch_not_owned_by_worker",
@@ -773,7 +773,7 @@ async def handle_protocol1_task_handback(
 
     reconstructed = await run_tm_op(agent.task_manager, _reconstruct)
     if reconstructed is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not reconstruct original task payload for protocol 1 task.handback; closing handback and custody. "
             "event=worker_handback_task_unreconstructable agent_id=%s handback_id=%s task_id=%s sender=%s",
             agent.id,
@@ -851,7 +851,7 @@ async def _retry_closing_handback_safely(
             )
         except Exception:
             await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
-            agent._logger.exception(
+            agent.logger.exception(
                 "Closing handback custody stop failed; the lead will retry closing custody without redispatching. "
                 "event=worker_handback_close_retry_failed agent_id=%s handback_id=%s task_id=%s target_status=%s",
                 agent.id,
@@ -884,7 +884,7 @@ async def process_pending_handbacks(agent: Any) -> None:
             updated_before=retry_before,
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Pending task handbacks could not be read; the lead will retry on its "
             "next scheduler pass. event=worker_handback_sweep_failed agent_id=%s",
             agent.id,
@@ -917,7 +917,7 @@ async def _process_safely(
             )
         except DeferDelivery as exc:
             await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
-            agent._logger.warning(
+            agent.logger.warning(
                 "Deferred returned task handling while trust/revocations state catches up; "
                 "the lead will retry. event=worker_handback_deferred agent_id=%s "
                 "handback_id=%s task_id=%s reason=%s",
@@ -928,7 +928,7 @@ async def _process_safely(
             )
         except Exception:
             await run_tm_op(agent.task_manager, repository.touch, handback.handback_id, agent.team_id)
-            agent._logger.exception(
+            agent.logger.exception(
                 "Returned task could not be sent out again; the lead will retry. "
                 "event=worker_handback_redispatch_failed agent_id=%s handback_id=%s "
                 "task_id=%s",
@@ -1013,7 +1013,7 @@ async def _process_handback(
                 meta=handback.handed_back.meta,
             )
         except _PermanentScheduledAuthorityRefusal as refusal:
-            records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+            records = getattr(agent.stores.schedule_store, "worker_records", None)
             if records is not None:
                 occ = await run_tm_op(agent.task_manager, records.for_task, task_id, agent.team_id)
                 if occ is not None and occ.finished_at_utc is None:
@@ -1090,7 +1090,7 @@ async def _scheduled_run_status(agent: Any, task_id: str) -> str | None:
     at firing time (scheduled_runtime) covers a rerun that is still in flight.
     """
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     records = getattr(store, "worker_records", None)
     if records is None:
         return None
@@ -1111,7 +1111,7 @@ async def _scheduled_run_status(agent: Any, task_id: str) -> str | None:
     await run_tm_op(
         agent.task_manager, partial(records.supersede_run, task_id, agent.team_id, reason=reason)
     )
-    agent._logger.warning(
+    agent.logger.warning(
         "Interrupted scheduled run will not run again. "
         "event=scheduled_rerun_skipped agent_id=%s task_id=%s schedule_id=%s "
         "due_at=%s reason=%s",
@@ -1244,7 +1244,7 @@ async def _publish_redispatch(
             subtask_id=handed_back.task_id,
             wait_ids=pending_wait_ids,
         )
-    agent._logger.warning(
+    agent.logger.warning(
         "Returned task sent out again for another worker. "
         "event=worker_task_redispatched agent_id=%s handback_id=%s task_id=%s "
         "agent_type=%s prior_disposition=%s interruption_count=%s",
@@ -1284,7 +1284,7 @@ def _requeue_lead_subtask(agent: Any, from_worker_agent_id: str, task_id: str) -
         from_holder_agent_id=from_worker_agent_id,
     )
     if requeued is None:
-        agent._logger.info(
+        agent.logger.info(
             "A returned task already has a new worker; its record stays as it is. "
             "event=worker_handback_requeue_skipped agent_id=%s task_id=%s from_worker_agent_id=%s",
             agent.id,
@@ -1324,7 +1324,7 @@ async def _settle(
         status,
     )
     if not updated and expected_status is not None:
-        agent._logger.info(
+        agent.logger.info(
             "Skipped overwriting an already-settled handback status. "
             "event=worker_handback_settle_skipped agent_id=%s handback_id=%s task_id=%s "
             "expected_status=%s attempted_status=%s",
@@ -1336,7 +1336,7 @@ async def _settle(
         )
         return
     if status != HANDBACK_STATUS_REDISPATCHED:
-        agent._logger.warning(
+        agent.logger.warning(
             "Returned task was not sent out again. "
             "event=worker_handback_settled agent_id=%s handback_id=%s task_id=%s "
             "status=%s",
@@ -1394,7 +1394,7 @@ async def apply_redispatch_notice(
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.append_runtime_resume_directive, task_id, directive
         )
-    agent._logger.info(
+    agent.logger.info(
         "Accepted a task the TeamLead sent out again. "
         "event=redispatched_task_admitted agent_id=%s task_id=%s handback_id=%s "
         "prior_disposition=%s interruption_count=%s deferred_schedule_takeover=%s",
@@ -1509,7 +1509,7 @@ async def _close_overtaken_claimed_custody(agent: Any, task_id: str) -> None:
                 launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
             )
             closed_via = "handback"
-    agent._logger.info(
+    agent.logger.info(
         "Closed claimed custody before dropping overtaken scheduled rerun. "
         "event=scheduled_rerun_overtaken_custody_closed agent_id=%s task_id=%s "
         "custody_token=%d closed_via=%s",
@@ -1535,7 +1535,7 @@ async def _take_over_scheduled_run(
     and is closed instead.
     """
 
-    records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+    records = getattr(agent.stores.schedule_store, "worker_records", None)
     if records is None:
         return True
     occurrence = await agent.task_manager.operations_runtime.run(
@@ -1556,7 +1556,7 @@ async def _take_over_scheduled_run(
         await agent.task_manager.operations_runtime.run(
             agent.task_manager.remove_task, task_id
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "Dropped a rerun because its schedule already ran again. "
             "event=scheduled_rerun_overtaken agent_id=%s task_id=%s schedule_id=%s",
             agent.id,
@@ -1570,7 +1570,7 @@ async def _take_over_scheduled_run(
         to_agent_id=agent.id,
         launch_id=getattr(getattr(agent, "_worker_launch", None), "launch_id", None),
     )
-    log = agent._logger.info if moved else agent._logger.warning
+    log = agent.logger.info if moved else agent.logger.warning
     log(
         "Rerun of a scheduled run taken over. event=scheduled_run_custody_moved "
         "agent_id=%s task_id=%s schedule_id=%s from_agent_id=%s receipts_moved=%s",
@@ -1703,7 +1703,7 @@ async def handle_protocol1_confirmation_timeout_handback(
         )
         resume_parent = getattr(agent, "_resume_parent_task_if_ready", None)
         if callable(resume_parent):
-            if hasattr(agent, "_owned_tasks") and hasattr(agent, "_should_exit"):
+            if hasattr(agent, "_owned_tasks") and hasattr(agent, "should_exit"):
                 import inspect
                 from custom_agents.pending_work_runtime import start_owned_task
 
@@ -1723,7 +1723,7 @@ async def handle_protocol1_confirmation_timeout_handback(
                 res = resume_parent(parent_task_id)
                 if inspect.isawaitable(res):
                     await res
-        agent._logger.warning(
+        agent.logger.warning(
             "Delegated task exceeded confirmation-timeout redispatch cap and failed cleanly. "
             "event=protocol1_confirmation_timeout_cap_exceeded agent_id=%s task_id=%s "
             "parent_task_id=%s handback_id=%s attempts=%d max_retries=%d",
@@ -1819,7 +1819,7 @@ async def handle_protocol1_confirmation_timeout_handback(
             },
         )
     )
-    agent._logger.warning(
+    agent.logger.warning(
         "Redispatched delegated task after protocol 1 confirmation-timeout handback. "
         "event=protocol1_confirmation_timeout_redispatched agent_id=%s task_id=%s "
         "parent_task_id=%s handback_id=%s prior_holder=%s route=%s attempt=%d",

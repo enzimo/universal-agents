@@ -646,7 +646,7 @@ def _configured_schedule_start(lead, monkeypatch, *, rules: dict, config: dict):
 
     _use_config(monkeypatch, {"agent": {"schedule_workers": {"eligible_agent_types": ["Worker"]}}})
     configure(lead, policy=ScheduleWorkerPolicySpecV1(rules=rules))
-    binding = lead._schedule_store.worker_records.get_binding("job", team_id="team")
+    binding = lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
     _use_config(monkeypatch, config)
     return _starting_record(
         lead, source="schedule", schedule_id="job", policy_revision=binding.revision,

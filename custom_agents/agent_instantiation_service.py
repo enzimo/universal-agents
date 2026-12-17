@@ -462,7 +462,7 @@ class AgentInstantiationService:
                 )
             except Exception:
                 self._fail_start(record, CONSTRUCTION_FAILED)
-                self.agent._logger.exception(
+                self.agent.logger.exception(
                     "Worker construction failed",
                     extra={"launch_id": launch_id, "named_agent_type": agent_type},
                 )
@@ -528,7 +528,7 @@ class AgentInstantiationService:
     def _refused_while_draining(self, agent_type: str, source: str, request_id: str) -> AgentLaunchResultV1:
         """No agent starts in a process that runs another message contract (``custom_agents.contract_drain``)."""
 
-        self.agent._logger.warning(
+        self.agent.logger.warning(
             "An agent start was refused: this process runs another message contract than its installation and "
             "takes no new work. event=agent_launch_refused_other_contract agent_type=%s source=%s request_id=%s",
             agent_type, source, request_id,
@@ -543,7 +543,7 @@ class AgentInstantiationService:
 
         if binding is None or occurrence_id is None:
             raise PermissionError(SCHEDULE_LAUNCH_NEEDS_BINDING)
-        store = self.agent._schedule_store
+        store = self.agent.stores.schedule_store
         if bool(
             current_launch_config(self.agent).get("authorization.enabled", False)
         ) != bool(self.agent.authorization_config.get("enabled", False)):
@@ -800,10 +800,10 @@ def update_runtime_launch(
         if launch_definition_digest(definition) != record.definition_digest:
             raise LaunchConflict(DEFINITION_CHANGED_DURING_STARTUP)
         if record.source == "schedule":
-            binding = agent._schedule_store.worker_records.get_binding(
+            binding = agent.stores.schedule_store.worker_records.get_binding(
                 record.schedule_id, team_id=agent.team_id
             )
-            schedule = agent._schedule_store.get_scheduled_message(record.schedule_id)
+            schedule = agent.stores.schedule_store.get_scheduled_message(record.schedule_id)
             if (
                 binding is None
                 or not binding.policy.enabled

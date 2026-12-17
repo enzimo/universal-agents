@@ -386,12 +386,12 @@ def _make_agent_harness(
         _team_view_reader=team_view_reader,
         _protocol1_work_bridge=bridge,
         _people_directory=people_repo,
-        _logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
+        logger=logging.getLogger(f"test.live_p4s2.agent.{agent_id}"),
         authorization_config={"enabled": False},
         instance_config_path=str(tmp_path / "instance" / "instance_config.yaml"),
         _runtime_loop=asyncio.get_running_loop(),
         _process_host=host,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _protocol1_default_edge=EDGE_ID,
     )
@@ -995,7 +995,7 @@ async def test_live_operator_mode_hub_and_spoke_lifecycle_verified_sender_and_ze
             lead_fake_self = SimpleNamespace(
                 id=lead_id,
                 name="Lead Prime",
-                _logger=LOGGER,
+                logger=LOGGER,
                 _record_runtime_repair_anomaly=_capture_repair,
             )
 

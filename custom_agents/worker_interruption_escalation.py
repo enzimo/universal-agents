@@ -75,7 +75,7 @@ def interruption_streak(
     """Count the unbroken streak this interrupted handback belongs to."""
 
     task_id = handback.handed_back.task_id
-    records = getattr(getattr(agent, "_schedule_store", None), "worker_records", None)
+    records = getattr(agent.stores.schedule_store, "worker_records", None)
     occurrence = records.for_task(task_id, agent.team_id) if records is not None else None
     if records is None or occurrence is None:
         handbacks = _lost_leases(repository.interrupted_for_tasks(agent.team_id, frozenset({task_id})))
@@ -137,7 +137,7 @@ async def escalate_interruptions(
             "running it lost its launch lease. The runtime stopped retrying it."
         )
     if streak.scope == "schedule":
-        records = agent._schedule_store.worker_records
+        records = agent.stores.schedule_store.worker_records
         await agent.task_manager.operations_runtime.run(
             partial(records.supersede_run, handback.handed_back.task_id, agent.team_id),
             reason="interruption_limit_reached",
@@ -155,7 +155,7 @@ async def escalate_interruptions(
         else False
     )
     if review_opened:
-        agent._logger.error(
+        agent.logger.error(
             "Work interrupted too many times in a row; stopped retrying and opened a "
             "TeamLead investigation. event=worker_interruption_escalated agent_id=%s "
             "scope=%s scope_id=%s interruptions=%s limit=%s task_id=%s",
@@ -167,7 +167,7 @@ async def escalate_interruptions(
             handback.handed_back.task_id,
         )
     else:
-        agent._logger.error(
+        agent.logger.error(
             "Work interrupted too many times in a row; stopped retrying without opening a "
             "TeamLead investigation because the handed-back task context was rejected. "
             "event=worker_interruption_escalated_without_review agent_id=%s "
@@ -289,7 +289,7 @@ async def notify_requester_of_escalation(
     handed_back = handback.handed_back
     routing_key, resolved_delivery_ref = await _resolve_escalation_notify_target(agent, handback)
     if not routing_key:
-        agent._logger.info(
+        agent.logger.info(
             "Skipped escalation UserNotification because task has no person/edge route. "
             "event=worker_interruption_escalation_notify_skipped agent_id=%s task_id=%s handback_id=%s",
             getattr(agent, "id", ""),
@@ -340,7 +340,7 @@ async def notify_requester_of_escalation(
     try:
         await send_agent_outbound(agent, message=envelope, routing_key=str(routing_key))
     except Exception:
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not send interruption-escalation notice to requester; custody was still closed. "
             "event=worker_interruption_escalation_notify_failed agent_id=%s task_id=%s handback_id=%s",
             getattr(agent, "id", ""),
@@ -410,7 +410,7 @@ async def _verify_handed_back_parent_context(
                 progressive=True,
                 max_delay_seconds=30.0,
             ) from exc
-        agent._logger.warning(
+        agent.logger.warning(
             "Did not open a worker interruption review because the handed-back task's signed context "
             "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
             "source_task_id=%s scope=%s scope_id=%s reason=%s",
@@ -423,7 +423,7 @@ async def _verify_handed_back_parent_context(
         )
         return False, None
     except (ValueError, RuntimeError) as exc:
-        agent._logger.warning(
+        agent.logger.warning(
             "Did not open a worker interruption review because the handed-back task's signed context "
             "did not verify. event=interruption_review_context_rejected agent_id=%s review_task_id=%s "
             "source_task_id=%s scope=%s scope_id=%s reason=%s",
@@ -456,7 +456,7 @@ async def _verify_handed_back_parent_context(
         else:
             decision = OwnershipDecision(False, "unsupported_context_issuer")
         if not decision.allowed:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Did not open a worker interruption review because the handed-back task's signed context "
                 "does not match that task. event=interruption_review_context_rejected agent_id=%s "
                 "review_task_id=%s source_task_id=%s scope=%s scope_id=%s reason=%s issuer=%s",

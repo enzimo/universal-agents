@@ -75,7 +75,7 @@ def _lead(tmp_path: Path):
     tasks = TaskManager(db_path=str(tmp_path / "tasks.db"))
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks)
-    agent._conversation_store = _conversations(tmp_path)
+    agent.stores.conversation_store = _conversations(tmp_path)
     return agent
 
 
@@ -121,7 +121,7 @@ async def test_a_task_signed_for_ann_that_claims_bob_makes_anns_conversation(tmp
     with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
         await _admit(agent, GatewayContext(canonical_user_id=BOB, task_context=signed), task_id="t1", conversation_id="c1")
 
-    store = agent._conversation_store
+    store = agent.stores.conversation_store
     assert _owners(store, "c1", "t1") == (ANN, ANN)
     assert _listed(store, ANN) == ["c1"] and _listed(store, BOB) == []
     assert "event=claimed_person_mismatch" in caplog.text
@@ -135,7 +135,7 @@ async def test_a_claim_without_a_signed_context_makes_a_conversation_with_no_own
     with caplog.at_level(logging.WARNING, logger=ACCESS_LOGGER):
         await _admit(agent, GatewayContext(canonical_user_id=BOB), task_id="t1", conversation_id="c1")
 
-    store = agent._conversation_store
+    store = agent.stores.conversation_store
     assert _owners(store, "c1", "t1") == (None, None)
     assert _listed(store, BOB) == []
     assert "event=unverified_person_ignored" in caplog.text
@@ -147,7 +147,7 @@ def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path,
     from tests import scheduled_run_support as runs
 
     world = runs.build_world(tmp_path, monkeypatch)
-    world.worker._conversation_store = ConversationStore(world.db_path, artifacts_dir=tmp_path / "artifacts")
+    world.worker.stores.conversation_store = ConversationStore(world.db_path, artifacts_dir=tmp_path / "artifacts")
     runs.record_people(world, (runs.ANN, PersonStanding.ACTIVE, ("member",)))
     runs.save_schedule(world)
     runs.issue_permits(world)
@@ -159,7 +159,7 @@ def test_a_permit_backed_scheduled_run_records_its_owners_conversation(tmp_path,
     assert asyncio.run(start_run()) == {}, "the run was accepted"
     run = runs.queued_run(world)
     assert run.meta.gateway_context.schedule_run is not None
-    store = world.worker._conversation_store
+    store = world.worker.stores.conversation_store
     assert _owners(store, run.meta.conversation_id, run.task.task_id) == (runs.ANN, runs.ANN)
 
 
@@ -178,8 +178,8 @@ async def test_a_conversation_leaves_with_its_owner_not_with_the_claimed_person(
     now = datetime.now(timezone.utc)
 
     departures.hold_person_records(TEAM, BOB, at=now)
-    assert agent._conversation_store.get_thread("c1") is not None, "Bob's departure leaves Ann's conversation"
+    assert agent.stores.conversation_store.get_thread("c1") is not None, "Bob's departure leaves Ann's conversation"
 
     departures.hold_person_records(TEAM, ANN, at=now)
-    assert agent._conversation_store.get_thread("c1") is None, "Ann's conversation leaves with her"
-    assert agent._conversation_store.get_turn_by_task_id("t1") is None
+    assert agent.stores.conversation_store.get_thread("c1") is None, "Ann's conversation leaves with her"
+    assert agent.stores.conversation_store.get_turn_by_task_id("t1") is None

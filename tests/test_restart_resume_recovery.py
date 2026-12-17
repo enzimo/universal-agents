@@ -37,6 +37,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, TaskHistoryImportance, TaskHistoryType
 from storage.config import resolve_storage_settings
 from custom_messages.contracts.access_v2 import AccessRequestStatus
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TASK_ID = "task_approve_restart"
 
@@ -85,23 +86,11 @@ def _interrupted_task(root: Path, agent_type: str) -> None:
 
 
 def _restarted_agent(root: Path, agent_type: str = "TeamArchitect") -> SimpleNamespace:
-    return SimpleNamespace(
-        deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=None),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
-        ),
-        id="manager_1",
-        team_id="team_1",
-        named_agent_type=agent_type,
-        same_role_runtime_takeover_enabled=True,
-        task_manager=_manager(root, agent_type),
-        instance_root=str(root),
-        _agent_state_store=None,
-        _logger=logging.getLogger("test.restart_resume"),
-        _recovery_retry_deadline_seconds=lambda: 900.0,
-        _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None,
-    )
+        ), id="manager_1", team_id="team_1", named_agent_type=agent_type, same_role_runtime_takeover_enabled=True, task_manager=_manager(root, agent_type), instance_root=str(root), logger=logging.getLogger("test.restart_resume"), _recovery_retry_deadline_seconds=lambda: 900.0, _parse_iso_timestamp=lambda value: datetime.fromisoformat(value) if value else None, stores=AgentStoreRegistry(agent_state_store=None))
 
 
 def _history(manager: TaskManager) -> list[str]:
@@ -270,7 +259,7 @@ async def test_distinct_requester_corrections_survive_until_the_restarted_tasks_
         task_manager=restored,
         _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(),
-        _logger=logging.getLogger("test.restart_resume"),
+        logger=logging.getLogger("test.restart_resume"),
     )
     guidance = await consume_pending_proactive_guidance_message(restored_agent, TASK_ID)
     assert second_response in guidance

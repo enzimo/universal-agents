@@ -131,7 +131,7 @@ async def test_an_agent_attached_after_the_view_was_read_gets_the_current_direct
     with _own_loop() as worker_loop:
         late = SimpleNamespace(id="worker_2", named_agent_type="Researcher", team_id="team", _runtime_loop=worker_loop,
                                known_agents=AgentStatusMap(), _agent_id_by_name={},
-                               _logger=logging.getLogger("test.late_worker"))
+                               logger=logging.getLogger("test.late_worker"))
         hosted = _hosted("worker_2")
         hosted.agent = late
 

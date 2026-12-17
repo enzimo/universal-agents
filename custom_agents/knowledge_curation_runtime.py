@@ -61,7 +61,7 @@ def prepare_knowledge_curation_schedule(
 ) -> Optional[ScheduledMessage]:
     """The run's task text, or ``None`` to skip a run with nothing to review."""
 
-    repository = getattr(agent, "_knowledge_repository", None)
+    repository = agent.stores.knowledge_repository
     if repository is None:
         logger.info(
             "Skipped a knowledge curation run: the knowledge base is off. "

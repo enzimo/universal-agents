@@ -33,7 +33,7 @@ def unavailable(*_args, **_kwargs):
 def run_tool(agent, tool, inputs):
     async def scenario():
         agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit = asyncio.Event()
+        agent.should_exit = asyncio.Event()
         agent._owned_tasks = set()
         try:
             result = await sdk_tool_result(tool, inputs)
@@ -68,9 +68,9 @@ def test_saved_schedule_creation_returns_its_id_and_warning(
 
     assert result["status"] == "success", result
     payload = tool_json(result)
-    saved = agent._schedule_store.get_scheduled_message(payload["schedule_id"])
+    saved = agent.stores.schedule_store.get_scheduled_message(payload["schedule_id"])
     assert saved is not None and saved.payload.problem_statement == "Check the build."
-    assert len(agent._schedule_store.get_all()) == 1
+    assert len(agent.stores.schedule_store.get_all()) == 1
     assert saved.enabled is (step != "worker")
     assert payload["schedule_id"] in payload["warnings"][0]
     assert "Do not repeat the change" in payload["warnings"][0]
@@ -102,4 +102,4 @@ def test_expiring_a_schedule_is_a_successful_change(tmp_path):
     assert result["status"] == "success", result
     payload = tool_json(result)
     assert payload["updated"] is True and payload["removed_by_expiration"] is True
-    assert agent._schedule_store.get_scheduled_message(created["schedule_id"]) is None
+    assert agent.stores.schedule_store.get_scheduled_message(created["schedule_id"]) is None

@@ -79,9 +79,9 @@ def make_custody_agent(
         task_manager=tm,
         instance_root=None,
         _interrupted_turn_sessions={},
-        _logger=logging.getLogger(logger_name),
+        logger=logging.getLogger(logger_name),
         paused=True,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
+        should_exit=SimpleNamespace(is_set=lambda: False),
     )
     access_runtime.register_task_access_cleanup(agent)
     return agent, tm, token

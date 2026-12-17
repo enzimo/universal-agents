@@ -631,7 +631,7 @@ async def test_c15_failed_live_clear_unmarks_record_so_next_pass_resumes_once(
     )
     monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
-    agent._logger = logging.getLogger("test.c15")
+    agent.logger = logging.getLogger("test.c15")
 
     # 1. First pass marks the record and hands the answer to the live paused turn.
     assert await timed_wait_runtime.resume_due_timed_waits(agent) == 1
@@ -730,7 +730,7 @@ async def test_c39_pending_recovery_directive_appends_without_overwriting_earlie
     )
     monkeypatch.setattr("custom_agents.turn_registry.end_turn", lambda _agent: None)
     agent._refresh_self_agent_state = AsyncMock()
-    agent._logger = logging.getLogger("test.c39")
+    agent.logger = logging.getLogger("test.c39")
 
     resumed_notes = await task_steering_runtime.resume_interrupted_task_turn(agent, TASK)
     assert resumed_notes is not None

@@ -12,6 +12,7 @@ from custom_tools.providers.memory_review_inspection import (
 from tests.task_work_support import set_agent_ref
 from storage.config import resolve_storage_settings
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 PERSON = "alice"
 OTHER_PERSON = "bob"
@@ -24,15 +25,7 @@ def reviews(tmp_path, monkeypatch):
     store = MemoryReviewStore(str(path), logger=logging.getLogger("test"))
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     set_agent_ref(
-        SimpleNamespace(
-            id="worker",
-            team_id="team",
-            named_agent_type="MemReviewAgent",
-            _memory_review_store=store,
-            # The task works for alice (a member), from its signed context.
-            task_manager=SignedTaskManager(team_id="team", person_id=PERSON, storage_settings=storage, roles=("member",)),
-            authorization_config={"enabled": False},
-        )
+        SimpleNamespace(id="worker", team_id="team", named_agent_type="MemReviewAgent", task_manager=SignedTaskManager(team_id="team", person_id=PERSON, storage_settings=storage, roles=("member",)), authorization_config={"enabled": False}, stores=AgentStoreRegistry(memory_review_store=store))
     )
     yield store, path
     set_agent_ref(None)
@@ -75,14 +68,7 @@ def test_work_for_no_person_sees_no_review_jobs(reviews, tmp_path):
     job = enqueue(store, 1)
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "manager.db")}})
     set_agent_ref(
-        SimpleNamespace(
-            id="worker",
-            team_id="team",
-            named_agent_type="MemReviewAgent",
-            _memory_review_store=store,
-            task_manager=SignedTaskManager(team_id="team", person_id=None, storage_settings=storage, roles=()),
-            authorization_config={"enabled": False},
-        )
+        SimpleNamespace(id="worker", team_id="team", named_agent_type="MemReviewAgent", task_manager=SignedTaskManager(team_id="team", person_id=None, storage_settings=storage, roles=()), authorization_config={"enabled": False}, stores=AgentStoreRegistry(memory_review_store=store))
     )
 
     assert json.loads(list_pending_memory_review_jobs())["jobs"] == []

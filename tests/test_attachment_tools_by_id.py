@@ -391,14 +391,14 @@ async def test_an_answers_files_open_by_id_after_a_restart_without_a_conversatio
     lead = _lead(tmp_path, layout)
     lead._blob_store = blobs
     await _admit(lead, task_id=TASK, text="Which pan should I use?", attachments=[])
-    lead._conversation_store = None  # the task's history is the only record of the answer's files
+    lead.stores.conversation_store = None  # the task's history is the only record of the answer's files
     _mark_waiting_for_requester(lead)
     pan = _stored(layout, "pan.png", PHOTO_BYTES, "image/png", blobs=blobs)
     await _send(lead, _steering(TaskSteeringType.INTERRUPT_RESPONSE, [pan], "answer_pan", "This pan."))
 
     restarted = _lead(tmp_path, layout)
     restarted._blob_store = blobs
-    restarted._conversation_store = None
+    restarted.stores.conversation_store = None
     assert restarted.task_manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     use_agent(restarted, TASK)
 

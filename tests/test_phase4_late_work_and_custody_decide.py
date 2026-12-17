@@ -1318,7 +1318,7 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
             named_agent_type="TeamArchitect",
             _work_ledger=ledger,
             deferred_inbox=deferred_inbox,
-            _logger=logging.getLogger("test.lead_1"),
+            logger=logging.getLogger("test.lead_1"),
             _running_turns={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
@@ -1329,7 +1329,7 @@ def test_c34_c37_adopt_delivers_single_team_services_frame_through_real_bridge(
             _interrupted_turn_sessions={},
             _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo,

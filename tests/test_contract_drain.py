@@ -55,7 +55,7 @@ def _agent(*, worker: bool = False, infos: tuple[SimpleNamespace, ...] = (), del
                                    task_queue=list(queue)),
         is_terminal_state=TaskManager.is_terminal_state, is_executing_state=TaskManager.is_executing_state,
         get_task_info=by_id.get)
-    agent = SimpleNamespace(id="agent_1", _logger=logging.getLogger("test.contract_drain"), _should_exit=asyncio.Event(),
+    agent = SimpleNamespace(id="agent_1", logger=logging.getLogger("test.contract_drain"), should_exit=asyncio.Event(),
                             _owned_tasks=set(), task_manager=task_manager, _protocol1_work_bridge=work_bridge,
                             deferred_inbox=SimpleNamespace(messages=list(inbox)), _worker_ready=True)
     if worker:
@@ -140,7 +140,7 @@ async def test_a_draining_team_lead_starts_no_worker(monkeypatch) -> None:
     monkeypatch.setattr(worker_pool_controller, "WorkerPoolController", _Controller)
     monkeypatch.setattr(schedule_worker_controller, "ScheduleWorkerController", _Controller)
     lead = SimpleNamespace(is_team_lead=True, _local_team_runtime=object(), team_id="team_one",
-                           _logger=logging.getLogger("test"))
+                           logger=logging.getLogger("test"))
     await worker_pool_controller.reconcile_worker_pools(lead)
     await schedule_worker_controller.reconcile_schedule_workers(lead)
     assert started == ["reconciled", "reconciled"]
@@ -218,7 +218,7 @@ def test_a_draining_lead_fires_no_schedule_and_the_next_lead_fires_it_once(tmp_p
 
     def lead(*, draining: bool) -> _LoopAgent:
         agent = _LoopAgent(can_start=True)
-        agent._schedule_store = store
+        agent.stores.schedule_store = store
         if draining:
             agent._contract_drain = ContractDrain(reason=REASON, started_at=datetime.now(timezone.utc))
         return agent

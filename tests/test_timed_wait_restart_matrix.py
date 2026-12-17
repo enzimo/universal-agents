@@ -103,7 +103,7 @@ def _restarted_agent(
     agent._parse_iso_timestamp = lambda v: datetime.fromisoformat(v) if v else None
     agent._finalize_conversation_turn = AsyncMock()
     agent._send_task_error_response = AsyncMock()
-    agent._agent_state_store = None
+    agent.stores.agent_state_store = None
     agent.deferred_inbox.restore_role = AsyncMock(return_value=False)
     return agent
 

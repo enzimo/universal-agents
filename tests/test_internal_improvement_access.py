@@ -75,6 +75,7 @@ from tests.broker_access_support import (
 from tests.scheduled_run_support import bind_test_scheduler
 from tests.test_internal_improvement_runtime import _Manager, _Worker
 from tests.tool_result_support import tool_json
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "target" / "debug" / "ua-cedar-authorizer"
@@ -110,7 +111,7 @@ def _dispatched_maintenance_run(schedules: ScheduleStore, scheduler: Any) -> tup
     """The manager's dispatch of one maintenance run, as the worker receives it."""
 
     manager = _Manager()
-    manager._schedule_store = schedules
+    manager.stores.schedule_store = schedules
     schedule = prepare_internal_improvement_schedule_for_manager(
         manager, build_internal_improvement_schedule(_Worker("worker_maintenance"))
     )
@@ -173,26 +174,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     def agent(
         agent_type: str, *, role: str = "system", task_id: str = MAINTENANCE_TASK, lead: bool = False
     ) -> SimpleNamespace:
-        return SimpleNamespace(
-            id=f"agent-{agent_type}",
-            name=agent_type,
-            named_agent_type=agent_type,
-            team_id=TEAM,
-            is_team_lead=lead,
-            access_role=role,
-            authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)},
-            task_manager=tasks,
-            instance_root=str(layout.root),
-            workspace_dir=str(layout.workspaces_dir),
-            test_task_id=task_id,
-            _schedule_store=schedules,
-            _memory_review_store=reviews,
-            _conversation_store=None,
-            _scheduler_wake=None,
-            named_agent_type_queue_map={},
-            team_comms=None,
-            _logger=logging.getLogger(f"test.{agent_type}"),
-        )
+        return SimpleNamespace(id=f"agent-{agent_type}", name=agent_type, named_agent_type=agent_type, team_id=TEAM, is_team_lead=lead, access_role=role, authorization_config={"enabled": True, "cedar_binary_path": str(BINARY)}, task_manager=tasks, instance_root=str(layout.root), workspace_dir=str(layout.workspaces_dir), test_task_id=task_id, _scheduler_wake=None, named_agent_type_queue_map={}, team_comms=None, logger=logging.getLogger(f"test.{agent_type}"), stores=AgentStoreRegistry(schedule_store=schedules, memory_review_store=reviews, conversation_store=None))
 
     yield SimpleNamespace(
         layout=layout,
@@ -367,7 +349,7 @@ def _record_first_user(world, standing: PersonStanding = PersonStanding.ACTIVE) 
 
 def _team_lead(world, store: ScheduleStore) -> SimpleNamespace:
     lead = world.agent("TeamArchitect", role="worker", task_id=ESCALATION_TASK, lead=True)
-    lead._schedule_store = store
+    lead.stores.schedule_store = store
     return lead
 
 
@@ -462,7 +444,7 @@ async def test_the_team_leads_admission_signs_the_escalation_for_the_owner(tmp_p
     )
     sched = bind_test_scheduler(monkeypatch, store=store, team_id="test_team", storage_settings=tasks.storage_settings)
     sched.scheduler.renew_permits()
-    object.__setattr__(lead, "_schedule_store", store)
+    setattr(lead.stores, 'schedule_store', store)
     escalation = MessageMeta(
         gateway_context=GatewayContext(
             canonical_user_id="mallory",  # forged; ignored

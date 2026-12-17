@@ -90,6 +90,8 @@ def host(tmp_path, monkeypatch):
         task_message_runtime, "_apply_task_processing_result", apply_result
     )
     monkeypatch.setattr(task_message_runtime, "finalize_conversation_turn", AsyncMock())
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     return RuntimeHost(
         id="agent",
         name="agent",
@@ -97,18 +99,15 @@ def host(tmp_path, monkeypatch):
         named_agent_type="TeamArchitect",
         task_manager=manager,
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _execution_lanes=AgentExecutionLanes(),
         test_task_id=None,
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
         _notify_context_after_turn=AsyncMock(),
         _send_task_error_response=AsyncMock(),
         _complete_task_and_schedule_aar_review=complete,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
+        stores=AgentStoreRegistry(),
         _strands_agent=sdk,
         turn_executor=SimpleNamespace(process_llm_interaction=invoke),
         provider=provider,

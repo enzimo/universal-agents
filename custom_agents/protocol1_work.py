@@ -7186,7 +7186,7 @@ async def _fail_expired_credential_form_request(
         admit = getattr(deferred_inbox, "admit", None)
         if callable(admit):
             await admit(synthetic_envelope)
-            if hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+            if hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
@@ -7328,7 +7328,7 @@ async def _fail_expired_delegated_task_request(
         if ended:
             resume_parent = getattr(owner_agent, "_resume_parent_task_if_ready", None)
             if callable(resume_parent):
-                if hasattr(owner_agent, "_owned_tasks") and hasattr(owner_agent, "_should_exit"):
+                if hasattr(owner_agent, "_owned_tasks") and hasattr(owner_agent, "should_exit"):
                     from custom_agents.pending_work_runtime import start_owned_task
 
                     async def _run_parent_resume() -> None:
@@ -7345,7 +7345,7 @@ async def _fail_expired_delegated_task_request(
                     result = resume_parent(parent_task_id)
                     if inspect.isawaitable(result):
                         await result
-            elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "_should_exit"):
+            elif hasattr(owner_agent, "_pending_work_requested") and hasattr(owner_agent, "should_exit"):
                 from custom_agents.pending_work_runtime import schedule_pending_work
 
                 schedule_pending_work(owner_agent)
@@ -9238,7 +9238,7 @@ def _derive_escalation_provenance_meta(
     if sched_id:
         gw_ctx.scheduled_job_id = sched_id
         meta.gateway_context = gw_ctx
-        schedule_store = getattr(agent, "_schedule_store", None)
+        schedule_store = agent.stores.schedule_store
         schedule = schedule_store.get_scheduled_message(sched_id) if schedule_store is not None else None
         if schedule is not None and gw_ctx.task_context is None and gw_ctx.schedule_run is None:
             from custom_agents.schedule_permits import attach_run_permit
@@ -9309,7 +9309,7 @@ def build_agent_protocol1_work_bridge(
     replay_ledger = Protocol1ReplayLedger(storage_settings, receiver_scope=replay_scope)
     runtime_name = str(getattr(getattr(host, "profile", None), "runtime", "") or "").strip() or agent_id
     outbox_scope = f"host:{team_id}:{runtime_name}"
-    agent_logger = getattr(agent, "_logger", _LOGGER)
+    agent_logger = (agent.logger or _LOGGER)
     deferred_pool_root_tasks: set[str] = set()
     bridge_holder: list[AgentProtocol1WorkBridge] = []
 
@@ -9378,9 +9378,9 @@ def build_agent_protocol1_work_bridge(
                 and not agent.task_manager.is_terminal_state(info.state)
                 and info.task.parent_task_id is None
                 and info.protocol1_origin != "system_work"
-                and getattr(agent, "_conversation_store", None) is not None
+                and agent.stores.conversation_store is not None
             ):
-                get_turn = getattr(agent._conversation_store, "get_turn_by_task_id", None)
+                get_turn = getattr(agent.stores.conversation_store, "get_turn_by_task_id", None)
                 if callable(get_turn):
                     existing = await _run_task_manager_op(agent.task_manager, get_turn, tid)
                     if existing is None:
@@ -9410,7 +9410,7 @@ def build_agent_protocol1_work_bridge(
         failed_stale = False if finished_terminal else await fail_stale(agent, tid)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
         if not finished_terminal and not failed_stale:
             on_admitted()
@@ -9486,7 +9486,7 @@ def build_agent_protocol1_work_bridge(
         drop_held_actions_for_custody_loss(agent, tid, reason=reason)
         refresh = getattr(agent, "_refresh_self_agent_state", None)
         if callable(refresh):
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
 
     async def _on_takeover_settled_cb(takeover: Any, outcome: str) -> None:
@@ -9637,7 +9637,7 @@ def build_agent_protocol1_work_bridge(
             status = await handle_req(**req_kwargs)
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
-                should_exit = getattr(agent, "_should_exit", None)
+                should_exit = agent.should_exit
                 await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
             if not isinstance(status, ReplayStatus):
                 raise TypeError(
@@ -10511,7 +10511,7 @@ def build_agent_protocol1_work_bridge(
             delegated_repo,
             team_id=team_id,
             decoded=decoded,
-            schedule_store=getattr(agent, "_schedule_store", None),
+            schedule_store=agent.stores.schedule_store,
             logger=agent_logger,
         )
         if decision.should_process:
@@ -10580,7 +10580,7 @@ def build_agent_protocol1_work_bridge(
             provenance = await asyncio.to_thread(
                 verify_report_or_question_holder,
                 team_custody_repo,
-                getattr(agent, "_schedule_store", None),
+                agent.stores.schedule_store,
                 team_id=team_id,
                 task_id=decoded.task_id,
                 sender_agent_id=decoded.sender_agent_id,
@@ -10770,7 +10770,7 @@ def build_agent_protocol1_work_bridge(
         provenance = await asyncio.to_thread(
             verify_report_or_question_holder,
             team_custody_repo,
-            getattr(agent, "_schedule_store", None),
+            agent.stores.schedule_store,
             team_id=team_id,
             task_id=decoded.task_id,
             sender_agent_id=decoded.sender_agent_id,

@@ -39,6 +39,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Collection, Optional
 
+from ua_kernel.agent_roles import HostRuntime
+
 from custom_messages.contracts.schedule_worker_v1 import worker_digest
 from storage.runtime_state_repository import (
     STABLE_IDENTITY_ACTIVE,
@@ -315,9 +317,9 @@ def lookup_persisted_stable_agent_id(
     return row.agent_id
 
 
-def _host_stopping(host: Any) -> bool:
-    stop = getattr(host, "_stop", None)
-    drain = getattr(host, "_drain_started", None)
+def _host_stopping(host: HostRuntime | Any) -> bool:
+    stop = host.stop_event if hasattr(host, "stop_event") else None
+    drain = host.drain_started_event if hasattr(host, "drain_started_event") else None
     return bool((stop is not None and stop.is_set()) or (drain is not None and drain.is_set()))
 
 
@@ -444,7 +446,7 @@ def is_restarting_active_stable_agent(
     # Skip own-start grace ONLY for a takeover replacement launched specifically for this
     # owner (F1, C31); pool, schedule, manual, and configured startup workers retain grace.
     if not _is_takeover_replacement_for_owner(agent, team_id=team_id, owner_agent_id=owner_agent_id):
-        agent_started_at = getattr(agent, "_started_at", None)
+        agent_started_at = agent.started_at
         if isinstance(agent_started_at, datetime):
             started_utc = (
                 agent_started_at.replace(tzinfo=timezone.utc)
@@ -545,7 +547,7 @@ async def resolve_stable_agent_id(
     store = _runtime_state_store(agent)
     if store is None:
         return None
-    should_exit_raw = getattr(agent, "_should_exit", None)
+    should_exit_raw = agent.should_exit
     should_exit = should_exit_raw if isinstance(should_exit_raw, asyncio.Event) else None
     if _agent_exiting(should_exit):
         return None

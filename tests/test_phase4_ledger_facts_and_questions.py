@@ -969,7 +969,7 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         named_agent_type="TeamArchitect",
         task_manager=fake_tm,
         _storage_settings=settings,
-        _logger=logging.getLogger("test.c21"),
+        logger=logging.getLogger("test.c21"),
     )
     fake_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1088,7 +1088,7 @@ async def test_c21_task_stop_emits_question_closed_for_real_inbound_thread_quest
         task_manager=worker_tm,
         deferred_inbox=_WorkerDeferredInbox(),
         _storage_settings=worker_settings,
-        _logger=logging.getLogger("test.c21.worker"),
+        logger=logging.getLogger("test.c21.worker"),
     )
     worker_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1251,7 +1251,7 @@ async def test_c22_inbound_question_closed_validation_blocks_forged_pause_and_st
         task_manager=fake_tm,
         deferred_inbox=_FakeDeferredInbox(),
         _storage_settings=settings,
-        _logger=logging.getLogger("test.c22"),
+        logger=logging.getLogger("test.c22"),
     )
     fake_host = SimpleNamespace(
         team=TEAM_EX,
@@ -1862,7 +1862,7 @@ async def test_f1_delegated_child_ledger_facts_surface_in_lead_digest_and_inspec
         team_id="team-1",
         is_team_lead=True,
         task_manager=SimpleNamespace(runtime_state_store=store, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda tid: "root-1")),
-        _logger=logging.getLogger("test.f1"),
+        logger=logging.getLogger("test.f1"),
     )
 
     # 1. custody_confirmed for child-1

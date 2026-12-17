@@ -296,7 +296,7 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
 
         retire_removed_configured_slots(agent)
     except Exception:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Could not reconcile configured startup worker stable identities at bootstrap. "
             "event=stable_agent_id_bootstrap_retire_failed",
             agent.id,
@@ -308,7 +308,7 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     owner = str(config.get("canonical_user_id") or "").strip()
     team_id = str(getattr(agent, "team_id", "") or config.get("team_id") or "").strip()
     if not owner or not team_id:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Manager bootstrap skipped because canonical user or team id is missing. "
             "event=manager_bootstrap_owner_missing",
             agent.id,
@@ -319,10 +319,10 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     # them; one with no owner is work for no person and is never handed to
     # this first user (storage.multi_user_owner_migration).
     service = PinnedMemoryService(
-        agent._pinned_memory_repository,
+        agent.stores.pinned_memory_repository,
         config=dict(getattr(agent, "memory_config", {}) or {}),
         command_origin="manager_bootstrap",
-        logger=agent._logger,
+        logger=agent.logger,
     )
     initial_result = seed_onboarding_user_context(
         service=service,
@@ -352,7 +352,7 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     if heartbeat_source_id:
         heartbeat_store = HeartbeatStore(
             db_path=agent.task_manager._db_path,
-            logger_=agent._logger,
+            logger_=agent.logger,
             storage_settings=agent.task_manager.storage_settings,
         )
         heartbeat_store.ensure_source(
@@ -371,13 +371,13 @@ def run_manager_bootstrap(agent: Any) -> ManagerBootstrapResult:
     tools_result = report_obsolete_tools_markdown(workspace_dir=workspace_dir)
     migrations.append(tools_result)
     if tools_result.status == "obsolete_user_review_required":
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Legacy TOOLS.md is obsolete and is not loaded. "
             "event=legacy_tools_md_obsolete path=%s",
             agent.id,
             tools_result.source_path,
         )
-    agent._logger.info(
+    agent.logger.info(
         "[%s] Manager-owned bootstrap complete. event=manager_bootstrap_complete "
         "owner_canonical_user_id=%s onboarding_memory_id=%s",
         agent.id,

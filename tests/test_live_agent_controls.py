@@ -74,8 +74,8 @@ def _route_fail_subtask_to_spy(monkeypatch: pytest.MonkeyPatch) -> None:
 def stand_in(agent_id: str, name: str, agent_type: str, *, is_lead: bool, pending: list | None = None):
     agent = SimpleNamespace(
         id=agent_id, name=name, named_agent_type=agent_type, team_id=TEAM, is_team_lead=is_lead, paused=False,
-        is_executing=False, current_task=None, _should_exit=asyncio.Event(), _runtime_loop=asyncio.get_running_loop(),
-        known_agents=AgentStatusMap(), _agent_id_by_name={}, _logger=logging.getLogger(f"test.{agent_id}"),
+        is_executing=False, current_task=None, should_exit=asyncio.Event(), _runtime_loop=asyncio.get_running_loop(),
+        known_agents=AgentStatusMap(), _agent_id_by_name={}, logger=logging.getLogger(f"test.{agent_id}"),
         fail_subtask_spy=AsyncMock(), tasks={},
         _delegated_task_repository=SimpleNamespace(get=lambda team_id, task_id: None),
     )

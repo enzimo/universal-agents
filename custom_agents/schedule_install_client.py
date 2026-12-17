@@ -361,7 +361,7 @@ async def _confirm_install_from_store(
 ) -> Optional[dict[str, Any]]:
     """Re-read the local schedule store after a lost reply so committed installs are not treated as failed (F5)."""
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     if store is None or not hasattr(store, "get_scheduled_message"):
         return None
     try:

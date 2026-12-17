@@ -58,6 +58,7 @@ from team_services.work_inbox import TeamWorkInbox
 from tests.message_contract_support import NOW as FIXTURE_NOW
 from tests.protocol1_receiver_support import INSTALLATION, TEAM, _FakeClock
 from tests.team_services_support import make_test_verified_frame
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 NOW = FIXTURE_NOW
 PARTITIONS = DEFAULT_PARTITION_COUNT
@@ -1015,7 +1016,7 @@ def make_agent(
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _agent_id_by_name={"Researcher-1": "worker_1"},
         named_agent_type_queue_map={"Researcher": f"{TEAM}_Researcher"},
-        _logger=logging.getLogger(f"test.{agent_id}"),
+        logger=logging.getLogger(f"test.{agent_id}"),
         _protocol1_work_bridge=bridge,
         _running_turns={},
         _stop_reasons_by_task_id={},
@@ -1027,7 +1028,7 @@ def make_agent(
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_requested=False,
         _pending_work_task=None,
         _pending_work_failures=0,
@@ -1051,30 +1052,11 @@ def make_real_agent(
 ) -> SimpleNamespace:
     tm = TaskManager(storage_settings=storage_settings)
     tm.set_owner_identity(agent_id, agent_id, TEAM, named_agent_type)
-    return SimpleNamespace(
-        id=agent_id,
-        name=agent_id,
-        team_id=TEAM,
-        named_agent_type=named_agent_type,
-        is_team_lead=is_team_lead,
-        same_role_runtime_takeover_enabled=True,
-        task_manager=tm,
-        _logger=logging.getLogger(f"test.a4.{agent_id}"),
-        deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(id=agent_id, name=agent_id, team_id=TEAM, named_agent_type=named_agent_type, is_team_lead=is_team_lead, same_role_runtime_takeover_enabled=True, task_manager=tm, logger=logging.getLogger(f"test.a4.{agent_id}"), deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=TEAM),
             restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
-        ),
-        _recovery_retry_deadline_seconds=lambda: None,
-        _protocol1_work_bridge=None,
-        _conversation_store=None,
-        _schedule_store=None,
-        _active_turn_task_id=None,
-        _active_turn_handle=None,
-        _should_exit=asyncio.Event(),
-        _owned_tasks=set(),
-        _send_task_error_response=AsyncMock(),
-    )
+        ), _recovery_retry_deadline_seconds=lambda: None, _protocol1_work_bridge=None, _active_turn_task_id=None, _active_turn_handle=None, should_exit=asyncio.Event(), _owned_tasks=set(), _send_task_error_response=AsyncMock(), stores=AgentStoreRegistry(conversation_store=None, schedule_store=None))
 
 
 def make_delivery(

@@ -105,7 +105,7 @@ async def _specialist_runtime(
         _strands_agent=sdk_agent,
         _skills_fingerprint=None,
         _runtime_loop=object(),
-        _logger=logging.getLogger("test_managed_skill_catalog_runtime"),
+        logger=logging.getLogger("test_managed_skill_catalog_runtime"),
         _refresh_self_agent_state=AsyncMock(
             side_effect=lambda: refreshed_state.append(True)
         ),

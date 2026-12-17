@@ -107,8 +107,8 @@ def _make_drain_agent(
         id=agent_id,
         team_id=TEAM,
         is_team_lead=is_team_lead,
-        _logger=logging.getLogger(f"test.a5.{agent_id}"),
-        _should_exit=asyncio.Event(),
+        logger=logging.getLogger(f"test.a5.{agent_id}"),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         task_manager=task_manager,
         adapter=adapter,
@@ -272,9 +272,9 @@ async def test_a5_agent_process_host_drains_protocol1_outbox_with_retries_before
         holds_work=AsyncMock(return_value=False),
     )
     process_host.host = fake_host  # type: ignore[assignment]
-    process_host._stop = asyncio.Event()
+    process_host.stop_event = asyncio.Event()
     process_host._work_outbox = outbox
-    agent_stub = SimpleNamespace(id="worker_1", _runtime_loop=None, _should_exit=asyncio.Event())
+    agent_stub = SimpleNamespace(id="worker_1", _runtime_loop=None, should_exit=asyncio.Event())
     process_host.agents["worker_1"] = _HostedAgent(
         agent=agent_stub,
         agent_type="Researcher",
@@ -608,7 +608,7 @@ async def test_a5_c05_agent_process_host_sync_partitions_allows_shrink_blocks_ad
         team=TEAM,
         layout=InstanceLayout(Path("/tmp/ua-a5-part-test")),
     )
-    host._stop = asyncio.Event()
+    host.stop_event = asyncio.Event()
     host._draining = asyncio.create_task(asyncio.sleep(0))
     await host._draining
     host.host = SimpleNamespace(

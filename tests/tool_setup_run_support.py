@@ -78,7 +78,7 @@ def lead_agent(
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _pending_work_task=None,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         paused=False,
         is_executing=False,
         main_lane_busy=False,
@@ -88,7 +88,7 @@ def lead_agent(
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
-        _logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
+        logger=SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)

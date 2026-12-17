@@ -351,11 +351,11 @@ def _make_agent_node(
         task_manager=task_manager,
         _team_view_reader=team_view_reader,
         _people_directory=people_repo,
-        _logger=logging.getLogger(f"test.live_p4s3.agent.{agent_id}"),
+        logger=logging.getLogger(f"test.live_p4s3.agent.{agent_id}"),
         authorization_config={"enabled": False},
         _runtime_loop=asyncio.get_running_loop(),
         _process_host=host,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _protocol1_default_edge=EDGE_ID,
     )

@@ -51,7 +51,7 @@ def observe_liveness(agent: Any, *, now: datetime | None = None) -> None:
         agent._liveness_observation = observation
     gap = observation.observe(now or datetime.now(timezone.utc), time.monotonic())
     if gap is not None:
-        agent._logger.warning(
+        agent.logger.warning(
             "The task monitor paused; allowing workers to refresh their heartbeats. "
             "event=liveness_monitor_paused agent_id=%s gap_seconds=%.3f refresh_seconds=%.0f",
             agent.id, gap, HEARTBEAT_REFRESH_SECONDS,

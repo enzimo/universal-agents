@@ -424,7 +424,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
 
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead.schedule_workers = {}
-        lead._schedule_store = store
+        lead.stores.schedule_store = store
         lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
         lead_host = SimpleNamespace(
             team=TEAM,
@@ -588,7 +588,7 @@ def test_contract_drain_other_contract_handback_never_escalates_and_scheduled_sk
             await lead_bridge.handle_control_delivery(lead_deliv)
 
         # Wire schedule_store into team_services so C02 seeds STATE_HANDED_BACK on work.team!
-        env["custody_svc"]._schedule_store = store
+        env["custody_svc"].stores.schedule_store = store
         ts_receiver = Receiver(INSTALLATION, TEAM, "team_services", TEAM, env["ts_id"].runtime)
         ts_deliv = _delivery_from_raw(
             env, frames[0][0], frames[0][2], receiver=ts_receiver, scope=f"team_services:{TEAM}", now=clock.now
@@ -850,7 +850,7 @@ def test_c21_locally_started_scheduled_worker_run_handback_signs_and_confirms_en
 
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead.schedule_workers = {}
-        lead._schedule_store = store
+        lead.stores.schedule_store = store
         lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
         lead._context_verifier = verifier
         lead._people_directory = SimpleNamespace(
@@ -1207,7 +1207,7 @@ def test_c21_lead_handback_redispatch_refusals_and_unsigned_fail_closed(
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead-1")
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead.schedule_workers = {}
-        lead._schedule_store = store
+        lead.stores.schedule_store = store
         lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
         lead_host = SimpleNamespace(
             team=TEAM,
@@ -1488,7 +1488,7 @@ def test_c25_subtask_delegated_inside_scheduled_run_hands_back_and_confirms_on_s
 
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead._delegated_task_repository = delegated_repo
-        lead._schedule_store = store
+        lead.stores.schedule_store = store
         lead.schedule_workers = {}
         lead._context_verifier = verifier
         lead._people_directory = SimpleNamespace(
@@ -1783,7 +1783,7 @@ def test_c25_permanent_vs_transient_scheduler_refusals_on_top_level_scheduled_ha
         lead_identity = env["lead_id"].with_session("lead_1", "s-lead")
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead.schedule_workers = {}
-        lead._schedule_store = store
+        lead.stores.schedule_store = store
         lead.named_agent_type_queue_map = {"Researcher": f"{TEAM}_Researcher"}
         lead_host = SimpleNamespace(
             team=TEAM,
@@ -1866,7 +1866,7 @@ def test_c27_closing_handback_never_redispatched_after_failed_custody_close_and_
         lead = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage_settings)
         lead._delegated_task_repository = delegated_repo
         lead.schedule_workers = {}
-        lead._schedule_store = None
+        lead.stores.schedule_store = None
         lead_host = SimpleNamespace(
             team=TEAM,
             host=SimpleNamespace(identity=lead_identity, nc=SimpleNamespace(jetstream=lambda: env["js"]), js=env["js"]),

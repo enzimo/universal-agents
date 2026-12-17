@@ -42,6 +42,7 @@ from custom_messages.enums import (
 )
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import CEDAR_BINARY, needs_cedar, use_signed_contexts
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def owner_context(person_id: str = "owner", team_id: str = "team") -> GatewayContext:
@@ -143,33 +144,14 @@ def lead(tmp_path, monkeypatch):
             status="starting", agent_id=launch.agent_id, launch_id=launch.launch_id
         )
 
-    agent = SimpleNamespace(
-        id="lead",
-        name="lead",
-        named_agent_type="TeamArchitect",
-        team_id="team",
-        is_team_lead=True,
-        workspace_dir=str(tmp_path),
-        team_composition_path=None,
-        instance_config_path=None,
-        mcp_profiles={},
-        authorization_config={"enabled": False},
-        task_manager=manager,
-        _schedule_store=ScheduleStore(storage_settings=manager.storage_settings),
-        _logger=logging.getLogger(__name__),
-        _scheduler_wake=asyncio.Event(),
-        schedule_workers={},
-        _local_team_runtime=SimpleNamespace(
+    agent = SimpleNamespace(id="lead", name="lead", named_agent_type="TeamArchitect", team_id="team", is_team_lead=True, workspace_dir=str(tmp_path), team_composition_path=None, instance_config_path=None, mcp_profiles={}, authorization_config={"enabled": False}, task_manager=manager, logger=logging.getLogger(__name__), started_at=utc_now(), should_exit=asyncio.Event(), _scheduler_wake=asyncio.Event(), schedule_workers={}, _local_team_runtime=SimpleNamespace(
             agent_types=lambda: tuple(definitions),
             local_workers=lambda team_id: (),
             resolve_definition=definitions.get,
             spawn_agent=spawn,
             inspect_launch=lambda record: "starting",
             stop_launch=lambda record, *, reason: False,
-        ),
-        starts=starts,
-        definitions=definitions,
-    )
+        ), starts=starts, definitions=definitions, stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings)))
     schedule = ScheduledMessage(
         schedule_id="job",
         management_class=ScheduleManagementClass.USER,
@@ -185,7 +167,7 @@ def lead(tmp_path, monkeypatch):
         enabled=False,
         next_fire_at=(utc_now() - timedelta(minutes=2)).isoformat(),
     )
-    agent._schedule_store.add(schedule)
+    agent.stores.schedule_store.add(schedule)
     return agent
 
 
@@ -205,9 +187,9 @@ def configure(lead, **changes):
 def test_unbound_worker_inspection_preserves_owner_isolation(lead):
     from custom_agents.schedule_worker_inspection import inspect_schedule_worker
 
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     schedule.payload_meta.gateway_context.canonical_user_id = "different-owner"
-    lead._schedule_store.add(schedule)
+    lead.stores.schedule_store.add(schedule)
     with pytest.raises(PermissionError, match="schedule_not_found_in_owner_scope"):
         inspect_schedule_worker(lead, "job")
 
@@ -231,14 +213,14 @@ def test_configuration_rejects_wrong_authority_and_unsafe_targets(lead, change):
     elif change == "team":
         lead.team_id = "other_team"
     else:
-        schedule = lead._schedule_store.get_scheduled_message("job")
+        schedule = lead.stores.schedule_store.get_scheduled_message("job")
         schedule.management_class = (
             ScheduleManagementClass.SYSTEM
             if change == "system"
             else ScheduleManagementClass.USER
         )
         schedule.claim_agent_id = "exact-worker" if change == "exact" else None
-        lead._schedule_store.add(schedule)
+        lead.stores.schedule_store.add(schedule)
     with pytest.raises((PermissionError, ValueError)):
         configure(lead)
 
@@ -266,7 +248,7 @@ async def test_controller_starts_once_and_rechecks_later_revocation(lead, monkey
     await controller.reconcile()
     assert len(lead.starts) == 1
     assert (
-        lead._schedule_store.worker_records.get_binding(
+        lead.stores.schedule_store.worker_records.get_binding(
             "job", team_id="team"
         ).blocked_reason
         == "agent_type_disallowed"
@@ -341,7 +323,7 @@ def test_each_schedule_gets_its_own_access_that_follows_its_requirements(lead):
     again = ScheduleWorkerService(lead).authorize_access("job", expected_revision=3)
     second = again["given"][0]["grant_id"]
     assert service.store.get(second).status is GrantStatus.ACTIVE
-    assert lead._schedule_store.remove("job")
+    assert lead.stores.schedule_store.remove("job")
     assert service.store.get(second).status is GrantStatus.REVOKED
     [ended] = [event for event in service.store.events("team", grant_id=second) if event.kind == "grant_revoked"]
     assert ended.detail == {"ended_with_schedule": "job"}
@@ -364,7 +346,7 @@ async def test_enabling_authorization_blocks_stale_agreement_launcher(
     await ScheduleWorkerController(lead).reconcile()
     assert lead.starts == []
     assert (
-        lead._schedule_store.worker_records.get_binding(
+        lead.stores.schedule_store.worker_records.get_binding(
             "job", team_id="team"
         ).blocked_reason
         == "launcher_authorization_mode_changed_restart_required"

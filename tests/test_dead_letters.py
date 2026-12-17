@@ -20,6 +20,7 @@ from custom_transport.base import FetchPolicy
 from custom_transport.nats_adapter import NatsTransportAdapter, NatsTransportConfig
 from custom_transport.nats_pull import ENDED, RETURNED, PullRunner, return_or_end
 from tests.test_nats_pull_delivery import _JsMessage
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 # -- Ending a message on its last delivery --------------------------------------------
 
@@ -177,16 +178,7 @@ async def test_protocol1_agent_bridge_reports_own_receivers_but_not_gone_agent_d
     await asyncio.gather(task, return_exceptions=True)
     pool_rx._runner._loop_done(task)
 
-    agent = SimpleNamespace(
-        named_agent_type="Researcher",
-        name="Ada",
-        team_id="team_t",
-        is_team_lead=False,
-        _memory_graph_degraded_reason="",
-        _skill_catalog_runtime_state=SimpleNamespace(last_error=""),
-        _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))),
-        team_comms=SimpleNamespace(nats_adapter=adapter),
-    )
+    agent = SimpleNamespace(named_agent_type="Researcher", name="Ada", team_id="team_t", is_team_lead=False, _skill_catalog_runtime_state=SimpleNamespace(last_error=""), _strands_parts=SimpleNamespace(sync=SimpleNamespace(servers=SimpleNamespace(failures=lambda: {}))), team_comms=SimpleNamespace(nats_adapter=adapter), stores=AgentStoreRegistry(memory_graph_degraded_reason=""))
     findings = [item for item in agent_status_findings(agent) if item.finding_id.startswith("receiver_stopped")]
     assert len(findings) == 1
     assert findings[0].finding_id == "receiver_stopped:Researcher (Ada):p1:pool:team_t:Researcher:worker_1"
@@ -358,7 +350,7 @@ async def test_production_gateway_and_agent_builders_wire_stopped_receiver_and_i
             nats_adapter=agent_adapter,
             set_protocol1_outbound_dispatcher=lambda _fn: None,
         ),
-        _logger=logging.getLogger("test.agent_wire"),
+        logger=logging.getLogger("test.agent_wire"),
     )
     agent_host_mod.attach_agent(fake_agent, agent_adapter)
     assert len(captured_bridge) == 1

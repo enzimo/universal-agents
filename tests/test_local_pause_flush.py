@@ -133,7 +133,7 @@ async def test_a_setup_run_pause_is_on_disk_without_sending_anything(agent_proce
         task_manager=manager,
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
-        _logger=logging.getLogger("test.local_pause_flush"),
+        logger=logging.getLogger("test.local_pause_flush"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     # A piece already waiting and no workflow: starting the run sends nothing.

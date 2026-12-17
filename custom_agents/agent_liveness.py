@@ -195,9 +195,9 @@ def own_process_identity(agent: Any) -> str | None:
 
 
 def _state_store(agent: Any) -> AgentStateStore:
-    return getattr(agent, "_agent_state_store", None) or AgentStateStore(
+    return agent.stores.agent_state_store or AgentStateStore(
         db_path=agent.task_manager._db_path,
-        logger=agent._logger,
+        logger=agent.logger,
         storage_settings=agent.task_manager.storage_settings,
     )
 
@@ -302,7 +302,7 @@ def _note_decision(agent: Any, decision: OwnerLiveness, purpose: LivenessPurpose
     memory[key] = current
     last_seen = None if decision.status is None else decision.status.last_seen_at
     if decision.unchecked_process and (previous is None or previous[1] != decision.unchecked_process):
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not check whether an agent's process still runs; judging it by its heartbeat. "
             "event=owner_liveness_unknown purpose=%s owner_agent_id=%s process_identity=%s "
             "gone=%s evidence=%s last_seen_at=%s",
@@ -313,7 +313,7 @@ def _note_decision(agent: Any, decision: OwnerLiveness, purpose: LivenessPurpose
             decision.evidence.value,
             last_seen,
         )
-    log = agent._logger.debug if purpose in _DEBUG_PURPOSES else agent._logger.info
+    log = agent.logger.debug if purpose in _DEBUG_PURPOSES else agent.logger.info
     log(
         "Decided whether an agent is gone. event=owner_liveness_decided "
         "purpose=%s owner_agent_id=%s gone=%s evidence=%s previous_evidence=%s last_seen_at=%s",
@@ -422,7 +422,7 @@ def prune_departed_agent_rows(agent: Any, now: datetime | None = None) -> int:
         if not agent_id or agent_id == agent.id:
             continue
         if agent_id in protected_agent_ids:
-            agent._logger.debug(
+            agent.logger.debug(
                 "Deferred status-row pruning for a gone agent whose protocol 1 drain is still active. "
                 "event=agent_status_row_prune_deferred_for_drain agent_id=%s",
                 agent_id,
@@ -438,7 +438,7 @@ def prune_departed_agent_rows(agent: Any, now: datetime | None = None) -> int:
         if not decision.gone or not store.remove_unseen(agent_id, status.last_seen_at):
             continue
         removed += 1
-        agent._logger.info(
+        agent.logger.info(
             "Removed the status row of an agent that is gone. event=agent_status_row_pruned "
             "agent_id=%s named_agent_type=%s evidence=%s last_seen_at=%s",
             agent_id,

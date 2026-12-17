@@ -383,10 +383,10 @@ class AgentProcessHost:
     holds_work: Callable[[Any], Coroutine[Any, Any, bool]] = holds_work
     drain_poll_seconds: float = DRAIN_POLL_SECONDS
     _draining: Optional[asyncio.Task[None]] = None
-    _joined: Optional[asyncio.Event] = None
+    joined_event: Optional[asyncio.Event] = None
     # Set when the drain starts: an agent waiting for the join stops waiting then.
-    _drain_started: asyncio.Event = field(default_factory=asyncio.Event)
-    _stop: Optional[asyncio.Event] = None
+    drain_started_event: asyncio.Event = field(default_factory=asyncio.Event)
+    stop_event: Optional[asyncio.Event] = None
     _task: Optional[asyncio.Task[None]] = None
     _pending_departures: dict[str, tuple[_HostedAgent, str]] = field(default_factory=dict)
     _record_cleanup_needed: bool = False
@@ -443,12 +443,12 @@ class AgentProcessHost:
     async def wait_until_joined(self) -> bool:
         """Wait on ``self.loop`` until the host has joined (and connected its adapter), or stopped/drained."""
 
-        if self._joined is None or self._stop is None:
+        if self.joined_event is None or self.stop_event is None:
             return False
-        if self._joined.is_set():
+        if self.joined_event.is_set():
             return True
-        await _first_of(self._joined, self._stop, self._drain_started)
-        return self._joined.is_set()
+        await _first_of(self.joined_event, self.stop_event, self.drain_started_event)
+        return self.joined_event.is_set()
 
     def ensure_started(self, nc: Any = None, *, adapter: Optional[Any] = None) -> None:
         """Start the host on the first agent's connection (or operator-mode adapter) if not started yet."""
@@ -457,7 +457,7 @@ class AgentProcessHost:
             self.adapter = adapter
         if self.loop is None:
             self.loop = asyncio.get_running_loop()
-            self._joined, self._stop = asyncio.Event(), asyncio.Event()
+            self.joined_event, self.stop_event = asyncio.Event(), asyncio.Event()
             self._cleanup_wake = asyncio.Event()
             self._partition_wake = asyncio.Event()
             self._credential_changed = asyncio.Event()
@@ -787,11 +787,11 @@ class AgentProcessHost:
             return None
         if (
             self._stopping
-            or self._joined is None
-            or not self._joined.is_set()
-            or (self._stop is not None and self._stop.is_set())
+            or self.joined_event is None
+            or not self.joined_event.is_set()
+            or (self.stop_event is not None and self.stop_event.is_set())
             or self._draining is not None
-            or self._drain_started.is_set()
+            or self.drain_started_event.is_set()
         ):
             return None
         cert = identity.certificate
@@ -826,13 +826,13 @@ class AgentProcessHost:
     def _start_work_outbox_tasks(self) -> None:
         if (
             self._work_outbox is None
-            or self._stop is None
-            or self._stop.is_set()
-            or self._joined is None
-            or not self._joined.is_set()
+            or self.stop_event is None
+            or self.stop_event.is_set()
+            or self.joined_event is None
+            or not self.joined_event.is_set()
         ):
             return
-        stop = self._stop
+        stop = self.stop_event
         outbox = self._work_outbox
         if self._work_outbox_task is None or self._work_outbox_task.done():
             self._work_outbox_task = self._spawn(
@@ -1027,15 +1027,15 @@ class AgentProcessHost:
         wait_seconds = self.partition_wait_seconds if timeout is None else float(timeout)
 
         async def _wait() -> frozenset[int]:
-            assert self._joined is not None and self._stop is not None
+            assert self.joined_event is not None and self.stop_event is not None
             deadline = self.loop.time() + wait_seconds  # type: ignore[union-attr]
             rem = max(0.0, deadline - self.loop.time())  # type: ignore[union-attr]
-            if not self._joined.is_set():
+            if not self.joined_event.is_set():
                 try:
-                    await asyncio.wait_for(_first_of(self._joined, self._drain_started, self._stop), timeout=rem)
+                    await asyncio.wait_for(_first_of(self.joined_event, self.drain_started_event, self.stop_event), timeout=rem)
                 except asyncio.TimeoutError:
                     return frozenset()
-            if not self._joined.is_set() or self._stop.is_set() or self._drain_started.is_set():
+            if not self.joined_event.is_set() or self.stop_event.is_set() or self.drain_started_event.is_set():
                 return frozenset()
             tracker = self.partitions
             if tracker is None:
@@ -1045,10 +1045,10 @@ class AgentProcessHost:
                 rem = max(0.0, deadline - self.loop.time())  # type: ignore[union-attr]
                 if rem > 0:
                     try:
-                        await asyncio.wait_for(_first_of(tracker.ready, self._drain_started, self._stop), timeout=rem)
+                        await asyncio.wait_for(_first_of(tracker.ready, self.drain_started_event, self.stop_event), timeout=rem)
                     except asyncio.TimeoutError:
                         return tracker.usable_partitions
-                if self._stop.is_set() or self._drain_started.is_set():
+                if self.stop_event.is_set() or self.drain_started_event.is_set():
                     return frozenset()
             if tracker.usable_partitions:
                 return tracker.usable_partitions
@@ -1056,12 +1056,12 @@ class AgentProcessHost:
             if rem <= 0:
                 return tracker.usable_partitions
             try:
-                await asyncio.wait_for(_first_of(tracker.has_usable, self._drain_started, self._stop), timeout=rem)
+                await asyncio.wait_for(_first_of(tracker.has_usable, self.drain_started_event, self.stop_event), timeout=rem)
             except asyncio.TimeoutError:
                 pass
             return tracker.usable_partitions
 
-        result: frozenset[int] = await self._on_host_loop(_wait())
+        result: frozenset[int] = await self.run_on_host_loop(_wait())
         return result
 
     def report(self, agent_id: str, state: str, accepting_work: bool, requests: tuple[str, ...] = ()) -> None:
@@ -1093,8 +1093,8 @@ class AgentProcessHost:
             if self._work_outbox is not None:
                 await self._work_outbox.wait_in_flight(timeout=5.0)
         finally:
-            if self._stop is not None:
-                self._stop.set()
+            if self.stop_event is not None:
+                self.stop_event.set()
             for task in list(self._background):
                 task.cancel()
             await asyncio.gather(*self._background, return_exceptions=True)
@@ -1112,9 +1112,9 @@ class AgentProcessHost:
 
     async def _supervise(self, what: str, work: Callable[[], Awaitable[Any]]) -> None:
         """Retry a failed background step; cancellation of this task still stops it."""
-        assert self._stop is not None
+        assert self.stop_event is not None
         attempt = 0
-        while not self._stop.is_set():
+        while not self.stop_event.is_set():
             try:
                 await work()
                 return
@@ -1131,12 +1131,12 @@ class AgentProcessHost:
             delay = RETRY_SECONDS[min(attempt, len(RETRY_SECONDS) - 1)]
             attempt += 1
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 pass
 
     async def _run(self) -> None:
-        assert self.host is not None and self._joined is not None and self._stop is not None
+        assert self.host is not None and self.joined_event is not None and self.stop_event is not None
         if not await self._retrying("join", self.host.start):
             return
         await self._close_earlier_sessions()
@@ -1144,7 +1144,7 @@ class AgentProcessHost:
         # The team's view, partition ownership tracker, and team events run as supervised steps and stop with the host.
         team_agents = self.team_agents = TeamAgents(self.host, self.team, logger=self.logger)
         team_agents.listen(self._team_changed)
-        stop = self._stop
+        stop = self.stop_event
         if self._partition_wake is None:
             self._partition_wake = asyncio.Event()
         if hasattr(self.host, "renewal_partitions"):
@@ -1165,7 +1165,7 @@ class AgentProcessHost:
         self._spawn(lambda: team_agents.run(stop), "team_view")
         self._spawn(self._serve_events, "team_events")
         self._joined_at = self._host_clock()
-        self._joined.set()
+        self.joined_event.set()
         self.logger.info("This process joined as a protocol 1 host. event=agent_host_joined runtime=%s",
                          self.profile.runtime)
         self._start_work_outbox_tasks()
@@ -1174,7 +1174,7 @@ class AgentProcessHost:
         cleanup = self._spawn(self._session_cleanup, "session_cleanup")
         records = self._spawn(self._record_upkeep, "record_upkeep")
         try:
-            await self.host.keep_up(self._stop)
+            await self.host.keep_up(self.stop_event)
         finally:
             renewals.cancel()
             following.cancel()
@@ -1190,9 +1190,9 @@ class AgentProcessHost:
     async def _retrying(self, what: str, step: Callable[[], Awaitable[Any]]) -> bool:
         """Run ``step`` until it succeeds or the host stops; False when it stopped first."""
 
-        assert self._stop is not None
+        assert self.stop_event is not None
         attempt = 0
-        while not self._stop.is_set():
+        while not self.stop_event.is_set():
             try:
                 await step()
                 return True
@@ -1205,7 +1205,7 @@ class AgentProcessHost:
                     "runtime=%s retry_in_seconds=%s error=%s", what, self.profile.runtime, delay, error)
                 attempt += 1
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
         return False
@@ -1277,15 +1277,15 @@ class AgentProcessHost:
             return None
 
         async def wait() -> Optional[TeamAgents]:
-            assert self._joined is not None and self._stop is not None
-            await _first_of(self._joined, self._drain_started, self._stop)
+            assert self.joined_event is not None and self.stop_event is not None
+            await _first_of(self.joined_event, self.drain_started_event, self.stop_event)
             team_agents = self.team_agents
-            if not self._joined.is_set() or self._stop.is_set() or team_agents is None:
+            if not self.joined_event.is_set() or self.stop_event.is_set() or team_agents is None:
                 return None  # a process on another contract that never joined, or the host stopped
-            await _first_of(team_agents.ready, self._stop)
-            return None if self._stop.is_set() else team_agents
+            await _first_of(team_agents.ready, self.stop_event)
+            return None if self.stop_event.is_set() else team_agents
 
-        return await self._on_host_loop(wait())
+        return await self.run_on_host_loop(wait())
 
     @property
     def last_host_record_at(self) -> Optional[datetime]:
@@ -1360,7 +1360,7 @@ class AgentProcessHost:
         assert self.host is not None
         return {"installation": self.host.identity.installation, "team": self.team, "target": "agent", "id": agent_id}
 
-    async def _on_host_loop(self, coroutine: Awaitable[Any]) -> Any:
+    async def run_on_host_loop(self, coroutine: Awaitable[Any]) -> Any:
         assert self.loop is not None
         if asyncio.get_running_loop() is self.loop:
             return await coroutine
@@ -1376,7 +1376,7 @@ class AgentProcessHost:
 
         if self.host is None or self.loop is None or self.loop.is_closed():
             return False
-        result = await self._on_host_loop(self.host.fetch_token_issuer(token))
+        result = await self.run_on_host_loop(self.host.fetch_token_issuer(token))
         return bool(result)
 
     def cannot_ask(self, sender_agent: str) -> Optional[AskBlocked]:
@@ -1390,7 +1390,7 @@ class AgentProcessHost:
         if self._draining is not None or (self.host is not None and self.host.installation_contract is not None):
             return AskBlocked("this process runs another message contract than its installation and is draining",
                               clears=False)
-        if self.host is None or self.host.live is None or self._joined is None or not self._joined.is_set():
+        if self.host is None or self.host.live is None or self.joined_event is None or not self.joined_event.is_set():
             return AskBlocked("this process has not joined the team's messaging yet", clears=True)
         sender = self.agents.get(sender_agent)
         if sender is None:
@@ -1415,7 +1415,7 @@ class AgentProcessHost:
             return [SessionlessAgent(item.host, item.component, str(item.code), WITHOUT_SESSION_REASONS[str(item.code)])
                     for item in self.team_agents.host_components() if item.code in WITHOUT_SESSION_REASONS]
 
-        return await self._on_host_loop(read())
+        return await self.run_on_host_loop(read())
 
     def _sender_session(self, sender_agent: str) -> None:
         blocked = self.cannot_ask(sender_agent)
@@ -1432,7 +1432,7 @@ class AgentProcessHost:
 
         self._sender_session(sender_agent)
         assert self.host is not None and self.host.live is not None
-        reply = await self._on_host_loop(self.host.live.request(kind, body, self._agent_audience(target_agent),
+        reply = await self.run_on_host_loop(self.host.live.request(kind, body, self._agent_audience(target_agent),
                                                                 team=self.team, agent=sender_agent, timeout=timeout))
         return wire_dump(reply.require_body(WireModel))
 
@@ -1446,7 +1446,7 @@ class AgentProcessHost:
 
         self._sender_session(sender_agent)
         assert self.host is not None and self.host.live is not None
-        reply = await self._on_host_loop(self.host.live.request(kind, body, self._audience(),
+        reply = await self.run_on_host_loop(self.host.live.request(kind, body, self._audience(),
                                                                 team=self.team, agent=sender_agent, timeout=timeout))
         typed = reply.require_body(WireModel)
         dumped = wire_dump(typed)
@@ -1469,7 +1469,7 @@ class AgentProcessHost:
 
         self._sender_session(sender_agent)
         assert self.host is not None and self.host.live is not None
-        reply = await self._on_host_loop(
+        reply = await self.run_on_host_loop(
             self.host.live.request(
                 kind,
                 body,
@@ -1494,9 +1494,9 @@ class AgentProcessHost:
     async def register_blob(self, body: Mapping[str, Any], *, timeout: Optional[float] = None) -> dict[str, Any]:
         """Send a host-authenticated ``blobs.register`` request to ``svc.team``."""
 
-        if self.host is None or self.host.live is None or self._joined is None or not self._joined.is_set():
+        if self.host is None or self.host.live is None or self.joined_event is None or not self.joined_event.is_set():
             raise AgentUnreachable("this process has not joined the team's messaging yet", clears=True)
-        reply = await self._on_host_loop(
+        reply = await self.run_on_host_loop(
             self.host.live.request("blobs.register", body, self._audience(), team=self.team, timeout=timeout)
         )
         return wire_dump(reply.require_body(WireModel))
@@ -1508,7 +1508,7 @@ class AgentProcessHost:
         assert self.host is not None and self.host.live is not None
         audience = {"installation": self.host.identity.installation, "team": self.team, "target": "team",
                     "id": self.team}
-        await self._on_host_loop(self.host.live.publish(kind, body, audience, team=self.team, agent=sender_agent))
+        await self.run_on_host_loop(self.host.live.publish(kind, body, audience, team=self.team, agent=sender_agent))
 
     def _audience(self) -> dict[str, str]:
         assert self.host is not None
@@ -1593,27 +1593,27 @@ class AgentProcessHost:
                          "runtime=%s agent=%s session=%s outcome=%s", self.profile.runtime, agent_id, session, outcome)
 
     async def _session_cleanup(self) -> None:
-        assert self._stop is not None
+        assert self.stop_event is not None
         wake = self._cleanup_wake
-        while not self._stop.is_set():
+        while not self.stop_event.is_set():
             if wake is not None:
                 wake.clear()
             if self._cleanup_needed:
                 await self._close_earlier_sessions()
             for session in list(self._pending_closes):
                 await self._try_close(session)
-            if self._stop.is_set():
+            if self.stop_event.is_set():
                 break
             if wake is not None and wake.is_set():
                 continue
             try:
                 if wake is not None:
                     await asyncio.wait_for(
-                        _first_of(self._stop, wake),
+                        _first_of(self.stop_event, wake),
                         timeout=SESSION_CLEANUP_SECONDS,
                     )
                 else:
-                    await asyncio.wait_for(self._stop.wait(), timeout=SESSION_CLEANUP_SECONDS)
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=SESSION_CLEANUP_SECONDS)
             except asyncio.TimeoutError:
                 pass
 
@@ -1624,7 +1624,7 @@ class AgentProcessHost:
             fut.set_result(None)
 
     async def _open(self, hosted: _HostedAgent) -> None:
-        assert self._joined is not None and self.host is not None
+        assert self.joined_event is not None and self.host is not None
         agent_id = str(hosted.agent.id)
         if hosted.left is not None and hosted.left.is_set():
             self._settle_identity(hosted)
@@ -1639,7 +1639,7 @@ class AgentProcessHost:
         self._clear_departed_agent_id(agent_id)
         self.agents[agent_id] = hosted
         if self._draining is None:
-            waits = [asyncio.ensure_future(self._joined.wait()), asyncio.ensure_future(self._drain_started.wait())]
+            waits = [asyncio.ensure_future(self.joined_event.wait()), asyncio.ensure_future(self.drain_started_event.wait())]
             try:
                 await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
             finally:
@@ -1781,7 +1781,7 @@ class AgentProcessHost:
         tracker = self.partitions
         if host is None or tracker is None or not getattr(host, "credentials_issued", False):
             return None
-        assert self._stop is not None
+        assert self.stop_event is not None
         agent_id = str(hosted.agent.id)
         part = agent_partition(self.team, agent_id, tracker.partition_count_snapshot)
         if self._partition_credential_ready(part):
@@ -1832,7 +1832,7 @@ class AgentProcessHost:
             self._credential_changed.clear()
             if self._partition_credential_ready(part):
                 return None
-            waiters: list[asyncio.Event] = [self._credential_changed, self._stop, self._drain_started]
+            waiters: list[asyncio.Event] = [self._credential_changed, self.stop_event, self.drain_started_event]
             if hosted.left is not None:
                 waiters.append(hosted.left)
             try:
@@ -1844,8 +1844,8 @@ class AgentProcessHost:
     def _attached(self, hosted: _HostedAgent) -> bool:
         """Whether to keep asking for the agent's session: it is attached, the host runs and does not drain."""
 
-        assert self._stop is not None
-        return self.agents.get(str(hosted.agent.id)) is hosted and not self._stop.is_set() and self._draining is None
+        assert self.stop_event is not None
+        return self.agents.get(str(hosted.agent.id)) is hosted and not self.stop_event.is_set() and self._draining is None
 
     async def _open_session(self, hosted: _HostedAgent) -> bool:
         """Ask for a session until one opens (True), or the agent leaves, the host stops or no certificate can name it."""
@@ -2186,8 +2186,8 @@ class AgentProcessHost:
             msg_host = self.host
             if (
                 msg_host is None
-                or self._joined is None
-                or not self._joined.is_set()
+                or self.joined_event is None
+                or not self.joined_event.is_set()
                 or (hasattr(msg_host, "live") and msg_host.live is None)
             ):
                 return False
@@ -2256,8 +2256,8 @@ class AgentProcessHost:
     async def _pause(self, hosted: _HostedAgent, seconds: float) -> None:
         """Wait ``seconds``, or less when the agent leaves or the host stops."""
 
-        assert self._stop is not None
-        events = [self._stop] + ([hosted.left] if hosted.left is not None else [])
+        assert self.stop_event is not None
+        events = [self.stop_event] + ([hosted.left] if hosted.left is not None else [])
         waits = [asyncio.ensure_future(event.wait()) for event in events]
         try:
             await asyncio.wait(waits, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
@@ -2294,8 +2294,8 @@ class AgentProcessHost:
     def _components_changed(self) -> None:
         """Write the host record again now, so the Status page follows (``MessageHost.report_now``)."""
 
-        if self.host is not None and self.host.records is not None and self._stop is not None \
-                and not self._stop.is_set():
+        if self.host is not None and self.host.records is not None and self.stop_event is not None \
+                and not self.stop_event.is_set():
             self._spawn(self.host.report_now, "report")
 
     def _handler_for(self, hosted: _HostedAgent) -> Callable[[VerifiedFrame], Awaitable[dict[str, Any]]]:
@@ -2329,9 +2329,9 @@ class AgentProcessHost:
             self._settle_identity(hosted)
             if (
                 not self._stopping
-                and (self._stop is None or not self._stop.is_set())
+                and (self.stop_event is None or not self.stop_event.is_set())
                 and self._draining is None
-                and not self._drain_started.is_set()
+                and not self.drain_started_event.is_set()
             ):
                 self._record_departed_agent_id(agent_id)
                 if popped_old_key is not None:
@@ -2657,8 +2657,8 @@ class AgentProcessHost:
     async def _record_upkeep(self) -> None:
         """Retry interrupted exits and startup cleanup, and refresh unchanged records."""
 
-        assert self._stop is not None and self.loop is not None
-        while not self._stop.is_set():
+        assert self.stop_event is not None and self.loop is not None
+        while not self.stop_event.is_set():
             for agent_id in list(self._pending_departures):
                 self._start_record_job(("exit", agent_id), lambda agent_id=agent_id: self._finish_departure(agent_id))
             if self._record_cleanup_needed:
@@ -2668,7 +2668,7 @@ class AgentProcessHost:
                     self._start_record_job(("refresh", str(hosted.agent.id)),
                                            lambda hosted=hosted: self._refresh_record(hosted))
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=AGENT_RECORD_CLEANUP_SECONDS)
+                await asyncio.wait_for(self.stop_event.wait(), timeout=AGENT_RECORD_CLEANUP_SECONDS)
             except asyncio.TimeoutError:
                 pass
 
@@ -3113,7 +3113,7 @@ class AgentProcessHost:
     async def _execute_handover(self, pending_releases: Mapping[int, OwnedPartition]) -> bool:
         """Run handover step 2 (stop control, drain/handback, close as handed_over) and step 3 (renew + rotate key)."""
 
-        assert self.host is not None and self.partitions is not None and self._stop is not None
+        assert self.host is not None and self.partitions is not None and self.stop_event is not None
         partitions_set = frozenset(pending_releases)
         deadline = self._handover_deadline(pending_releases.values())
         self._handover_active = True
@@ -3125,7 +3125,7 @@ class AgentProcessHost:
             )
             drained_ids: set[str] = set()
             stopped_gone_partitions: set[int] = set()
-            while not self._stop.is_set():
+            while not self.stop_event.is_set():
                 still_pending = self._still_pending_releases(pending_releases)
                 if not still_pending:
                     return True
@@ -3175,11 +3175,11 @@ class AgentProcessHost:
                 if remaining <= 0.0:
                     break
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=min(self.drain_poll_seconds, remaining))
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=min(self.drain_poll_seconds, remaining))
                 except asyncio.TimeoutError:
                     pass
 
-            if self._stop.is_set():
+            if self.stop_event.is_set():
                 return False
 
             still_pending = self._still_pending_releases(pending_releases)
@@ -3198,7 +3198,7 @@ class AgentProcessHost:
                 if hosted.session is not None:
                     closing_sessions.add(hosted.session)
                 await self._close(str(hosted.agent.id), "handed_over", hosted=hosted)
-            while not self._stop.is_set() and any(s in self._pending_closes for s in closing_sessions):
+            while not self.stop_event.is_set() and any(s in self._pending_closes for s in closing_sessions):
                 for session in list(closing_sessions):
                     if session in self._pending_closes:
                         await self._try_close(session)
@@ -3207,11 +3207,11 @@ class AgentProcessHost:
                 if self.host.clock() >= deadline:
                     break
                 try:
-                    await asyncio.wait_for(self._stop.wait(), timeout=min(self.drain_poll_seconds, 0.5))
+                    await asyncio.wait_for(self.stop_event.wait(), timeout=min(self.drain_poll_seconds, 0.5))
                 except asyncio.TimeoutError:
                     pass
 
-            if self._stop.is_set():
+            if self.stop_event.is_set():
                 return False
 
             # Step 3: under issued credentials, renew with a new NATS key omitting released partitions
@@ -3326,9 +3326,9 @@ class AgentProcessHost:
     ) -> bool:
         """Renew the host's credential for ``desired`` partitions, stopping leaving gone-lead drains before key rotation."""
 
-        assert self.host is not None and self.partitions is not None and self._stop is not None
+        assert self.host is not None and self.partitions is not None and self.stop_event is not None
         working = frozenset(desired)
-        while not self._stop.is_set():
+        while not self.stop_event.is_set():
             current = frozenset(getattr(self.host, "credential_partitions", frozenset()))
             leaving = current - working
             if leaving:
@@ -3406,7 +3406,7 @@ class AgentProcessHost:
         if not outboxes:
             return True
         deadline = asyncio.get_running_loop().time() + max(0.1, float(timeout_seconds))
-        stop_event = self._stop
+        stop_event = self.stop_event
         while True:
             for outbox in outboxes:
                 drain_once = getattr(outbox, "drain_once", None)
@@ -3468,12 +3468,12 @@ class AgentProcessHost:
 
         if self._draining is None and self.loop is not None:
             self._draining = self._spawn(lambda: self._drain(theirs), "drain")
-            self._drain_started.set()
+            self.drain_started_event.set()
 
     async def _drain(self, theirs: str) -> None:
         """Drain every agent, then give them up once none holds work (module docstring)."""
 
-        assert self.host is not None and self._stop is not None
+        assert self.host is not None and self.stop_event is not None
         joined = self.host.live is not None
         reason = (f"Its process runs another message contract ({self.host.contract_sha256}) than its installation "
                   f"({theirs}).")
@@ -3486,7 +3486,7 @@ class AgentProcessHost:
             await self.host.drain()
         last_holding_warn_at: Optional[float] = None
         last_holding_agents: Optional[tuple[str, ...]] = None
-        while not self._stop.is_set():
+        while not self.stop_event.is_set():
             holding = [str(hosted.agent.id) for hosted in list(self.agents.values()) if await self._still_holds(hosted)]
             if not holding:
                 break
@@ -3509,10 +3509,10 @@ class AgentProcessHost:
                 self.logger.debug("Agents still hold work while the process drains. runtime=%s agents=%s",
                                   self.profile.runtime, ",".join(holding))
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self.drain_poll_seconds)
+                await asyncio.wait_for(self.stop_event.wait(), timeout=self.drain_poll_seconds)
             except asyncio.TimeoutError:
                 pass
-        if self._stop.is_set():
+        if self.stop_event.is_set():
             return
         if not joined:
             self.logger.warning("The process drained; it never joined, so it holds no session. "
@@ -3567,7 +3567,7 @@ class AgentProcessHost:
             assert current is not None
             if current.cancelling():
                 raise
-            exited = getattr(hosted.agent, "_should_exit", None)
+            exited = hosted.agent.should_exit
             if exited is not None and exited.is_set():
                 return False
             if not hosted.holds_work_failed:
@@ -3736,13 +3736,13 @@ async def assign_partition_agent_id(agent: Any, adapter: Any) -> None:
         # random boot ID, and whenever the host has joined (or finishes joining) run
         # resolve_stable_agent_id even if wait_for_usable_partition() returned empty so
         # pending/lost partition classification and atomic reassignment (C01/C14) run before attach.
-        if host.partitions is None and host.loop is not None and not host.loop.is_closed() and host._joined is not None:
+        if host.partitions is None and host.loop is not None and not host.loop.is_closed() and host.joined_event is not None:
             async def _wait_for_join() -> None:
-                assert host._joined is not None and host._stop is not None
-                if not host._joined.is_set() and not host._stop.is_set() and not host._drain_started.is_set():
-                    await _first_of(host._joined, host._drain_started, host._stop)
+                assert host.joined_event is not None and host.stop_event is not None
+                if not host.joined_event.is_set() and not host.stop_event.is_set() and not host.drain_started_event.is_set():
+                    await _first_of(host.joined_event, host.drain_started_event, host.stop_event)
 
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             if isinstance(should_exit, asyncio.Event) and should_exit.is_set():
                 return
             try:
@@ -3888,7 +3888,7 @@ async def _freeze_runtime_identity_atomically(agent: Any, *, rename_grace_second
     """Atomically set ``_runtime_identity_frozen=True`` without racing an in-progress C07 rename (F3)."""
 
     lock = getattr(agent, "_protocol1_identity_lock", None)
-    should_exit = getattr(agent, "_should_exit", None)
+    should_exit = agent.should_exit
     deadline = asyncio.get_running_loop().time() + max(0.0, float(rename_grace_seconds))
     while True:
         if isinstance(lock, threading.Lock):
@@ -3930,7 +3930,7 @@ async def wait_for_initial_identity_settlement(
     try:
         if bool(getattr(agent, "_protocol1_pending_unowned_claim", False)):
             fut = getattr(agent, "_protocol1_identity_settled", None)
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             if (
                 isinstance(fut, concurrent.futures.Future)
                 and not fut.done()

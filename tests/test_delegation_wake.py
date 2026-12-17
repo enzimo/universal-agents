@@ -210,8 +210,8 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
     agent._complete_task_and_schedule_aar_review = complete
     agent._refresh_self_agent_state = AsyncMock()
     agent._notify_context_after_turn = AsyncMock()
-    agent._conversation_store = agent._conversation_compactor = None
-    agent._conversation_artifact_offloader = agent._conversation_summary_generator = None
+    agent.stores.conversation_store = agent.stores.conversation_compactor = None
+    agent.stores.conversation_artifact_offloader = agent.stores.conversation_summary_generator = None
     agent._strands_agent = SimpleNamespace(messages=[])
     agent.named_agent_type = "TeamArchitect"
     delegated_tasks(agent).set_check_back(

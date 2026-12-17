@@ -222,7 +222,7 @@ async def test_a4_priority_lead_steering_turn_runs_next_after_settled_turn_with_
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
-        _logger=logging.getLogger("test.a4.lead"),
+        logger=logging.getLogger("test.a4.lead"),
     )
 
     # Steering arrives while root_1 is still IN_PROGRESS -> deferred, does not disrupt queue yet.

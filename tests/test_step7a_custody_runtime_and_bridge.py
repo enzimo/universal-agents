@@ -2245,8 +2245,8 @@ async def test_c28_expired_delegated_task_request_schedules_parent_resume_as_own
             _runtime_loop=asyncio.get_running_loop(),
             _resume_parent_task_if_ready=_slow_resume,
             _owned_tasks=owned_tasks,
-            _should_exit=asyncio.Event(),
-            _logger=logging.getLogger("test.c28"),
+            should_exit=asyncio.Event(),
+            logger=logging.getLogger("test.c28"),
         )
         body = {
             "task_id": sub_id,
@@ -2634,7 +2634,7 @@ async def test_f8_pool_receiver_uses_when_ready_and_wind_down_stops_pool_rx(tmp_
         id="worker_1",
         _ensure_nats_transport_adapter=lambda: fake_adapter,
         _protocol1_work_bridge=bridge,
-        _logger=logging.getLogger("test.f8"),
+        logger=logging.getLogger("test.f8"),
     )
     await _leave_shared_queue(worker_stub)
     assert stopped_pool == [True]

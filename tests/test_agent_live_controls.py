@@ -69,8 +69,8 @@ def stand_in_agent(**overrides) -> SimpleNamespace:
         )
 
     agent = SimpleNamespace(
-        id="worker_1", paused=False, is_executing=True, _should_exit=asyncio.Event(),
-        get_self_status=get_self_status, asked=asked, _logger=logging.getLogger("test.live_controls"),
+        id="worker_1", paused=False, is_executing=True, should_exit=asyncio.Event(),
+        get_self_status=get_self_status, asked=asked, logger=logging.getLogger("test.live_controls"),
         pause=AsyncMock(), resume=AsyncMock(), exit_agent=AsyncMock(),
     )
     agent.__dict__.update(overrides)
@@ -125,7 +125,7 @@ async def test_pause_resume_and_exit_say_what_they_did() -> None:
     agent.paused = False
     assert await live_controls.agent_resume(agent, request) == {"outcome": "ok", "state": "not_paused"}
     assert await live_controls.agent_exit(agent, request) == {"outcome": "ok", "state": "exiting"}
-    agent._should_exit.set()
+    agent.should_exit.set()
     assert await live_controls.agent_exit(agent, request) == {"outcome": "ok", "state": "already_exiting"}
     assert (await live_controls.agent_pause(agent, request))["outcome"] == "agent_exiting"
     for kind, handler in (("agent.pause", live_controls.agent_pause), ("agent.exit", live_controls.agent_exit)):
@@ -225,7 +225,7 @@ def _member(agent: str, name: str):
 
 def _watchdog(**overrides) -> SimpleNamespace:
     lead = SimpleNamespace(id="lead_1", team_id="team", subtask_status_probe_timeout_seconds=2.0,
-                           _logger=logging.getLogger("test.watchdog"))
+                           logger=logging.getLogger("test.watchdog"))
     lead.__dict__.update(overrides)
     return lead
 

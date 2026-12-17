@@ -79,7 +79,7 @@ async def handle_tool_setup_result(
     parent_task_id = setup_result.parent_task_id
     parent_task_info = await run(self.task_manager.get_task_info, parent_task_id)
     if parent_task_info is None or await run(self.task_manager.is_terminal_state, parent_task_info.state):
-        self._logger.warning(
+        self.logger.warning(
             "[%s] The task a tool setup result names is not active; closing the requester's wait "
             "without reviving it. event=tool_setup_result_orphaned task_id=%s setup_request_id=%s "
             "tool_id=%s kind=%s status=%s",
@@ -105,7 +105,7 @@ async def handle_tool_setup_result(
                 incoming_meta=response_meta,
             )
         else:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Orphaned tool setup result %s for task %s has no delivery_ref or reply route; "
                 "skipping task.result. event=tool_setup_result_orphaned_unroutable",
                 self.id,
@@ -120,7 +120,7 @@ async def handle_tool_setup_result(
     if applied.outcome is PageResultOutcome.APPLIED:
         await continue_after_page_result(self, setup_result, applied, incoming_msg_header, incoming_msg_meta)
         return
-    self._logger.warning(
+    self.logger.warning(
         "[%s] No setup run waits for this page's result; it is ignored. event=tool_setup_result_unmatched "
         "task_id=%s setup_request_id=%s tool_id=%s kind=%s status=%s",
         self.id,
@@ -156,7 +156,7 @@ def tool_setup_context(agent: Any, meta: Any) -> str:
         )
         catalog = runtime_access(agent).catalog
     except Exception as exc:  # noqa: BLE001 - the line is a convenience; the turn goes on without it
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not read tool setup states for TeamLead's context. event=tool_setup_context_failed error=%s",
             type(exc).__name__,
         )

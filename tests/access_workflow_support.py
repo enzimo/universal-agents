@@ -97,7 +97,7 @@ def make_agent(
         paused=False,
         is_executing=False,
         main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _continue_pending_work=AsyncMock(),
         # Limits come from the instance configuration in production; the

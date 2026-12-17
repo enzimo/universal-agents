@@ -1161,7 +1161,7 @@ async def test_production_cutoff_pass_checkpoints_deadlines_assumption_tool_and_
         _stop_reply_owner_counts={},
         _running_turns={},
         _finalize_conversation_turn=_noop,
-        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None, error=lambda *a, **k: None, debug=lambda *a, **k: None, exception=lambda *a, **k: None),
         mid_turn_task_steering_enabled=True,
         paused=True,
     )
@@ -1573,7 +1573,7 @@ async def test_cutoff_deadline_stop_branch_cancels_turn_archives_and_dedupes_aft
         _stop_reply_owner_counts={},
         _running_turns={},
         _finalize_conversation_turn=_noop,
-        _logger=SimpleNamespace(
+        logger=SimpleNamespace(
             info=lambda *a, **k: None,
             warning=lambda *a, **k: None,
             error=lambda *a, **k: None,

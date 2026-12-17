@@ -135,7 +135,7 @@ async def test_generated_failure_replies_do_not_copy_private_history(
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={},
         _agent_id_by_name={},
-        _logger=logging.getLogger("test.reply.privacy"),
+        logger=logging.getLogger("test.reply.privacy"),
         _record_runtime_repair_anomaly=lambda *args, **kwargs: None,
         _extract_team_id_from_routing_value=lambda _: None,
         team_comms=SimpleNamespace(send_message=AsyncMock()),

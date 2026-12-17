@@ -256,14 +256,14 @@ def _make_live_agent(
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _pending_work_requested=False,
         _continue_pending_work=AsyncMock(),
         mid_turn_steering={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
-        _logger=logging.getLogger(f"test.live.step9.{agent_id}"),
+        logger=logging.getLogger(f"test.live.step9.{agent_id}"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
 

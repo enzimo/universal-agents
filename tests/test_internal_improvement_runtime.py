@@ -17,6 +17,7 @@ from custom_agents.internal_improvement_runtime import (
     prepare_internal_improvement_schedule_for_manager,
 )
 from custom_agents.manager_bootstrap_runtime import run_manager_bootstrap
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.schedule_store import (
     ScheduleStore,
     owner_canonical_user_id_for_schedule,
@@ -65,7 +66,7 @@ class _Worker:
             "internal_improvement_review_interval_seconds": interval_seconds,
         }
         self.team_comms = _Comms()
-        self._logger = logging.getLogger(f"test.internal.worker.{agent_id}")
+        self.logger = logging.getLogger(f"test.internal.worker.{agent_id}")
 
 
 class _Manager:
@@ -86,16 +87,21 @@ class _Manager:
             "canonical_user_id": "user_123",
             "timezone": "America/Chicago",
         }
-        self._logger = logging.getLogger("test.internal.manager")
-        self._schedule_store = ScheduleStore(db_path=str(db_path)) if db_path else None
+        self.logger = logging.getLogger("test.internal.manager")
+        self.stores = AgentStoreRegistry(
+            schedule_store=ScheduleStore(db_path=str(db_path)) if db_path else None,
+            conversation_store=None,
+        )
         self._scheduler_wake = _Wake()
-        self._conversation_store = None
         self.team_comms = _Comms()
         self.named_agent_type_queue_map = {
             INTERNAL_IMPROVEMENT_AGENT_TYPE: f"{self.team_id}_{INTERNAL_IMPROVEMENT_AGENT_TYPE}"
         }
         self.availability_requests = []
         self.availability_result = True
+
+    def ensure_schedule_store(self):
+        return self.stores.schedule_store
 
 
 async def _probe_manager_availability(agent, named_agent_type):
@@ -111,7 +117,7 @@ async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_opera
     expected_id = internal_improvement_schedule_id(manager.team_id)
 
     assert ensure_internal_improvement_schedule_for_manager(manager) is True
-    original = manager._schedule_store.get_scheduled_message(expected_id)
+    original = manager.stores.schedule_store.get_scheduled_message(expected_id)
     assert original is not None
     original_next_fire_at = original.next_fire_at
     disabled = original.model_copy(deep=True)
@@ -125,13 +131,13 @@ async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_opera
         team_id=manager.team_id,
         candidate=disabled,
     )
-    assert manager._schedule_store.set_enabled(
+    assert manager.stores.schedule_store.set_enabled(
         expected_id,
         False,
         system_mutation_permit=disable_permit,
     )
     paused_until = "2026-07-20T12:00:00+00:00"
-    disabled = manager._schedule_store.get_scheduled_message(expected_id)
+    disabled = manager.stores.schedule_store.get_scheduled_message(expected_id)
     assert disabled is not None
     paused = disabled.model_copy(deep=True)
     paused.paused_until = paused_until
@@ -144,7 +150,7 @@ async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_opera
         team_id=manager.team_id,
         candidate=paused,
     )
-    assert manager._schedule_store.set_paused_until(
+    assert manager.stores.schedule_store.set_paused_until(
         expected_id,
         paused_until,
         system_mutation_permit=pause_permit,
@@ -154,8 +160,8 @@ async def test_multiple_manager_bootstraps_share_one_schedule_and_preserve_opera
     manager.schedule_maintenance["internal_improvement_review_interval_seconds"] = 5
     assert ensure_internal_improvement_schedule_for_manager(manager) is False
 
-    rows = manager._schedule_store.get_all()
-    restored = manager._schedule_store.get_scheduled_message(expected_id)
+    rows = manager.stores.schedule_store.get_all()
+    restored = manager.stores.schedule_store.get_scheduled_message(expected_id)
     assert len(rows) == 1
     assert restored is not None
     assert restored.interval_ms == 60_000
@@ -181,9 +187,9 @@ def test_run_manager_bootstrap_installs_internal_improvement_schedule_even_witho
 
     manager = _Manager(tmp_path / "schedules.db", interval_seconds=120)
     manager.bootstrap_config = {}
-    manager._schedule_store = None
+    manager.stores.schedule_store = None
     store = ScheduleStore(db_path=str(tmp_path / "schedules.db"))
-    manager._ensure_schedule_store = lambda: store
+    manager.ensure_schedule_store = lambda: store
 
     run_manager_bootstrap(manager)
 
@@ -229,8 +235,8 @@ def _due_maintenance_schedule(manager):
 async def test_a_maintenance_run_is_signed_by_the_scheduler_as_work_for_no_person(tmp_path, monkeypatch, scheduler_key) -> None:
     manager = _Manager(tmp_path / "schedules.db")
     schedule = _due_maintenance_schedule(manager)
-    manager._schedule_store.add(schedule)
-    sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
+    manager.stores.schedule_store.add(schedule)
+    sched = bind_test_scheduler(monkeypatch, store=manager.stores.schedule_store, team_id=manager.team_id)
     sched.scheduler.renew_permits()
     monkeypatch.setattr(
         "custom_agents.delegation_runtime._probe_live_named_agent_type",
@@ -318,8 +324,8 @@ async def test_maintenance_cleans_disabled_context_dumps_expired_skill_staging_a
     manager.workspace_dir = str(layout.workspaces_dir)
     manager.debug = {"context_dump": {"enabled": False, "retention_days": 14}}
     schedule = _due_maintenance_schedule(manager)
-    manager._schedule_store.add(schedule)
-    sched = bind_test_scheduler(monkeypatch, store=manager._schedule_store, team_id=manager.team_id)
+    manager.stores.schedule_store.add(schedule)
+    sched = bind_test_scheduler(monkeypatch, store=manager.stores.schedule_store, team_id=manager.team_id)
     sched.scheduler.renew_permits()
     monkeypatch.setattr(
         "custom_agents.delegation_runtime._probe_live_named_agent_type",
@@ -355,7 +361,7 @@ def test_ensure_internal_improvement_schedule_retries_after_transient_db_failure
     )
 
     manager = _Manager(tmp_path / "schedules.db")
-    real_add = manager._schedule_store.add_if_absent
+    real_add = manager.stores.schedule_store.add_if_absent
     calls = {"n": 0}
 
     def _flaky_add(*args, **kwargs):
@@ -364,7 +370,7 @@ def test_ensure_internal_improvement_schedule_retries_after_transient_db_failure
             return None  # Transient DB failure
         return real_add(*args, **kwargs)
 
-    monkeypatch.setattr(manager._schedule_store, "add_if_absent", _flaky_add)
+    monkeypatch.setattr(manager.stores.schedule_store, "add_if_absent", _flaky_add)
 
     with caplog.at_level(logging.WARNING):
         assert ensure_internal_improvement_schedule_for_manager(manager, retry_interval_seconds=10.0) is False

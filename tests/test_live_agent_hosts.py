@@ -134,7 +134,7 @@ async def test_a_persons_task_list_is_relayed_to_the_agents_host_and_back(
         sessions = SessionService(services_host.records, services_host.live.trust, services_host.identity.installation,
                                   services_host.clock)
         await sessions.maintain(TEAM)
-        agent_host._stop.set()  # the process stops without closing its sessions
+        agent_host.stop_event.set()  # the process stops without closing its sessions
         restarted = AgentProcessHost(layout, profile, TEAM, handlers={"tasks.list": tasks_list})
         restarted.ensure_started(await connect(stack, broker, RUNTIME))
         await restarted.wait_for_usable_partition(timeout=15)

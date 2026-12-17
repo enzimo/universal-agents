@@ -214,7 +214,7 @@ def start_lease_loss_wind_down(
     report = getattr(agent, "_report_record_state", None)
     if callable(report):
         report()
-    agent._logger.warning(
+    agent.logger.warning(
         "Worker %s and is winding down. "
         "event=worker_wind_down_started agent_id=%s launch_id=%s cause=%s reason=%s "
         "wait_deadline=%s",
@@ -318,7 +318,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             await _hand_back_deferred_requests(agent, state)
             await _wait_for_resumable_tasks(agent, state)
             await _drop_stale_deferred_non_requests(agent, state)
-            if state.exit_on_complete or agent._should_exit.is_set():
+            if state.exit_on_complete or agent.should_exit.is_set():
                 break
             recheck = await agent.task_manager.operations_runtime.run(
                 partial(_classify_custody, agent.task_manager)
@@ -349,7 +349,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
     except asyncio.CancelledError:
         raise
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Worker wind-down failed; tasks still held here stay in its saved "
             "state for same-role recovery. event=worker_wind_down_failed "
             "agent_id=%s launch_id=%s",
@@ -358,7 +358,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
         )
     finally:
         if state.exit_on_complete:
-            agent._logger.info(
+            agent.logger.info(
                 "Worker finished winding down and is exiting. "
                 "event=worker_wind_down_exit agent_id=%s launch_id=%s",
                 agent.id,
@@ -397,7 +397,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
             state.last_remaining_deferred_ids = frozenset(remaining_deferred_req_ids)
             state.finished_at_monotonic = time.monotonic()
             if remaining_ids or remaining_deferred_req_ids:
-                agent._logger.warning(
+                agent.logger.warning(
                     "Startup worker wind-down ended while tasks or deferred requests are still held locally (C50/C60). "
                     "event=worker_wind_down_incomplete agent_id=%s cause=%s remaining_task_ids=%s "
                     "remaining_deferred_request_ids=%s",
@@ -407,7 +407,7 @@ async def _run_wind_down(agent: Any, state: LeaseLossWindDown) -> None:
                     remaining_deferred_req_ids,
                 )
             else:
-                agent._logger.info(
+                agent.logger.info(
                     "Startup worker finished contract-drain handbacks; awaiting host session close and finish_drain. "
                     "event=worker_wind_down_drained agent_id=%s cause=%s",
                     agent.id,
@@ -430,7 +430,7 @@ async def _finish_pending_terminalizations_before_exit(
     except asyncio.CancelledError:
         raise
     except Exception:
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not finish pending terminalizations before wind-down exit; "
             "remaining records stay in saved state for takeover. "
             "event=worker_wind_down_terminalization_finish_failed agent_id=%s launch_id=%s",
@@ -447,7 +447,7 @@ async def _leave_shared_queue(agent: Any) -> None:
     if callable(stop_pool):
         if await stop_pool():
             stopped += 1
-    agent._logger.info(
+    agent.logger.info(
         "Winding-down worker left its shared work queue. "
         "event=worker_left_shared_queue agent_id=%s subscriptions_stopped=%s",
         agent.id,
@@ -550,7 +550,7 @@ async def _finish_answered_task(agent: Any, state: LeaseLossWindDown, task_id: s
 
     state.interrupting_task_ids.discard(task_id)
     finished = await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(agent, task_id=task_id)
-    agent._logger.warning(
+    agent.logger.warning(
         "A running task's final answer was already sent; it was completed here "
         "instead of being handed back. event=worker_wind_down_answered_task_finished "
         "agent_id=%s task_id=%s completed_here=%s",
@@ -576,7 +576,7 @@ async def _hand_back_running_task(
     if current is None or agent.task_manager.is_terminal_state(current.state):
         # The turn finished before the interrupt landed; nothing to return.
         state.interrupting_task_ids.discard(task_id)
-        agent._logger.info(
+        agent.logger.info(
             "Running task finished before the wind-down interrupted it. "
             "event=worker_wind_down_task_already_finished agent_id=%s task_id=%s",
             agent.id,
@@ -688,7 +688,7 @@ async def _drop_stale_deferred_non_requests(agent: Any, state: LeaseLossWindDown
             to_drop.add(msg_id)
     if to_drop:
         await remove_messages(to_drop)
-        agent._logger.warning(
+        agent.logger.warning(
             "Dropped deferred non-request message(s) during wind-down because no local task remains to receive them. "
             "event=worker_wind_down_dropped_deferred_non_request agent_id=%s cause=%s count=%d message_ids=%s",
             agent.id,
@@ -746,7 +746,7 @@ async def _send_wind_down_error_response(
             task_info.task, task_info.header, task_info.meta, message, custody_token=resolved_token
         )
     except Exception:
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not send wind-down failure response to requester. "
             "event=worker_wind_down_error_response_failed agent_id=%s task_id=%s launch_id=%s",
             agent.id,
@@ -794,7 +794,7 @@ async def _fail_hopeless_timed_waits(
             except asyncio.CancelledError:
                 raise
             except Exception:
-                agent._logger.warning(
+                agent.logger.warning(
                     "Could not fail a timed wait outlasting the wind-down deadline; retrying on the next poll. "
                     "event=worker_wind_down_timed_wait_fail_error agent_id=%s task_id=%s launch_id=%s",
                     agent.id,
@@ -807,7 +807,7 @@ async def _fail_hopeless_timed_waits(
                 continue
             state.resumable_task_ids.discard(task_id)
             handled.add(task_id)
-            agent._logger.warning(
+            agent.logger.warning(
                 "Waiting task failed immediately because its timed wait outlasts the wind-down deadline. "
                 "event=worker_wind_down_timed_wait_outlasts_deadline agent_id=%s task_id=%s cause=%s "
                 "resume_at=%s deadline=%s",
@@ -844,7 +844,7 @@ async def _resume_due_timed_waits_safely(agent: Any, state: LeaseLossWindDown) -
         shared_count = int(await resume_due_shared_work_waits(agent))
         return timed_count + shared_count
     except Exception:
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not check due timed waits during worker wind-down; retrying on the next poll. "
             "event=worker_wind_down_timed_wait_check_failed agent_id=%s launch_id=%s",
             agent.id,
@@ -857,7 +857,7 @@ async def _resume_due_timed_waits_safely(agent: Any, state: LeaseLossWindDown) -
 async def _wait_for_resumable_tasks(agent: Any, state: LeaseLossWindDown) -> None:
     """Let started tasks finish here until the deadline, then fail the rest."""
 
-    while not agent._should_exit.is_set():
+    while not agent.should_exit.is_set():
         remaining = await agent.task_manager.operations_runtime.run(
             partial(_unfinished_resumable, agent.task_manager),
             frozenset(state.resumable_task_ids),
@@ -946,7 +946,7 @@ async def _fail_waiting_task(
         try:
             await discard_task_steering_state(agent, task_id=task_id, reason="wind_down_wait_expired")
         except Exception as exc:  # noqa: BLE001 - task is already FAILED; still log, notify requester, and finish remaining tasks
-            agent._logger.warning(
+            agent.logger.warning(
                 "Waiting task moved to FAILED at the wind-down deadline, but discarding steering state failed; "
                 "continuing requester notification. "
                 "event=worker_wind_down_wait_expired_discard_steering_failed agent_id=%s task_id=%s error_type=%s",
@@ -955,7 +955,7 @@ async def _fail_waiting_task(
                 type(exc).__name__,
                 exc_info=True,
             )
-        agent._logger.warning(
+        agent.logger.warning(
             "Waiting task failed after the wind-down deadline. "
             "event=worker_wind_down_wait_expired agent_id=%s task_id=%s prior_state=%s "
             "failed=%s",
@@ -989,7 +989,7 @@ async def _stop_subtasks(
                 reason=reason,
             )
         except Exception:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Could not ask a subtask's worker to stop. "
                 "event=worker_wind_down_subtask_stop_failed agent_id=%s "
                 "parent_task_id=%s subtask_id=%s",
@@ -1185,7 +1185,7 @@ async def _publish_handback(
         if handed_back.schedule_id and not handed_back.parent_task_id:
             custody_token = 1
         else:
-            agent._logger.error(
+            agent.logger.error(
                 "Protocol 1 task.handback aborted because interrupted task has no custody token; "
                 "the task stays in saved state for same-role recovery. "
                 "event=worker_p1_handback_missing_custody_token agent_id=%s task_id=%s handback_id=%s",
@@ -1236,7 +1236,7 @@ async def _publish_handback(
         except Exception:
             if datetime.now(timezone.utc) >= state.deadline:
                 if state.exit_on_complete:
-                    agent._logger.error(
+                    agent.logger.error(
                         "Task handback could not be delivered via protocol 1; the "
                         "task stays in this worker's saved state for same-role "
                         "recovery. event=worker_task_handback_undelivered agent_id=%s "
@@ -1250,7 +1250,7 @@ async def _publish_handback(
                 # C50.1 (Probe X2): A non-exiting startup worker stays alive while it holds the
                 # task, so giving up at deadline would strand the task silently while holds_work=True.
                 # Keep retrying until publish succeeds, the task leaves local custody, or shutdown begins.
-                should_exit = getattr(agent, "_should_exit", None)
+                should_exit = agent.should_exit
                 if should_exit is not None and should_exit.is_set():
                     return False
                 if ops_runtime is not None:
@@ -1261,7 +1261,7 @@ async def _publish_handback(
                     return False
                 if not past_deadline_warned:
                     past_deadline_warned = True
-                    agent._logger.warning(
+                    agent.logger.warning(
                         "Startup worker handback publish still failing past wind-down deadline; "
                         "continuing to retry while task remains held locally (C50). "
                         "event=worker_task_handback_retry_past_deadline agent_id=%s task_id=%s handback_id=%s",
@@ -1272,7 +1272,7 @@ async def _publish_handback(
                     )
                 await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
                 continue
-            agent._logger.warning(
+            agent.logger.warning(
                 "Task handback publish failed; retrying. "
                 "event=worker_task_handback_retry agent_id=%s task_id=%s",
                 agent.id,
@@ -1281,7 +1281,7 @@ async def _publish_handback(
             )
             await asyncio.sleep(HANDBACK_PUBLISH_RETRY_SECONDS)
             continue
-        agent._logger.info(
+        agent.logger.info(
             "Task handed back via protocol 1 task.handback. event=worker_task_handed_back "
             "agent_id=%s task_id=%s disposition=%s handback_id=%s reply_target=%s reply_id=%s",
             agent.id,

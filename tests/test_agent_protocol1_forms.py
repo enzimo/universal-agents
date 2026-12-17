@@ -53,6 +53,7 @@ from tests.test_protocol1_durable_receiver import (
     _build_trust_and_hosts,
 )
 from tests.test_protocol1_trust_kernel import example_identity
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 DELIVERY_REF = "dr_Wm9vbVJvb21XZWJDaGF0"
@@ -750,27 +751,9 @@ async def test_c06_credential_form_result_duplicate_vs_terminal_ordering_and_unr
     resume_mock = AsyncMock()
     monkeypatch.setattr(task_message_runtime, "resume_task_with_directive", resume_mock)
 
-    agent = SimpleNamespace(
-        id="lead_c06",
-        name="TeamArchitect",
-        named_agent_type="TeamArchitect",
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=manager,
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _agent_id_by_name={},
-        named_agent_type_queue_map={},
-        _logger=logging.getLogger("test.c06"),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _extract_team_id_from_routing_value=lambda _r: TEAM,
-        _notify_context_after_turn=AsyncMock(),
-        _complete_task_and_schedule_aar_review=AsyncMock(
+    agent = SimpleNamespace(id="lead_c06", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, is_team_lead=True, task_manager=manager, _agent_id_by_name={}, named_agent_type_queue_map={}, logger=logging.getLogger("test.c06"), team_comms=SimpleNamespace(send_message=AsyncMock()), _extract_team_id_from_routing_value=lambda _r: TEAM, _notify_context_after_turn=AsyncMock(), _complete_task_and_schedule_aar_review=AsyncMock(
             side_effect=lambda tid, ts: manager.complete_task(tid, ts)
-        ),
-    )
+        ), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
     p1 = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
 
     p1_wire_header, p1_wire_meta = _make_p1_wire_envelope_parts("lead_c06")
@@ -893,7 +876,7 @@ async def test_tool_setup_result_terminal_task_uses_stored_delivery_ref_and_miss
         task_manager=manager,
         _agent_id_by_name={},
         named_agent_type_queue_map={},
-        _logger=logging.getLogger("test.setup_orphan"),
+        logger=logging.getLogger("test.setup_orphan"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _extract_team_id_from_routing_value=lambda _r: TEAM,
     )
@@ -971,7 +954,7 @@ async def test_non_lead_worker_bridge_refuses_credential_form_and_tool_setup_res
             storage_settings=storage,
             get_task_info=lambda _tid: None,
         ),
-        _logger=logging.getLogger("test.worker_p1_bridge"),
+        logger=logging.getLogger("test.worker_p1_bridge"),
     )
     fake_host = SimpleNamespace(
         identity=worker_id,
@@ -1088,24 +1071,7 @@ async def test_credential_form_result_retry_after_transient_error_and_cross_lead
         async def _complete(task_id: str, ts: str) -> None:
             tm.complete_task(task_id, ts)
 
-        return SimpleNamespace(
-            id=agent_id,
-            name="TeamLead",
-            team_id=team_id,
-            named_agent_type="TeamArchitect",
-            task_manager=tm,
-            deferred_inbox=inbox,
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_artifact_offloader=None,
-            _conversation_summary_generator=None,
-            _logger=logger,
-            _agent_id_by_name={},
-            named_agent_type_queue_map={},
-            _notify_context_after_turn=AsyncMock(),
-            _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete),
-            _extract_team_id_from_routing_value=lambda _r: None,
-        )
+        return SimpleNamespace(id=agent_id, name="TeamLead", team_id=team_id, named_agent_type="TeamArchitect", task_manager=tm, deferred_inbox=inbox, logger=logger, _agent_id_by_name={}, named_agent_type_queue_map={}, _notify_context_after_turn=AsyncMock(), _complete_task_and_schedule_aar_review=AsyncMock(side_effect=_complete), _extract_team_id_from_routing_value=lambda _r: None, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
 
     def _add_waiting(tm: TaskManager, task_id: str) -> None:
         tm.add_task(
@@ -1345,7 +1311,7 @@ async def test_f6_expired_credential_form_request_admits_unavailable_and_unblock
 
         # Once _runtime_loop is running, handle_agent_outbox_expired admits synthetic credential_unavailable cleanly.
         agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
+        agent.should_exit.set()  # prevent background drain task so we drive dispatch deterministically below
         await handle_agent_outbox_expired(
             entry,
             team_id=TEAM,

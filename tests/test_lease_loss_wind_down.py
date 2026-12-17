@@ -114,11 +114,11 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
         team_comms=_Comms(),
         _protocol1_work_bridge=bridge,
         deferred_inbox=inbox,
-        _logger=logging.getLogger("test.wind_down"),
+        logger=logging.getLogger("test.wind_down"),
         _stop_reasons_by_task_id={},
         _stop_reply_owner_counts={},
         _lease_loss_wind_down=None,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _strands_agent=None,
         _worker_launch=SimpleNamespace(
@@ -135,7 +135,7 @@ def _worker(manager, *, inbox=None, wait_seconds=1800.0, monkeypatch=None):
 
     async def exit_agent():
         agent.exited = True
-        agent._should_exit.set()
+        agent.should_exit.set()
 
     agent.exit_agent = exit_agent
     if monkeypatch is not None:
@@ -330,7 +330,7 @@ def lead(tmp_path, monkeypatch):
         team_id="team",
         is_team_lead=True,
         task_manager=manager,
-        _logger=logging.getLogger("test.lead"),
+        logger=logging.getLogger("test.lead"),
     )
 
 
@@ -379,7 +379,7 @@ def test_winding_down_tells_the_agents_record_at_once() -> None:
 
     reported: list[tuple[str, bool]] = []
     agent = SimpleNamespace(id="worker_1", paused=False, is_executing=True, _worker_launch=None,
-                            _logger=logging.getLogger("test.wind_down"), schedule_workers={})
+                            logger=logging.getLogger("test.wind_down"), schedule_workers={})
     agent._report_record_state = lambda: reported.append(agent_record_state(agent))
     original = wind_down.start_owned_task
     wind_down.start_owned_task = lambda *args, **kwargs: None

@@ -224,7 +224,7 @@ def _make_agent(
         _owned_tasks=set(),
         paused=False,
         main_lane_busy=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _continue_pending_work=AsyncMock(),
         mid_turn_steering={
@@ -232,7 +232,7 @@ def _make_agent(
             "apply_proactive_guidance_before_tools": True,
             "interrupt_response_timeout_seconds": 3600.0,
         },
-        _logger=logging.getLogger("test.cp3"),
+        logger=logging.getLogger("test.cp3"),
         _request_conflict_checks=True,
     )
     return agent, request_id

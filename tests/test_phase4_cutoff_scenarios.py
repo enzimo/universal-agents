@@ -747,7 +747,7 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             named_agent_type="TeamArchitect",
             _work_ledger=ledger_s5,
             deferred_inbox=deferred_inbox_s5,
-            _logger=logging.getLogger("test.s5.lead"),
+            logger=logging.getLogger("test.s5.lead"),
             _running_turns={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
@@ -758,7 +758,7 @@ def test_scenario_05_reassignment_and_late_work_adopt_merge_drop(
             _interrupted_turn_sessions={},
             _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo_s5,
@@ -1098,7 +1098,7 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
             _pending_report_runtime=rt,
             task_manager=tm,
             deferred_inbox=SimpleNamespace(admit_with_replay=lambda *_a, **_kw: asyncio.sleep(0, result=ReplayStatus.NEW)),
-            _logger=logging.getLogger("test.s9.worker"),
+            logger=logging.getLogger("test.s9.worker"),
             _running_turns={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
@@ -1109,7 +1109,7 @@ def test_scenario_09_dual_finish_at_most_one_outward_effect_decision_51(tmp_path
             _interrupted_turn_sessions={},
             _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
         )
         worker_bridge = build_agent_protocol1_work_bridge(

@@ -108,7 +108,7 @@ def agent_for(task_manager: TaskManager, inbox: DeferredMessageInbox) -> TurnHos
         deferred_inbox=inbox,
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _send_task_error_response=AsyncMock(),
-        _logger=logging.getLogger("test.custody_loss"),
+        logger=logging.getLogger("test.custody_loss"),
         _strands_agent=None,
         _custody_release=None,
         _lease_loss_wind_down=None,
@@ -195,11 +195,11 @@ def test_a_new_request_refused_by_the_custody_check_is_admitted_on_redelivery(tm
 
 
 def failing_agent(task_manager: TaskManager, monkeypatch) -> SimpleNamespace:
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     agent = agent_for(task_manager, inbox_for(OLD, task_manager))
     agent._notify_context_after_turn = AsyncMock()
-    for name in ("_conversation_store", "_conversation_compactor", "_conversation_artifact_offloader",
-                 "_conversation_summary_generator"):
-        setattr(agent, name, None)
+    agent.stores = AgentStoreRegistry()
     agent.team_id, agent.named_agent_type = "team", "ResearchAgent"
     monkeypatch.setattr("custom_agents.turn_failure_runtime.finalize_conversation_turn", AsyncMock())
     return agent

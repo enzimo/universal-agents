@@ -369,7 +369,7 @@ async def _prepare_turn_callback(*, is_team_lead: bool) -> tuple[Any, list[dict[
         otel_enable_traces=False,
         system_prompt="",
         task_manager=task_manager,
-        _logger=logging.getLogger("test.activity.callbacks"),
+        logger=logging.getLogger("test.activity.callbacks"),
         _strands_agent=SimpleNamespace(callback_handler=None, model=None),
         emit_activity_event=lambda **kw: emitted.append(kw),
         resolved_max_tool_calls_per_task=lambda: None,

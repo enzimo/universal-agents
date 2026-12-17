@@ -39,7 +39,7 @@ def lead(tmp_path, monkeypatch):
         named_agent_type_queue_map={"WebResearchAgent": "team_WebResearchAgent"},
         _local_team_runtime=SimpleNamespace(agent_types=lambda: ("TeamArchitect", "WebResearchAgent")),
         _worker_pool_snapshot=None,
-        _logger=logging.getLogger("worker-pool-tools-test"),
+        logger=logging.getLogger("worker-pool-tools-test"),
     )
     for root in ("root", "other_root"):
         manager.add_task(

@@ -168,7 +168,7 @@ def _heartbeat_runtime_state(agent: "UniversalAgent", source_id: str) -> dict[st
             f"Requested source_id {source_id!r} does not match configured heartbeat source {configured_source_id!r}."
         )
 
-    schedule_store = getattr(agent, "_schedule_store", None)
+    schedule_store = agent.stores.schedule_store
     if schedule_store is not None:
         try:
             state["launcher_schedule_installed"] = (

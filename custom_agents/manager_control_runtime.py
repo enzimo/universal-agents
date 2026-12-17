@@ -223,7 +223,7 @@ async def _cancel_runtime_work_roots(
                 )
             )
         except Exception as exc:
-            agent._logger.exception(
+            agent.logger.exception(
                 "Runtime work cancellation failed. root_task_id=%s command_id=%s",
                 root_task_id,
                 command.command_id,

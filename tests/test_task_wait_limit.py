@@ -31,6 +31,7 @@ from custom_agents.turn_work_notes import ENDED_BY_OPEN, ENDED_BY_WAIT, note_det
 from custom_messages.contracts.routing_v1 import GatewayContext, ManagerEscalationContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 LIMIT = 5
 
@@ -130,20 +131,4 @@ def test_the_sixth_wait_is_refused_before_anything_is_sent(tmp_path, caplog):
 
 
 def _failing_agent(manager: TaskManager) -> SimpleNamespace:
-    return SimpleNamespace(
-        id="worker_1",
-        name="worker",
-        team_id="team",
-        named_agent_type="KnowledgeCurator",
-        task_manager=manager,
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _logger=logging.getLogger("task-wait-limit-test"),
-        _strands_agent=None,
-        _custody_release=None,
-    )
+    return SimpleNamespace(id="worker_1", name="worker", team_id="team", named_agent_type="KnowledgeCurator", task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(), logger=logging.getLogger("task-wait-limit-test"), _strands_agent=None, _custody_release=None, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))

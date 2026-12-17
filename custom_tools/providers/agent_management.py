@@ -5,6 +5,8 @@ from typing import Any
 import logging
 from typing import TYPE_CHECKING, Optional
 
+from ua_kernel.agent_roles import AgentIdentity
+
 from strands import tool
 
 from custom_messages.contracts.runtime_v1 import TEAM_ARCHITECT_AGENT_TYPE
@@ -106,7 +108,7 @@ def get_known_agents() -> str:
 LIVE_STATUS_SECONDS = 10.0
 
 
-async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dict[str, dict[str, Any]]:
+async def _live_statuses(agent: AgentIdentity, targets: dict[str, str], level: str) -> dict[str, dict[str, Any]]:
     """Each target's own status answer (``agent.status``), asked at once under one deadline, or why it has none.
 
     ``targets`` maps what the caller asked for (a name or an id) to the agent id. One target's
@@ -131,7 +133,7 @@ async def _live_statuses(agent: Any, targets: dict[str, str], level: str) -> dic
 
 
 def _matching_team_view_roster(
-    agent: Any,
+    agent: AgentIdentity,
     filters: dict[str, Any],
     *,
     team_id: str,
@@ -232,7 +234,7 @@ def query_agent_state(
     if agent is None:
         return json.dumps({"error": "Agent reference not set"})
 
-    agent_state_store = getattr(agent, "_agent_state_store", None)
+    agent_state_store = agent.stores.agent_state_store
     filters: dict[str, Any] = {}
     if agent_name:
         filters["agent_name"] = agent_name
@@ -495,7 +497,7 @@ def instantiate_team_template(
 
         target_team_id = team_id or agent.team_id
         missing_only = str(instantiate_missing_only).lower() in ("true", "1", "yes")
-        state_store = getattr(agent, "_agent_state_store", None)
+        state_store = agent.stores.agent_state_store
         created: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
         errors: list[str] = []

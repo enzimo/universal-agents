@@ -312,7 +312,7 @@ class _HookTestEnv:
         )
         if with_knowledge:
             agent.knowledge_config = {"enabled": True}
-            agent._knowledge_repository = create_knowledge_repository(self.storage)
+            agent.stores.knowledge_repository = create_knowledge_repository(self.storage)
         return agent
 
     def grant_tool(

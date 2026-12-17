@@ -243,7 +243,7 @@ def _delegate_child(manager: TaskManager, parent: str, child: str) -> None:
 def _starting_agent(manager: TaskManager) -> SimpleNamespace:
     return SimpleNamespace(
         id=manager.identity.owner_agent_id, team_id="team", named_agent_type="Worker",
-        same_role_runtime_takeover_enabled=True, task_manager=manager, _logger=logging.getLogger("t"),
+        same_role_runtime_takeover_enabled=True, task_manager=manager, logger=logging.getLogger("t"),
         deferred_inbox=SimpleNamespace(
             stored_team_id=AsyncMock(return_value=None), restore_role=AsyncMock(return_value=False),
             restore=AsyncMock(return_value=False),
@@ -261,7 +261,7 @@ def _agent(tmp_path, agent_id="worker_b", holder="worker_a", holder_gone=False, 
     _seed_team_custody(manager.storage_settings, team_id="team", task_id="t1", holder_agent_id=holder)
     agent = SimpleNamespace(
         id=agent_id, team_id="team", task_manager=_manager(tmp_path, agent_id),
-        _logger=logging.getLogger("custody-test"),
+        logger=logging.getLogger("custody-test"),
     )
     _liveness(monkeypatch, holder_gone)
     return agent

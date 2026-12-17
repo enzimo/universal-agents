@@ -1661,7 +1661,7 @@ async def test_live_f1_unowned_partition_claim_renews_scoped_jwt_before_serve_an
                 named_agent_type="Researcher",
                 team_id=TEAM,
                 known_agents=SimpleNamespace(agent_map={}),
-                _logger=logging.getLogger("test.f1.stand_in"),
+                logger=logging.getLogger("test.f1.stand_in"),
                 _runtime_loop=asyncio.get_running_loop(),
             )
             caplog.clear()
@@ -1957,7 +1957,7 @@ async def test_live_gone_lead_partition_drain_gating_and_handover_stop_zero_perm
                 is_team_lead=True,
                 known_agents=SimpleNamespace(agent_map={}),
                 _protocol1_work_bridge=bridge,
-                _logger=logging.getLogger("test.live.gone_drain.agent"),
+                logger=logging.getLogger("test.live.gone_drain.agent"),
                 _runtime_loop=asyncio.get_running_loop(),
             )
 

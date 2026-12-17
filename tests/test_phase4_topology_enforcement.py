@@ -953,9 +953,9 @@ async def test_c05_notify_user_refuses_delegated_worker_plainly_and_allows_direc
         _protocol1_work_bridge=worker_bridge,
         _protocol1_default_edge="web",
         _runtime_loop=asyncio.get_running_loop(),
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _logger=logging.getLogger("test.c05.worker"),
+        logger=logging.getLogger("test.c05.worker"),
         test_task_id="sub_c05",
     )
 
@@ -1635,7 +1635,7 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         name="TeamLead",
         team_id=TEAM,
         task_manager=fake_tm,
-        _logger=logging.getLogger("test.c28.outbox"),
+        logger=logging.getLogger("test.c28.outbox"),
         _turn_action_outbox_int=lambda _k, default: default,
     )
     with pytest.raises(TopologyEdgeNotAllowedError):

@@ -677,7 +677,7 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
             named_agent_type="TeamArchitect",
             _work_ledger=lead_ledger,
             deferred_inbox=lead_deferred,
-            _logger=logging.getLogger("live.lead"),
+            logger=logging.getLogger("live.lead"),
             _running_turns={},
             _stop_reasons_by_task_id={},
             _stop_reply_owner_counts={},
@@ -688,7 +688,7 @@ async def test_live_late_work_adoption_and_non_holder_refusal_a5(
             _interrupted_turn_sessions={},
             _pending_interrupt_responses={},
             paused=False,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             main_lane_busy=False,
             task_manager=SimpleNamespace(
                 runtime_state_store=rt_repo,

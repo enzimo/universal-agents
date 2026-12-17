@@ -47,6 +47,7 @@ from storage.agent_state_repository import create_agent_state_repository
 from storage.config import resolve_storage_settings
 from tests.test_orphaned_work_takeover import held_work, launch_record
 from tests.test_schedule_worker_service import lead  # noqa: F401
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 STARTUP = "agent_startup_worker"
 TEST = LivenessPurpose.STARTUP_TAKEOVER
@@ -55,7 +56,7 @@ GONE_AFTER = timedelta(seconds=600)
 
 @pytest.fixture
 def team(lead):
-    lead._agent_state_store = AgentStateStore(
+    lead.stores.agent_state_store = AgentStateStore(
         storage_settings=lead.task_manager.storage_settings, logger=logging.getLogger("test.liveness")
     )
     lead.schedule_maintenance = {}
@@ -101,7 +102,7 @@ def status(agent_id, *, seen_ago=timedelta(0), identity=None, exiting=False, age
 
 def report(team, agent_id, **fields) -> AgentStatus:
     value = status(agent_id, **fields)
-    team._agent_state_store.upsert(value)
+    team.stores.agent_state_store.upsert(value)
     return value
 
 
@@ -160,25 +161,11 @@ async def test_every_caller_uses_one_heartbeat_threshold(team, silent_for, gone)
 
 def exiting_agent(team, agent_id, *, is_lead):
     """The parts of an agent its exit cleanup touches."""
-    agent = SimpleNamespace(
-        id=agent_id,
-        team_id="team",
-        is_team_lead=is_lead,
-        _logger=logging.getLogger("test.liveness.exit"),
-        _agent_state_store=team._agent_state_store,
-        _agent_state_io=BlockingIOLane(),
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
-        _local_schedule_task=None,
-        _self_refresh_task=None,
-        _scheduler_task=None,
-    )
+    agent = SimpleNamespace(id=agent_id, team_id="team", is_team_lead=is_lead, logger=logging.getLogger("test.liveness.exit"), _agent_state_io=BlockingIOLane(), should_exit=asyncio.Event(), _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(), _local_schedule_task=None, _self_refresh_task=None, _scheduler_task=None, stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store))
     agent.get_self_status = lambda is_exiting=False, **_: status(agent_id, exiting=is_exiting, agent_type="TeamArchitect")
     agent._refresh_self_agent_state = partial(UniversalAgent._refresh_self_agent_state, agent)
     agent._cancel_scheduler_pass = partial(UniversalAgent._cancel_scheduler_pass, agent)
-    agent.set_exit_flag = agent._should_exit.set
+    agent.set_exit_flag = agent.should_exit.set
     return agent
 
 
@@ -210,7 +197,7 @@ async def test_the_self_refresh_loop_checks_the_catalog_and_moves_the_status_row
         reasons.append(reason)
         return await real_check(agent, reason=reason)
 
-    store = team._agent_state_store
+    store = team.stores.agent_state_store
     real_upsert = store.upsert
     writes: list[str] = []
 
@@ -256,7 +243,7 @@ def test_prune_removes_rows_unseen_past_gone_after(team, live_process):
     report(team, "recent", seen_ago=timedelta(seconds=10), exiting=True)
     report(team, "lead", seen_ago=old)
     assert prune_departed_agent_rows(team) == 3
-    remaining = {s.self_id for s in team._agent_state_store.query({"team_id": "team"})}
+    remaining = {s.self_id for s in team.stores.agent_state_store.query({"team_id": "team"})}
     assert remaining == {"live_startup", "recent", "lead"}
 
 
@@ -282,14 +269,10 @@ async def test_startup_takeover_that_loses_a_race_reads_again_and_continues(team
         return rows
 
     monkeypatch.setattr(store, "load_task_runtime_by_owner", rival_commits_after_this_read)
-    agent = SimpleNamespace(
-        id="starting", team_id="team", named_agent_type="Worker", same_role_runtime_takeover_enabled=True,
-        task_manager=starting, _agent_state_store=team._agent_state_store, schedule_maintenance={},
-        _local_team_runtime=None, _logger=logging.getLogger("test.liveness.race"),
-    )
+    agent = SimpleNamespace(id="starting", team_id="team", named_agent_type="Worker", same_role_runtime_takeover_enabled=True, task_manager=starting, schedule_maintenance={}, _local_team_runtime=None, logger=logging.getLogger("test.liveness.race"), stores=AgentStoreRegistry(agent_state_store=team.stores.agent_state_store))
     agent.deferred_inbox = UniversalAgent.deferred_inbox.fget(SimpleNamespace(
         _deferred_inbox=None, id="starting", name="starting", team_id="team", named_agent_type="Worker",
-        task_manager=starting, _logger=agent._logger, deferred_message_warning_threshold=0, max_deferred_messages=10,
+        task_manager=starting, logger=agent.logger, deferred_message_warning_threshold=0, max_deferred_messages=10,
     ))
     with caplog.at_level(logging.WARNING):
         await recover_runtime_after_restart(agent)

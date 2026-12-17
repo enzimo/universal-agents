@@ -10,43 +10,64 @@ from typing import Any, Protocol
 
 
 class AgentIdentity(Protocol):
-    """Stable identity, workspace locations, and logger of a running agent."""
+    """Read-only view of identity, workspace locations, and logger of a running agent."""
 
-    id: str
-    name: str
-    named_agent_type: str | None
-    team_id: str | None
-    is_team_lead: bool
-    instance_root: str | None
-    instance_config_path: str | None
-    workspace_dir: str | None
-    logger: logging.Logger
-    started_at: datetime
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def named_agent_type(self) -> str | None: ...
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def is_team_lead(self) -> bool: ...
+    @property
+    def instance_root(self) -> str | None: ...
+    @property
+    def instance_config_path(self) -> str | None: ...
+    @property
+    def workspace_dir(self) -> str | None: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def started_at(self) -> datetime: ...
 
 
 class AgentSettingsView(Protocol):
     """Read-only view of operator-configured agent settings."""
 
-    bootstrap_config: dict[str, Any]
-    authorization_config: dict[str, Any]
-    default_request_timezone: str | None
-    output_retention_days: int
-    scratch_retention_days: int
-    row_retention: dict[str, int]
-    memory_config: Mapping[str, Any]
-    knowledge_config: dict[str, Any]
-    worker_pools: dict[str, Any]
+    @property
+    def bootstrap_config(self) -> Mapping[str, Any]: ...
+    @property
+    def authorization_config(self) -> Mapping[str, Any]: ...
+    @property
+    def default_request_timezone(self) -> str | None: ...
+    @property
+    def output_retention_days(self) -> int: ...
+    @property
+    def scratch_retention_days(self) -> int: ...
+    @property
+    def row_retention(self) -> Mapping[str, int]: ...
+    @property
+    def memory_config(self) -> Mapping[str, Any]: ...
+    @property
+    def knowledge_config(self) -> Mapping[str, Any]: ...
+    @property
+    def worker_pools(self) -> Mapping[str, Any]: ...
 
 
 class ScheduleSettingsView(Protocol):
-    """Operator-configured schedule maintenance and worker settings."""
+    """Read-only view of operator-configured schedule maintenance and worker settings."""
 
-    schedule_maintenance: dict[str, Any]
-    schedule_workers: dict[str, Any]
+    @property
+    def schedule_maintenance(self) -> Mapping[str, Any]: ...
+    @property
+    def schedule_workers(self) -> Mapping[str, Any]: ...
 
 
 class AgentStores(Protocol):
-    """Persistence stores and repositories owned by an agent runtime."""
+    """Mutable persistence stores and repositories owned by an agent runtime."""
 
     agent_state_store: Any
     schedule_store: Any
@@ -90,7 +111,7 @@ class TurnExecutionState(Protocol):
 
 
 class StrandsRuntimeParts(Protocol):
-    """Strands SDK agent, model, plugin, skill, and context runtime state."""
+    """Mutable Strands SDK agent, model, plugin, skill, and context runtime state."""
 
     strands_agent: Any
     strands_model: Any
@@ -105,7 +126,7 @@ class StrandsRuntimeParts(Protocol):
 
 
 class Protocol1Collaborators(Protocol):
-    """Protocol 1 host, bridge, custody, and local-team collaborators."""
+    """Mutable Protocol 1 host, bridge, custody, and local-team collaborators."""
 
     agent_host: Any
     work_bridge: Any
@@ -121,41 +142,61 @@ class Protocol1Collaborators(Protocol):
 class AgentContext(Protocol):
     """Multi-role agent view composing identity, lifecycle, task manager, and holders."""
 
-    id: str
-    team_id: str | None
-    logger: logging.Logger
-    should_exit: asyncio.Event
-    task_manager: Any
-    stores: AgentStores
-    pending_work: PendingWorkState
-    turn_execution: TurnExecutionState
-    strands_runtime: StrandsRuntimeParts
-    protocol1: Protocol1Collaborators
+    @property
+    def id(self) -> str: ...
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def should_exit(self) -> asyncio.Event: ...
+    @property
+    def task_manager(self) -> Any: ...
+    @property
+    def stores(self) -> AgentStores: ...
+    @property
+    def pending_work(self) -> PendingWorkState: ...
+    @property
+    def turn_execution(self) -> TurnExecutionState: ...
+    @property
+    def strands_runtime(self) -> StrandsRuntimeParts: ...
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
 
 
 class AgentStoresHost(Protocol):
     """Narrow agent view for tool providers and store-backed runtime helpers."""
 
-    id: str
-    name: str
-    team_id: str | None
-    is_team_lead: bool
-    logger: logging.Logger
-    task_manager: Any
-    stores: AgentStores
-
+    @property
+    def id(self) -> str: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def is_team_lead(self) -> bool: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def task_manager(self) -> Any: ...
+    @property
+    def stores(self) -> AgentStores: ...
     def ensure_schedule_store(self) -> Any: ...
 
 
 class AgentPendingWorkHost(Protocol):
     """Narrow agent view for pending-work drain and owned-task scheduling helpers."""
 
-    id: str
-    logger: logging.Logger
-    should_exit: asyncio.Event
-    pending_work: PendingWorkState
-    turn_execution: TurnExecutionState
-
+    @property
+    def id(self) -> str: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def should_exit(self) -> asyncio.Event: ...
+    @property
+    def pending_work(self) -> PendingWorkState: ...
+    @property
+    def turn_execution(self) -> TurnExecutionState: ...
     def can_continue_pending_work(self) -> bool: ...
     async def continue_pending_work(self) -> None: ...
     async def start_parallel_lanes(self) -> None: ...

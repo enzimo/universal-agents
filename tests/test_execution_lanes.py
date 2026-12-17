@@ -232,10 +232,10 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
     host = SimpleNamespace(
         id="lead",
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         _parallel_lanes=ParallelLanes(),
-        _logger=logging.getLogger("test_execution_lanes"),
+        logger=logging.getLogger("test_execution_lanes"),
         task_manager=SimpleNamespace(parallel_lanes_enabled=True, operations_runtime=_Operations(), runtime_operations_coordinator=SimpleNamespace(due_turn_action_retry_records=list)),
         _pending_interrupt_responses={},
         deferred_inbox=None,
@@ -276,7 +276,7 @@ def _lane_host(monkeypatch, *, queued: list[str], next_task, mailbox: _Mailbox |
 
 
 async def _stop(host: SimpleNamespace) -> None:
-    host._should_exit.set()
+    host.should_exit.set()
     for timer in host._pending_work_timers:
         timer.cancel()
     tasks = [task for task in (*host._owned_tasks, host._parallel_lanes.task) if task is not None]

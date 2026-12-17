@@ -251,7 +251,7 @@ def task_response_matches_holder(
         not persisted and record is not None and not expected_sender
         and sender_id and expected_parent == response.parent_task_id
     ):
-        agent._logger.warning(
+        agent.logger.warning(
             "Retained a delegated result until its worker claim is recorded. "
             "event=delegated_task_result_waiting_for_claim agent_id=%s task_id=%s sender=%s",
             agent.id, response.task_id, sender_id,
@@ -263,13 +263,13 @@ def task_response_matches_holder(
         and expected_sender == sender_id
     ):
         if persisted and claimed_sender != expected_sender:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Verified a result using task custody while its admission claim was missing or delayed. "
                 "event=delegated_task_claim_missing_at_result agent_id=%s task_id=%s sender=%s recorded_holder=%s",
                 agent.id, response.task_id, sender_id, claimed_sender,
             )
         return True
-    agent._logger.warning(
+    agent.logger.warning(
         "Ignored a delegated result whose sender or parent does not match the held task. "
         "event=delegated_task_response_rejected agent_id=%s task_id=%s sender=%s "
         "expected_sender=%s parent_task_id=%s expected_parent_task_id=%s",
@@ -468,7 +468,7 @@ async def send_task_claim(
         # Admitted work has transactional custody even if its announcement
         # fails. A pre-admission rejection has no such record: its claim must
         # publish first or the original delivery must retry.
-        agent._logger.warning(
+        agent.logger.warning(
             "Could not tell the requester which worker holds its task. "
             "event=delegated_task_claim_send_failed agent_id=%s task_id=%s route=%s",
             agent.id,
@@ -479,7 +479,7 @@ async def send_task_claim(
         if required:
             raise
         return False
-    agent._logger.info(
+    agent.logger.info(
         "Told the requester this worker holds its task. event=delegated_task_claim_sent "
         "agent_id=%s task_id=%s parent_task_id=%s recovered=%s",
         agent.id,
@@ -582,7 +582,7 @@ async def handle_delegated_task_claimed(
 
     _ = msg_meta
     if claim.team_id != agent.team_id or msg_header.from_agent_id != claim.worker_agent_id:
-        agent._logger.warning(
+        agent.logger.warning(
             "Ignored a task claim whose sender is not the claiming worker. "
             "event=delegated_task_claim_rejected agent_id=%s task_id=%s sender=%s worker=%s",
             agent.id,
@@ -614,7 +614,7 @@ async def handle_delegated_task_claimed(
             task_id=claim.task_id,
             reason=TASK_ALREADY_ENDED_REASON,
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "A worker took a delegated task that already ended; told it to stop. "
             "event=delegated_task_claim_after_end agent_id=%s task_id=%s worker_agent_id=%s state=%s",
             agent.id,
@@ -626,7 +626,7 @@ async def handle_delegated_task_claimed(
     repository = delegated_tasks(agent)
     persisted, holder = await run(partial(_persisted_result_holder, agent), claim.task_id, claim.parent_task_id)
     if persisted and holder != claim.worker_agent_id:
-        agent._logger.warning(
+        agent.logger.warning(
             "Ignored a claim from a worker that no longer holds this task. "
             "event=delegated_task_claim_custody_rejected agent_id=%s task_id=%s sender=%s holder=%s",
             agent.id, claim.task_id, claim.worker_agent_id, holder,
@@ -645,7 +645,7 @@ async def handle_delegated_task_claimed(
         )
     )
     if outcome.record is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "A delegated task had no publication record; recording it now. "
             "event=delegated_task_record_missing agent_id=%s task_id=%s",
             agent.id,
@@ -706,7 +706,7 @@ async def _record_claim_history(
             "back: that worker's process runs another message contract than its installation, so it takes "
             "no new work. This move does not count toward the retries after a lost worker."
         )
-        agent._logger.info(
+        agent.logger.info(
             "A delegated task moved to another worker after its worker handed it back, as its process runs "
             "another message contract. event=delegated_task_moved agent_id=%s task_id=%s worker_agent_id=%s "
             "handed_over=True moves=%s limit=%s",
@@ -721,7 +721,7 @@ async def _record_claim_history(
             f"Delegated task {claim.task_id} moved to worker {worker} after its previous "
             f"worker was lost ({record.interruptions} time(s))."
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "A delegated task moved to another worker. event=delegated_task_moved agent_id=%s "
             "task_id=%s worker_agent_id=%s moves=%s limit=%s",
             agent.id,
@@ -778,7 +778,7 @@ async def fail_after_worker_losses(
                 reason=message,
             )
         except Exception:
-            agent._logger.warning(
+            agent.logger.warning(
                 "Could not stop the worker holding a task that kept losing workers. "
                 "event=delegated_task_stop_failed agent_id=%s task_id=%s worker_agent_id=%s",
                 agent.id,
@@ -795,7 +795,7 @@ async def fail_after_worker_losses(
             )
         ),
     )
-    agent._logger.error(
+    agent.logger.error(
         "A delegated task kept losing its workers and was stopped. "
         "event=delegated_task_worker_loss_limit agent_id=%s task_id=%s parent_task_id=%s "
         "moves=%s limit=%s holders=%s",
@@ -882,7 +882,7 @@ async def stop_delegated_task(
         reason=reason,
     )
     if holder_id is None:
-        agent._logger.info(
+        agent.logger.info(
             "Requested team_services withdrawal for an unclaimed delegated task. "
             "event=delegated_task_withdrawal_requested agent_id=%s task_id=%s parent_task_id=%s",
             agent.id,

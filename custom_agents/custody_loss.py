@@ -91,7 +91,7 @@ def release_tasks(agent: Any, task_ids: tuple[str, ...]) -> None:
     state.released_task_ids.update(task_ids)
     # The running turns of released tasks; several turns may run at once.
     running = sorted((set(running_turn_task_ids(agent)) & set(task_ids)) - state.interrupts.keys())
-    agent._logger.warning(
+    agent.logger.warning(
         "Released saved work that another agent took over; this agent keeps running. "
         "event=runtime_custody_released agent_id=%s store=%s task_ids=%s stopping_turn_task_ids=%s",
         agent.id,
@@ -115,7 +115,7 @@ async def _stop_released_turn(agent: Any, state: CustodyRelease, task_id: str) -
         if stopped is None:
             # The turn ended before the stop arrived; nothing consumes its marker.
             state.interrupting_task_ids.discard(task_id)
-        agent._logger.info(
+        agent.logger.info(
             "Stopped the running turn of released work. event=custody_released_turn_stopped "
             "agent_id=%s task_id=%s stopped=%s",
             agent.id,
@@ -127,7 +127,7 @@ async def _stop_released_turn(agent: Any, state: CustodyRelease, task_id: str) -
 
 
 def _report_released_messages(agent: Any, count: int) -> None:
-    agent._logger.warning(
+    agent.logger.warning(
         "Released deferred messages that another agent took over; this agent keeps running. "
         "event=runtime_custody_released agent_id=%s store=%s deferred_count=%s",
         agent.id,

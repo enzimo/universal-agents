@@ -30,6 +30,7 @@ from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     WorkerHandbackRepository,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 WORKER_TYPE = "WebResearchAgent"
 NOW = lambda: datetime.now(timezone.utc).isoformat()  # noqa: E731
@@ -62,21 +63,11 @@ def lead(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "AgentLaunchRepository", lambda _settings: launches)
     monkeypatch.setattr(runtime, "interruption_limit", lambda agent: 3)
     occurrences: dict[str, object] = {}
-    agent = SimpleNamespace(
-        id="lead",
-        team_id="team",
-        is_team_lead=True,
-        task_manager=manager,
-        team_comms=_Comms(),
-        named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"},
-        _logger=logging.getLogger("test.redispatch"),
-        _schedule_store=SimpleNamespace(
+    agent = SimpleNamespace(id="lead", team_id="team", is_team_lead=True, task_manager=manager, team_comms=_Comms(), named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"}, logger=logging.getLogger("test.redispatch"), occurrences=occurrences, stores=AgentStoreRegistry(schedule_store=SimpleNamespace(
             worker_records=SimpleNamespace(
                 for_task=lambda task_id, team_id: occurrences.get(task_id)
             )
-        ),
-        occurrences=occurrences,
-    )
+        )))
     return agent
 
 

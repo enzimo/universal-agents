@@ -69,8 +69,8 @@ def ensure_dedicated_schedule_conversation(
     if not is_user_facing_recurring_schedule(scheduled_message):
         return scheduled_message, None
 
-    conversation_store = getattr(agent, "_conversation_store", None)
-    log = logger or getattr(agent, "_logger", None) or logging.getLogger(__name__)
+    conversation_store = agent.stores.conversation_store
+    log = logger or agent.logger or logging.getLogger(__name__)
     if conversation_store is None:
         log.warning(
             "[%s] ScheduledMessage %s is recurring but no ConversationStore is available; "

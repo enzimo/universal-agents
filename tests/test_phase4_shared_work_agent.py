@@ -265,9 +265,9 @@ def _make_agent(
         is_executing=False,
         _running_turns={},
         schedule_workers={},
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.shared_work_agent"),
+        logger=logging.getLogger("test.shared_work_agent"),
     )
 
 
@@ -749,7 +749,7 @@ def test_c41_real_strands_pause_bridge_wait_ended_live_resume_and_dropped_turn_f
         ),
         receiver_scope="work.control.agent_lead_1",
     )
-    control_coord = Protocol1ControlCoordinator(agent_id="agent_lead_1", logger=agent._logger)
+    control_coord = Protocol1ControlCoordinator(agent_id="agent_lead_1", logger=agent.logger)
 
     async def _on_wait_ended(
         decoded: Any,
@@ -1952,7 +1952,7 @@ def test_cp12_count_line_60s_cache_lead_held_up_resumed_turn_and_prompt_fragment
 
     engine = DefaultContextEngine(
         agent_id="agent_lead_1",
-        logger=agent._logger,
+        logger=agent.logger,
         task_manager=agent.task_manager,
         conversation_store=None,
         conversation_compactor=None,
@@ -3420,7 +3420,7 @@ def test_pr298_f4_f10_f11_f13_agent_regressions(tmp_path: Path, monkeypatch: pyt
     _add_real_task(f13_agent.task_manager, task_id="req_f13", root_task_id="req_f13", person_id="person_alice")
     f13_agent._runtime_loop = bg_loop
     f13_agent._protocol1_work_bridge = object()
-    f13_agent._should_exit = asyncio.Event()
+    f13_agent.should_exit = asyncio.Event()
     f13_agent._owned_tasks = set()
     f13_agent._logger = logging.getLogger("test_f13")
     try:

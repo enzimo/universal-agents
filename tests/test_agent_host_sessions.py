@@ -180,8 +180,8 @@ def _process(agent_types: Iterable[str] = ("Researcher",), *, catalog: Optional[
     process = AgentProcessHost(None, profile, TEAM, catalog_types=catalog, refused_retry_seconds=retry)  # type: ignore[arg-type]
     process.host = _Host(agent_types, grant=grant)  # type: ignore[assignment]
     process.loop = asyncio.get_running_loop()
-    process._joined, process._stop = asyncio.Event(), asyncio.Event()
-    process._joined.set()
+    process.joined_event, process.stop_event = asyncio.Event(), asyncio.Event()
+    process.joined_event.set()
     pauses: list[float] = []
 
     async def pause(hosted: _HostedAgent, seconds: float) -> None:
@@ -648,11 +648,11 @@ def _make_pending_sign_host_env(tmp_path: Any) -> SimpleNamespace:
         team=team,
         host=msg_host,  # type: ignore[arg-type]
         loop=asyncio.get_running_loop(),
-        _joined=asyncio.Event(),
-        _stop=asyncio.Event(),
+        joined_event=asyncio.Event(),
+        stop_event=asyncio.Event(),
     )
     host._joined_at = now[0]
-    host._joined.set()
+    host.joined_event.set()
 
     expired_seen: list[str] = []
 
@@ -739,9 +739,9 @@ async def test_pending_sign_unrecoverable_waits_for_host_signed_attached_grace_c
     # Expired host certificate -> waits.
     assert host._pending_sign_unrecoverable(e_old, env.valid_identity, "prior-boot-unknown", env.lead_cert.expires_at + timedelta(hours=1)) is None
     # Draining host -> waits.
-    host._drain_started.set()
+    host.drain_started_event.set()
     assert host._pending_sign_unrecoverable(e_old, env.valid_identity, "prior-boot-unknown", env.base_time + timedelta(seconds=300)) is None
-    host._drain_started.clear()
+    host.drain_started_event.clear()
     # Attached agent and agent mid-rename adopting_new_id -> wait.
     assert host._pending_sign_unrecoverable(e_attached, env.valid_identity, "attached-waiting", env.base_time + timedelta(seconds=300)) is None
     assert host._pending_sign_unrecoverable(e_adopting, env.valid_identity, "adopting-new", env.base_time + timedelta(seconds=300)) is None
@@ -886,7 +886,7 @@ async def test_pending_sign_unrecoverable_protects_rows_during_stop_mid_close_dr
         nonlocal tick_ran
         await orig_close(agent_id, reason, hosted=hosted)
         if agent_id == "ephemeral-mid-stop":
-            assert host._stop is not None and not host._stop.is_set()
+            assert host.stop_event is not None and not host.stop_event.is_set()
             await outbox.drain_once()
             tick_ran = True
 

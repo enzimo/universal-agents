@@ -211,7 +211,7 @@ def _load_state(agent: Any, config: Optional[Dict[str, Any]] = None) -> Dict[str
                 raw.setdefault("providers", {})
                 return raw
     except Exception as exc:
-        getattr(agent, "_logger", None).warning(
+        agent.logger.warning(
             "[%s] Failed to read model failover state from %s: %s",
             getattr(agent, "id", "unknown"),
             path,
@@ -233,7 +233,7 @@ def _save_state(
         )
         tmp_path.replace(path)
     except Exception as exc:
-        getattr(agent, "_logger", None).warning(
+        agent.logger.warning(
             "[%s] Failed to persist model failover state to %s: %s",
             getattr(agent, "id", "unknown"),
             path,
@@ -562,7 +562,7 @@ def _log_lease_invalidation(
     primary: ModelCandidate,
     candidates: List[ModelCandidate],
 ) -> None:
-    logger = getattr(agent, "_logger", None)
+    logger = agent.logger
     if logger is None:
         return
     lease = lease or {}

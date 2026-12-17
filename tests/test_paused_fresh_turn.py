@@ -170,7 +170,7 @@ def _host(manager: Any) -> Any:
         id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect", paused=True, task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
-        _interrupted_turn_sessions={}, _logger=logging.getLogger(__name__),
+        _interrupted_turn_sessions={}, logger=logging.getLogger(__name__),
     )
 
 

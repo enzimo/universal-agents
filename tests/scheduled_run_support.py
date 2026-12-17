@@ -56,6 +56,7 @@ from tests.broker_access_support import (
     forget_task_context_keys,
 )
 from tests.task_work_support import bind_task
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_1"
 ANN = "usr_ann"
@@ -455,7 +456,7 @@ class FakeSchedulerHost:
         agent = get_agent_ref()
         if agent is None:
             raise RuntimeError("No active agent or bound ScheduleOperations for in-process schedules.install.")
-        store = getattr(agent, "_schedule_store", None)
+        store = agent.stores.schedule_store
         if store is None:
             raise RuntimeError("Active test agent has no _schedule_store.")
         team_id = str(getattr(agent, "team_id", "") or authority.get("audience", {}).get("team") or self.team)
@@ -474,7 +475,7 @@ class FakeSchedulerHost:
             lambda: datetime.now(timezone.utc),
             logging.getLogger("test.team_schedules"),
             blobs=self.blob_store,
-            conversations=getattr(agent, "_conversation_store", None),
+            conversations=agent.stores.conversation_store,
             install_defaults=ScheduleInstallDefaults(
                 lead_agent_type=str(getattr(agent, "named_agent_type", None) or "TeamArchitect"),
                 response_route=response_route,
@@ -690,13 +691,7 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
     host = FakeSchedulerHost(scheduler, team=TEAM)
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
 
-    manager = SimpleNamespace(
-        id=MANAGER_ID,
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=tasks,
-        _schedule_store=store,
-    )
+    manager = SimpleNamespace(id=MANAGER_ID, team_id=TEAM, is_team_lead=True, task_manager=tasks, stores=AgentStoreRegistry(schedule_store=store))
     worker = worker_agent(tasks, store, WORKER_ID)
     return SimpleNamespace(
         tasks=tasks,
@@ -715,25 +710,7 @@ def build_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamesp
 
 
 def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> SimpleNamespace:
-    worker = SimpleNamespace(
-        id=agent_id,
-        name="researcher",
-        team_id=TEAM,
-        is_team_lead=False,
-        named_agent_type=WORKER_TYPE,
-        task_manager=tasks,
-        _schedule_store=store,
-        schedule_workers={},
-        paused=False,
-        is_executing=True,  # queue the run instead of starting a model turn
-        main_lane_busy=True,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.worker"),
-    )
+    worker = SimpleNamespace(id=agent_id, name="researcher", team_id=TEAM, is_team_lead=False, named_agent_type=WORKER_TYPE, task_manager=tasks, schedule_workers={}, paused=False, is_executing=True, main_lane_busy=True, should_exit=asyncio.Event(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.worker"), stores=AgentStoreRegistry(schedule_store=store, conversation_store=None))
     return worker
 
 
@@ -877,16 +854,4 @@ def access_agent(world, run) -> SimpleNamespace:
 
     access_runtime._runtime_access.cache_clear()
     bind_task(run.task.task_id)
-    return SimpleNamespace(
-        id=WORKER_ID,
-        name="researcher",
-        team_id=TEAM,
-        named_agent_type=WORKER_TYPE,
-        is_team_lead=False,
-        access_role="worker",
-        authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)},
-        task_manager=world.tasks,
-        _schedule_store=world.store,
-        instance_root=None,
-        test_task_id=run.task.task_id,
-    )
+    return SimpleNamespace(id=WORKER_ID, name="researcher", team_id=TEAM, named_agent_type=WORKER_TYPE, is_team_lead=False, access_role="worker", authorization_config={"enabled": True, "cedar_binary_path": str(CEDAR)}, task_manager=world.tasks, instance_root=None, test_task_id=run.task.task_id, stores=AgentStoreRegistry(schedule_store=world.store))

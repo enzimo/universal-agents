@@ -215,7 +215,7 @@ async def test_the_real_universal_agent_refresh_reports_its_state(monkeypatch, t
     monkeypatch.setattr(agent_requests, "_PROCESS_HOST", host)
     agent = UniversalAgent.model_construct(task_manager=TaskManager(db_path=str(tmp_path / "task_history.db")), id="a1", named_agent_type="Researcher", name="Researcher", paused=True)
     agent._worker_ready = True
-    agent._agent_state_store = None
+    agent.stores.agent_state_store = None
     await agent._refresh_self_agent_state()
     assert reports == [("a1", "paused", False, ())]
 
@@ -283,7 +283,7 @@ async def test_a_refused_repair_does_not_block_another_agents_refresh(monkeypatc
                 await asyncio.sleep(0.005)
         assert not process._record_jobs[("refresh", "a1")].done()
     finally:
-        process._stop.set()
+        process.stop_event.set()
         await asyncio.wait_for(upkeep, 1)
         tasks = list(process._background)
         for task in tasks:

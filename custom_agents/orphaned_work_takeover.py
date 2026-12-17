@@ -285,7 +285,7 @@ def _log_deferred_stable_agent(
     _log_once(
         memory.setdefault(owner_agent_id, _OwnerMemory()),
         "deferred:stable_agent",
-        agent._logger.info,
+        agent.logger.info,
         "Deferred orphaned-work takeover for an active configured stable agent within its restart grace. "
         "event=orphaned_work_takeover_deferred_stable_agent owner_agent_id=%s agent_type=%s task_ids=%s",
         owner_agent_id,
@@ -319,7 +319,7 @@ def _give_up(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, series: di
     _log_once(
         memory,
         f"{STEP_GIVE_UP}:{series['owner_agent_id']}",
-        agent._logger.error,
+        agent.logger.error,
         "Gave up starting replacements for a dead agent's unfinished work; the lead starts no further "
         "replacement for it until the attempt records are pruned (retention_days). "
         "event=orphaned_work_takeover_gave_up owner_agent_id=%s agent_type=%s task_ids=%s "
@@ -386,7 +386,7 @@ def _refused(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, reason: st
     _log_once(
         memory,
         f"refused:{reason}",
-        agent._logger.error,
+        agent.logger.error,
         "A replacement for a dead agent's unfinished work was refused; trying again later. "
         "event=orphaned_work_takeover_refused owner_agent_id=%s agent_type=%s task_ids=%s reason=%s "
         "refusals=%s retry_in_seconds=%s",
@@ -418,7 +418,7 @@ async def _take_over_one(
         _log_once(
             memory,
             f"joined:{result.launch_id}",
-            agent._logger.info,
+            agent.logger.info,
             "A dead agent's unfinished work waits for a replacement of its type that is already starting. "
             "event=orphaned_work_takeover_joined owner_agent_id=%s agent_type=%s task_ids=%s launch_id=%s",
             owner["owner_agent_id"],
@@ -429,7 +429,7 @@ async def _take_over_one(
         return False
     # This attempt has a start record now; refusals before it count no longer.
     memory.refusals, memory.retry_at = 0, 0.0
-    log = agent._logger.warning if result.accepted or result.status == "waiting" else agent._logger.error
+    log = agent.logger.warning if result.accepted or result.status == "waiting" else agent.logger.error
     log(
         "A dead agent holds unfinished work; a replacement of its type takes it over. "
         "event=orphaned_work_takeover owner_agent_id=%s agent_type=%s tasks=%s task_ids=%s attempt=%s "
@@ -509,7 +509,7 @@ def _groups(
             _log_once(
                 memory.setdefault(owner["owner_agent_id"], _OwnerMemory()),
                 SKIPPED_NO_PERSON,
-                agent._logger.warning,
+                agent.logger.warning,
                 "A dead agent holds unfinished work but nobody it works for is known, so no "
                 "replacement was started. event=orphaned_work_takeover_skipped owner_agent_id=%s agent_type=%s "
                 "task_ids=%s",
@@ -526,7 +526,7 @@ def _wait_for(agent: Any, owner: dict[str, Any], memory: _OwnerMemory, leader: d
     _log_once(
         memory,
         f"waiting:{leader['owner_agent_id']}",
-        agent._logger.info,
+        agent.logger.info,
         "A dead agent's unfinished work waits for the replacement started for another dead agent of its "
         "type. event=orphaned_work_takeover_waiting owner_agent_id=%s agent_type=%s task_ids=%s "
         "for_owner_agent_id=%s",

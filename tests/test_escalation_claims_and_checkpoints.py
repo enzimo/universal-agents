@@ -66,7 +66,7 @@ async def test_send_task_claim_and_rejection_claim_skip_manager_escalation(monke
         name="Lead",
         team_id="team_ua",
         named_agent_type="TeamArchitect",
-        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
         task_manager=SimpleNamespace(
             operations_runtime=ops,
             get_task_info=lambda _tid: None,

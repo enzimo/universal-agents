@@ -135,6 +135,7 @@ from tests.test_step7a_custody_runtime_and_bridge import (
     _build_identities,
 )
 from tests.test_turn_action_outbox import _make_agent
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 register_protocol1_test_hooks()
 
@@ -830,7 +831,7 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
         deferred_inbox=lead_inbox,
-        _logger=logging.getLogger("test.4c.lead"),
+        logger=logging.getLogger("test.4c.lead"),
     )
     lead_admitted: list[int] = []
     lead_bridge = build_agent_protocol1_work_bridge(
@@ -917,8 +918,8 @@ async def test_build_agent_protocol1_work_bridge_step7a_handshake_escalation_and
         team_comms=SimpleNamespace(send_message=_capture_send),
         _resume_parent_task_if_ready=_resume_parent,
         _owned_tasks=owned,
-        _should_exit=asyncio.Event(),
-        _logger=logging.getLogger("test.4c.hb"),
+        should_exit=asyncio.Event(),
+        logger=logging.getLogger("test.4c.hb"),
     )
     for attempt in range(1, 4):
         outcome = await handle_protocol1_confirmation_timeout_handback(
@@ -1017,9 +1018,7 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
     # 2. sign_system_run_async(require_wire_token=True) skips standing permit and passes root_task_id.
     monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
     sys_meta = MessageMeta(conversation_id="conv_sys")
-    sys_agent = SimpleNamespace(
-        id="lead_1", team_id=SCHED_TEAM, _schedule_store=world.store, _authority_verifier=world.verifier
-    )
+    sys_agent = SimpleNamespace(id="lead_1", team_id=SCHED_TEAM, _authority_verifier=world.verifier, stores=AgentStoreRegistry(schedule_store=world.store))
     assert await sign_system_run_async(
         sys_agent,
         sys_meta,
@@ -1041,13 +1040,7 @@ async def test_per_run_root_task_token_alignment_for_heartbeats_internal_improve
         task_id="task_mem_tpl",
         stmt="Review",
     )
-    lead_mem_agent = SimpleNamespace(
-        id="lead_1",
-        team_id=SCHED_TEAM,
-        task_manager=world.tasks,
-        _schedule_store=world.store,
-        _authority_verifier=world.verifier,
-    )
+    lead_mem_agent = SimpleNamespace(id="lead_1", team_id=SCHED_TEAM, task_manager=world.tasks, _authority_verifier=world.verifier, stores=AgentStoreRegistry(schedule_store=world.store))
     signed_mem = await sign_memory_review_for_protocol1(
         lead_mem_agent,
         MessageMeta(conversation_id="conv_ann"),
@@ -1119,22 +1112,7 @@ async def test_c30_delegated_authority_no_system_escalation_no_memory_misattribu
 
     monkeypatch.setattr("custom_agents.scheduled_run_contexts.ask_scheduler", _fake_ask_scheduler)
 
-    lead_agent = SimpleNamespace(
-        id="lead_1",
-        name="TeamArchitect",
-        team_id=SCHED_TEAM,
-        is_team_lead=True,
-        named_agent_type="TeamArchitect",
-        task_manager=world.tasks,
-        _schedule_store=world.store,
-        _authority_verifier=world.verifier,
-        _protocol1_work_bridge=object(),
-        _conversation_store=None,
-        _logger=logging.getLogger("test.c30"),
-        _refresh_self_agent_state=AsyncMock(),
-        _notify_pending_work=lambda: None,
-        _ensure_request_timezone=lambda meta, **_kw: meta,
-    )
+    lead_agent = SimpleNamespace(id="lead_1", name="TeamArchitect", team_id=SCHED_TEAM, is_team_lead=True, named_agent_type="TeamArchitect", task_manager=world.tasks, _authority_verifier=world.verifier, _protocol1_work_bridge=object(), logger=logging.getLogger("test.c30"), _refresh_self_agent_state=AsyncMock(), _notify_pending_work=lambda: None, _ensure_request_timezone=lambda meta, **_kw: meta, stores=AgentStoreRegistry(schedule_store=world.store, conversation_store=None))
 
     # (a) System-work regular permit must NOT escalate via lead_owner_escalation;
     # (b) User standing permit must NOT fall back to memory-review schedule signing (zero scheduler calls).
@@ -1456,17 +1434,7 @@ async def test_c32_default_task_query_id_routing_and_worker_setup_question_refus
         return ReplayStatus.NEW
 
     lead_js = _FakeJetStream()
-    lead_agent = SimpleNamespace(
-        id=lead_agent_id,
-        name="TeamArchitect",
-        team_id=TEAM,
-        is_team_lead=True,
-        named_agent_type="TeamArchitect",
-        task_manager=lead_tm,
-        deferred_inbox=SimpleNamespace(admit_with_replay=_lead_admit),
-        _logger=logging.getLogger("test.c32.lead"),
-        _schedule_store=None,
-    )
+    lead_agent = SimpleNamespace(id=lead_agent_id, name="TeamArchitect", team_id=TEAM, is_team_lead=True, named_agent_type="TeamArchitect", task_manager=lead_tm, deferred_inbox=SimpleNamespace(admit_with_replay=_lead_admit), logger=logging.getLogger("test.c32.lead"), stores=AgentStoreRegistry(schedule_store=None))
     lead_bridge = build_agent_protocol1_work_bridge(
         lead_agent, _make_host(lead_id, js=lead_js), inbox_ready=lambda: True, on_admitted=lambda: None
     )
@@ -1683,8 +1651,8 @@ async def test_c33_post_restart_decision43_pool_root_task_finalizes_via_get_turn
         stub.id, stub.team_id, stub.is_team_lead, stub.named_agent_type = "worker_1", TEAM, False, pool_type
         worker_tm.set_owner_identity("worker_1", "Researcher-1", TEAM, pool_type)
         stub._authority_verifier = verifier
-        stub._conversation_store = conv_store
-        stub._should_exit = asyncio.Event()
+        stub.stores.conversation_store = conv_store
+        stub.should_exit = asyncio.Event()
         monkeypatch.setattr(stub, "_refresh_self_agent_state", AsyncMock())
         stub._handle_task_request = lambda **kw: _handle_task_request(stub, **kw)
         return stub
@@ -1839,7 +1807,7 @@ async def test_live_bug_regressions_delegated_result_parent_task_answer_and_less
     lead_agent.is_team_lead, lead_agent.named_agent_type = True, "TeamArchitect"
     lead_tm.set_owner_identity(lead_agent_id, "Lead", TEAM, "TeamArchitect")
     lead_agent._authority_verifier = verifier
-    lead_agent._should_exit = asyncio.Event()
+    lead_agent.should_exit = asyncio.Event()
     lead_inbox = lead_agent.deferred_inbox
     monkeypatch.setattr(
         lead_agent,
@@ -2014,7 +1982,7 @@ async def test_live_bug_regressions_wind_down_protocol1_handback_and_standalone_
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=_fake_send_message)),
         _protocol1_work_bridge=real_bridge,
         _lease_loss_wind_down=state,
-        _logger=logging.getLogger("test.reg.wind_down"),
+        logger=logging.getLogger("test.reg.wind_down"),
     )
     handed = _handed_back(
         p1_task, header, meta, disposition=HANDBACK_INTERRUPTED, prior_state=ProgressState.IN_PROGRESS.value
@@ -2180,7 +2148,7 @@ async def test_f20_empty_escalation_answer_produces_schema_valid_frame_and_di8_m
         task_manager=lead_tm,
         _protocol1_work_bridge=bridge,
         _protocol1_custody_coordinator=None,
-        _logger=logging.getLogger("test.f20"),
+        logger=logging.getLogger("test.f20"),
     )
     empty_resp = Task(
         task_id="q_esc_empty_1",

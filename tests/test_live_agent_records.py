@@ -135,7 +135,7 @@ async def test_readers_see_an_agents_state_name_and_leaving_and_writes_are_space
         agent_host.attach(_agent("researcher_2", "Researcher-2"), agent_type="Researcher", definition=DEFINITION,
                           nc=await connect(stack, broker, RUNTIME), state=("idle", True))
         await _until(lambda: reader.agent("researcher_2") is not None)
-        agent_host._stop.set()
+        agent_host.stop_event.set()
         restarted = AgentProcessHost(layout, profile, TEAM)
         restarted.attach(_agent("researcher_3", "Researcher-3"), agent_type="Researcher", definition=DEFINITION,
                          nc=await connect(stack, broker, RUNTIME), state=("idle", True))

@@ -264,7 +264,7 @@ def _queue_agent(tmp_path, manager, turns, **agent_settings):
     """An agent whose queue loop runs ``turns`` in order; each one decides through the real outbox."""
 
     agent = _make_agent(tmp_path, task_manager=manager, **agent_settings)
-    agent._conversation_store = None
+    agent.stores.conversation_store = None
     object.__setattr__(agent, "_refresh_self_agent_state", AsyncMock())
     object.__setattr__(agent, "_notify_context_after_turn", AsyncMock())
     pending = list(turns)

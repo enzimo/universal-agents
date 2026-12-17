@@ -138,7 +138,7 @@ async def test_background_work_started_in_a_turn_runs_without_that_turns_task_la
     host = Host(
         id="lead",
         paused=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_requested=False,
         _pending_work_task=None,
         _pending_work_timers=set(),
@@ -147,7 +147,7 @@ async def test_background_work_started_in_a_turn_runs_without_that_turns_task_la
         _parallel_lanes=ParallelLanes(),
         task_manager=SimpleNamespace(parallel_lanes_enabled=False),
         main_lane_busy=False,
-        _logger=logging.getLogger("test_turn_work_isolation"),
+        logger=logging.getLogger("test_turn_work_isolation"),
         _owned_tasks=set(),
     )
     set_agent_ref(host)

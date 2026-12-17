@@ -49,6 +49,7 @@ from storage.schedule_worker_repository import (
 )
 from storage.sql_dialect import SQLITE
 from storage.worker_handback_repository import WorkerHandbackRepository
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_alpha"
 OWNER = "alice"
@@ -235,11 +236,7 @@ async def test_schedule_worker_controller_skips_pruning_when_retention_days_is_z
     async def _run_sync(fn):
         return fn()
 
-    lead = SimpleNamespace(
-        team_id=TEAM,
-        _schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune)),
-        task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)),
-    )
+    lead = SimpleNamespace(team_id=TEAM, task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=_run_sync)), stores=AgentStoreRegistry(schedule_store=SimpleNamespace(worker_records=SimpleNamespace(prune=occurrence_prune))))
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
     result = await controller.prune_records(limits=ScheduleWorkersConfig(retention_days=0))
     assert result.has_more is False
@@ -827,7 +824,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
     handback_repo.record(handback_old)
     handback_repo.record(handback_new)
     streak = interruption_streak(
-        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        SimpleNamespace(team_id=TEAM, stores=AgentStoreRegistry(schedule_store=store)),
         handback_repo,
         handback_new,
         limit=3,
@@ -842,7 +839,7 @@ def test_live_schedule_prune_enforces_keep_rules_and_7_day_expiry(
         )
         conn.commit()
     streak_without_anchor = interruption_streak(
-        SimpleNamespace(team_id=TEAM, _schedule_store=store),
+        SimpleNamespace(team_id=TEAM, stores=AgentStoreRegistry(schedule_store=store)),
         handback_repo,
         handback_new,
         limit=3,
@@ -1054,14 +1051,7 @@ async def test_controller_prunes_hourly_across_5_second_ticks(tmp_path, monkeypa
 
     monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
 
-    lead = SimpleNamespace(
-        team_id=TEAM,
-        is_team_lead=True,
-        _local_team_runtime=object(),
-        _schedule_store=store,
-        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        _logger=logging.getLogger("test.controller"),
-    )
+    lead = SimpleNamespace(team_id=TEAM, is_team_lead=True, _local_team_runtime=object(), task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()), logger=logging.getLogger("test.controller"), stores=AgentStoreRegistry(schedule_store=store))
 
     # Tick 1 (t=0): runs prune once with 14-day cutoff.
     await schedule_worker_controller.reconcile_schedule_workers(lead)
@@ -1127,14 +1117,7 @@ async def test_controller_catchup_cadence_and_error_retry(tmp_path, monkeypatch)
         return item
 
     monkeypatch.setattr(store.worker_records, "prune", fake_worker_prune)
-    lead = SimpleNamespace(
-        team_id=TEAM,
-        is_team_lead=True,
-        _local_team_runtime=object(),
-        _schedule_store=store,
-        task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
-        _logger=logging.getLogger("test.controller"),
-    )
+    lead = SimpleNamespace(team_id=TEAM, is_team_lead=True, _local_team_runtime=object(), task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()), logger=logging.getLogger("test.controller"), stores=AgentStoreRegistry(schedule_store=store))
     controller = schedule_worker_controller.ScheduleWorkerController(lead)
 
     # First attempt fails -> last_prune_at is NOT updated, so the next tick retries cleanly.

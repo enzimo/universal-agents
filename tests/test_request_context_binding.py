@@ -142,6 +142,7 @@ from tests.test_protocol1_durable_receiver import (
     example_identity,
 )
 from tests.test_turn_action_outbox import _make_agent
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 ANN = "person_ann"
 CONV = "conv_ann_1"
@@ -172,7 +173,7 @@ def _make_lead(tmp_path: Path, *, team_id: str = TEST_TEAM) -> Any:
     agent.name = "Lead"
     agent.team_id = team_id
     agent.is_team_lead = True
-    agent._conversation_store = ConversationStore(
+    agent.stores.conversation_store = ConversationStore(
         str(db_path),
         artifacts_dir=tmp_path / "conversation_artifacts",
         storage_settings=storage,
@@ -299,7 +300,7 @@ async def test_cross_task_replay_refused_with_no_unsolicited_reply(tmp_path: Pat
         await task_message_runtime._handle_task_request(lead, replayed, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_forged") is None
-    assert lead._conversation_store.get_turn_by_task_id("task_forged") is None
+    assert lead.stores.conversation_store.get_turn_by_task_id("task_forged") is None
     lead._send_task_error_response.assert_not_awaited()
     assert "event=task_request_context_rejected" in caplog.text
     assert "reason=another_task" in caplog.text
@@ -316,7 +317,7 @@ async def test_same_task_altered_text_refused_with_plain_reply(tmp_path: Path, c
         await task_message_runtime._handle_task_request(lead, tampered, _header(), meta)
 
     assert lead.task_manager.get_task_info("task_text") is None
-    assert lead._conversation_store.get_turn_by_task_id("task_text") is None
+    assert lead.stores.conversation_store.get_turn_by_task_id("task_text") is None
     lead._send_task_error_response.assert_awaited_once()
     assert "could not be verified" in lead._send_task_error_response.await_args.args[3]
     assert "event=task_request_context_rejected" in caplog.text
@@ -1276,7 +1277,7 @@ async def test_genuine_scheduled_run_delegated_subtask_and_recovery_admitted(tmp
         )
     )
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     sched_store.add(
         ScheduledMessage(
             schedule_id="sched_permit_1",
@@ -1510,7 +1511,7 @@ async def test_refused_synthetic_deferred_escalation_answers_worker_and_unblocks
         ),
         repository=create_runtime_state_repository(lead.task_manager.storage_settings),
         is_execution_cancelled=AsyncMock(return_value=False),
-        logger=lead._logger,
+        logger=lead.logger,
     )
     await inbox.admit(bad_env)
     await inbox.admit(good_env)
@@ -2347,13 +2348,7 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
     with store.worker_records._connect() as conn:
         ensure_occurrence_schema(conn)
         conn.commit()
-    worker = SimpleNamespace(
-        id="worker_1",
-        name="Worker",
-        team_id=TEAM,
-        named_agent_type="ResearchAgent",
-        _schedule_store=store,
-    )
+    worker = SimpleNamespace(id="worker_1", name="Worker", team_id=TEAM, named_agent_type="ResearchAgent", stores=AgentStoreRegistry(schedule_store=store))
 
     owner_meta = MessageMeta(
         requester_type=RequesterType.USER_REQUESTER,
@@ -2429,7 +2424,7 @@ async def test_expected_scheduled_run_task_id_matches_every_firing_path(
         heartbeat_item_id="hb_parity_1",
     )
     lead = _make_lead(tmp_path)
-    lead._schedule_store = store
+    lead.stores.schedule_store = store
     monkeypatch.setattr(
         scheduled_runtime,
         "run_owner",
@@ -2491,12 +2486,7 @@ def test_expected_scheduled_run_task_id_callers_raise_without_fallback(
     due = "2026-12-05T12:00:00+00:00"
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "c14.db")}})
     store = ScheduleStore(storage_settings=settings)
-    worker = SimpleNamespace(
-        id="worker_1",
-        team_id=TEAM,
-        named_agent_type="ResearchAgent",
-        _schedule_store=store,
-    )
+    worker = SimpleNamespace(id="worker_1", team_id=TEAM, named_agent_type="ResearchAgent", stores=AgentStoreRegistry(schedule_store=store))
     worker_sched = ScheduledMessage(
         schedule_id="sched_c14",
         management_class=ScheduleManagementClass.USER,
@@ -2579,7 +2569,7 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
 
     # Install a real maintenance schedule owned by admin Bob with a real signed owner permit
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     maint_id = internal_improvement_schedule_id(TEST_TEAM)
     maint_sched = ScheduledMessage(
         schedule_id=maint_id,
@@ -2695,7 +2685,7 @@ async def test_worker_interruption_escalation_keeps_person_as_child_and_uses_mai
     # 4. Ownerless task when team has NO maintenance schedule owner -> admitted ownerless cleanly
     lead_no_maint = _make_lead(tmp_path / "no_maint")
     lead_no_maint._handle_task_request = lambda **kw: task_message_runtime._handle_task_request(lead_no_maint, **kw)
-    lead_no_maint._schedule_store = ScheduleStore(storage_settings=lead_no_maint.task_manager.storage_settings)
+    lead_no_maint.stores.schedule_store = ScheduleStore(storage_settings=lead_no_maint.task_manager.storage_settings)
     hb_nomaint, st_nomaint = _make_handback(
         Task(task_id="task_hb_nomaint", task_type=MessageMetaType.REQUEST, problem_statement="System job"),
         MessageMeta(requester_type=RequesterType.AGENT_REQUESTER),
@@ -2990,7 +2980,7 @@ async def test_maintenance_schedule_fire_replaces_stored_gateway_context_and_adm
         next_fire_at=now.isoformat(),
     )
     sched_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = sched_store
+    lead.stores.schedule_store = sched_store
     sched_store.add(sched, claim_team_id=TEST_TEAM, owner_vouched=True)
     permit = signed_schedule_permit(schedule_id, person_id=ANN, team_id=TEST_TEAM, roles=("admin",))
     assert sched_store.set_run_permit(
@@ -3761,7 +3751,7 @@ async def test_f10_permit_backed_scheduled_run_identity_exception_pinned(tmp_pat
         )
     )
     store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
-    lead._schedule_store = store
+    lead.stores.schedule_store = store
     store.add(
         ScheduledMessage(
             schedule_id="sched_f10",
@@ -3924,8 +3914,8 @@ async def test_c18_worker_interruption_escalation_defer_retries_and_logs_refusal
     lead = _make_lead(tmp_path / "c18", team_id=TEAM)
     lead.id = "lead"
     lead.name = "TeamArchitect"
-    lead._logger = logging.getLogger("test.c18.escalation")
-    lead._schedule_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
+    lead.logger = logging.getLogger("test.c18.escalation")
+    lead.stores.schedule_store = ScheduleStore(storage_settings=lead.task_manager.storage_settings)
     async def _admit_review(**kw: Any) -> Any:
         return await task_message_runtime._handle_task_request(lead, **kw)
 

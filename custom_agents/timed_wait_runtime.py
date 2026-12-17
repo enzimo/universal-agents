@@ -237,9 +237,9 @@ def _verified_scheduler_schedule_id(
 
 
 def _schedule_store(agent: Any) -> Any | None:
-    store = getattr(agent, "_schedule_store", None)
-    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
-        store = agent._ensure_schedule_store()
+    store = agent.stores.schedule_store
+    if store is None and callable(agent.ensure_schedule_store):
+        store = agent.ensure_schedule_store()
     return store
 
 

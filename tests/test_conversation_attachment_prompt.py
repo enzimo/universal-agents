@@ -123,7 +123,7 @@ def _earlier_turn(lead: Any, layout: InstanceLayout, index: int, *, files: int =
     """Turn ``index`` of Ann's conversation, saved as the runtime saves a finished turn, with its files."""
 
     uploads = [_upload(layout, f"turn {index} file {number}.png") for number in range(files)]
-    store = lead._conversation_store
+    store = lead.stores.conversation_store
     task_id = f"task_turn_{index:02d}"
     store.append_turn(
         conversation_id=CONVERSATION,
@@ -157,7 +157,7 @@ async def lead(tmp_path: Path, layout: InstanceLayout) -> Any:
 
 
 def _photo_id(lead: Any) -> str:
-    return lead._conversation_store.get_turn_by_task_id(FIRST)["attachments"][0]["attachment_id"]
+    return lead.stores.conversation_store.get_turn_by_task_id(FIRST)["attachments"][0]["attachment_id"]
 
 
 @pytest.mark.asyncio

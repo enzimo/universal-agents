@@ -93,7 +93,7 @@ def _unchanged_but_for_run_notes(schedule: Any, binding: Any) -> bool:
 def upgrade_execution_digests(agent: Any) -> tuple[str, ...]:
     """Re-save the fingerprint of every binding that only run notes changed."""
 
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     records = store.worker_records
     moved: list[str] = []
     for binding in records.list_bindings(agent.team_id):

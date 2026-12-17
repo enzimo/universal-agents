@@ -12,6 +12,7 @@ import pytest
 from custom_agents.strands_agent import UniversalAgent
 from custom_agents.task_operation_runtime import TaskOperationRuntime
 from storage.config import resolve_storage_settings
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 class SubscriptionProbeComplete(Exception):
@@ -19,40 +20,15 @@ class SubscriptionProbeComplete(Exception):
 
 
 def startup_probe(tmp_path):
-    agent = SimpleNamespace(
-        id="lead_1",
-        name="TeamArchitect",
-        team_id="team_startup",
-        is_team_lead=True,
-        named_agent_type="TeamArchitect",
-        named_agent_type_queue_map={"TeamArchitect": "team_startup_TeamArchitect"},
-        _logger=logging.getLogger("test.startup_probe"),
-        _refresh_self_agent_state=AsyncMock(),
-        _should_exit=asyncio.Event(),
-        _schedule_store=None,
-        _scheduler_wake=None,
-        _activity_client=None,
-        _local_team_runtime=None,
-        _self_refresh_task=None,
-        _local_schedule_task=None,
-        _scheduler_task=None,
-        instance_config_path="instance_config.yaml",
-        instance_timezone="UTC",
-        model_fields_set=set(),
-        authorization_config={"enabled": False},
-        _cleanup_nats_runtime_on_exit=AsyncMock(),
-        _bind_task_manager_authority_verifier=lambda: None,
-        team_comms=SimpleNamespace(nats_adapter=None),
-        task_manager=SimpleNamespace(
+    agent = SimpleNamespace(id="lead_1", name="TeamArchitect", team_id="team_startup", is_team_lead=True, named_agent_type="TeamArchitect", named_agent_type_queue_map={"TeamArchitect": "team_startup_TeamArchitect"}, logger=logging.getLogger("test.startup_probe"), _refresh_self_agent_state=AsyncMock(), should_exit=asyncio.Event(), _scheduler_wake=None, _activity_client=None, _local_team_runtime=None, _self_refresh_task=None, _local_schedule_task=None, _scheduler_task=None, instance_config_path="instance_config.yaml", instance_timezone="UTC", model_fields_set=set(), authorization_config={"enabled": False}, _cleanup_nats_runtime_on_exit=AsyncMock(), _bind_task_manager_authority_verifier=lambda: None, team_comms=SimpleNamespace(nats_adapter=None), task_manager=SimpleNamespace(
             _db_path=str(tmp_path / "runtime.db"),
             storage_settings=resolve_storage_settings(
                 None, sqlite_fallback_path=str(tmp_path / "runtime.db")
             ),
             operations_runtime=TaskOperationRuntime(),
-        ),
-    )
+        ), stores=AgentStoreRegistry(schedule_store=None))
     for method in (
-        "_ensure_schedule_store",
+        "ensure_schedule_store",
         "_connect_nats",
     ):
         setattr(agent, method, MethodType(getattr(UniversalAgent, method), agent))
@@ -86,7 +62,7 @@ async def test_startup_finishes_manager_data_cleanups_after_recovery_before_read
     events = []
 
     async def recover():
-        assert agent._agent_state_store is not None and agent._schedule_store is not None
+        assert agent.stores.agent_state_store is not None and agent.stores.schedule_store is not None
         events.append("recovered")
 
     async def settle(_agent, *, when):

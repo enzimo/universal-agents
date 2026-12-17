@@ -155,7 +155,7 @@ def _lead(tmp_path: Path, store: ScheduleStore):
             instance_root=str(tmp_path / "instance"),
         )
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(return_value=1))
-    agent._schedule_store = store
+    agent.stores.schedule_store = store
     set_agent_ref(agent)
     return agent
 

@@ -21,12 +21,12 @@ def _agent(**extra):
         paused=False,
         is_executing=False,
         main_lane_busy=False,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _pending_work_timers=set(),
         _owned_tasks=set(),
         _continue_pending_work=AsyncMock(),
-        _logger=logging.getLogger("test_pending_work_runtime"),
+        logger=logging.getLogger("test_pending_work_runtime"),
     )
     for key, value in extra.items():
         setattr(agent, key, value)
@@ -55,7 +55,7 @@ async def test_pending_work_coalesces_wakeups_and_joins_shutdown():
     await cleaning.wait()
     try:
         assert not shutdown.done()
-        assert agent._should_exit.is_set()
+        assert agent.should_exit.is_set()
         schedule_pending_work(agent)
         assert agent._pending_work_task is original
     finally:
@@ -95,7 +95,7 @@ async def test_no_owned_task_starts_once_the_agent_is_stopping(caplog):
         return asyncio.sleep(0)
 
     agent = _agent()
-    agent._should_exit.set()
+    agent.should_exit.set()
     with caplog.at_level(logging.WARNING, logger="test_pending_work_runtime"):
         assert start_owned_task(agent, make, name="send:late") is None
     assert created == []  # the coroutine is never created, so nothing is left unawaited

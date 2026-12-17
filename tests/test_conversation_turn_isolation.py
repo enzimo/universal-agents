@@ -49,11 +49,18 @@ def _host(tmp_path):
         store.append_turn(conversation_id=conversation_id, task_id=task_id, followup_to_task_id=None,
             owner_agent_id="lead", requester_name="Person", requester_id="person", correlation_id=f"correlation-{name}",
             problem_text=f"Work for {name}")
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     notifications = []
     host = _Host(id="lead", name="Lead", team_id="team", named_agent_type="TeamArchitect",
-        _logger=logging.getLogger(__name__), task_manager=manager, _conversation_store=store,
-        _conversation_compactor=None, _conversation_artifact_offloader=RecursiveLargeTextArtifactOffloader(),
-        _conversation_summary_generator=None, _strands_agent=SimpleNamespace(messages=_messages("PRIVATE_A_RESULT")),
+        logger=logging.getLogger(__name__), task_manager=manager,
+        stores=AgentStoreRegistry(
+            conversation_store=store,
+            conversation_compactor=None,
+            conversation_artifact_offloader=RecursiveLargeTextArtifactOffloader(),
+            conversation_summary_generator=None,
+        ),
+        _strands_agent=SimpleNamespace(messages=_messages("PRIVATE_A_RESULT")),
         _context_engine=SimpleNamespace(after_turn=notifications.append),
         _complete_task_and_schedule_aar_review=AsyncMock())
     return host, store, notifications

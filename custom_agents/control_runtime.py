@@ -84,7 +84,7 @@ async def _record_execution_graph_cancellation(
         )
         return True
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Local cancellation will continue, but its restart barrier could not "
             "be persisted. event=runtime_stop_tombstone_failed "
             "root_task_id=%s task_ids=%s",
@@ -144,7 +144,7 @@ async def send_control_status_response(
         incoming_header=msg_header,
     )
     if not response_key:
-        agent._logger.warning(
+        agent.logger.warning(
             f"[{agent.id}] Stop control requested a response but no routing key was available."
         )
         return
@@ -207,14 +207,14 @@ async def send_task_cancel_response(
         team_id=agent.team_id,
         named_agent_type_queue_map=agent.named_agent_type_queue_map,
         agent_id_by_name=agent._agent_id_by_name,
-        logger=agent._logger,
+        logger=agent.logger,
     )
     routing_key = await resolve_outgoing_routing(
         content=cancelled_task,
         header=header,
         incoming_header=msg_header,
         incoming_meta=msg_meta,
-        logger=agent._logger,
+        logger=agent.logger,
         agent_id=agent.id,
     )
     from custom_agents.protocol1_work import send_agent_outbound
@@ -540,7 +540,7 @@ async def handle_interrupted_turn(
     (runtime shutdown).
     """
     if consume_handback_interrupt(agent, task_id):
-        agent._logger.info(
+        agent.logger.info(
             "Turn interrupted because its task is moving to another worker. "
             "event=turn_interrupted_for_handback agent_id=%s task_id=%s",
             agent.id,
@@ -617,7 +617,7 @@ def _request_tool_stops(agent: Any, works: list[TaskWork], reason: str) -> None:
         if work.tool_stop is not None:
             work.tool_stop.request(reason)
             continue
-        agent._logger.warning(
+        agent.logger.warning(
             "The running turn has no ToolStop, so its commands cannot be stopped with it. "
             "event=active_turn_without_tool_stop agent_id=%s task_id=%s reason=%s",
             agent.id,
@@ -641,7 +641,7 @@ async def _wait_for_stopped_turns(agent: Any, works: list[TaskWork], *, root_tas
             # This stop was itself cancelled (shutdown); the turns still end.
             raise
     except asyncio.TimeoutError:
-        agent._logger.warning(
+        agent.logger.warning(
             "A stopped turn did not finish within the grace period; continuing without it. "
             "event=active_turn_stop_timeout agent_id=%s task_id=%s reason=%s grace_seconds=%s "
             "running_tool_calls=%s",

@@ -9,6 +9,7 @@ This module provides the UniversalAgent class, which:
 """
 
 from custom_agents.contract_drain_state import is_contract_draining
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.lease_loss_wind_down import is_winding_down
 from custom_agents.task_queue_notifications import QueuePressureNotifications
 from custom_agents.task_context_runtime import sign_memory_review
@@ -117,7 +118,6 @@ from custom_agents.conversation_runtime import (
 )
 from custom_agents.conversation_summary import (
     ConversationSummaryConfig,
-    ConversationSummaryGenerator,
     build_conversation_summary_generator,
 )
 from custom_agents.memory_review_store import MemoryReviewStore
@@ -178,7 +178,6 @@ from custom_agents.control_runtime import (
 )
 from custom_agents.conversation_compaction import (
     ConversationCompactionConfig,
-    ConversationCompactor,
     build_conversation_compactor,
 )
 from custom_agents.strands_model_factory import (
@@ -1070,11 +1069,29 @@ class UniversalAgent(BaseModel):
         description="Optional OTLP exporter headers.",
     )
 
+    # Runtime identity, lifecycle, and typed store state holders (excluded from serialization and repr; C05)
+    logger: logging.Logger = Field(
+        default_factory=lambda: logging.getLogger("UniversalAgent"),
+        exclude=True,
+        repr=False,
+    )
+    started_at: datetime = Field(
+        default_factory=lambda: datetime.now(timezone.utc),
+        exclude=True,
+        repr=False,
+    )
+    should_exit: asyncio.Event = Field(
+        default_factory=asyncio.Event,
+        exclude=True,
+        repr=False,
+    )
+    stores: AgentStoreRegistry = Field(
+        default_factory=AgentStoreRegistry,
+        exclude=True,
+        repr=False,
+    )
+
     # Private attributes (not serialized by Pydantic)
-    _logger: logging.Logger = PrivateAttr(default=None)
-    _should_exit: asyncio.Event = PrivateAttr(default_factory=asyncio.Event)
-    _agent_state_store: Optional[AgentStateStore] = PrivateAttr(default=None)
-    _schedule_store: Optional[ScheduleStore] = PrivateAttr(default=None)
     _scheduler_task: Optional[asyncio.Task] = PrivateAttr(default=None)
     _local_schedule_task: Optional[asyncio.Task] = PrivateAttr(default=None)
     _worker_launch: Any = PrivateAttr(default=None)
@@ -1100,12 +1117,6 @@ class UniversalAgent(BaseModel):
     _agent_result_transformer: Optional[Callable[[Any, Any, Any], Any]] = PrivateAttr(
         default=None
     )
-    _conversation_store: Optional[ConversationStore] = PrivateAttr(default=None)
-    _conversation_compactor: Optional[ConversationCompactor] = PrivateAttr(default=None)
-    _conversation_artifact_offloader: Optional[Any] = PrivateAttr(default=None)
-    _conversation_summary_generator: Optional[ConversationSummaryGenerator] = (
-        PrivateAttr(default=None)
-    )
     _context_engine: Optional[ContextEngine] = PrivateAttr(default=None)
     _llm_turn_executor: Optional[llm_turn_runtime.LLMTurnExecutor] = PrivateAttr(
         default=None
@@ -1113,21 +1124,13 @@ class UniversalAgent(BaseModel):
     _context_debug_dump_plugin: Optional[ContextDebugDumpPlugin] = PrivateAttr(
         default=None
     )
-    _memory_review_store: Optional[MemoryReviewStore] = PrivateAttr(default=None)
-    _memory_graph_repository: Optional[Any] = PrivateAttr(default=None)
-    _pinned_memory_repository: Optional[Any] = PrivateAttr(default=None)
-    _knowledge_repository: Optional[Any] = PrivateAttr(default=None)
     _memory_graph_available: bool = PrivateAttr(default=False)
-    _memory_graph_degraded_reason: Optional[str] = PrivateAttr(default=None)
     _embedding_client: Optional[EmbeddingServiceClient] = PrivateAttr(default=None)
     _skills_fingerprint: Optional[tuple[tuple[str, int, int], ...]] = PrivateAttr(
         default=None
     )
     _skill_catalog_runtime_state: SkillCatalogRuntimeState = PrivateAttr(
         default_factory=SkillCatalogRuntimeState
-    )
-    _started_at: datetime = PrivateAttr(
-        default_factory=lambda: datetime.now(timezone.utc)
     )
     _configured_model_provider: Optional[str] = PrivateAttr(default=None)
     _configured_model_id: Optional[str] = PrivateAttr(default=None)
@@ -1232,7 +1235,7 @@ class UniversalAgent(BaseModel):
     async def _execution_scope(self, lane: str = MAIN_LANE) -> AsyncIterator[None]:
         nested = self._execution_lanes.owned_by_current_task(lane)
         if self._execution_lanes.lane_busy(lane) and not nested:
-            self._logger.info(
+            self.logger.info(
                 "Waiting for the lane's active execution to finish. "
                 "event=agent_execution_waiting agent_id=%s lane=%s running_task_ids=%s",
                 self.id,
@@ -1287,8 +1290,8 @@ class UniversalAgent(BaseModel):
         self.name = f"{self.name}-{self.id[-4:]}"
 
         # Initialize logger
-        self._logger = logging.getLogger(f"UniversalAgent.{self.id}")
-        self._logger.info(f"[{self.id}] Agent '{self.name}' created with ID: {self.id}")
+        self.logger = logging.getLogger(f"UniversalAgent.{self.id}")
+        self.logger.info(f"[{self.id}] Agent '{self.name}' created with ID: {self.id}")
         fill_missing_instance_paths(self)
         configure_strands_otel(
             enabled=self.otel_enabled,
@@ -1297,7 +1300,7 @@ class UniversalAgent(BaseModel):
             otlp_endpoint=self.otel_otlp_endpoint,
             service_name=self.otel_service_name,
             headers=self.otel_headers,
-            logger=self._logger,
+            logger=self.logger,
             activity_collector_base_url=self.activity_collector_base_url,
             activity_collector_ingest_token_env_var=self.activity_collector_ingest_token_env_var,
             activity_collector_otlp_ingest_enabled=self.activity_collector_otlp_ingest_enabled,
@@ -1331,7 +1334,7 @@ class UniversalAgent(BaseModel):
         self._embedding_client = EmbeddingServiceClient(
             embedding_settings,
             key=embedding_endpoint_key(embedding_settings, chat_api_base=self.litellm_api_base),
-            logger=self._logger,
+            logger=self.logger,
         )
         self._activity_client = ActivityCollectorClient(
             ActivityCollectorClientSettings(
@@ -1344,7 +1347,7 @@ class UniversalAgent(BaseModel):
                 drop_when_unavailable=self.activity_collector_drop_when_unavailable,
                 ingest_token_env_var=self.activity_collector_ingest_token_env_var,
             ),
-            logger=self._logger,
+            logger=self.logger,
         )
         self.task_manager.set_owner_identity(
             self.id, self.name, self.team_id, self.named_agent_type
@@ -1352,47 +1355,47 @@ class UniversalAgent(BaseModel):
         self._bind_task_manager_authority_verifier()
         self.task_manager.set_activity_emitter(self.emit_activity_event)
         shared_storage_settings = self.task_manager.storage_settings
-        self._conversation_store = ConversationStore(
+        self.stores.conversation_store = ConversationStore(
             db_path=self.task_manager._db_path,
             artifacts_dir=agent_layout(self).conversation_artifacts_dir,
-            logger=self._logger,
+            logger=self.logger,
             storage_settings=shared_storage_settings,
         )
-        self._memory_review_store = MemoryReviewStore(
+        self.stores.memory_review_store = MemoryReviewStore(
             db_path=self.task_manager._db_path,
-            logger=self._logger,
+            logger=self.logger,
             storage_settings=shared_storage_settings,
         )
-        self._pinned_memory_repository = create_pinned_memory_repository(
+        self.stores.pinned_memory_repository = create_pinned_memory_repository(
             shared_storage_settings,
-            logger=self._logger,
+            logger=self.logger,
         )
         # The knowledge base shares the manager database with pinned memory;
         # with agent.knowledge.enabled false no store is opened and the tools
         # say the knowledge base is not available.
         if knowledge_settings(self.knowledge_config).enabled:
-            self._knowledge_repository = create_knowledge_repository(
+            self.stores.knowledge_repository = create_knowledge_repository(
                 shared_storage_settings,
-                logger=self._logger,
+                logger=self.logger,
             )
         if self.memory_graph_enabled:
-            self._memory_graph_repository = create_memory_graph_repository(
+            self.stores.memory_graph_repository = create_memory_graph_repository(
                 shared_storage_settings,
-                logger=self._logger,
+                logger=self.logger,
             )
             ensure_memory_graph_embedding_profile(
-                repository=self._memory_graph_repository,
+                repository=self.stores.memory_graph_repository,
                 profile_spec=build_embedding_profile_spec(embedding_settings_payload),
-                logger=self._logger,
+                logger=self.logger,
             )
             self._probe_memory_graph_embedding_backend(embedding_settings_payload)
             if self._memory_graph_available:
-                self._logger.info(
+                self.logger.info(
                     "[%s] Enabled memory graph retrieval on storage backend %s.",
                     self.id,
                     shared_storage_settings.backend,
                 )
-        self._conversation_compactor = build_conversation_compactor(
+        self.stores.conversation_compactor = build_conversation_compactor(
             self.conversation_compactor_type,
             config=ConversationCompactionConfig(
                 context_window_tokens=self._resolved_context_window_tokens(),
@@ -1414,13 +1417,13 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
             ),
-            logger=self._logger,
+            logger=self.logger,
         )
-        self._conversation_artifact_offloader = None
-        self._conversation_summary_generator = build_conversation_summary_generator(
+        self.stores.conversation_artifact_offloader = None
+        self.stores.conversation_summary_generator = build_conversation_summary_generator(
             self.conversation_summary_generator_type,
             config=self._conversation_summary_config(),
-            logger=self._logger,
+            logger=self.logger,
         )
 
         # Build system prompt from role/goal/backstory if not provided directly;
@@ -1503,7 +1506,7 @@ class UniversalAgent(BaseModel):
         self.id = new_agent_id
         if not was_explicit:
             self.model_fields_set.discard("id")
-        self._logger = logging.getLogger(f"UniversalAgent.{self.id}")
+        self.logger = logging.getLogger(f"UniversalAgent.{self.id}")
         self.task_manager.set_owner_identity(
             self.id, self.name, self.team_id, self.named_agent_type
         )
@@ -1524,7 +1527,7 @@ class UniversalAgent(BaseModel):
                         plugin.agent_id = self.id
         if getattr(self, "_strands_agent", None) is not None:
             self._create_strands_agent()
-        self._logger.info(
+        self.logger.info(
             "Adopted partition-scoped agent ID. event=agent_id_partition_adopted agent_id=%s previous_agent_id=%s",
             self.id,
             old_id,
@@ -1543,12 +1546,12 @@ class UniversalAgent(BaseModel):
         context_plugins = build_context_engine_plugins(
             list(context_engine_config.get("plugins") or []),
             diagnostics_dir=agent_layout(self).diagnostics_dir,
-            logger=self._logger,
+            logger=self.logger,
         )
         self._context_debug_dump_plugin = ContextDebugDumpPlugin(
             config=(self.debug or {}).get("context_dump"),
             output_dir=agent_layout(self).diagnostics_dir / "context_dumps",
-            logger=self._logger,
+            logger=self.logger,
             agent_metadata_provider=self.turn_executor._context_debug_agent_metadata,
             strands_messages_provider=self.turn_executor._context_debug_strands_messages,
             reasoning_artifacts_builder=self.turn_executor._context_debug_reasoning_artifacts,
@@ -1574,14 +1577,14 @@ class UniversalAgent(BaseModel):
                 verified_person_of=verified_person_of,
                 is_team_lead=self.is_team_lead,
                 config=dict(self.memory_config or {}),
-                logger=self._logger,
-                memory_review_store=self._memory_review_store,
-                memory_graph_repository=self._memory_graph_repository
+                logger=self.logger,
+                memory_review_store=self.stores.memory_review_store,
+                memory_graph_repository=self.stores.memory_graph_repository
                 if self._memory_graph_available
                 else None,
-                pinned_memory_repository=self._pinned_memory_repository,
-                knowledge_repository=self._knowledge_repository,
-                conversation_store=self._conversation_store,
+                pinned_memory_repository=self.stores.pinned_memory_repository,
+                knowledge_repository=self.stores.knowledge_repository,
+                conversation_store=self.stores.conversation_store,
                 embed_text_fn=self._embed_text
                 if self._memory_graph_available
                 else None,
@@ -1589,11 +1592,11 @@ class UniversalAgent(BaseModel):
             )
         self._context_engine = DefaultContextEngine(
             agent_id=self.id,
-            logger=self._logger,
+            logger=self.logger,
             task_manager=self.task_manager,
-            conversation_store=self._conversation_store,
-            conversation_compactor=self._conversation_compactor,
-            memory_graph_repository=self._memory_graph_repository
+            conversation_store=self.stores.conversation_store,
+            conversation_compactor=self.stores.conversation_compactor,
+            memory_graph_repository=self.stores.memory_graph_repository
             if self._memory_graph_available
             else None,
             system_prompt=self.system_prompt,
@@ -1612,7 +1615,7 @@ class UniversalAgent(BaseModel):
             adapters=ContextEngineAdapters(
                 build_request_time_context=lambda meta: build_request_time_context(
                     meta,
-                    logger=self._logger,
+                    logger=self.logger,
                     agent_id=self.id,
                 ),
                 build_request_conversation_context=lambda meta, request_text: (
@@ -1666,7 +1669,7 @@ class UniversalAgent(BaseModel):
     def _format_uptime(self) -> str:
         """Return human-readable uptime since this agent instance started."""
         elapsed = max(
-            0, int((datetime.now(timezone.utc) - self._started_at).total_seconds())
+            0, int((datetime.now(timezone.utc) - self.started_at).total_seconds())
         )
         days, remainder = divmod(elapsed, 86400)
         hours, remainder = divmod(remainder, 3600)
@@ -1804,7 +1807,7 @@ class UniversalAgent(BaseModel):
         self, reason: str, *, embedding_settings: Optional[Dict[str, Any]] = None
     ) -> None:
         self._memory_graph_available = False
-        self._memory_graph_degraded_reason = reason
+        self.stores.memory_graph_degraded_reason = reason
         provider = str(
             (embedding_settings or {}).get("provider") or self.embedding_provider or ""
         )
@@ -1814,7 +1817,7 @@ class UniversalAgent(BaseModel):
         api_base = str(
             (embedding_settings or {}).get("api_base") or self.embedding_api_base or ""
         )
-        self._logger.error(
+        self.logger.error(
             "[%s] Memory graph retrieval disabled for this agent run because embedding health check failed: "
             "provider=%s model_id=%s api_base=%s reason=%s",
             self.id,
@@ -1854,7 +1857,7 @@ class UniversalAgent(BaseModel):
             )
             return
         self._memory_graph_available = True
-        self._memory_graph_degraded_reason = None
+        self.stores.memory_graph_degraded_reason = None
 
     def _resolved_context_window_tokens(self) -> int:
         return resolve_context_window_tokens(
@@ -1936,11 +1939,11 @@ class UniversalAgent(BaseModel):
         if self._task_runtime_coordinator is None:
             self._task_runtime_coordinator = TaskRuntimeCoordinator(
                 agent_id=self.id,
-                logger=self._logger,
+                logger=self.logger,
                 configuration=lambda: dict(self.runtime_coordinator or {}),
                 # Each drain runs in the execution lane of its root task, and
                 # the handlers take that lane themselves (custom_agents.execution_lanes).
-                available=lambda: not (self.paused or self._should_exit.is_set()),
+                available=lambda: not (self.paused or self.should_exit.is_set()),
                 runtime=self.task_manager.runtime_operations_coordinator,
                 operations_runtime=self.task_manager.operations_runtime,
                 get_task_info=self.task_manager.get_task_info,
@@ -1956,7 +1959,7 @@ class UniversalAgent(BaseModel):
 
     def _runtime_budget_policy_mode(self) -> str:
         return runtime_budget_policy_mode(
-            self.runtime_budget_policy, logger=self._logger, agent_id=self.id
+            self.runtime_budget_policy, logger=self.logger, agent_id=self.id
         )
 
     def _runtime_budget_trigger_enabled(self, trigger: RecoverablePauseTrigger) -> bool:
@@ -2080,7 +2083,7 @@ class UniversalAgent(BaseModel):
         if not isinstance(events, list) or not events:
             return
         history_task_id = self._history_task_id_for_content(msg_content)
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Tool result budget produced %s oversized-result event(s): task_id=%s events=%s",
             self.id,
             len(events),
@@ -2130,11 +2133,11 @@ class UniversalAgent(BaseModel):
         if len(self._runtime_repair_anomalies) > self._runtime_repair_anomaly_limit:
             del self._runtime_repair_anomalies[: -self._runtime_repair_anomaly_limit]
 
-        log_method = self._logger.warning
+        log_method = self.logger.warning
         if severity == "info":
-            log_method = self._logger.info
+            log_method = self.logger.info
         elif severity in {"error", "critical"}:
-            log_method = self._logger.error
+            log_method = self.logger.error
         log_method(
             "[%s] event=runtime_repair_anomaly repair_event=%s severity=%s related_task_id=%s "
             "count=%s summary=%s details=%s",
@@ -2173,7 +2176,7 @@ class UniversalAgent(BaseModel):
                 },
             )
         except Exception as exc:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] event=runtime_repair_history_record_failed repair_event=%s related_task_id=%s error=%s",
                 self.id,
                 event,
@@ -2259,7 +2262,7 @@ class UniversalAgent(BaseModel):
         history_task_id = self._history_task_id_for_content(msg_content)
         count_summary = format_tool_count_summary(limit_error.tool_sequence)
         recent_tool_transcript = self._collect_recent_strands_tool_transcript()
-        self._logger.warning(
+        self.logger.warning(
             f"[{self.id}] Aborting execution after tool-call limit exceeded: "
             f"task_id={history_task_id or 'unknown'} observed={limit_error.observed_tool_calls} "
             f"limit={limit_error.max_tool_calls} last_tool={limit_error.last_attempted_tool or 'unknown'} "
@@ -2330,7 +2333,7 @@ class UniversalAgent(BaseModel):
                             task_answer_text(outgoing_content.answer),
                             max_chars=240,
                         )
-                        self._logger.warning(
+                        self.logger.warning(
                             "[%s] Refusing malformed terminal Task response for task %s: %s answer_preview=%s",
                             self.id,
                             incoming_content.task_id,
@@ -2444,7 +2447,7 @@ class UniversalAgent(BaseModel):
         Cron schedules without an owner's time zone run in it (``schedule_store.fill_cron_timezone``).
         """
 
-        return effective_default_request_timezone(self.default_request_timezone, logger=self._logger, agent_id=self.id)
+        return effective_default_request_timezone(self.default_request_timezone, logger=self.logger, agent_id=self.id)
 
     def _ensure_request_timezone(
         self, msg_meta: MessageMeta, *, top_level_request: bool
@@ -2453,7 +2456,7 @@ class UniversalAgent(BaseModel):
             msg_meta,
             top_level_request=top_level_request,
             default_request_timezone=self.default_request_timezone,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
 
@@ -2470,19 +2473,19 @@ class UniversalAgent(BaseModel):
     async def _refresh_self_agent_state(self, *, is_exiting: bool = False) -> None:
         # The host writes the agent's signed record when this changed it (custom_agents.agent_host).
         report_agent_state(self)
-        if self._agent_state_store is None:
+        if self.stores.agent_state_store is None:
             return
         try:
-            effective_is_exiting = is_exiting or self._should_exit.is_set()
+            effective_is_exiting = is_exiting or self.should_exit.is_set()
             status = await self.get_self_status_async(is_exiting=effective_is_exiting)
             await self._agent_state_io.run(
-                self._agent_state_store.upsert,
+                self.stores.agent_state_store.upsert,
                 status,
             )
         except Exception as exc:
             # The liveness rules read this row's time; the next refresh, at most
             # SELF_REFRESH_SECONDS later, writes it again.
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Could not refresh the agent's own status row; the next refresh tries again. "
                 "event=agent_state_row_refresh_failed agent_id=%s error_type=%s error=%s",
                 self.id, self.id, type(exc).__name__, exc,
@@ -2500,7 +2503,7 @@ class UniversalAgent(BaseModel):
             self._runtime_coordinator().recover_after_restart
         )
         if stale_lease_count:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] event=runtime_coordinator_recovered_stale_leases count=%s",
                 self.id,
                 stale_lease_count,
@@ -2548,14 +2551,14 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
-            logger=self._logger,
+            logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
             content=error_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
         # Admission failures have no saved task custody. Announce the worker
@@ -2576,15 +2579,15 @@ class UniversalAgent(BaseModel):
             custody_token=custody_token,
         )
 
-    def _ensure_schedule_store(self) -> ScheduleStore:
-        if self._schedule_store is None:
-            self._schedule_store = ScheduleStore(
+    def ensure_schedule_store(self) -> ScheduleStore:
+        if self.stores.schedule_store is None:
+            self.stores.schedule_store = ScheduleStore(
                 db_path=self.task_manager._db_path,
-                logger=self._logger,
+                logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
                 default_cron_timezone=self.instance_timezone,
             )
-        return self._schedule_store
+        return self.stores.schedule_store
 
     async def _schedule_provider_cooldown_retry(
         self,
@@ -2618,7 +2621,7 @@ class UniversalAgent(BaseModel):
             if deferred_handoff is not None and isinstance(deferred_handoff.failure, RuntimeCustodyLost):
                 raise deferred_handoff.failure
             try:
-                self._ensure_schedule_store().add(
+                self.ensure_schedule_store().add(
                     schedule,
                     deferred_message=None if deferred_handoff is None else DeferredMessageClaim(
                         self.id, deferred_handoff.message_id,
@@ -2674,7 +2677,7 @@ class UniversalAgent(BaseModel):
                 "pause_id": pause_id,
             },
         )
-        self._logger.info(
+        self.logger.info(
             "[%s] Scheduled provider-overload retry for task %s in %s minutes via %s.",
             self.id,
             task_info.task.task_id,
@@ -2773,14 +2776,14 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
-            logger=self._logger,
+            logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
             content=query,
             header=header,
             incoming_header=task_info.header,
             incoming_meta=task_info.meta,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
         out_envelope = MessageEnvelope(
@@ -2848,14 +2851,14 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
-            logger=self._logger,
+            logger=self.logger,
         )
         routing_key = await resolve_outgoing_routing(
             content=paused_task,
             header=header,
             incoming_header=msg_header,
             incoming_meta=msg_meta,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
         from custom_agents.protocol1_work import send_agent_outbound
@@ -2879,7 +2882,7 @@ class UniversalAgent(BaseModel):
     ) -> bool:
         """Send a non-blocking AfterActionReport follow-up through the reply path."""
         if not source_task.parent_task_id:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Skipping AfterActionReport %s for top-level task %s; "
                 "AAR follow-ups are currently specialist-to-manager messages only.",
                 self.id,
@@ -2893,7 +2896,7 @@ class UniversalAgent(BaseModel):
         if (report.source_task_id or source_task.task_id) != source_task.task_id or (
             report.parent_task_id or source_task.parent_task_id
         ) != source_task.parent_task_id:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] AfterActionReport %s named other task links than its own task; using the task's. "
                 "event=after_action_report_links_replaced named_source_task_id=%s named_parent_task_id=%s "
                 "source_task_id=%s parent_task_id=%s",
@@ -2922,7 +2925,7 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
-            logger=self._logger,
+            logger=self.logger,
         )
         meta = await build_outgoing_meta(
             llm_meta=report_comms.msg_meta,
@@ -2935,11 +2938,11 @@ class UniversalAgent(BaseModel):
             header=header,
             incoming_header=incoming_header,
             incoming_meta=incoming_meta,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
         )
         if not routing_key or routing_key == RoutingType.NULL_ROUTE.value:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Could not route AfterActionReport %s for source_task_id=%s parent_task_id=%s.",
                 self.id,
                 report.report_id,
@@ -2957,7 +2960,7 @@ class UniversalAgent(BaseModel):
             ),
             routing_key=routing_key,
         )
-        self._logger.info(
+        self.logger.info(
             "[%s] Sent AfterActionReport %s for source_task_id=%s parent_task_id=%s to %s.",
             self.id,
             report.report_id,
@@ -3010,7 +3013,7 @@ class UniversalAgent(BaseModel):
             timestamp=getattr(msg_header, "timestamp", None),
         )
         if recorded is None:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] AfterActionReport %s could not be associated with active or archived task state "
                 "(source_task_id=%s parent_task_id=%s).",
                 self.id,
@@ -3025,7 +3028,7 @@ class UniversalAgent(BaseModel):
             and (recorded.schedule_required or recorded.batch.scheduled_message_id)
         ):
             await self._schedule_after_action_report_batch_review(recorded.batch)
-        self._logger.info(
+        self.logger.info(
             "[%s] Recorded AfterActionReport %s for manager review on task %s (accepted=%s stale=%s batch_id=%s).",
             self.id,
             report.report_id,
@@ -3046,7 +3049,7 @@ class UniversalAgent(BaseModel):
 
         gateway_context = review_gateway_context(batch)
         if gateway_context is None:
-            self._logger.error(
+            self.logger.error(
                 "[%s] Not scheduling a review of AAR batch %s: it was saved without a verified person. "
                 "event=after_action_review_not_scheduled_unverified",
                 self.id,
@@ -3055,10 +3058,10 @@ class UniversalAgent(BaseModel):
             return None
         schedule_id = batch.scheduled_message_id or new_id("sched_aar")
         review_task_id = batch.scheduled_review_task_id or new_id("task_aar_review")
-        if self._schedule_store is None:
-            self._schedule_store = ScheduleStore(
+        if self.stores.schedule_store is None:
+            self.stores.schedule_store = ScheduleStore(
                 db_path=self.task_manager._db_path,
-                logger=self._logger,
+                logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
                 default_cron_timezone=self.instance_timezone,
             )
@@ -3068,7 +3071,7 @@ class UniversalAgent(BaseModel):
             task_id=review_task_id,
         )
         if review_task is None:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Could not build scheduled AAR review task for batch %s.",
                 self.id,
                 batch.batch_id,
@@ -3096,7 +3099,7 @@ class UniversalAgent(BaseModel):
             next_fire_at=batch.scheduled_review_at,
         )
         await self.task_manager.operations_runtime.run(
-            self._schedule_store.add,
+            self.stores.schedule_store.add,
             scheduled,
             **schedule_claim_scope_for_agent(self),
         )
@@ -3108,7 +3111,7 @@ class UniversalAgent(BaseModel):
         )
         if self._scheduler_wake is not None:
             self._scheduler_wake.set()
-        self._logger.info(
+        self.logger.info(
             "[%s] Scheduled AAR batch review task %s via schedule %s for batch %s at %s.",
             self.id,
             review_task.task_id,
@@ -3157,11 +3160,11 @@ class UniversalAgent(BaseModel):
             parts = build_strands_parts(self, agent_class=Agent, loaded=loaded)
             self._strands_parts = parts
             self._strands_agent = parts.agent
-            self._logger.info(
+            self.logger.info(
                 f"[{self.id}] Strands Agent created with {len(self.tools)} tools and {len(self.plugins)} plugins"
             )
         except Exception as e:
-            self._logger.error(f"[{self.id}] Failed to create Strands Agent: {e}")
+            self.logger.error(f"[{self.id}] Failed to create Strands Agent: {e}")
             raise
 
     def apply_runtime_llm_override(
@@ -3236,7 +3239,7 @@ class UniversalAgent(BaseModel):
         """Rebuild every component whose behavior depends on the active model profile."""
 
         self._strands_model = self._configure_model()
-        self._conversation_compactor = build_conversation_compactor(
+        self.stores.conversation_compactor = build_conversation_compactor(
             self.conversation_compactor_type,
             config=ConversationCompactionConfig(
                 context_window_tokens=self._resolved_context_window_tokens(),
@@ -3258,12 +3261,12 @@ class UniversalAgent(BaseModel):
                 instance_root=infer_instance_root(self),
                 saved_outputs=SavedOutputRetention.for_agent(self),
             ),
-            logger=self._logger,
+            logger=self.logger,
         )
-        self._conversation_summary_generator = build_conversation_summary_generator(
+        self.stores.conversation_summary_generator = build_conversation_summary_generator(
             self.conversation_summary_generator_type,
             config=self._conversation_summary_config(),
-            logger=self._logger,
+            logger=self.logger,
         )
         self._create_context_engine()
         # Running turns keep the Strands agent they started with until their
@@ -3299,6 +3302,7 @@ class UniversalAgent(BaseModel):
             field in {"provider", "model_id", *MODEL_TUNING_FIELDS}
             for field in changed_fields
         )
+        previous_store_llm = self.stores.snapshot_llm_components()
         previous_references = {
             field: getattr(self, field) for field in RUNTIME_LLM_REFERENCES
         }
@@ -3316,9 +3320,10 @@ class UniversalAgent(BaseModel):
             self.model_id = previous.model_id
             for field in (*MODEL_TUNING_FIELDS, *MODEL_CAPABILITY_FIELDS):
                 setattr(self, field, getattr(previous, field))
+            self.stores.restore_llm_components(previous_store_llm)
             for field, value in previous_references.items():
                 setattr(self, field, value)
-            self._logger.exception(
+            self.logger.exception(
                 "[%s] Failed to apply runtime LLM profile from %s; restored %s/%s.",
                 self.id,
                 source,
@@ -3328,9 +3333,9 @@ class UniversalAgent(BaseModel):
             raise
 
         log = (
-            self._logger.info
+            self.logger.info
             if source.startswith("persistent")
-            else self._logger.warning
+            else self.logger.warning
         )
         log(
             "[%s] Runtime LLM profile changed from %s: %s/%s -> %s/%s; fields=%s",
@@ -3368,7 +3373,7 @@ class UniversalAgent(BaseModel):
                 merge_context_debug_dump_config(context_dump)
             )
 
-        self._logger.warning(
+        self.logger.warning(
             "[%s] Runtime context debug dump settings changed from %s: enabled=%s mode=%s",
             self.id,
             source,
@@ -3485,7 +3490,7 @@ class UniversalAgent(BaseModel):
             team_id=self.team_id,
             named_agent_type_queue_map=self.named_agent_type_queue_map,
             agent_id_by_name=self._agent_id_by_name,
-            logger=self._logger,
+            logger=self.logger,
         )
 
     def _build_conversation_prompt_context(
@@ -3493,8 +3498,8 @@ class UniversalAgent(BaseModel):
     ) -> str:
         """Compatibility wrapper for conversation prompt context assembly."""
         return build_conversation_prompt_context(
-            conversation_store=self._conversation_store,
-            conversation_compactor=self._conversation_compactor,
+            conversation_store=self.stores.conversation_store,
+            conversation_compactor=self.stores.conversation_compactor,
             task_request=task_request,
             msg_meta=msg_meta,
         )
@@ -3504,7 +3509,7 @@ class UniversalAgent(BaseModel):
             raise RuntimeError("Embedding client is not initialized.")
         if self.memory_graph_enabled and not self._memory_graph_available:
             reason = (
-                self._memory_graph_degraded_reason or "embedding backend is unavailable"
+                self.stores.memory_graph_degraded_reason or "embedding backend is unavailable"
             )
             raise RuntimeError(
                 f"Memory graph embeddings are disabled for this agent run: {reason}"
@@ -3516,15 +3521,15 @@ class UniversalAgent(BaseModel):
     ) -> None:
         """Commit final conversation data in the task owner's storage lane."""
         await finalize_conversation_turn(
-            conversation_store=self._conversation_store,
-            conversation_compactor=self._conversation_compactor,
-            conversation_artifact_offloader=self._conversation_artifact_offloader,
+            conversation_store=self.stores.conversation_store,
+            conversation_compactor=self.stores.conversation_compactor,
+            conversation_artifact_offloader=self.stores.conversation_artifact_offloader,
             task_manager=self.task_manager,
-            logger=self._logger,
+            logger=self.logger,
             agent_id=self.id,
             team_id=self.team_id,
             named_agent_type=self.named_agent_type,
-            summary_generator=self._conversation_summary_generator,
+            summary_generator=self.stores.conversation_summary_generator,
             strands_messages=task_strands_messages(task_info.task.task_id),
             task_info=task_info,
             task_status=task_status,
@@ -3550,7 +3555,7 @@ class UniversalAgent(BaseModel):
                 ),
             )
         except Exception as exc:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] ContextEngine after_turn lifecycle hook failed for task %s: %s",
                 self.id,
                 getattr(task_info.task, "task_id", "unknown"),
@@ -3582,7 +3587,7 @@ class UniversalAgent(BaseModel):
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Skipping memory review task dispatch for %s because no running event loop is available.",
                 self.id,
                 getattr(review_job, "job_id", None),
@@ -3612,7 +3617,7 @@ class UniversalAgent(BaseModel):
         try:
             ttl_seconds = float(raw_ttl)
         except (TypeError, ValueError):
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Invalid agent.memory.review.review_task_ttl_seconds=%r; using default %s.",
                 self.id,
                 raw_ttl,
@@ -3630,7 +3635,7 @@ class UniversalAgent(BaseModel):
             memory_review_dispatch_conversation(review_job, payload)
         )
         if not can_dispatch:
-            self._logger.info(
+            self.logger.info(
                 "[%s] Deferring post-turn memory review dispatch for %s to scheduled pickup "
                 "because the turn has no stored source conversation thread. "
                 "event=memory_review_dispatch_deferred reason=no_source_conversation_turn "
@@ -3642,7 +3647,7 @@ class UniversalAgent(BaseModel):
             )
             return
         if not await delegation_runtime._verify_delegation_target(self, MEM_REVIEW_AGENT_TYPE):
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Skipping memory review task dispatch for %s because no %s worker "
                 "could be verified or started. plugin_id=%s routing_key=%s",
                 self.id,
@@ -3726,7 +3731,7 @@ class UniversalAgent(BaseModel):
                 routing_key=routing_key,
                 ttl_seconds=ttl_seconds,
             )
-            self._logger.info(
+            self.logger.info(
                 "[%s] Dispatched memory review job %s to %s via %s ttl_seconds=%s.",
                 self.id,
                 getattr(review_job, "job_id", None),
@@ -3735,7 +3740,7 @@ class UniversalAgent(BaseModel):
                 ttl_seconds,
             )
         except Exception as exc:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Failed to dispatch memory review job %s to %s: %s",
                 self.id,
                 getattr(review_job, "job_id", None),
@@ -3884,7 +3889,7 @@ class UniversalAgent(BaseModel):
                     **req_kwargs,
                 )
             else:
-                self._logger.warning(
+                self.logger.warning(
                     f"[{self.id}] Received Task message with unknown task_type: {msg_content.task_type}"
                 )
         elif isinstance(msg_content, TaskQuery):
@@ -3909,7 +3914,7 @@ class UniversalAgent(BaseModel):
                 incoming_msg_meta=msg_meta,
             )
         else:
-            self._logger.warning(
+            self.logger.warning(
                 f"[{self.id}] Unhandled message content type: {type(msg_content).__name__}"
             )
 
@@ -3963,7 +3968,7 @@ class UniversalAgent(BaseModel):
             self.task_manager.get_next_task_to_process,
         )
         if queued_task_id and queued_task_id != source_task_id:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Direct runtime action source registration dequeued unexpected task %s while preparing %s.",
                 self.id,
                 queued_task_id,
@@ -4155,7 +4160,7 @@ class UniversalAgent(BaseModel):
                         self.task_manager.is_execution_cancelled, task_id
                     )
                 ),
-                logger=self._logger,
+                logger=self.logger,
                 warning_threshold=self.deferred_message_warning_threshold,
                 capacity=self.max_deferred_messages,
             )
@@ -4178,7 +4183,7 @@ class UniversalAgent(BaseModel):
 
     def _can_continue_pending_work(self) -> bool:
         """Whether the main drain may take its next step (parallel lanes run on their own)."""
-        return not (self.paused or self.main_lane_busy or self._should_exit.is_set())
+        return not (self.paused or self.main_lane_busy or self.should_exit.is_set())
 
     async def _continue_pending_work(self) -> bool:
         """Run one drain pass of the main lane. Only the retained drain calls this.
@@ -4303,7 +4308,7 @@ class UniversalAgent(BaseModel):
 
     def set_exit_flag(self):
         """Signals the agent's main listening loop to exit."""
-        self._should_exit.set()
+        self.should_exit.set()
 
     def set_transport_closed_handler(self, handler: Optional[UnexpectedCloseHandler]) -> None:
         """Install what this agent's process or thread does if its NATS connection closes for good.
@@ -4351,7 +4356,7 @@ class UniversalAgent(BaseModel):
         from custom_messages.contracts.schedule_worker_v1 import AgentCreationResultV1, AgentLaunchResultV1
 
         if not (request.team_id or self.team_id):
-            self._logger.error("Agent creation requires a team_id. event=agent_creation_team_id_missing")
+            self.logger.error("Agent creation requires a team_id. event=agent_creation_team_id_missing")
             return AgentCreationResultV1(request_id=request.request_id, results=(AgentLaunchResultV1(
                 status="denied", reason="agent_creation_team_id_missing"),))
         if msg_header is not None and msg_header.from_agent_id != self.id:
@@ -4366,7 +4371,7 @@ class UniversalAgent(BaseModel):
         Returns:
             asyncio.Event: The event object.
         """
-        return self._should_exit
+        return self.should_exit
 
     def _ensure_nats_transport_adapter(self) -> NatsTransportAdapter:
         adapter = self.team_comms._ensure_nats_adapter(self.team_id)
@@ -4397,7 +4402,7 @@ class UniversalAgent(BaseModel):
                 adapter = self._ensure_nats_transport_adapter()
                 host.ensure_started(None, adapter=adapter)
                 join_task = asyncio.create_task(host.wait_until_joined())
-                exit_task = asyncio.create_task(self._should_exit.wait())
+                exit_task = asyncio.create_task(self.should_exit.wait())
                 try:
                     done, pending = await asyncio.wait(
                         {join_task, exit_task},
@@ -4412,7 +4417,7 @@ class UniversalAgent(BaseModel):
                     exit_task.cancel()
                     await asyncio.gather(join_task, exit_task, return_exceptions=True)
                     raise
-                if not joined or self._should_exit.is_set():
+                if not joined or self.should_exit.is_set():
                     return None, False
                 return adapter, False
             if host.layout is not None and host.layout.trust_bootstrap_path.exists():
@@ -4438,23 +4443,23 @@ class UniversalAgent(BaseModel):
                 return
             # Draw auto-generated lead/startup agent IDs inside an owned partition before joining.
             await assign_partition_agent_id(self, adapter)
-            if self._should_exit.is_set():
+            if self.should_exit.is_set():
                 return
             # This process's protocol 1 host gives the agent a session; it never waits for it,
             # except a brief bounded wait when an unowned stable ID claim may reassign before recovery (C09).
             attach_agent(self, adapter)
             await wait_for_initial_identity_settlement(self, freeze=True)
-            if self._should_exit.is_set():
+            if self.should_exit.is_set():
                 return
             self._bind_task_manager_authority_verifier()
             # Prepare shared schedule state first; start the scheduler only after
             # bootstrap below, and retain any store opened by earlier setup.
-            self._ensure_schedule_store()
+            self.ensure_schedule_store()
             # Every agent refreshes its own status row here (custom_agents.agent_liveness);
             # who else is on the team comes from the team's agent records (custom_agents.team_directory).
-            self._agent_state_store = AgentStateStore(
+            self.stores.agent_state_store = AgentStateStore(
                 db_path=self.task_manager._db_path,
-                logger=self._logger,
+                logger=self.logger,
                 storage_settings=self.task_manager.storage_settings,
             )
             self._scheduler_wake = asyncio.Event()
@@ -4475,7 +4480,7 @@ class UniversalAgent(BaseModel):
                 try:
                     run_manager_bootstrap(self)
                 except Exception:
-                    self._logger.exception(
+                    self.logger.exception(
                         "[%s] Manager-owned bootstrap failed. event=manager_bootstrap_failed",
                         self.id,
                     )
@@ -4524,10 +4529,10 @@ class UniversalAgent(BaseModel):
             # Its saved subtasks are restored now: fail those sent by name to agents that
             # left for good while it was down, once the team's view is read.
             report_restored_work(self)
-            self._logger.info(
+            self.logger.info(
                 "[%s] NATS transport ready; waiting for messages until exit.", self.id
             )
-            await self._should_exit.wait()
+            await self.should_exit.wait()
         finally:
             cleanup_adapter = adapter or self.team_comms.nats_adapter
             if cleanup_adapter is not None:
@@ -4577,7 +4582,7 @@ class UniversalAgent(BaseModel):
             try:
                 await _stop_local_team_members(self)
             except Exception as exc:
-                self._logger.warning(
+                self.logger.warning(
                     "[%s] Failed to stop the team's local workers: %s", self.id, exc
                 )
 
@@ -4605,9 +4610,9 @@ class UniversalAgent(BaseModel):
         told by the signed records; nothing is broadcast.
         """
 
-        while not self._should_exit.is_set():
+        while not self.should_exit.is_set():
             await asyncio.sleep(SELF_REFRESH_SECONDS)
-            if self._should_exit.is_set():
+            if self.should_exit.is_set():
                 return
             try:
                 await repair_agent_skill_catalog(
@@ -4618,7 +4623,7 @@ class UniversalAgent(BaseModel):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._logger.warning(
+                self.logger.warning(
                     "[%s] The agent's own refresh failed: %s event=agent_self_refresh_failed", self.id, exc
                 )
 
@@ -4675,9 +4680,9 @@ class UniversalAgent(BaseModel):
             "authorization_enabled": authorization_enabled(self.authorization_config),
             **status_metrics,
         }
-        if self._memory_graph_degraded_reason:
+        if self.stores.memory_graph_degraded_reason:
             diagnostic_dict["memory_graph_degraded_reason"] = (
-                self._memory_graph_degraded_reason
+                self.stores.memory_graph_degraded_reason
             )
         if self._runtime_repair_anomaly_counts:
             diagnostic_dict["runtime_repair_anomaly_counts"] = dict(
@@ -4757,10 +4762,10 @@ class UniversalAgent(BaseModel):
 
             diagnostic_dict["model_temperature"] = self.temperature
             diagnostic_dict["uptime"] = self._format_uptime()
-            if self._schedule_store is not None:
+            if self.stores.schedule_store is not None:
                 try:
                     diagnostic_dict["schedule_telemetry"] = (
-                        self._schedule_store.build_telemetry_snapshot(
+                        self.stores.schedule_store.build_telemetry_snapshot(
                             include_schedules=True,
                         )
                     )
@@ -4908,14 +4913,14 @@ class UniversalAgent(BaseModel):
         """
 
         if status.status_type == MessageMetaType.REQUEST:
-            self._logger.warning(
+            self.logger.warning(
                 "[%s] Ignored an agent status request; agents ask each other with agent.status now. "
                 "event=agent_status_request_ignored agent_id=%s from_agent_id=%s correlation_id=%s",
                 self.id, self.id, getattr(msg_header, "from_agent_id", None),
                 getattr(msg_meta, "msg_correlation_id", None),
             )
             return
-        self._logger.debug("[%s] Ignored an agent status reply. event=agent_status_reply_ignored from_agent_id=%s",
+        self.logger.debug("[%s] Ignored an agent status reply. event=agent_status_reply_ignored from_agent_id=%s",
                            self.id, getattr(msg_header, "from_agent_id", None))
 
     async def handle_control_message(
@@ -4943,7 +4948,7 @@ class UniversalAgent(BaseModel):
 
             if control_type == ControlType.CONTROL_MSG:
                 if instruct_string == "stop":
-                    self._logger.info(
+                    self.logger.info(
                         f"[{self.id}] Agent received 'stop' control instruction: "
                         f"target_task_id={control_instruction.target_task_id or 'unknown'} "
                         f"target_correlation_id={control_instruction.target_correlation_id or 'unknown'} "
@@ -4958,7 +4963,7 @@ class UniversalAgent(BaseModel):
                         msg_meta=msg_meta,
                     )
                     if task_info is None:
-                        self._logger.info(
+                        self.logger.info(
                             f"[{self.id}] Stop control did not match an active task: "
                             f"target_task_id={control_instruction.target_task_id or 'unknown'} "
                             f"target_correlation_id={control_instruction.target_correlation_id or 'unknown'} "
@@ -4971,7 +4976,7 @@ class UniversalAgent(BaseModel):
                             status_text="No active task matched the stop request.",
                         )
                         return
-                    self._logger.info(
+                    self.logger.info(
                         f"[{self.id}] Stop control resolved to task {task_info.task.task_id} "
                         f"in state {task_info.state.value}."
                     )
@@ -5030,7 +5035,7 @@ class UniversalAgent(BaseModel):
                         ),
                     )
                 else:
-                    self._logger.warning(
+                    self.logger.warning(
                         "[%s] A control message other than a task stop was dropped: an agent is paused, "
                         "resumed or stopped only by the team lead's signed request. "
                         "event=agent_control_instruction_dropped agent_id=%s instruction=%s "
@@ -5042,7 +5047,7 @@ class UniversalAgent(BaseModel):
                         getattr(msg_meta, "from_agent_name", None),
                     )
         except Exception as e:
-            self._logger.error(
+            self.logger.error(
                 f"[{self.id}] Agent failed to process control instruction payload: {e}"
             )
 
@@ -5158,7 +5163,7 @@ class UniversalAgent(BaseModel):
                 model=partial(turn_strands_agent, self),
                 context=lambda: self._context_engine,
                 debug_dump=lambda: self._context_debug_dump_plugin,
-                logger=self._logger,
+                logger=self.logger,
                 resolve_tool_name=group_target_resolver(self),
                 tasks=TurnTaskOperations(
                     runtime=self.task_manager.operations_runtime,
@@ -5365,24 +5370,24 @@ class UniversalAgent(BaseModel):
 
     async def exit_agent(self):
         """Performs cleanup and signals the agent to stop."""
-        self._logger.info(f"[{self.id}] Stopping agent as per control message.")
+        self.logger.info(f"[{self.id}] Stopping agent as per control message.")
 
         # Cancel the scheduler background task
         if self._scheduler_task and not self._scheduler_task.done():
             self._scheduler_task.cancel()
-            self._logger.info(f"[{self.id}] Scheduler task cancelled.")
+            self.logger.info(f"[{self.id}] Scheduler task cancelled.")
 
         self.set_exit_flag()
 
     async def pause(self):
         """Pauses the agent, preventing it from processing new messages."""
-        self._logger.info(f"[{self.id}] Pausing agent as per control message.")
+        self.logger.info(f"[{self.id}] Pausing agent as per control message.")
         self.paused = True
         await self._refresh_self_agent_state()
 
     async def resume(self):
         """Resumes the agent, allowing it to process messages again."""
-        self._logger.info(f"[{self.id}] Resuming agent as per control message.")
+        self.logger.info(f"[{self.id}] Resuming agent as per control message.")
         self.paused = False
         await self._refresh_self_agent_state()
         schedule_pending_work(self)

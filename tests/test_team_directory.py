@@ -87,7 +87,7 @@ def directory_owner(*, agent_id: str = "lead_1", is_lead: bool = True, pending: 
     )
     return SimpleNamespace(
         id=agent_id, team_id="team", is_team_lead=is_lead, known_agents=AgentStatusMap(), _agent_id_by_name={},
-        _logger=logging.getLogger("test.team_directory"),
+        logger=logging.getLogger("test.team_directory"),
         task_manager=SimpleNamespace(operations_runtime=SimpleNamespace(run=run), get_pending_subtasks=lambda: subtasks, get_parent_task_id=lambda task_id: f"parent_of_{task_id}", get_task_info=lambda task_id: None, is_terminal_state=lambda state: False, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda task_id: "request_1")),
         fail_subtask_spy=AsyncMock(), _delegated_task_repository=records or _Records(),
         _protocol1_work_bridge=SimpleNamespace(send_task_stop=stop_mock),
@@ -462,7 +462,7 @@ async def test_an_agent_whose_host_stops_before_the_view_is_read_checks_nothing(
 
     check = report_restored_work(owner)
     await asyncio.sleep(0.05)
-    host._stop.set()
+    host.stop_event.set()
     await asyncio.wait_for(check, 2)
 
     owner.fail_subtask_spy.assert_not_awaited()
@@ -555,7 +555,7 @@ def requester(tmp_path):
                            _delegated_task_repository=records,
                            _protocol1_work_bridge=SimpleNamespace(send_task_stop=AsyncMock()),
                            team_comms=SimpleNamespace(),
-                           _logger=logging.getLogger("test.requester"), fail_subtask_spy=AsyncMock())
+                           logger=logging.getLogger("test.requester"), fail_subtask_spy=AsyncMock())
 
 
 WORKER_B = member("worker_b", "Researcher-B")

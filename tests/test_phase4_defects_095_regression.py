@@ -138,6 +138,7 @@ from tests.test_phase4_worker_mediation import (  # noqa: F401
     test_decode_and_render_all_typed_worker_question_purposes_fenced,
     test_relay_worker_question_to_person_routes_strictly_to_person_and_returns_answer_in_zero_lead_turns,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEAM_ID = "team_defects_095"
@@ -382,7 +383,7 @@ async def test_b3_reclaim_after_handback_within_window_emits_distinct_claim_id_a
         team_id=TEAM_ID,
         name="ResearchWorker",
         named_agent_type="researcher",
-        _logger=logging.getLogger("test_b3"),
+        logger=logging.getLogger("test_b3"),
     )
     header = MessageHeader(from_agent_id="lead_b3", response_routing_key="lead_b3")
     meta = MessageMeta(requester_type=RequesterType.AGENT_REQUESTER, is_response_requested=True)
@@ -553,16 +554,7 @@ async def test_b8_heartbeat_and_schedule_occurrence_deterministic_task_id_preven
 
     manager = TaskManager(storage_settings=settings)
     scheduled_pending_calls: list[str] = []
-    agent = SimpleNamespace(
-        id="lead_b8",
-        name="TeamLead",
-        team_id=TEAM_ID,
-        named_agent_type="TeamArchitect",
-        task_manager=manager,
-        _logger=logging.getLogger("test_b8"),
-        _schedule_store=None,
-        _conversation_store=None,
-    )
+    agent = SimpleNamespace(id="lead_b8", name="TeamLead", team_id=TEAM_ID, named_agent_type="TeamArchitect", task_manager=manager, logger=logging.getLogger("test_b8"), stores=AgentStoreRegistry(schedule_store=None, conversation_store=None))
 
     async def _sign_ok(_agent: Any, _meta: Any, _signing: Any) -> bool:
         return True

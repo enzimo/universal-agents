@@ -36,6 +36,7 @@ from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import create_pinned_memory_repository
 from tests.broker_access_support import broker_person_ref, forget_task_context_keys, signed_task_token
 from tests.scheduled_run_support import bind_test_scheduler
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM, PERSON = "team_test", "alice"
 NOW = datetime.now(timezone.utc)
@@ -66,18 +67,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "custom_agents.delegation_runtime._verify_delegation_target",
         AsyncMock(return_value=True),
     )
-    lead = SimpleNamespace(
-        id="agent_lead",
-        name="TeamArchitect",
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=tasks,
-        _schedule_store=schedules,
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        memory_config={},
-        _logger=logging.getLogger("test.memory_review_signing"),
-        _memory_review_task_ttl_seconds=lambda: 600.0,
-    )
+    lead = SimpleNamespace(id="agent_lead", name="TeamArchitect", team_id=TEAM, is_team_lead=True, task_manager=tasks, team_comms=SimpleNamespace(send_message=AsyncMock()), memory_config={}, logger=logging.getLogger("test.memory_review_signing"), _memory_review_task_ttl_seconds=lambda: 600.0, stores=AgentStoreRegistry(schedule_store=schedules))
     yield SimpleNamespace(
         tasks=tasks, schedules=schedules, lead=lead, tmp_path=tmp_path, scheduler=sched.scheduler, verifier=sched.verifier
     )

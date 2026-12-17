@@ -27,6 +27,7 @@ from tests.broker_access_support import (
 )
 from tests.scheduled_run_support import ANN, SCHEDULE_ID, TEAM, build_world
 from tests.test_schedule_final_runs import start_final_run
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 DAILY = 86_400_000
 NAME = "Starship launch check"
@@ -41,11 +42,7 @@ def world(tmp_path, monkeypatch):
 def lead(world):
     from tests.protocol1_work_support import attach_agent_protocol1_work
 
-    manager = SimpleNamespace(
-        id="manager", name="manager", team_id=TEAM, is_team_lead=True, instance_config_path=None,
-        task_manager=world.tasks, _schedule_store=world.store, schedule_maintenance={},
-        team_comms=SimpleNamespace(send_message=AsyncMock()), _logger=logging.getLogger("failure-test"),
-    )
+    manager = SimpleNamespace(id="manager", name="manager", team_id=TEAM, is_team_lead=True, instance_config_path=None, task_manager=world.tasks, schedule_maintenance={}, team_comms=SimpleNamespace(send_message=AsyncMock()), logger=logging.getLogger("failure-test"), stores=AgentStoreRegistry(schedule_store=world.store))
     manager._p1_harness = attach_agent_protocol1_work(manager)
     return manager
 
@@ -121,14 +118,7 @@ def test_a_refused_workflow_answer_is_never_quoted_in_notices(world, work):
         )
     finish(world, task_id, ProgressState.IN_PROGRESS)
     reply = "The second registrar's account ID is still needed."
-    worker = SimpleNamespace(
-        id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type,
-        task_manager=world.tasks, team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(),
-        _conversation_store=None, _conversation_compactor=None, _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None, _logger=logging.getLogger("workflow-refusal"), _strands_agent=None,
-        _custody_release=None,
-    )
+    worker = SimpleNamespace(id=world.worker.id, name="researcher", team_id=TEAM, named_agent_type=world.worker.named_agent_type, task_manager=world.tasks, team_comms=SimpleNamespace(send_message=AsyncMock()), _send_task_error_response=AsyncMock(), _notify_context_after_turn=AsyncMock(), logger=logging.getLogger("workflow-refusal"), _strands_agent=None, _custody_release=None, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None))
     refusal = WorkflowCompletionRefused(
         workflow_id="access_flow_1", task_id=task_id, title="Check domain prices", attempted_answer=reply,
     )

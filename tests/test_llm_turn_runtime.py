@@ -120,7 +120,7 @@ def _vision_agent(instance_root, *, blob_store: Any = None) -> SimpleNamespace:
         supports_image_input=True,
         instance_root=str(instance_root),
         blob_store=blob_store,
-        _logger=_quiet_logger(),
+        logger=_quiet_logger(),
     )
 
 

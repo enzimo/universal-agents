@@ -276,7 +276,7 @@ def test_notify_user_records_scheduled_notification_in_memory(
     agent = _fake_agent(
         config_path, team_comms=team_comms, active_gateway_context=active_context
     )
-    agent._schedule_store = schedule_store
+    agent.stores.schedule_store = schedule_store
     set_agent_ref(agent)
     try:
         result = _notify(

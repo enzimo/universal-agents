@@ -228,7 +228,7 @@ async def test_decision_52_admission_accepts_token_valid_at_stored_at_even_when_
 
     person = broker_people_store().register(agent.team_id, "alice", roles=("member",))
     # Seed a conversation owned by alice so admission also exercises ownership verification.
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv_d52_ok",
         team_id=agent.team_id,
         owner_agent_id=agent.id,
@@ -297,7 +297,7 @@ async def test_decision_52_admission_refuses_token_already_expired_at_stored_at(
     monkeypatch.setattr(agent, "_refresh_self_agent_state", AsyncMock())
 
     person = broker_people_store().register(agent.team_id, "alice", roles=("member",))
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv_d52_expired",
         team_id=agent.team_id,
         owner_agent_id=agent.id,

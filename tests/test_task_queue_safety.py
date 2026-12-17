@@ -187,7 +187,7 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         is_executing=False,
         _running_turns={},
         schedule_workers={},
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),
         turn_executor=SimpleNamespace(
@@ -253,7 +253,7 @@ def notification_agent(manager):
         is_team_lead=True,
         _queue_pressure_notifications=QueuePressureNotifications(),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
     )
 
 

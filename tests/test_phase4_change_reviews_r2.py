@@ -1787,7 +1787,7 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     remote_agent = SimpleNamespace(
         id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=None,
         task_manager=remote_tm, _interrupted_turn_sessions={}, _has_pending_work=False,
-        paused=True, _should_exit=asyncio.Event(),
+        paused=True, should_exit=asyncio.Event(),
     )
     monkeypatch.setattr(change_review_runtime, "change_case_store_for_agent", lambda _a: None)
     await handle_change_review_decision(
@@ -1840,7 +1840,7 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     agent = SimpleNamespace(
         id="lead-1", team_id=TEAM, named_agent_type="TeamLead", storage_settings=env["storage"],
         task_manager=tm, _interrupted_turn_sessions={}, _has_pending_work=False,
-        paused=True, _should_exit=asyncio.Event(),
+        paused=True, should_exit=asyncio.Event(),
     )
     assert await resume_decided_change_reviews(agent, now=100.0) == 1
     assert get_human_interaction_blocker(tm, "root-1") is None

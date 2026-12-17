@@ -257,7 +257,7 @@ def lanes_in_use(agent: Any) -> set[str]:
 async def start_parallel_lanes(agent: Any) -> None:
     """Start a worker for each parallel lane with work waiting, up to the limit (module docstring)."""
 
-    if not agent.task_manager.parallel_lanes_enabled or agent.paused or agent._should_exit.is_set():
+    if not agent.task_manager.parallel_lanes_enabled or agent.paused or agent.should_exit.is_set():
         return
     state: ParallelLanes = agent._parallel_lanes
     now = asyncio.get_running_loop().time()
@@ -278,7 +278,7 @@ async def start_parallel_lanes(agent: Any) -> None:
         in_use = lanes_in_use(agent)
         if lane not in in_use and len(in_use) >= MAX_PARALLEL_LANES:
             state.limited = True
-            agent._logger.info(
+            agent.logger.info(
                 "A parallel request waits: the most parallel lanes run already. "
                 "event=parallel_lane_limit_reached agent_id=%s lane=%s limit=%s",
                 agent.id,
@@ -329,18 +329,18 @@ async def run_parallel_lane(agent: Any, lane: str) -> None:
     try:
         async with agent._execution_lanes.hold(lane):
             try:
-                agent._logger.info(
+                agent.logger.info(
                     "A parallel request's lane started. event=parallel_lane_started agent_id=%s lane=%s",
                     agent.id,
                     lane,
                 )
-                while not (agent.paused or agent._should_exit.is_set()):
+                while not (agent.paused or agent.should_exit.is_set()):
                     try:
                         progressed = await run_lane_step(agent, lane)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
-                        agent._logger.exception(
+                        agent.logger.exception(
                             "A parallel request's lane failed. event=parallel_lane_failed agent_id=%s lane=%s",
                             agent.id,
                             lane,
@@ -384,7 +384,7 @@ def _note_idle_start(agent: Any, lane: str, *, idle: bool) -> None:
     count = state.idle_starts.get(lane, 0) + 1
     state.idle_starts[lane] = count
     if count >= 2 and state.retry_after.get(lane, 0.0) <= asyncio.get_running_loop().time():
-        agent._logger.warning(
+        agent.logger.warning(
             "A parallel lane was started for work it could not do. "
             "event=parallel_lane_started_without_work agent_id=%s lane=%s starts=%s",
             agent.id,
@@ -402,7 +402,7 @@ async def run_lane_step(agent: Any, lane: str) -> bool:
         await agent._resume_interrupted_task_turn(resumable[0])
         return True
     drained = await drain_lane_messages(
-        agent, lane, available=lambda: not (agent.paused or agent._should_exit.is_set())
+        agent, lane, available=lambda: not (agent.paused or agent.should_exit.is_set())
     )
     if drained is False:
         retry_lane_after_failure(agent, lane)
@@ -468,7 +468,7 @@ def strands_parts_for_lane(agent: Any, lane: Optional[str]) -> StrandsParts:
         carried = parts.loaded if parts is not None and not held else None
         parts = agent._new_strands_parts(loaded=carried)
         state.parts[lane] = parts
-        agent._logger.info(
+        agent.logger.info(
             "A parallel lane got its own Strands agent. event=parallel_lane_strands_agent_built agent_id=%s lane=%s",
             agent.id,
             lane,

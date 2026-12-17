@@ -121,6 +121,7 @@ from tests.test_live_message_contract import (
     connect,
     isolated_broker,  # noqa: F401 - pytest fixture
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -388,37 +389,7 @@ async def test_live_step7b_task_stop_reaches_holder_immediately_behind_queued_in
         )
         from unittest.mock import AsyncMock
 
-        worker_agent_stub = SimpleNamespace(
-            id=WORKER1_AGENT_ID,
-            name="Researcher-2",
-            team_id=TEAM,
-            named_agent_type=POOL_TYPE,
-            is_team_lead=False,
-            task_manager=worker_tm,
-            _logger=logging.getLogger("test.live.7b.worker.stop"),
-            _protocol1_control_coordinator=worker_control,
-            _protocol1_custody_coordinator=worker_coord,
-            _team_custody_repository=custody_repo,
-            _protocol1_work_bridge=None,
-            team_comms=None,
-            deferred_inbox=None,
-            _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
-            named_agent_type_queue_map={},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_summary_generator=None,
-            _conversation_artifact_offloader=None,
-            _running_turns={},
-            _active_tasks=set(),
-            _owned_tasks=set(),
-        )
+        worker_agent_stub = SimpleNamespace(id=WORKER1_AGENT_ID, name="Researcher-2", team_id=TEAM, named_agent_type=POOL_TYPE, is_team_lead=False, task_manager=worker_tm, logger=logging.getLogger("test.live.7b.worker.stop"), _protocol1_control_coordinator=worker_control, _protocol1_custody_coordinator=worker_coord, _team_custody_repository=custody_repo, _protocol1_work_bridge=None, team_comms=None, deferred_inbox=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
         lead_replay = Protocol1ReplayLedger(
             StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "lr.db"))),
             receiver_scope=f"lead:{TEAM}",
@@ -870,12 +841,12 @@ async def test_live_step7b_task_steer_guidance_blob_replied_message_hold_and_rel
             is_team_lead=False,
             paused=False,
             main_lane_busy=True,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             _pending_work_task=None,
             _owned_tasks=set(),
             _process_pending_work=lambda: asyncio.sleep(0),
             task_manager=worker_tm,
-            _logger=logging.getLogger("test.live.7b.worker.steer"),
+            logger=logging.getLogger("test.live.7b.worker.steer"),
             _protocol1_control_coordinator=worker_control,
             _team_custody_repository=custody_repo,
             task_steering_config=SimpleNamespace(enabled=True, allow_mid_turn_steering=True),
@@ -1238,7 +1209,7 @@ async def test_live_step7b_lease_loss_handback_and_lead_redispatch_with_reassign
             task_manager=lead_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
             _protocol1_host=lead_host_stub,
-            _logger=logging.getLogger("test.live.7b.lead"),
+            logger=logging.getLogger("test.live.7b.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             _runtime_loop=None,

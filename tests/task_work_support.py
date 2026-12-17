@@ -182,9 +182,9 @@ def attach_fake_access_bridge(agent: Any) -> Any:
                 setattr(agent, "_runtime_loop", _ensure_fake_agent_loop())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "_should_exit"):
+        if not hasattr(agent, "should_exit"):
             try:
-                setattr(agent, "_should_exit", threading.Event())
+                setattr(agent, 'should_exit', threading.Event())
             except (AttributeError, TypeError):
                 pass
         if not hasattr(agent, "_owned_tasks"):
@@ -320,8 +320,8 @@ def with_turn_bookkeeping(agent: A) -> A:
     defaults = {
         "id": "agent-1",
         "_running_turns": {},
-        "_logger": logging.getLogger("tests.turn_agent"),
-        "_should_exit": asyncio.Event(),
+        "logger": logging.getLogger("tests.turn_agent"),
+        "should_exit": asyncio.Event(),
         "_owned_tasks": set(),
     }
     for name, value in defaults.items():

@@ -60,7 +60,7 @@ async def test_only_holder_can_complete_subtask(tmp_path, sender):
         name="Lead",
         team_id="team",
         task_manager=manager,
-        _logger=logging.getLogger(__name__),
+        logger=logging.getLogger(__name__),
         _resume_parent_task_if_ready=AsyncMock(),
         _runtime_coordinator=lambda: SimpleNamespace(replay_event_id=None),
     )
@@ -173,7 +173,7 @@ async def test_stale_claim_cannot_authorize_result_after_custody_moved(tmp_path,
     manager.add_task(Task(task_id="parent", task_type=MessageMetaType.REQUEST), MessageHeader(), MessageMeta(), owner_person_id=None)
     child = Task(task_id="child", parent_task_id="parent", task_type=MessageMetaType.REQUEST)
     manager.add_subtask("parent", child, MessageHeader(), MessageMeta(to_named_agent_type="Worker"))
-    lead = SimpleNamespace(id="lead", team_id="team", task_manager=manager, _logger=logging.getLogger(__name__))
+    lead = SimpleNamespace(id="lead", team_id="team", task_manager=manager, logger=logging.getLogger(__name__))
     record_publication(lead, subtask_id="child", parent_task_id="parent", named_agent_type="Worker", target_agent_name=None, publish_sequence=1)
     delegated_tasks(lead).record_claim(team_id="team", task_id="child", worker_agent_id="old_worker", worker_agent_name="Old worker", claimed_at=datetime.now(timezone.utc))
     worker = TaskManager(db_path=manager._db_path)
@@ -216,7 +216,7 @@ async def test_a_leftover_status_request_in_a_mailbox_is_logged_and_not_answered
 
     agent = SimpleNamespace(
         id="worker_1",
-        _logger=logging.getLogger("test.operational"),
+        logger=logging.getLogger("test.operational"),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     agent._ignore_agent_status = MethodType(UniversalAgent._ignore_agent_status, agent)

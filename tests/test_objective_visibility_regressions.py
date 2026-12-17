@@ -64,7 +64,7 @@ def _team_timer(manager, tasks, team, *, roles: tuple[str, ...] = ("member",)) -
         instruction="Check team work.", delay_seconds=60, objective_id=team.objective_id,
     ))
     assert "error" not in created
-    schedule = get_agent_ref()._schedule_store.get_scheduled_message(created["schedule_id"])
+    schedule = get_agent_ref().stores.schedule_store.get_scheduled_message(created["schedule_id"])
     meta = schedule.payload_meta.model_copy(deep=True)
     meta.gateway_context.task_context = signed_task_token(
         "usr_admin", team_id="team_1", roles=roles, root_task_id="demoted_timer_run",

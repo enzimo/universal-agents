@@ -76,6 +76,7 @@ from tests.test_protocol1_durable_receiver import (
     _FakeJetStreamMsg,
     _build_trust_and_hosts,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 PERSON_REF_UNKNOWN = "p-ZzYyXxWwVvUuTtSsRrQqPp"
@@ -1089,7 +1090,7 @@ def test_agent_process_host_starts_and_stops_work_bridge_with_session(tmp_path: 
             team=TEAM,
         )
         host.loop = asyncio.get_running_loop()
-        host._stop = asyncio.Event()
+        host.stop_event = asyncio.Event()
         host.host = SimpleNamespace(live=SimpleNamespace())
         agent = SimpleNamespace(id="lead_1", name="TeamLead")
         hosted = _HostedAgent(agent=agent, agent_type="TeamLead", definition="d" * 64)
@@ -1516,7 +1517,7 @@ def test_c31_work_bridge_runs_handlers_and_ready_on_agent_loop_and_stops_on_drai
             drain_agent=drain_agent,
         )
         host.loop = host_loop
-        host._stop = asyncio.Event()
+        host.stop_event = asyncio.Event()
         host.host = SimpleNamespace(
             live=lead_live,
             identity=lead_id,
@@ -2134,7 +2135,7 @@ def test_c40_outbound_routes_real_gateway_queue_preserves_reply_edge_and_routes_
         instance_config_path=str(cfg_path),
         _protocol1_work_bridge=mock_bridge,
         _protocol1_default_edge="web",
-        _logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
+        logger=SimpleNamespace(warning=lambda *a, **kw: None, info=lambda *a, **kw: None),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(custody_token=2)),
         team_comms=SimpleNamespace(send_message=legacy_send),
     )
@@ -2577,7 +2578,7 @@ async def test_c42_replacement_lead_drains_gone_lead_protocol1_inbox_after_start
             last_seen_at=stale_seen,
         )
     )
-    replacement_lead._agent_state_store = state_store
+    replacement_lead.stores.agent_state_store = state_store
 
     try:
         await recover_runtime_after_restart(replacement_lead)
@@ -2920,7 +2921,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         is_team_lead=True,
         task_manager=task_manager,
         deferred_inbox=deferred_inbox,
-        _logger=logging.getLogger("test.f3"),
+        logger=logging.getLogger("test.f3"),
     )
     fake_host = SimpleNamespace(
         team=TEAM,
@@ -3030,7 +3031,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         is_team_lead=False,
         task_manager=task_manager,
         deferred_inbox=deferred_inbox,
-        _logger=logging.getLogger("test.f3.worker"),
+        logger=logging.getLogger("test.f3.worker"),
     )
     worker_host_stub = SimpleNamespace(
         team=TEAM,
@@ -3115,13 +3116,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
 
     # 8. Defense-in-depth: _handle_task_query_for_parent discards AGENT_REQUESTER response on a USER_REQUESTER task.
     before_queries = len(task_manager.get_task_queries("task_owner_root_1"))
-    fake_runtime_agent = SimpleNamespace(
-        id="lead",
-        task_manager=task_manager,
-        _conversation_store=None,
-        _logger=logging.getLogger("test.f3.runtime"),
-        _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False),
-    )
+    fake_runtime_agent = SimpleNamespace(id="lead", task_manager=task_manager, logger=logging.getLogger("test.f3.runtime"), _runtime_coordinator=lambda: SimpleNamespace(defer_envelope_if_blocked=lambda **_kw: False), stores=AgentStoreRegistry(conversation_store=None))
     await _handle_task_query_for_parent(
         fake_runtime_agent,
         task_query_msg=TaskQuery(
@@ -3469,7 +3464,7 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
             last_seen_at=stale_ts,
         )
     )
-    lead_agent._agent_state_store = state_store
+    lead_agent.stores.agent_state_store = state_store
     assert "lead_old" in bridge.active_gone_agent_drains()
     assert prune_departed_agent_rows(lead_agent, now=clock.now) == 0
     assert any(s.self_id == "lead_old" for s in state_store.query({"team_id": TEAM}))
@@ -3873,7 +3868,7 @@ async def test_send_task_cancel_response_routes_through_protocol1_work_bridge() 
         team_comms=_FakeComms(),
         named_agent_type_queue_map={},
         _agent_id_by_name={},
-        _logger=logging.getLogger("test.cancel"),
+        logger=logging.getLogger("test.cancel"),
         instance_config_path=None,
     )
 
@@ -4155,7 +4150,7 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
                 last_seen_at=stale_ts,
             )
         )
-        lead_agent._agent_state_store = state_store
+        lead_agent.stores.agent_state_store = state_store
         assert prune_departed_agent_rows(lead_agent, now=clock.now) == 1
         assert not any(s.self_id == old_unowned for s in state_store.query({"team_id": TEAM}))
 

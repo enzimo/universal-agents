@@ -170,7 +170,7 @@ def build_internal_improvement_schedule(agent: Any) -> Optional[ScheduledMessage
 
     interval_seconds = _review_interval_seconds(agent)
     if interval_seconds <= 0:
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Internal improvement schedule installation is disabled by interval=%s. "
             "event=internal_improvement_schedule_disabled",
             agent.id,
@@ -258,16 +258,16 @@ def ensure_internal_improvement_schedule_for_manager(
         agent._internal_improvement_schedule_ensured = True
         return False
 
-    store = getattr(agent, "_schedule_store", None)
-    if store is None and callable(getattr(agent, "_ensure_schedule_store", None)):
+    store = agent.stores.schedule_store
+    if store is None and callable(agent.ensure_schedule_store):
         try:
-            store = agent._ensure_schedule_store()
+            store = agent.ensure_schedule_store()
         except Exception as exc:
             agent._internal_improvement_schedule_ensured = False
             agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
                 0.0, float(retry_interval_seconds)
             )
-            agent._logger.warning(
+            agent.logger.warning(
                 "[%s] Failed to initialize schedule store while ensuring internal improvement schedule %s; will retry. "
                 "event=internal_improvement_schedule_ensure_failed error=%s",
                 getattr(agent, "id", "unknown"),
@@ -280,7 +280,7 @@ def ensure_internal_improvement_schedule_for_manager(
         agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
             0.0, float(retry_interval_seconds)
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Skipped internal improvement schedule %s installation because no schedule store is attached; will retry. "
             "event=internal_improvement_schedule_store_missing",
             getattr(agent, "id", "unknown"),
@@ -300,7 +300,7 @@ def ensure_internal_improvement_schedule_for_manager(
         agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
             0.0, float(retry_interval_seconds)
         )
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Failed to install internal improvement schedule %s due to database error; will retry. "
             "event=internal_improvement_schedule_ensure_failed error=%s",
             getattr(agent, "id", "unknown"),
@@ -311,7 +311,7 @@ def ensure_internal_improvement_schedule_for_manager(
 
     if ensured is True:
         agent._internal_improvement_schedule_ensured = True
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Installed internal improvement schedule %s once. Next fire at %s. "
             "event=internal_improvement_schedule_ensured",
             getattr(agent, "id", "unknown"),
@@ -324,7 +324,7 @@ def ensure_internal_improvement_schedule_for_manager(
         return True
     if ensured is False:
         agent._internal_improvement_schedule_ensured = True
-        agent._logger.info(
+        agent.logger.info(
             "[%s] Internal improvement schedule %s already exists; preserved persisted state. "
             "event=internal_improvement_schedule_preserved",
             getattr(agent, "id", "unknown"),
@@ -337,7 +337,7 @@ def ensure_internal_improvement_schedule_for_manager(
     agent._internal_improvement_schedule_next_retry_at = time.monotonic() + max(
         0.0, float(retry_interval_seconds)
     )
-    agent._logger.warning(
+    agent.logger.warning(
         "[%s] Internal improvement schedule %s installation failed (database returned None); will retry on next scheduler pass. "
         "event=internal_improvement_schedule_ensure_failed",
         getattr(agent, "id", "unknown"),
@@ -384,7 +384,7 @@ def prepare_internal_improvement_schedule_for_manager(
         not getattr(agent, "is_team_lead", False)
         or getattr(agent, "named_agent_type", None) != TEAM_ARCHITECT_AGENT_TYPE
     ):
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Rejected internal improvement schedule %s because only TeamArchitect may own it. "
             "event=internal_improvement_schedule_owner_rejected",
             agent.id,
@@ -410,7 +410,7 @@ def prepare_internal_improvement_schedule_for_manager(
         or payload_meta is None
         or payload_meta.to_named_agent_type != INTERNAL_IMPROVEMENT_AGENT_TYPE
     ):
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Rejected malformed internal improvement schedule request. "
             "event=internal_improvement_schedule_invalid received_id=%s expected_id=%s "
             "received_name=%s expected_name=%s install_mode=%s",
@@ -436,7 +436,7 @@ def prepare_internal_improvement_schedule_for_manager(
     # copy of the team's people (access_control.people_directory), so a
     # schedule created here after the gateway's last refresh works at once.
     if canonical_user_id is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Installing internal improvement schedule %s without a registered bootstrap owner; "
             "the timer cannot start an InternalImprovementAgent when none is running. "
             "event=internal_improvement_schedule_owner_context_missing",
@@ -483,7 +483,7 @@ async def enqueue_internal_improvement_job(
     """Ensure one worker is live and dispatch one idempotent maintenance occurrence."""
 
     if not getattr(agent, "is_team_lead", False):
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Refusing to dispatch manager-owned internal improvement schedule %s from a non-lead.",
             agent.id,
             schedule_id,
@@ -506,7 +506,7 @@ async def enqueue_internal_improvement_job(
         db_retention_sentence,
     ) = await trusted_cleanups_for_occurrence(agent, schedule_id, occurrence_key)
     if not await ensure_maintenance_worker(agent, scheduled_message, occurrence_key):
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Could not verify or start an InternalImprovementAgent for schedule %s. "
             "occurrence_key=%s routing_key=%s",
             agent.id,
@@ -595,7 +595,7 @@ async def enqueue_internal_improvement_job(
 
         await send_agent_outbound(agent, message=envelope, routing_key=routing_key)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Failed to dispatch internal improvement occurrence %s for schedule %s. "
             "event=internal_improvement_dispatch_failed",
             agent.id,
@@ -604,7 +604,7 @@ async def enqueue_internal_improvement_job(
         )
         return False
 
-    agent._logger.info(
+    agent.logger.info(
         "[%s] Dispatched internal improvement occurrence %s for schedule %s to %s. "
         "event=internal_improvement_dispatched",
         agent.id,
@@ -693,7 +693,7 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
                 retention_days=int(getattr(agent, "output_retention_days", 0) or 0),
             )
         except OSError:
-            agent._logger.exception(
+            agent.logger.exception(
                 "[%s] The record of the saved tool output cleanup could not be started. "
                 "event=output_retention_record_failed",
                 agent.id,
@@ -705,7 +705,7 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
                 group_days=group_days,
             )
         except OSError:
-            agent._logger.exception(
+            agent.logger.exception(
                 "[%s] The record of the manager database row retention cleanup could not be started. "
                 "event=row_retention_record_failed",
                 agent.id,
@@ -714,7 +714,7 @@ def note_trusted_cleanups_at_start(agent: Any) -> None:
     output_days = int(getattr(agent, "output_retention_days", 0) or 0)
     row_retention_enabled = any(days > 0 for days in group_days.values())
     if _review_interval_seconds(agent) <= 0 and (scratch_days > 0 or output_days > 0 or row_retention_enabled):
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] The internal-improvement maintenance schedule is turned off, so old scratch files, saved "
             "tool outputs, and manager database rows are never deleted. event=retention_cleanup_off "
             "reason=maintenance_schedule_off scratch_retention_days=%s output_retention_days=%s",
@@ -739,7 +739,7 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
     )
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Scratch cleanup did not run because this runtime has no instance folder layout. "
             "event=scratch_prune_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -751,7 +751,7 @@ async def prune_scratch_for_maintenance(agent: Any, schedule_id: str) -> str:
             prune_scratch_folders, layout.workspaces_dir, retention_days=retention_days
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Scratch cleanup failed. event=scratch_prune_failed schedule_id=%s workspaces_dir=%s",
             agent.id,
             schedule_id,
@@ -771,7 +771,7 @@ async def prune_python_envs_for_maintenance(agent: Any, schedule_id: str) -> str
 
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "Python environment cleanup needs an instance layout. event=python_env_prune_failed schedule_id=%s",
             schedule_id,
         )
@@ -779,7 +779,7 @@ async def prune_python_envs_for_maintenance(agent: Any, schedule_id: str) -> str
     try:
         removed = await asyncio.to_thread(prune_request_environments, layout)
     except Exception:
-        agent._logger.exception("Python environment cleanup failed. event=python_env_prune_failed schedule_id=%s", schedule_id)
+        agent.logger.exception("Python environment cleanup failed. event=python_env_prune_failed schedule_id=%s", schedule_id)
         return "Python environment cleanup failed before this review; report event=python_env_prune_failed to TeamArchitect."
     return f"Trusted maintenance removed {removed} request-default Python environments unused for 7 days. Named environments were kept."
 
@@ -799,7 +799,7 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
     )
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Saved tool output cleanup did not run because this runtime has no instance folder layout. "
             "event=output_retention_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -811,11 +811,11 @@ async def remove_old_outputs_for_maintenance(agent: Any, schedule_id: str) -> st
             remove_old_outputs_and_record,
             layout,
             retention_days=retention_days,
-            conversation_records=getattr(agent, "_conversation_store", None),
+            conversation_records=agent.stores.conversation_store,
             notify_grace=lambda result: tell_administrators_of_grace_period(agent, result),
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Saved tool output cleanup failed. event=output_retention_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -841,7 +841,7 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
         retention_days = 0
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Context debug dump cleanup did not run because this runtime has no instance folder layout. "
             "event=context_dump_prune_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -853,10 +853,10 @@ async def prune_context_dumps_for_maintenance(agent: Any, schedule_id: str) -> s
             prune_context_dumps,
             layout.diagnostics_dir / "context_dumps",
             retention_days=retention_days,
-            logger=agent._logger,
+            logger=agent.logger,
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Context debug dump cleanup failed. event=context_dump_prune_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -875,7 +875,7 @@ async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: s
 
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Skill-installation staging cleanup did not run because this runtime has no instance folder layout. "
             "event=skill_staging_prune_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -891,7 +891,7 @@ async def prune_expired_skill_staging_for_maintenance(agent: Any, schedule_id: s
             layout.skill_installation_dir,
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Skill-installation staging cleanup failed. event=skill_staging_prune_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -910,7 +910,7 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
 
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Team-import review cleanup did not run because this runtime has no instance folder layout. "
             "event=team_import_review_prune_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -923,7 +923,7 @@ async def prune_team_import_reviews_for_maintenance(agent: Any, schedule_id: str
     try:
         result = await asyncio.to_thread(prune_finished_team_import_reviews, layout)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Team-import review cleanup failed. event=team_import_review_prune_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -942,7 +942,7 @@ async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> s
 
     layout = current_instance_layout(agent)
     if layout is None:
-        agent._logger.warning(
+        agent.logger.warning(
             "[%s] Manager database row retention did not run because this runtime has no instance folder layout. "
             "event=store_retention_skipped reason=no_instance_layout schedule_id=%s",
             agent.id,
@@ -976,7 +976,7 @@ async def prune_database_rows_for_maintenance(agent: Any, schedule_id: str) -> s
             ),
         )
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] Manager database row retention failed. event=store_retention_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -1043,7 +1043,7 @@ async def check_schedules_for_maintenance(agent: Any, schedule_id: str) -> str:
     try:
         return await check_schedules(agent)
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "[%s] The stale-schedule check failed. event=stale_schedule_check_failed schedule_id=%s",
             agent.id,
             schedule_id,
@@ -1084,12 +1084,12 @@ async def ensure_maintenance_worker(agent: Any, schedule: ScheduledMessage, occu
         idle_ttl_seconds=launcher.default_idle_ttl(INTERNAL_IMPROVEMENT_AGENT_TYPE),
     )
     if result.status not in {"ready", "starting", "waiting"}:
-        agent._logger.warning(
+        agent.logger.warning(
             "Maintenance worker could not start. event=internal_improvement_launch_blocked schedule_id=%s reason=%s",
             schedule.schedule_id, result.reason,
         )
         return False
-    agent._logger.info(
+    agent.logger.info(
         "A maintenance worker was started; the occurrence waits in its type's queue for it. "
         "event=internal_improvement_worker_started schedule_id=%s launch_status=%s",
         schedule.schedule_id, result.status,

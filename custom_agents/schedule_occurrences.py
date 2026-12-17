@@ -80,7 +80,7 @@ def prepare_occurrence(
         raise ValueError(
             f"Could not derive scheduled occurrence task_id for schedule {schedule.schedule_id!r}"
         )
-    binding = agent._schedule_store.worker_records.get_binding(
+    binding = agent.stores.schedule_store.worker_records.get_binding(
         schedule.schedule_id, team_id=agent.team_id, active=True
     )
     definition = binding.definition_digest if binding else ""
@@ -106,7 +106,7 @@ def trusted_execution_scope(
     """Never infer schedule authority from model-authored message metadata."""
     if not task_id:
         return None
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     if store is None:
         return None
     record = store.worker_records.for_task(task_id, agent.team_id)

@@ -61,12 +61,14 @@ def refresh_team_endpoint(agent: Any) -> bool:
     current = str(getattr(agent, "litellm_api_base", "") or "")
     if saved.rstrip("/") == current.rstrip("/"):
         return False
+    previous_store_llm = agent.stores.snapshot_llm_components()
     previous_references = {name: getattr(agent, name, None) for name in RUNTIME_LLM_REFERENCES}
     agent.litellm_api_base = saved
     try:
         agent._rebuild_runtime_llm_components()
     except Exception:
         agent.litellm_api_base = current
+        agent.stores.restore_llm_components(previous_store_llm)
         for name, value in previous_references.items():
             setattr(agent, name, value)
         logger.exception(

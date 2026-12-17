@@ -100,7 +100,7 @@ async def test_a_slow_worker_with_a_stale_heartbeat_keeps_its_work(lead):
     """Takeover used to trust a 30-second heartbeat alone."""
     launch_record(lead, AgentLaunchState.READY, agent_id="agent_slow")
     lead._local_team_runtime.inspect_launch = lambda record: "ready"
-    lead._agent_state_store = None
+    lead.stores.agent_state_store = None
     assert await gone_owner_ids(lead, ["agent_slow"], purpose=TEST) == []
     lead._local_team_runtime.inspect_launch = lambda record: "absent"
     assert await gone_owner_ids(lead, ["agent_slow"], purpose=TEST) == ["agent_slow"]

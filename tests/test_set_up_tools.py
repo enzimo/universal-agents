@@ -37,6 +37,7 @@ from custom_agents.access_workflows import workflow_service_for
 from custom_agents.task_human_interaction_blockers import get_human_interaction_blocker, answer_held
 from custom_agents import tool_setup_run_runtime
 from custom_agents.runtime_recovery import recover_runtime_after_restart
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.task_manager import TaskManager
 from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
@@ -352,7 +353,7 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
             "_interrupted_turn_sessions": {},
             "_pending_interrupt_responses": {},
             "_pending_work_task": None,
-            "_logger": logging.getLogger("test.set_up_tools.restart"),
+            "logger": logging.getLogger("test.set_up_tools.restart"),
             # What restart recovery reads (runtime_recovery.recover_runtime_after_restart).
             "deferred_inbox": SimpleNamespace(
                 stored_team_id=AsyncMock(return_value=None),
@@ -360,7 +361,7 @@ def _restarted(lead, tmp_path: Path) -> SimpleNamespace:
                 restore=AsyncMock(return_value=False),
             ),
             "same_role_runtime_takeover_enabled": False,
-            "_agent_state_store": None,
+            "stores": AgentStoreRegistry(agent_state_store=None),
             "_recovery_retry_deadline_seconds": lambda: 900.0,
             "_parse_iso_timestamp": lambda value: datetime.fromisoformat(value) if value else None,
         }

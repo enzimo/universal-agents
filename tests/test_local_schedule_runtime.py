@@ -33,26 +33,26 @@ def ship(lead, name: str = "Worker") -> None:
 
 def memory_timer(lead):
     ship(lead, "MemReviewAgent")
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     schedule.enabled = True
     schedule.management_class = ScheduleManagementClass.SYSTEM
     schedule.system_schedule_kind = SystemScheduleKind.MEMORY_REVIEW_COREMEM
     schedule.schedule_name = "memory_review:coremem:instance"
     schedule.claim_named_agent_type = "TeamArchitect"
-    lead._schedule_store.add(schedule)
+    lead.stores.schedule_store.add(schedule)
     return schedule
 
 
 def curator_timer(lead, *, claim: str = CURATOR_AGENT_TYPE):
     """The owner's timer of a new per-person kind (tests/system_schedule_kind_support.py)."""
     ship(lead, CURATOR_AGENT_TYPE)
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     schedule.enabled = True
     schedule.management_class = ScheduleManagementClass.SYSTEM
     schedule.system_schedule_kind = STAND_IN_KIND
     schedule.schedule_name = "knowledge_review:person:instance:owner"
     schedule.claim_named_agent_type = claim
-    lead._schedule_store.add(schedule)
+    lead.stores.schedule_store.add(schedule)
     return schedule
 
 
@@ -73,9 +73,9 @@ def test_a_new_per_person_kind_runs_on_its_own_on_demand_worker(lead, tmp_path, 
     schedule = curator_timer(lead)
 
     assert install_schedule_default(lead, schedule)
-    binding = lead._schedule_store.worker_records.get_binding("job", team_id="team")
+    binding = lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
     assert (binding.target_agent_type, binding.authority_mode) == (CURATOR_AGENT_TYPE, "runtime_default")
-    assignment = _schedule_worker_assignment(lead._schedule_store, schedule, "owner")
+    assignment = _schedule_worker_assignment(lead.stores.schedule_store, schedule, "owner")
     assert (assignment.review_agent_type, assignment.upgrade_required) == (CURATOR_AGENT_TYPE, False)
 
     set_agent_ref(lead)
@@ -93,20 +93,20 @@ def test_a_new_per_person_kind_runs_on_its_own_on_demand_worker(lead, tmp_path, 
     assert staged["status"] == "approval_required"
     applied = SystemScheduleChangeService(lead).apply(staged["change_id"], agreement())
     assert applied["configured"] is True
-    saved = lead._schedule_store.worker_records.get_binding("job", team_id="team")
+    saved = lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
     assert (saved.target_agent_type, saved.policy.rules) == (CURATOR_AGENT_TYPE, {"claim_wait_seconds": 5})
 
 
 @pytest.mark.asyncio
 async def test_current_deny_stops_default_start(lead):
     ship(lead)
-    lead._schedule_store.set_enabled("job", True)
-    install_schedule_default(lead, lead._schedule_store.get_scheduled_message("job"))
+    lead.stores.schedule_store.set_enabled("job", True)
+    install_schedule_default(lead, lead.stores.schedule_store.get_scheduled_message("job"))
     get_config().get("agent.schedule_workers")["denied_agent_types"] = ["Worker"]
     await ScheduleWorkerController(lead).reconcile()
     assert not lead.starts
     assert (
-        lead._schedule_store.worker_records.get_binding(
+        lead.stores.schedule_store.worker_records.get_binding(
             "job", team_id="team"
         ).blocked_reason
         == "agent_type_disallowed"
@@ -120,8 +120,8 @@ async def test_default_revoked_during_start_cannot_become_ready(lead):
     from storage.agent_launch_repository import LaunchConflict
 
     ship(lead)
-    lead._schedule_store.set_enabled("job", True)
-    install_schedule_default(lead, lead._schedule_store.get_scheduled_message("job"))
+    lead.stores.schedule_store.set_enabled("job", True)
+    install_schedule_default(lead, lead.stores.schedule_store.get_scheduled_message("job"))
     await ScheduleWorkerController(lead).reconcile()
     launch = lead.starts[0]
     worker = SimpleNamespace(
@@ -138,19 +138,19 @@ def test_system_worker_binding_cannot_bypass_exact_schedule_permission(lead):
 
     memory_timer(lead)
     apply_local_schedule_upgrade(lead)
-    binding = lead._schedule_store.worker_records.get_binding("job", team_id="team")
-    schedule = lead._schedule_store.get_scheduled_message("job")
+    binding = lead.stores.schedule_store.worker_records.get_binding("job", team_id="team")
+    schedule = lead.stores.schedule_store.get_scheduled_message("job")
     with pytest.raises(
         (PermissionError, ValueError, ScheduleWorkerConflict),
         match="System-managed schedule",
     ):
-        lead._schedule_store.worker_records.configure(
+        lead.stores.schedule_store.worker_records.configure(
             binding.model_copy(update={"revision": 2}),
             schedule,
             expected_revision=1,
             expected_control_digest=schedule_control_state_digest(schedule),
         )
     assert (
-        lead._schedule_store.worker_records.get_binding("job", team_id="team").revision
+        lead.stores.schedule_store.worker_records.get_binding("job", team_id="team").revision
         == 1
     )

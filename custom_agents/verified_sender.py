@@ -779,7 +779,7 @@ def build_verified_sender_line_for_agent(
 ) -> str:
     """Resolve and format the verified sender line using the live agent's stores and TeamViewReader."""
 
-    active_logger = getattr(agent, "_logger", None) or _LOGGER
+    active_logger = agent.logger or _LOGGER
     team_id = str(getattr(agent, "team_id", "") or "").strip() or None
     agent_id = str(getattr(agent, "id", "") or "").strip() or None
     is_lead = bool(getattr(agent, "is_team_lead", False))
@@ -955,7 +955,7 @@ def ensure_agent_identity_and_topology_prompt(agent: Any, base_prompt: str) -> s
     was passed directly.
     """
 
-    active_logger = getattr(agent, "_logger", None) or _LOGGER
+    active_logger = agent.logger or _LOGGER
     agent_id = str(getattr(agent, "id", "") or "").strip() or "unknown"
     display_name = str(getattr(agent, "name", "") or "").strip() or agent_id
     agent_type = str(getattr(agent, "named_agent_type", "") or "").strip() or (

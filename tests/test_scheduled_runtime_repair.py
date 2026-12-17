@@ -28,8 +28,8 @@ async def test_provider_retry_cannot_be_claimed_by_sibling_worker(tmp_path):
     agent = _FakeAgent()
     agent.named_agent_type = "WebResearchAgent"
     agent.instance_timezone = "UTC"
-    agent._schedule_store = ScheduleStore(db_path=str(tmp_path / "timers.db"))
-    agent._ensure_schedule_store = lambda: agent._schedule_store
+    agent.stores.schedule_store = ScheduleStore(db_path=str(tmp_path / "timers.db"))
+    agent.ensure_schedule_store = lambda: agent.stores.schedule_store
     info = SimpleNamespace(
         task=Task(task_id="paused_task", task_type=MessageMetaType.REQUEST),
         header=MessageHeader(from_agent_id="requester"),
@@ -38,11 +38,11 @@ async def test_provider_retry_cannot_be_claimed_by_sibling_worker(tmp_path):
     schedule = await UniversalAgent._schedule_provider_cooldown_retry(
         agent, task_info=info, retry_at=datetime.now(timezone.utc) - timedelta(seconds=1)
     )
-    assert agent._schedule_store.claim_next_due(
+    assert agent.stores.schedule_store.claim_next_due(
         claimer_agent_id="sibling_worker", claimer_named_agent_type=agent.named_agent_type,
         claimer_team_id=agent.team_id,
     ) is None
-    claimed = agent._schedule_store.claim_next_due(
+    claimed = agent.stores.schedule_store.claim_next_due(
         claimer_agent_id=agent.id, claimer_named_agent_type=agent.named_agent_type,
         claimer_team_id=agent.team_id,
     )

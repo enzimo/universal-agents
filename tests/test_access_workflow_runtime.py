@@ -75,7 +75,7 @@ def lead(tmp_path: Path):
     agent.mid_turn_steering = {}
     agent._agent_id_by_name = {}
     agent.named_agent_type_queue_map = {}
-    agent._logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
+    agent.logger = SimpleNamespace(warning=lambda *a, **k: None, info=lambda *a, **k: None)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock())
     return agent
 

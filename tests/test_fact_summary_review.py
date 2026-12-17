@@ -91,6 +91,7 @@ from storage.sqlite_connection import connect_sqlite
 from tests.change_approval_support import SignedTaskManager, use_signed_contexts
 from tests.memory_support import SYSTEM_MEMORY_WRITER
 from tests.task_work_support import set_agent_ref
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team_example"
 PERSON_A = "user_alpha"
@@ -181,17 +182,7 @@ def _reviewer_agent(
     person_id: str = PERSON_A,
 ) -> SimpleNamespace:
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
-    return SimpleNamespace(
-        id="memreview_worker_1",
-        team_id=TEAM,
-        named_agent_type="MemReviewAgent",
-        _memory_review_store=review_store,
-        _pinned_memory_repository=pinned_repo,
-        _conversation_store=None,
-        memory_config={},
-        task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage),
-        authorization_config={"enabled": False},
-    )
+    return SimpleNamespace(id="memreview_worker_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, task_manager=SignedTaskManager(team_id=TEAM, person_id=person_id, storage_settings=storage), authorization_config={"enabled": False}, stores=AgentStoreRegistry(memory_review_store=review_store, pinned_memory_repository=pinned_repo, conversation_store=None))
 
 
 def _enqueue_summary(
@@ -320,7 +311,7 @@ def _dummy_lead_agent(sent: list[dict[str, object]], *, logger_name: str = "test
         named_agent_type="TeamArchitect",
         named_agent_type_queue_map={},
         memory_config={},
-        _logger=logging.getLogger(logger_name),
+        logger=logging.getLogger(logger_name),
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=lambda **kwargs: sent.append(kwargs))),
     )
     dummy_lead._memory_review_task_ttl_seconds = lambda: UniversalAgent._memory_review_task_ttl_seconds(dummy_lead)
@@ -816,16 +807,7 @@ def test_dispatch_and_scheduled_pickup_for_fact_summary_jobs(
     assert 'notify_user(target=' not in prompt
 
     # 2. Verify stale-conversation scheduled review picks up PERSON_A's pending fact_summary job only (not PERSON_B's).
-    reviewer_for_schedule = SimpleNamespace(
-        id="memreview_sched_1",
-        team_id=TEAM,
-        named_agent_type="MemReviewAgent",
-        memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=None,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_schedule_pickup"),
-    )
+    reviewer_for_schedule = SimpleNamespace(id="memreview_sched_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_schedule_pickup"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=None, pinned_memory_repository=pinned_repo))
     scheduled_msg = ScheduledMessage(
         schedule_id="sched_stale_alpha",
         schedule_name=f"{STALE_CONVERSATION_SCHEDULE_NAME_PREFIX}_{PERSON_A}",
@@ -1303,16 +1285,7 @@ def test_memory_review_turns_are_excluded_from_compaction_epochs_and_history_too
     storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": db_path}})
     task_mgr = SignedTaskManager(person_id=PERSON_A, team_id=TEAM, storage_settings=storage)
     task_mgr.operations_runtime = SimpleNamespace(run_sync=lambda fn, *args, **kwargs: fn(*args, **kwargs))
-    lead_agent = SimpleNamespace(
-        id="lead_1",
-        name="TeamArchitect",
-        named_agent_type="TeamArchitect",
-        team_id=TEAM,
-        task_manager=task_mgr,
-        _conversation_store=store,
-        _conversation_compactor=compactor,
-        _logger=logging.getLogger("test_c22_tools"),
-    )
+    lead_agent = SimpleNamespace(id="lead_1", name="TeamArchitect", named_agent_type="TeamArchitect", team_id=TEAM, task_manager=task_mgr, logger=logging.getLogger("test_c22_tools"), stores=AgentStoreRegistry(conversation_store=store, conversation_compactor=compactor))
     set_agent_ref(lead_agent)
     try:
         summary_payload = json.loads(get_conversation_summary(conversation_id=conv_id))
@@ -1420,16 +1393,7 @@ def test_unresolved_fact_summary_and_conversation_window_jobs_fail_at_pickup_cap
         payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
         interval_ms=3_600_000,
     )
-    fake_mem = SimpleNamespace(
-        id="mem_1",
-        team_id=TEAM,
-        named_agent_type="MemReviewAgent",
-        memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=conv_store,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_f1_pickup"),
-    )
+    fake_mem = SimpleNamespace(id="mem_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_f1_pickup"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=conv_store, pinned_memory_repository=pinned_repo))
 
     fs_picked: list[bool] = []
     cw_picked: list[bool] = []
@@ -1612,7 +1576,7 @@ def test_protocol1_bridge_dispatch_for_fact_summary_and_conversation_window(
         named_agent_type_queue_map={"MemReviewAgent": f"{TEAM}_MemReviewAgent"},
         user_name_postfix="user",
         memory_config={},
-        _logger=logging.getLogger("test_p1_bridge"),
+        logger=logging.getLogger("test_p1_bridge"),
         _protocol1_work_bridge=SimpleNamespace(send_delegated_task_request=_fake_send_delegated),
         _protocol1_host=None,
         team_comms=SimpleNamespace(send_message=AsyncMock(side_effect=AssertionError("legacy send used"))),
@@ -2203,7 +2167,7 @@ def test_protocol1_memory_review_closes_custody_and_team_lead_accepts_quietly(
         named_agent_type="TeamArchitect",
         task_manager=lead_tm,
         deferred_inbox=lead_inbox,
-        _logger=lead_logger,
+        logger=lead_logger,
     )
     lead_host = SimpleNamespace(
         team=P1_TEAM,
@@ -2374,16 +2338,7 @@ def test_expired_claimed_review_jobs_fail_at_pickup_cap_over_ticks(
         payload_meta=MessageMeta(gateway_context=GatewayContext(canonical_user_id=PERSON_A)),
         interval_ms=3_600_000,
     )
-    fake_mem = SimpleNamespace(
-        id="mem_1",
-        team_id=TEAM,
-        named_agent_type="MemReviewAgent",
-        memory_config={},
-        _memory_review_store=review_store,
-        _conversation_store=conv_store,
-        _pinned_memory_repository=pinned_repo,
-        _logger=logging.getLogger("test_f1_expired_claim"),
-    )
+    fake_mem = SimpleNamespace(id="mem_1", team_id=TEAM, named_agent_type="MemReviewAgent", memory_config={}, logger=logging.getLogger("test_f1_expired_claim"), stores=AgentStoreRegistry(memory_review_store=review_store, conversation_store=conv_store, pinned_memory_repository=pinned_repo))
 
     fs_picked: list[bool] = []
     cw_picked: list[bool] = []

@@ -584,7 +584,7 @@ def test_start_isolated_recovery_logs_and_reports_refused_checkpoint_install(
         named_agent_type="TeamArchitect",
         schedule_store=schedule_store,
     )
-    agent._logger = logging.getLogger("test.isolated_recovery_refusal")
+    agent.logger = logging.getLogger("test.isolated_recovery_refusal")
     set_agent_ref(agent)
 
     with caplog.at_level(logging.WARNING, logger="test.isolated_recovery_refusal"):

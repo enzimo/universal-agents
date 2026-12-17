@@ -87,7 +87,7 @@ def _append_turn(store, *, conversation: str, task_id: str, problem: str, answer
 
 
 def _seed_conversation(agent, label: str) -> str:
-    store = agent._conversation_store
+    store = agent.stores.conversation_store
     conversation = f"conversation-{label}"
     store.ensure_thread(
         conversation_id=conversation, team_id=agent.team_id, owner_agent_id=agent.id,
@@ -112,7 +112,7 @@ def _seed_conversation(agent, label: str) -> str:
 def _add_request(agent, task_id: str, *, label: str, parallel: bool) -> None:
     conversation = f"conversation-{label}"
     problem = f"REQUEST_ONLY_{task_id}"
-    _append_turn(agent._conversation_store, conversation=conversation, task_id=task_id, problem=problem)
+    _append_turn(agent.stores.conversation_store, conversation=conversation, task_id=task_id, problem=problem)
     assert agent.task_manager.add_task(
         Task(task_id=task_id, task_type=MessageMetaType.REQUEST, problem_statement=problem),
         MessageHeader(from_agent_id="gateway", response_routing_key="user_reply"),
@@ -149,7 +149,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
     agent.tools = [get_context_status]
     agent.tool_filter = {"tool_presentation": "full_definitions"}
     agent._strands_model = model
-    agent._conversation_artifact_offloader = RecursiveLargeTextArtifactOffloader()
+    agent.stores.conversation_artifact_offloader = RecursiveLargeTextArtifactOffloader()
     agent._create_context_engine()
     # The fixture replaces Agent during construction only. All running turns use the real SDK.
     agent._create_strands_agent()
@@ -194,7 +194,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
             )
             assert calls[0]["state_before"] == {}
             assert calls[1]["state_before"]["context_isolation_probe"] == task_id
-            saved = agent._conversation_store.get_turn_by_task_id(task_id)
+            saved = agent.stores.conversation_store.get_turn_by_task_id(task_id)
             assert saved["task_status"] == ProgressState.COMPLETED.value
             assert saved["final_answer_text"] == f"ANSWER_ONLY_{task_id}"
             assert saved["tool_artifact_manifest"], "The actual tool result must reach final storage"
@@ -212,7 +212,7 @@ async def test_parallel_sdk_turns_keep_their_context_and_artifacts_then_main_con
         assert not any("toolUse" in block or "toolResult" in block for message in followup[0]["messages"] for block in message["content"])
         assert followup[0]["state_before"] == {}, "The next turn starts with fresh provider state"
         assert _context_result(followup[1])["current_task_id"] == "task-a-followup"
-        assert agent._conversation_store.get_turn_by_task_id("task-a-followup")["task_status"] == ProgressState.COMPLETED.value
+        assert agent.stores.conversation_store.get_turn_by_task_id("task-a-followup")["task_status"] == ProgressState.COMPLETED.value
     finally:
         model.release_ordinary.set()
         for task in (ordinary, parallel):

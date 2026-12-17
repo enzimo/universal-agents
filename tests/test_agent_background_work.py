@@ -23,26 +23,11 @@ from custom_agents.pending_work_runtime import (
 from custom_agents.strands_agent import UniversalAgent
 from custom_tools.providers._runtime import _run_agent_coroutine
 from tests.broker_access_support import forget_task_context_keys
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def _stopping_agent(**extra):
-    agent = SimpleNamespace(
-        id="agent_stopping",
-        team_id=None,
-        paused=False,
-        is_executing=False,
-        main_lane_busy=False,  # the main lane (runtime_hosting.agent_execution)
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_timers=set(),
-        _owned_tasks=set(),
-        _local_schedule_task=None,
-        _self_refresh_task=None,
-        _scheduler_task=None,
-        _agent_state_store=None,
-        _logger=logging.getLogger("test_agent_background_work"),
-        _refresh_self_agent_state=AsyncMock(),
-    )
+    agent = SimpleNamespace(id="agent_stopping", team_id=None, paused=False, is_executing=False, main_lane_busy=False, should_exit=asyncio.Event(), _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(), _local_schedule_task=None, _self_refresh_task=None, _scheduler_task=None, logger=logging.getLogger("test_agent_background_work"), _refresh_self_agent_state=AsyncMock(), stores=AgentStoreRegistry(agent_state_store=None))
     agent._cancel_scheduler_pass = lambda: UniversalAgent._cancel_scheduler_pass(agent)
     for key, value in extra.items():
         setattr(agent, key, value)
@@ -90,11 +75,11 @@ def _tool_agent(loop):
     return SimpleNamespace(
         id="agent_tools",
         _runtime_loop=loop,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _pending_work_task=None,
         _pending_work_timers=set(),
         _owned_tasks=set(),
-        _logger=logging.getLogger("test_agent_background_work"),
+        logger=logging.getLogger("test_agent_background_work"),
     )
 
 

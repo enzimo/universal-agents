@@ -1583,7 +1583,7 @@ def test_c15_host_watch_reopen_silence_and_refused_record_logging(
                 # (2) Silent watch (no deliveries for watch_silence_seconds=0.08s) logs and raises _started_at.
                 clock.now = NOW + timedelta(seconds=500)
                 await asyncio.sleep(0.12)
-                assert ops._started_at >= NOW + timedelta(seconds=500)
+                assert ops.started_at >= NOW + timedelta(seconds=500)
                 assert any("event=custody_host_watch_silent" in rec.message for rec in caplog.records)
 
                 # (3) Refused host record (bad signature / malformed) logs runtime and refusal code.

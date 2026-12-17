@@ -882,7 +882,7 @@ async def test_llm_turn_executor_guards_prep_errors_and_emits_one_record_per_inv
         context_engine={},
         inner_loop_context={},
         _strands_agent=fake_model,
-        _logger=logging.getLogger("test.turn.c84_c88"),
+        logger=logging.getLogger("test.turn.c84_c88"),
         emit_telemetry_turn=emitted_turns.append,
         resolve_telemetry_context=_boom_context,
         emit_activity_event=lambda **_kw: None,

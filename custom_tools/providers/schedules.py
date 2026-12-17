@@ -140,7 +140,7 @@ def _system_work_schedule_id(agent: "UniversalAgent", schedule_id: str, *, actio
     ``schedule_id`` means that schedule.
     """
 
-    store = getattr(agent, "_schedule_store", None)
+    store = agent.stores.schedule_store
     try:
         context = verified_task_context(agent)
     except RuntimeError:  # no task storage, so nothing is verified

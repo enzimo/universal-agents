@@ -628,7 +628,7 @@ def _lead(tmp_path: Path, **steering: Any) -> Any:
     agent = _make_agent(agent_id="lead_1", is_lead=True, storage_settings=storage)
     agent.task_manager = _RecoveryTaskManager(storage)
     agent.mid_turn_steering = {"enabled": True, "apply_proactive_guidance_before_tools": True, **steering}
-    agent._conversation_store = _TurnStore()
+    agent.stores.conversation_store = _TurnStore()
     return agent
 
 
@@ -747,7 +747,7 @@ def test_person_guidance_with_files_records_turn_and_is_not_an_answer_to_a_local
         assert outcome == "guidance_applied"
         assert "root_g" not in lead._pending_interrupt_responses
         assert [item.steering_id for item in lead._pending_proactive_task_steering["root_g"]] == ["steer_g"]
-        assert lead._conversation_store.merged == [("conv_1", "root_g", ["att_g"])]
+        assert lead.stores.conversation_store.merged == [("conv_1", "root_g", ["att_g"])]
         assert any((entry.details or {}).get("event") == "task_files_accepted" for entry in info.task.execution_history)
 
         # Mid-turn steering off refuses ordinary guidance, so the team services tell the person.
@@ -1032,7 +1032,7 @@ def test_c15_deferred_pass_on_redelivery_after_root_completes_acks_cleanly(
             session=None,
             certificate=SimpleNamespace(roles=(TEAM_SERVICES_ROLE,)),
         )
-        coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=lead._logger)
+        coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=lead.logger)
         decoded = _person_steer("root_c15", "steer_c15", "Prioritize Europe.")
 
         async def _run() -> None:
@@ -1225,7 +1225,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         team_id=TEAM,
         named_agent_type="TeamArchitect",
         task_manager=manager,
-        _logger=logging.getLogger("test.f6"),
+        logger=logging.getLogger("test.f6"),
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
         _processed_task_steering_ids=set(),
@@ -1294,7 +1294,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
         team_id=TEAM,
         named_agent_type="TeamArchitect",
         task_manager=manager_b,
-        _logger=logging.getLogger("test.f6b"),
+        logger=logging.getLogger("test.f6b"),
         _interrupted_turn_sessions={
             "task_f6_b": StrandsInterruptedTurnSession(
                 task_id="task_f6_b",
@@ -1349,7 +1349,7 @@ def test_f6_interrupt_response_transient_db_error_and_crash_before_resume(tmp_pa
             team_id=TEAM,
             named_agent_type="TeamArchitect",
             task_manager=manager_restarted,
-            _logger=logging.getLogger("test.f6b.restart"),
+            logger=logging.getLogger("test.f6b.restart"),
             _protocol1_work_bridge=None,
         )
         await _transition_recovered_tasks(restarted_agent)
@@ -1389,7 +1389,7 @@ def test_f9_upstream_interrupt_on_protocol1_fails_cleanly_before_mutating_state(
         team_comms=SimpleNamespace(send_message=AsyncMock()),
         _agent_id_by_name={},
         named_agent_type_queue_map={},
-        _logger=logging.getLogger("test.f9"),
+        logger=logging.getLogger("test.f9"),
         _interrupted_turn_sessions={},
         _pending_interrupt_responses={},
     )
@@ -1429,7 +1429,7 @@ def test_f15_early_person_as_is_task_steer_defers_instead_of_buffering(tmp_path:
     agent = SimpleNamespace(
         id="lead_1",
         task_manager=manager,
-        _logger=logging.getLogger("test.f15"),
+        logger=logging.getLogger("test.f15"),
     )
     coord = Protocol1ControlCoordinator(agent_id="lead_1", logger=logging.getLogger("test.f15"))
     decoded = DecodedTaskSteer(

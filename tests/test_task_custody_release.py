@@ -27,7 +27,7 @@ def _agent(running_task_id: str | None, held: set[str]) -> SimpleNamespace:
     manager = SimpleNamespace(get_task_info=lambda task_id: object() if task_id in held else None, fail_task=AsyncMock(), runtime_snapshot_coordinator=SimpleNamespace(set_custody_lost_listener=lambda callback: listener.update(callback=callback)))
     return SimpleNamespace(
         id="worker_a",
-        _logger=logging.getLogger("custody-release-test"),
+        logger=logging.getLogger("custody-release-test"),
         task_manager=manager,
         deferred_inbox=SimpleNamespace(on_custody_lost=None),
         # The turn running now (custom_agents.turn_registry), by its asyncio task.
@@ -63,7 +63,7 @@ async def test_a_released_running_turn_is_stopped_as_a_transfer_without_a_reply(
     # A late failure of the released task sends nothing; a task this agent holds fails as usual.
     assert custody_moved(agent, "taken", RuntimeError("task record missing"))
     assert not custody_moved(agent, "kept", RuntimeError("boom"))
-    agent._conversation_store = None
+    agent.stores.conversation_store = None
     await fail_task_after_turn_error(agent, "taken", None, RuntimeError("task record missing"))
     agent.task_manager.fail_task.assert_not_called()
 

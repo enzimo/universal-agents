@@ -61,6 +61,7 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from tests.test_protocol1_durable_receiver import TEAM
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 class _LeadMiniTaskManager:
@@ -702,7 +703,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm,
         _team_custody_repository=custody,
-        _logger=logging.getLogger("test.cp8.lead"),
+        logger=logging.getLogger("test.cp8.lead"),
     )
 
     # 1. Priority turn promotes WAITING root_1 to ACCEPTED at the FRONT of the queue ahead of root_other_1!
@@ -742,7 +743,7 @@ async def test_priority_lead_steering_turn_c10_single_undecided_and_b4_restart_r
         is_team_lead=True,
         task_manager=tm_restarted,
         _team_custody_repository=custody,
-        _logger=logging.getLogger("test.cp8.lead_restarted"),
+        logger=logging.getLogger("test.cp8.lead_restarted"),
     )
     await _transition_recovered_tasks(lead_restarted)
     # root_1 was promoted to the front of the queue ahead of root_other_3!
@@ -787,7 +788,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         team_id=TEAM,
         is_team_lead=True,
         task_manager=tm,
-        _logger=logging.getLogger("test.c34"),
+        logger=logging.getLogger("test.c34"),
     )
     assert await request_priority_steering_turn(lead, "root_lane", reason="c34_lane_test") is True
     assert inside_flags == [True], "update_main_task_state must run inside TaskOperationRuntime"
@@ -851,7 +852,7 @@ async def test_c34_c35_c36_c37_lane_marshaling_post_settlement_sanitization_and_
         _notify_context_after_turn=AsyncMock(return_value=None),
         _send_task_response=AsyncMock(return_value=None),
         _complete_task_and_schedule_aar_review=AsyncMock(return_value=None),
-        _logger=logging.getLogger("test.c35.live"),
+        logger=logging.getLogger("test.c35.live"),
     )
     monkeypatch.setattr("custom_agents.task_message_runtime.release_orphaned_execution_slot", AsyncMock(return_value=None))
     monkeypatch.setattr("custom_agents.task_message_runtime.may_start_next_task", AsyncMock(return_value=True))
@@ -1041,19 +1042,9 @@ async def test_c40_completion_error_does_not_call_settle_failed_turn_and_task_qu
     monkeypatch.setattr("custom_agents.task_resume_runtime.settle_failed_turn", _fail_settle)
     monkeypatch.setattr("custom_agents.lead_steering_runtime.maybe_run_post_steering_turn_check", _record_post_check)
 
-    lead = SimpleNamespace(
-        id="lead_1",
-        name="Lead",
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=tm,
-        _conversation_store=None,
-        process_llm_interaction=AsyncMock(
+    lead = SimpleNamespace(id="lead_1", name="Lead", team_id=TEAM, is_team_lead=True, task_manager=tm, process_llm_interaction=AsyncMock(
             return_value=Task(task_id="root_c40", task_type=MessageMetaType.RESPONSE, answer="Final answer")
-        ),
-        _complete_task_and_schedule_aar_review=_boom_complete,
-        _logger=logging.getLogger("test.c40"),
-    )
+        ), _complete_task_and_schedule_aar_review=_boom_complete, logger=logging.getLogger("test.c40"), stores=AgentStoreRegistry(conversation_store=None))
 
     with pytest.raises(RuntimeError, match="aar scheduling exploded"):
         await _resume_task_with_directive(lead, parent_info, "Resume now")
@@ -1183,7 +1174,7 @@ async def test_f7_resume_interrupted_task_turn_runs_post_steering_check_except_o
         _interrupted_turn_sessions={"root_f7": _make_session()},
         _pending_interrupt_responses={"root_f7": _make_steering()},
         _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.f7"),
+        logger=logging.getLogger("test.f7"),
     )
     monkeypatch.setattr(
         "custom_agents.turn_registry.start_turn",

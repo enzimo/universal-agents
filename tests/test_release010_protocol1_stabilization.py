@@ -53,6 +53,7 @@ from team_services.custody import TeamCustodyService
 from team_services.decisions_ahead import DECISION_FORWARD_RESULT
 from team_services.team_view import TeamViewWriter
 from tests.test_phase4_team_view import _setup_writer_env
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM_ID = "team_r010_stab"
 INSTALL_ID = "inst_r010_stab"
@@ -311,7 +312,7 @@ async def test_a1_3_worker_allowed_topologies_reads_live_team_view_without_fallb
         named_agent_type="Researcher",
         task_manager=tm,
         instance_config_path=None,
-        _logger=logging.getLogger("test.a1_3"),
+        logger=logging.getLogger("test.a1_3"),
     )
 
     configure_process_host(host)
@@ -1282,7 +1283,7 @@ def _build_worker_stop_harness(
         _protocol1_control_coordinator=control_coord,
         _protocol1_custody_coordinator=None,
         _protocol1_work_bridge=None,
-        _logger=logging.getLogger("test.a1_4.agent"),
+        logger=logging.getLogger("test.a1_4.agent"),
     )
 
     async def _on_late_terminal(
@@ -2178,37 +2179,7 @@ async def test_live_a1_4_task_stop_before_custody_confirmed_publishes_cancelled_
                 return snap.roster.get(aid)
 
         worker_host.team_view_reader = _StaticTeamView()
-        worker_agent_stub = SimpleNamespace(
-            id=worker_id,
-            name="Researcher",
-            team_id=team_id,
-            named_agent_type="Researcher",
-            is_team_lead=False,
-            task_manager=worker_tm,
-            deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=worker_host,
-            team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
-            schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=loop,
-            _team_custody_repository=None,
-            _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
-            named_agent_type_queue_map={f"{team_id}_user": f"{team_id}_user_queue"},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_summary_generator=None,
-            _conversation_artifact_offloader=None,
-            _running_turns={},
-            _active_tasks=set(),
-            _owned_tasks=set(),
-            _logger=logging.getLogger("test.live_a14.worker"),
-        )
+        worker_agent_stub = SimpleNamespace(id=worker_id, name="Researcher", team_id=team_id, named_agent_type="Researcher", is_team_lead=False, task_manager=worker_tm, deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16), _protocol1_host=worker_host, team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0), schedule_workers=ScheduleWorkersConfig(), _runtime_loop=loop, _team_custody_repository=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={f"{team_id}_user": f"{team_id}_user_queue"}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), logger=logging.getLogger("test.live_a14.worker"), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
         worker_bridge = build_agent_protocol1_work_bridge(
             worker_agent_stub,
             worker_host,
@@ -2418,37 +2389,7 @@ async def test_f1_confirmed_cancelled_transient_send_failure_and_crash_retry_via
             loop=None,
             team_view_reader=None,
         )
-        agent_stub = SimpleNamespace(
-            id="worker_f1",
-            name="WorkerF1",
-            team_id=TEAM_ID,
-            named_agent_type="Researcher",
-            is_team_lead=False,
-            task_manager=tm,
-            deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-            _protocol1_host=host_stub,
-            team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
-            schedule_workers=ScheduleWorkersConfig(),
-            _runtime_loop=None,
-            _team_custody_repository=None,
-            _active_turn_registry=None,
-            _refresh_self_agent_state=AsyncMock(),
-            _notify_context_after_turn=AsyncMock(),
-            _finalize_conversation_turn=AsyncMock(),
-            named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
-            _agent_id_by_name={},
-            _stop_reasons_by_task_id={},
-            _stop_reply_owner_counts={},
-            _pending_proactive_task_steering={},
-            _conversation_store=None,
-            _conversation_compactor=None,
-            _conversation_summary_generator=None,
-            _conversation_artifact_offloader=None,
-            _running_turns={},
-            _active_tasks=set(),
-            _owned_tasks=set(),
-            _logger=logging.getLogger("test.f1.worker"),
-        )
+        agent_stub = SimpleNamespace(id="worker_f1", name="WorkerF1", team_id=TEAM_ID, named_agent_type="Researcher", is_team_lead=False, task_manager=tm, deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16), _protocol1_host=host_stub, team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0), schedule_workers=ScheduleWorkersConfig(), _runtime_loop=None, _team_custody_repository=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), logger=logging.getLogger("test.f1.worker"), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
         bridge = build_agent_protocol1_work_bridge(
             agent_stub,
             host_stub,
@@ -2649,37 +2590,7 @@ async def test_c30_awaiting_custody_cancel_with_send_response_marks_notified_so_
         loop=None,
         team_view_reader=None,
     )
-    agent = SimpleNamespace(
-        id="worker_c30",
-        name="WorkerC30",
-        team_id=TEAM_ID,
-        named_agent_type="Researcher",
-        is_team_lead=False,
-        task_manager=tm,
-        deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
-        _protocol1_host=host_stub,
-        team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
-        schedule_workers=ScheduleWorkersConfig(),
-        _runtime_loop=None,
-        _team_custody_repository=None,
-        _active_turn_registry=None,
-        _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _finalize_conversation_turn=AsyncMock(),
-        named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _pending_proactive_task_steering={},
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_summary_generator=None,
-        _conversation_artifact_offloader=None,
-        _running_turns={},
-        _active_tasks=set(),
-        _owned_tasks=set(),
-        _logger=logging.getLogger("test.c30.worker"),
-    )
+    agent = SimpleNamespace(id="worker_c30", name="WorkerC30", team_id=TEAM_ID, named_agent_type="Researcher", is_team_lead=False, task_manager=tm, deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16), _protocol1_host=host_stub, team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0), schedule_workers=ScheduleWorkersConfig(), _runtime_loop=None, _team_custody_repository=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={f"{TEAM_ID}_user": f"{TEAM_ID}_user_queue"}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), logger=logging.getLogger("test.c30.worker"), stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None))
     bridge = build_agent_protocol1_work_bridge(
         agent,
         host_stub,
@@ -2819,7 +2730,7 @@ async def test_f7_agent_process_host_cleanup_wake_runs_immediately_after_session
     layout = InstanceLayout.at(tmp_path / "inst_f7")
     profile = lead_host_profile(TEAM_ID, ("TeamArchitect",), 2)
     host = AgentProcessHost(layout, profile, TEAM_ID)
-    host._stop = asyncio.Event()
+    host.stop_event = asyncio.Event()
     host._cleanup_wake = asyncio.Event()
     host._cleanup_needed = True
 
@@ -2873,5 +2784,5 @@ async def test_f7_agent_process_host_cleanup_wake_runs_immediately_after_session
         assert len(calls) == 2
         assert elapsed < 1.0
     finally:
-        host._stop.set()
+        host.stop_event.set()
         await asyncio.wait_for(cleanup_task, timeout=2.0)

@@ -2178,9 +2178,9 @@ async def test_c48_protocol1_default_target_proactive_admin_and_fallback_notices
         _protocol1_work_bridge=agent_bridge,
         _protocol1_default_edge="web",
         _runtime_loop=asyncio.get_running_loop(),
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _logger=logging.getLogger("test.c48.lead"),
+        logger=logging.getLogger("test.c48.lead"),
     )
 
     # 1. notify_user(target='default') during active interactive Web Chat task -> Telegram default target.
@@ -2545,9 +2545,9 @@ async def test_c53_c54_c55_authority_person_binding_cli_default_isolation_and_de
         _protocol1_work_bridge=agent_bridge,
         _protocol1_default_edge="web",
         _runtime_loop=asyncio.get_running_loop(),
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
-        _logger=logging.getLogger("test.c53_55.lead"),
+        logger=logging.getLogger("test.c53_55.lead"),
         test_task_id="task_cli_1",
     )
 

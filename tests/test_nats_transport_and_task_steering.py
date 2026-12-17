@@ -59,7 +59,7 @@ async def test_upstream_input_interrupt_is_refused_without_mutating_state(reply_
         _interrupted_turn_sessions={},
         _agent_id_by_name={},
         named_agent_type_queue_map={},
-        _logger=MagicMock(),
+        logger=MagicMock(),
         team_comms=SimpleNamespace(send_message=AsyncMock()),
     )
     result = SimpleNamespace(
@@ -117,7 +117,7 @@ def test_new_turn_rotates_away_from_live_interrupted_strands_agent() -> None:
         _strands_parts=interrupted,
         _strands_agent=interrupted.agent,
         _interrupted_turn_sessions={"task_waiting": session},
-        _logger=MagicMock(),
+        logger=MagicMock(),
     )
 
     def create_replacement() -> None:
@@ -174,7 +174,7 @@ async def test_stop_cancellation_discards_live_interrupt_session(monkeypatch) ->
         _pending_interrupt_responses={},
         _pending_proactive_task_steering={},
         _finalize_conversation_turn=AsyncMock(),
-        _logger=MagicMock(),
+        logger=MagicMock(),
     )
     send_cancel = AsyncMock()
     monkeypatch.setattr(control_runtime, "send_task_cancel_response", send_cancel)

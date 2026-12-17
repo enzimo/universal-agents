@@ -22,6 +22,7 @@ from storage.knowledge_repository import create_knowledge_repository
 from storage.config import resolve_storage_settings
 from tests import test_person_memory_review_schedules as _gateway_schedules
 from tests.test_person_memory_review_schedules import ACTIVE, INSTANCE, OLIVE, TEAM, _deliver, _gateway, _stored
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 # The gateway schedule tests' fixture: a gateway state store with people and a manager's schedule store.
 world = _gateway_schedules.world
@@ -45,7 +46,7 @@ def test_the_gateway_installs_a_run_per_person_and_one_team_run(world) -> None:
     stored = _stored(world)
 
     verifier = broker_authority_verifier()
-    schedule_store = world.manager._schedule_store
+    schedule_store = world.manager.stores.schedule_store
     for person in ACTIVE:
         schedule_id = _person_id(person)
         schedule = stored[schedule_id]
@@ -67,7 +68,7 @@ def test_the_gateway_installs_a_run_per_person_and_one_team_run(world) -> None:
 
 def _curator(tmp_path):
     settings = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(tmp_path / "knowledge.db")}})
-    return SimpleNamespace(_knowledge_repository=create_knowledge_repository(settings), team_id=TEAM, id="curator_1")
+    return SimpleNamespace(team_id=TEAM, id="curator_1", stores=AgentStoreRegistry(knowledge_repository=create_knowledge_repository(settings)))
 
 
 def test_the_team_run_is_signed_for_no_person_and_a_person_run_is_not_changed(world, monkeypatch) -> None:
@@ -76,19 +77,14 @@ def test_the_team_run_is_signed_for_no_person_and_a_person_run_is_not_changed(wo
     stored = _stored(world)
     assert _runs_for_nobody(stored[TEAM_ID]) and not _runs_for_nobody(stored[_person_id(ACTIVE[0])])
 
-    sched = bind_test_scheduler(monkeypatch, store=world.manager._schedule_store, team_id=TEAM)
+    sched = bind_test_scheduler(monkeypatch, store=world.manager.stores.schedule_store, team_id=TEAM)
     sched.scheduler.renew_permits()
     meta = MessageMeta.model_validate(stored[TEAM_ID].payload_meta.model_dump())
-    agent = SimpleNamespace(
-        team_id=TEAM,
-        id="curator_1",
-        _schedule_store=world.manager._schedule_store,
-        _logger=logging.getLogger("test"),
-    )
+    agent = SimpleNamespace(team_id=TEAM, id="curator_1", logger=logging.getLogger("test"), stores=AgentStoreRegistry(schedule_store=world.manager.stores.schedule_store))
     assert asyncio.run(sign_system_run_async(agent, meta, schedule_id=TEAM_ID))
     lookup = ScheduleRunLookup.from_storage(
         resolve_storage_settings(
-            {"backend": "sqlite", "sqlite": {"path": str(world.manager._schedule_store._repository._db_path)}}
+            {"backend": "sqlite", "sqlite": {"path": str(world.manager.stores.schedule_store._repository._db_path)}}
         )
     )
     context = resolve_task_identity(

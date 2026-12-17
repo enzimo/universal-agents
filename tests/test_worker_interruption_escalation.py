@@ -30,6 +30,7 @@ from storage.worker_handback_repository import (
     HANDBACK_STATUS_REDISPATCHED,
     WorkerHandbackRepository,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 TEAM = "team"
 WORKER_TYPE = "WebResearchAgent"
@@ -108,20 +109,7 @@ def lead(tmp_path, monkeypatch):
         "custom_agents.subtask_watchdog_runtime._fail_subtask_and_reconcile_parent",
         AsyncMock(),
     )
-    return SimpleNamespace(
-        id="lead",
-        name="Lead",
-        team_id=TEAM,
-        is_team_lead=True,
-        task_manager=manager,
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"},
-        _logger=logging.getLogger("test.escalation"),
-        _schedule_store=store,
-        _handle_task_request=AsyncMock(),
-        stop_calls=stop_calls,
-        notify_calls=notify_calls,
-    )
+    return SimpleNamespace(id="lead", name="Lead", team_id=TEAM, is_team_lead=True, task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), named_agent_type_queue_map={WORKER_TYPE: "team_WebResearchAgent"}, logger=logging.getLogger("test.escalation"), _handle_task_request=AsyncMock(), stop_calls=stop_calls, notify_calls=notify_calls, stores=AgentStoreRegistry(schedule_store=store))
 
 
 async def _receive(lead, handback):

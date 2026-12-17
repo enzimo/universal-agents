@@ -183,7 +183,7 @@ async def test_worker_scheduled_run_prefers_wire_root_task_token_on_protocol1(
         is_team_lead=False,
         _protocol1_work_bridge=object(),
         _ensure_request_timezone=lambda m, **_kw: m,
-        _logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+        logger=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
     )
     task = Task(
         task_id="task_sched_occ_1",

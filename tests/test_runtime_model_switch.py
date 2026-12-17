@@ -5,15 +5,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 from custom_agents.model_runtime_profile import RUNTIME_LLM_REFERENCES
 from custom_agents.strands_agent import UniversalAgent
 
 
 def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failure() -> None:
+    old_compactor = object()
+    old_summary_generator = object()
     old_components = {
         "_strands_model": object(),
-        "_conversation_compactor": object(),
-        "_conversation_summary_generator": object(),
         "_context_engine": object(),
         "_context_debug_dump_plugin": object(),
         "_strands_agent": object(),
@@ -27,12 +28,18 @@ def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failur
         model_id="old/model",
         supports_image_input=False,
         supports_audio_input=False,
-        _logger=logging.getLogger("test.runtime_model_switch"),
+        logger=logging.getLogger("test.runtime_model_switch"),
+        stores=AgentStoreRegistry(
+            conversation_compactor=old_compactor,
+            conversation_summary_generator=old_summary_generator,
+        ),
         **old_components,
     )
 
     def _failing_rebuild() -> None:
         agent._strands_model = object()
+        agent.stores.conversation_compactor = object()
+        agent.stores.conversation_summary_generator = object()
         agent._context_engine = object()
         agent._strands_agent = object()
         raise RuntimeError("simulated rebuild failure")
@@ -53,6 +60,8 @@ def test_apply_runtime_llm_override_restores_all_model_dependent_state_on_failur
     assert agent.model_id == "old/model"
     assert agent.supports_image_input is False
     assert agent.supports_audio_input is False
+    assert agent.stores.conversation_compactor is old_compactor
+    assert agent.stores.conversation_summary_generator is old_summary_generator
     for field, old_value in old_components.items():
         assert getattr(agent, field) is old_value
 
@@ -86,7 +95,8 @@ def _running_agent(tmp_path, *, failover: bool) -> tuple[SimpleNamespace, list[i
         supports_file_input=None,
         model_capabilities={},
         llm_failover={"enabled": failover},
-        _logger=logging.getLogger("test.runtime_model_switch"),
+        logger=logging.getLogger("test.runtime_model_switch"),
+        stores=AgentStoreRegistry(),
     )
     for field in RUNTIME_LLM_REFERENCES:
         setattr(agent, field, object())

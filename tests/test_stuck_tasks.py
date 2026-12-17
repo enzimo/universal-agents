@@ -120,6 +120,7 @@ from tests.broker_access_support import (
     use_broker_authority_verifier,
 )
 from time_presentation import format_user_timestamp
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 GATEWAY_ROUTE = "gateway.instance.responses"
 JORDAN_DELIVERY_REF = "dr_" + "J" * 43
@@ -135,20 +136,7 @@ def lead(tmp_path, monkeypatch):
     use_broker_authority_verifier()
     manager = TaskManager(db_path=str(tmp_path / "runtime.db"))
     manager.set_owner_identity(agent_id="lead", agent_name="lead", team_id="team", named_agent_type="TeamArchitect")
-    agent = SimpleNamespace(
-        id="lead",
-        name="lead",
-        team_id="team",
-        is_team_lead=True,
-        instance_root=str(tmp_path / "instance"),
-        instance_config_path=None,
-        schedule_maintenance={},
-        task_manager=manager,
-        _schedule_store=ScheduleStore(storage_settings=manager.storage_settings),
-        _agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t")),
-        team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _logger=logging.getLogger("stuck-tasks-test"),
-    )
+    agent = SimpleNamespace(id="lead", name="lead", team_id="team", is_team_lead=True, instance_root=str(tmp_path / "instance"), instance_config_path=None, schedule_maintenance={}, task_manager=manager, team_comms=SimpleNamespace(send_message=AsyncMock()), logger=logging.getLogger("stuck-tasks-test"), stores=AgentStoreRegistry(schedule_store=ScheduleStore(storage_settings=manager.storage_settings), agent_state_store=AgentStateStore(storage_settings=manager.storage_settings, logger=logging.getLogger("t"))))
     agent._p1_harness = attach_agent_protocol1_work(agent, tmp_path=tmp_path)
     yield agent
     forget_task_context_keys()
@@ -198,7 +186,7 @@ def save(lead, owner, agent_type, records, **sections):
 
 
 def seen(lead, agent_id, agent_type="WebResearchAgent"):
-    lead._agent_state_store.upsert(
+    lead.stores.agent_state_store.upsert(
         AgentStatus(
             status_type=MessageMetaType.RESPONSE, info_type=ControlType.STATUS_REQUEST_BASIC,
             named_agent_type=agent_type, self_id=agent_id, is_paused=False, is_executing=True,
@@ -378,9 +366,9 @@ def maintenance_record(monkeypatch, at):
 
 def heartbeat_at(lead, when):
     seen(lead, "maintenance-worker", "InternalImprovementAgent")
-    status = lead._agent_state_store.get_by_id("maintenance-worker")
+    status = lead.stores.agent_state_store.get_by_id("maintenance-worker")
     status.last_seen_at = iso(when)
-    lead._agent_state_store.upsert(status)
+    lead.stores.agent_state_store.upsert(status)
 
 
 # -- files sent before the upgrade --------------------------------------------------
@@ -784,9 +772,9 @@ def waiting_reasons(lead):
 
 def alive(lead, agent_id, when, agent_type="WebResearchAgent"):
     seen(lead, agent_id, agent_type)
-    status = lead._agent_state_store.get_by_id(agent_id)
+    status = lead.stores.agent_state_store.get_by_id(agent_id)
     status.last_seen_at = iso(when)
-    lead._agent_state_store.upsert(status)
+    lead.stores.agent_state_store.upsert(status)
 
 
 def with_history(held, *entries):
@@ -1076,7 +1064,7 @@ def running_plan(lead):
 
 def retry_timer(lead):
     held = record("root", state=ProgressState.PAUSED)
-    lead._schedule_store.add(
+    lead.stores.schedule_store.add(
         ScheduledMessage(
             schedule_id="retry-1", schedule_name=f"{PROVIDER_OVERLOAD_RETRY_SCHEDULE_NAME_PREFIX}root:pause-1",
             management_class=ScheduleManagementClass.SYSTEM, system_schedule_kind=SystemScheduleKind.PROVIDER_OVERLOAD_RETRY,

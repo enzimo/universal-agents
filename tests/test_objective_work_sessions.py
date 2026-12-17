@@ -49,6 +49,7 @@ from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import signed_scheduler_token, signed_task_token
 from tests.change_approval_support import use_signed_contexts
 from tests.tool_result_support import tool_json, tool_yaml
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 @pytest.fixture(autouse=True)
@@ -176,22 +177,7 @@ def _tool_agent(
     )
     # The test database sits directly in the instance root.
     layout = InstanceLayout.at(Path(manager._db_path).parent)
-    agent = SimpleNamespace(
-        id="manager",
-        name="Manager",
-        team_id="team",
-        named_agent_type="TeamArchitect",
-        instance_root=str(layout.root),
-        workspace_dir=str(layout.workspaces_dir),
-        layout=layout,
-        task_manager=manager,
-        plugins=[object()],
-        _strands_agent=object(),
-        _schedule_store=schedule_store,
-        _scheduler_wake=SimpleNamespace(set=lambda: None),
-        _logger=logging.getLogger("test.objective.work.tool"),
-        instance_timezone="UTC",
-    )
+    agent = SimpleNamespace(id="manager", name="Manager", team_id="team", named_agent_type="TeamArchitect", instance_root=str(layout.root), workspace_dir=str(layout.workspaces_dir), layout=layout, task_manager=manager, plugins=[object()], _strands_agent=object(), _scheduler_wake=SimpleNamespace(set=lambda: None), logger=logging.getLogger("test.objective.work.tool"), instance_timezone="UTC", stores=AgentStoreRegistry(schedule_store=schedule_store))
     set_agent_ref(agent)
     monkeypatch.setattr(
         "custom_tools.providers._objective_work_skills.list_agent_skill_names",
@@ -294,23 +280,7 @@ def test_protected_schedule_fire_opens_session_and_resumes_plan(tmp_path: Path, 
     claimed = schedule_store.claim_next_due(
         claimer_agent_id="manager", claimer_named_agent_type="TeamArchitect", claimer_team_id="team"
     )
-    agent = SimpleNamespace(
-        id="manager",
-        name="Manager",
-        team_id="team",
-        task_manager=manager,
-        _schedule_store=schedule_store,
-        paused=False,
-        is_executing=True,
-        main_lane_busy=True,
-        # The run's wake-up is recorded; with is_executing=True the drain finds the slot busy, so the run stays queued.
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _conversation_store=None,
-        _ensure_request_timezone=lambda meta, top_level_request: meta,
-        _logger=logging.getLogger("test.objective.work.schedule"),
-    )
+    agent = SimpleNamespace(id="manager", name="Manager", team_id="team", task_manager=manager, paused=False, is_executing=True, main_lane_busy=True, should_exit=asyncio.Event(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _ensure_request_timezone=lambda meta, top_level_request: meta, logger=logging.getLogger("test.objective.work.schedule"), stores=AgentStoreRegistry(schedule_store=schedule_store, conversation_store=None))
 
     assert asyncio.run(
         enqueue_fired_scheduled_task(

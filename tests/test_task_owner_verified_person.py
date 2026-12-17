@@ -80,7 +80,7 @@ def _lead(tmp_path: Path):
     from tests.test_turn_action_outbox import _make_agent
 
     agent = _make_agent(tmp_path, task_manager=_tasks(tmp_path))
-    agent._conversation_store = ConversationStore(_db(tmp_path), artifacts_dir=tmp_path / "conversation_artifacts")
+    agent.stores.conversation_store = ConversationStore(_db(tmp_path), artifacts_dir=tmp_path / "conversation_artifacts")
     object.__setattr__(agent, "_continue_pending_work", AsyncMock())
     return agent
 

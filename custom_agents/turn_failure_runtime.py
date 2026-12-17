@@ -144,7 +144,7 @@ def task_runtime_error_message(error: Exception, *, task_id: str | None = None) 
 
 
 def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
-    logger = agent._logger
+    logger = agent.logger
     key_error = _model_key_error(error)
     if key_error is not None:
         logger.warning(
@@ -191,7 +191,7 @@ def _log_turn_failure(agent: Any, task_id: str, error: Exception) -> None:
 
 
 def _log_custody_moved(agent: Any, task_id: str, error: BaseException) -> None:
-    agent._logger.warning(
+    agent.logger.warning(
         "A turn ended after its task moved to another agent; nothing is recorded or sent. "
         "event=turn_ended_after_custody_moved agent_id=%s task_id=%s error_type=%s",
         agent.id,
@@ -238,18 +238,18 @@ async def fail_task_after_turn_error(agent: Any, task_id: str, task_info: Any, e
             # concurrently (e.g. cancelled/completed): do not finalize or reply twice.
             return
         await finalize_conversation_turn(
-            conversation_store=agent._conversation_store,
-            conversation_compactor=agent._conversation_compactor,
-            conversation_artifact_offloader=agent._conversation_artifact_offloader,
+            conversation_store=agent.stores.conversation_store,
+            conversation_compactor=agent.stores.conversation_compactor,
+            conversation_artifact_offloader=agent.stores.conversation_artifact_offloader,
             strands_messages=task_strands_messages(task_info.task.task_id),
             task_manager=agent.task_manager,
             task_info=task_info,
             task_status=ProgressState.FAILED.value,
-            logger=agent._logger,
+            logger=agent.logger,
             agent_id=agent.id,
             team_id=agent.team_id,
             named_agent_type=agent.named_agent_type,
-            summary_generator=agent._conversation_summary_generator,
+            summary_generator=agent.stores.conversation_summary_generator,
         )
         await agent._notify_context_after_turn(task_info=task_info, task_status=ProgressState.FAILED.value)
         await mark_turn_finalized_best_effort(
@@ -275,7 +275,7 @@ async def settle_failed_turn(agent: Any, task_id: str, task_info: Any, error: Ex
     """End a resumed turn that raised: a hand-off is logged, anything else fails the task."""
 
     if isinstance(error, TURN_HANDED_OFF):
-        agent._logger.warning(
+        agent.logger.warning(
             "A resumed turn handed its task on. event=resumed_turn_handed_off task_id=%s reason=%s",
             task_id,
             type(error).__name__,
@@ -301,7 +301,7 @@ async def release_orphaned_execution_slot(agent: Any) -> bool:
     if holder is None or holder.state != ProgressState.IN_PROGRESS:
         return False
     task_id = holder.task.task_id
-    agent._logger.error(
+    agent.logger.error(
         "A task held the execution slot with no turn running; ending it so queued work can start. "
         "event=execution_slot_orphaned agent_id=%s task_id=%s state=%s",
         agent.id,
@@ -363,7 +363,7 @@ async def release_orphaned_parallel_tasks(agent: Any) -> bool:
             holder = await manager.operations_runtime.run(manager.get_task_info, task_id)
             if holder is None or holder.state != ProgressState.IN_PROGRESS:
                 continue
-            agent._logger.error(
+            agent.logger.error(
                 "A parallel request's task was in progress with no turn running; ending it. "
                 "event=execution_slot_orphaned agent_id=%s task_id=%s lane=%s",
                 agent.id,

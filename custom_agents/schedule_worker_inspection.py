@@ -114,7 +114,7 @@ def _definition_inspection(agent: Any, binding: Any) -> dict[str, Any]:
     definition = runtime.resolve_definition(binding.target_agent_type) if runtime else None
     if definition is None:
         return {"status": "unavailable"}
-    record = agent._schedule_store.worker_records.get_definition_record(
+    record = agent.stores.schedule_store.worker_records.get_definition_record(
         binding.schedule_id, binding.team_id
     )
     changes = definition_changes(binding, record, definition)
@@ -225,7 +225,7 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
     from access_control.ownership import PRIVATE_READ
     from custom_agents.access_runtime import verified_person_id
 
-    records = agent._schedule_store.worker_records
+    records = agent.stores.schedule_store.worker_records
     person_id = verified_person_id(agent)
     if agent.is_team_lead:
         schedule = ScheduleWorkerService(agent).owned_schedule(schedule_id, action=PRIVATE_READ)
@@ -241,7 +241,7 @@ def inspect_schedule_worker(agent: Any, schedule_id: str = "") -> dict[str, Any]
         ):
             raise PermissionError("No current scheduled task in this worker's custody")
         schedule_id = occurrence.schedule_id
-        schedule = agent._schedule_store.get_scheduled_message(schedule_id)
+        schedule = agent.stores.schedule_store.get_scheduled_message(schedule_id)
     if schedule is None:
         raise ValueError("Schedule has been removed")
     # Apply the same supported-schedule boundary as configure, after owner checks.

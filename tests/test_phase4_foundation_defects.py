@@ -82,6 +82,7 @@ from tests.protocol1_receiver_support import (
     _FakeClock,
     _build_trust_and_hosts,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 class _MemoryEventOutput:
@@ -827,14 +828,14 @@ def _make_b5_host(
         task_manager=manager,
         paused=False,
         _worker_ready=True,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _execution_lanes=lanes,
         _parallel_lanes=ParallelLanes(),
         _pending_interrupt_responses={},
         deferred_inbox=None,
         _pending_work_timers=set(),
         _owned_tasks=set(),
-        _logger=logging.getLogger("test.b5"),
+        logger=logging.getLogger("test.b5"),
         _refresh_self_agent_state=_refresh_self_agent_state,
         _drain_due_turn_action_outbox=_no_due_outbox,
         _runtime_coordinator=lambda: empty_coordinator,
@@ -1151,12 +1152,7 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
 
         loop = asyncio.get_running_loop()
 
-        caller = SimpleNamespace(
-            id="lead_1",
-            team_id=env["writer"].team_id,
-            _agent_state_store=state_store,
-            _agent_id_by_name={},
-        )
+        caller = SimpleNamespace(id="lead_1", team_id=env["writer"].team_id, _agent_id_by_name={}, stores=AgentStoreRegistry(agent_state_store=state_store))
         monkeypatch.setattr(agent_management, "get_agent_ref", lambda: caller)
 
         # Bridge _run_agent_coroutine synchronously from a worker thread back to the running loop.
@@ -1270,7 +1266,7 @@ async def test_b6_query_agent_state_live_without_target_agent_and_roster_availab
         assert "off_1" not in parsed_with_store["live_status"]
         assert set(parsed_with_store["live_status"]) == {"lead_1", "dev_1", "res_1"}
 
-        caller._agent_state_store = None
+        caller.stores.agent_state_store = None
         asked.clear()
         raw_roster_only = await asyncio.to_thread(
             agent_management.query_agent_state,

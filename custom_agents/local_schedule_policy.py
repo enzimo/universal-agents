@@ -92,7 +92,7 @@ def install_schedule_default(
     require_unclaimed: bool = False,
     previous_schedule: Any = None,
 ) -> bool:
-    records = agent._schedule_store.worker_records
+    records = agent.stores.schedule_store.worker_records
     if not supports_local_worker(schedule) or schedule.claim_agent_id:
         return False
     if records.get_binding(schedule.schedule_id, team_id=agent.team_id) is not None:
@@ -142,7 +142,7 @@ def install_schedule_default(
             policy_revision=binding.revision,
         ),
     )
-    agent._logger.info(
+    agent.logger.info(
         "Configured default local schedule startup. event=local_schedule_default_configured schedule_id=%s team_id=%s agent_type=%s",
         schedule.schedule_id,
         agent.team_id,

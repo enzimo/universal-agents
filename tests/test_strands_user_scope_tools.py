@@ -129,15 +129,15 @@ def _agent_with_conversation_owner(
     conversation_owner: str,
 ):
     agent = _FakeAgent(tmp_path / "memory.db", current_owner)
-    agent._conversation_store = SimpleNamespace(
+    agent.stores.conversation_store = SimpleNamespace(
         get_thread=lambda conversation_id: {
             "conversation_id": conversation_id,
             "owner_canonical_user_id": conversation_owner,
             "team_id": agent.team_id,
         }
     )
-    agent._conversation_compactor = MagicMock()
-    agent._conversation_compactor.compact_if_needed.return_value = SimpleNamespace(
+    agent.stores.conversation_compactor = MagicMock()
+    agent.stores.conversation_compactor.compact_if_needed.return_value = SimpleNamespace(
         compacted=True
     )
     return agent
@@ -158,7 +158,7 @@ def test_compact_conversation_context_hides_cross_owner_conversation(
     )
 
     assert payload == {"error": "Conversation conversation_private not found"}
-    agent._conversation_compactor.compact_if_needed.assert_not_called()
+    agent.stores.conversation_compactor.compact_if_needed.assert_not_called()
 
 
 def test_compact_conversation_context_authorizes_private_update(tmp_path: Path) -> None:
@@ -179,4 +179,4 @@ def test_compact_conversation_context_authorizes_private_update(tmp_path: Path) 
 
     assert payload["conversation_id"] == "conversation_owned"
     assert authorize.call_args.kwargs["action"] == PRIVATE_UPDATE
-    agent._conversation_compactor.compact_if_needed.assert_called_once()
+    agent.stores.conversation_compactor.compact_if_needed.assert_called_once()

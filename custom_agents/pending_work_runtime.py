@@ -70,7 +70,7 @@ def schedule_pending_work(agent: Any) -> None:
     A paused agent records nothing: ``resume`` wakes the drain. Once the agent
     is stopping nothing starts.
     """
-    if agent.paused or agent._should_exit.is_set():
+    if agent.paused or agent.should_exit.is_set():
         return
     agent._pending_work_requested = True
     pending = agent._pending_work_task
@@ -85,7 +85,7 @@ def schedule_parallel_lanes(agent: Any) -> None:
     """Make sure the retained pass that starts parallel lane workers runs (module docstring)."""
     if not getattr(getattr(agent, "task_manager", None), "parallel_lanes_enabled", False):
         return
-    if agent.paused or agent._should_exit.is_set():
+    if agent.paused or agent.should_exit.is_set():
         return
     state = agent._parallel_lanes
     state.requested = True
@@ -99,12 +99,12 @@ def schedule_parallel_lanes(agent: Any) -> None:
 async def _start_parallel_lanes(agent: Any) -> None:
     """Run passes while a wake-up is recorded; a failed pass is retried after a delay."""
     state = agent._parallel_lanes
-    while state.requested and not (agent.paused or agent._should_exit.is_set()):
+    while state.requested and not (agent.paused or agent.should_exit.is_set()):
         state.requested = False
         try:
             await agent._start_parallel_lanes()
         except Exception:
-            agent._logger.exception(
+            agent.logger.exception(
                 "Starting parallel lanes failed; trying again in %.0f s. "
                 "event=parallel_lanes_start_failed agent_id=%s",
                 FAILURE_RETRY_FIRST_SECONDS,
@@ -121,7 +121,7 @@ def retry_lane_after_failure(agent: Any, lane: str) -> float:
     state.failures[lane] = failures
     delay = min(FAILURE_RETRY_MAX_SECONDS, FAILURE_RETRY_FIRST_SECONDS * 2.0 ** min(failures - 1, 16))
     state.retry_after[lane] = asyncio.get_running_loop().time() + delay
-    agent._logger.warning(
+    agent.logger.warning(
         "Work waiting in a parallel request's lane failed and was kept; the lane tries again in %.0f s. "
         "event=parallel_lane_retry_scheduled agent_id=%s lane=%s failures=%s",
         delay,
@@ -135,7 +135,7 @@ def retry_lane_after_failure(agent: Any, lane: str) -> float:
 
 async def _drain_pending_work(agent: Any) -> None:
     """Run passes while a wake-up is recorded."""
-    while agent._pending_work_requested and not (agent.paused or agent._should_exit.is_set()):
+    while agent._pending_work_requested and not (agent.paused or agent.should_exit.is_set()):
         if agent.main_lane_busy:
             return  # the holder's release starts the next pass
         agent._pending_work_requested = False
@@ -153,7 +153,7 @@ async def _run_pass(agent: Any) -> bool:
         finished = await agent._continue_pending_work()
     except Exception:
         delay = _retry_after_failure(agent)
-        agent._logger.exception(
+        agent.logger.exception(
             "Pending task processing failed; the queue drain tries again in %.0f s. "
             "event=pending_work_failed agent_id=%s failures=%s",
             delay,
@@ -164,7 +164,7 @@ async def _run_pass(agent: Any) -> bool:
     if not finished:
         delay = _retry_after_failure(agent)
         message_id, task_id = _first_waiting_message(agent)
-        agent._logger.warning(
+        agent.logger.warning(
             "A waiting message failed and was kept; the queue drain tries again in %.0f s. "
             "event=pending_work_retry_scheduled agent_id=%s message_id=%s task_id=%s failures=%s",
             delay,
@@ -254,7 +254,7 @@ def _on_event_loop_thread() -> bool:
 
 def wake_pending_work_after(agent: Any, delay_seconds: float) -> asyncio.TimerHandle | None:
     """Wake the drain after ``delay_seconds``; shutdown cancels the timer."""
-    if agent._should_exit.is_set():
+    if agent.should_exit.is_set():
         return None
     timers: set[asyncio.TimerHandle] = agent._pending_work_timers
 
@@ -280,8 +280,8 @@ def start_owned_task(
     the coroutine is never created. ``make_coroutine`` is called inside the
     new task, so work cancelled before it starts leaves no unawaited coroutine.
     """
-    if agent._should_exit.is_set():
-        agent._logger.warning(
+    if agent.should_exit.is_set():
+        agent.logger.warning(
             "The agent is stopping, so this background work was not started. "
             "event=owned_task_refused agent_id=%s task_name=%s",
             agent.id,
@@ -305,7 +305,7 @@ async def _run_owned(
     try:
         await make_coroutine()
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Background work failed. event=owned_task_failed agent_id=%s task_name=%s",
             agent.id,
             name,
@@ -320,9 +320,9 @@ async def run_as_owned_task(agent: Any, coroutine: Coroutine[Any, Any, Any], *, 
     stopping, and shutdown cancels and joins it like any owned task. Unlike
     ``start_owned_task``, its failure reaches the caller.
     """
-    if agent._should_exit.is_set():
+    if agent.should_exit.is_set():
         coroutine.close()
-        agent._logger.warning(
+        agent.logger.warning(
             "The agent is stopping, so this work was not started. "
             "event=owned_task_refused agent_id=%s task_name=%s",
             agent.id,
@@ -352,7 +352,7 @@ async def close_pending_work(agent: Any) -> None:
     last saved state; after that, recovery fails the task and tells its
     requester (``runtime_recovery.should_fail_stale_executing_recovery``).
     """
-    agent._should_exit.set()
+    agent.should_exit.set()
     timers: set[asyncio.TimerHandle] = agent._pending_work_timers
     timer_count = len(timers)
     for handle in timers:
@@ -368,7 +368,7 @@ async def close_pending_work(agent: Any) -> None:
         )
         if task is not None and task is not current and not task.done()
     ]
-    agent._logger.info(
+    agent.logger.info(
         "Stopping the agent's background work. event=pending_work_closed agent_id=%s "
         "cancelled_tasks=%s cancelled_timers=%s",
         agent.id,

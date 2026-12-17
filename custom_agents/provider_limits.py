@@ -98,7 +98,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     try:
         await run(partial(_record_event, agent, task_id=task_id, status_code=status_code))
     except Exception:
-        agent._logger.exception(
+        agent.logger.exception(
             "Could not record a provider-limit event. event=provider_limit_event_failed "
             "agent_id=%s task_id=%s",
             agent.id,
@@ -113,7 +113,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
             status_code=status_code,
             attempts=waited,
         )
-        agent._logger.error(
+        agent.logger.error(
             "The model provider kept refusing calls; the delegated task fails as provider-limited. "
             "event=provider_limit_retries_exhausted agent_id=%s task_id=%s retries=%s provider=%s "
             "model=%s status_code=%s",
@@ -159,7 +159,7 @@ async def handle_delegated_provider_limit(agent: Any, *, task_info: Any, error: 
     )
     await run(agent.task_manager.update_main_task_state, task_id, ProgressState.PAUSED, now_ts)
     await agent._schedule_provider_cooldown_retry(task_info=task_info, retry_at=retry_at)
-    agent._logger.warning(
+    agent.logger.warning(
         "The model provider refused calls; the worker waits before retrying its task and "
         "takes no new work. event=provider_limit_cooldown agent_id=%s agent_type=%s task_id=%s "
         "retry=%s delay_seconds=%s status_code=%s",

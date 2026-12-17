@@ -37,6 +37,7 @@ from custom_messages.enums import (
 )
 from storage.runtime_custody import CustodyStore, RuntimeCustodyLost
 from tests.test_terminalization_engine import _inject_single_fault
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def _utc(offset_seconds: float = 0.0) -> str:
@@ -75,42 +76,12 @@ def _add_requested_task(
 
 
 def _fake_agent(mgr: TaskManager, *, agent_id: str = "agent-1") -> Any:
-    return SimpleNamespace(
-        id=agent_id,
-        name="Manager",
-        team_id="team",
-        named_agent_type="TeamArchitect",
-        is_team_lead=True,
-        task_manager=mgr,
-        deferred_inbox=SimpleNamespace(
+    return SimpleNamespace(id=agent_id, name="Manager", team_id="team", named_agent_type="TeamArchitect", is_team_lead=True, task_manager=mgr, deferred_inbox=SimpleNamespace(
             restore=AsyncMock(return_value=0),
             clear=AsyncMock(),
             stored_team_id=AsyncMock(return_value=None),
             messages=[],
-        ),
-        same_role_runtime_takeover_enabled=False,
-        main_lane_busy=False,
-        is_executing=False,
-        _logger=logging.getLogger(f"test.{agent_id}"),
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_artifact_offloader=None,
-        _conversation_summary_generator=None,
-        _finalize_conversation_turn=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _send_task_error_response=AsyncMock(),
-        _schedule_after_action_report_batch_review=AsyncMock(),
-        _pending_work_task=None,
-        _continue_pending_work=AsyncMock(),
-        _recovery_retry_deadline_seconds=lambda: None,
-        _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None,
-        _should_exit=SimpleNamespace(is_set=lambda: False),
-        _processed_task_steering_ids=set(),
-        _pending_interrupt_responses={},
-        paused=False,
-        subtask_watchdog_interval_seconds=60.0,
-        _schedule_store=SimpleNamespace(get_earliest_fire_time=lambda **_kw: None),
-    )
+        ), same_role_runtime_takeover_enabled=False, main_lane_busy=False, is_executing=False, logger=logging.getLogger(f"test.{agent_id}"), _finalize_conversation_turn=AsyncMock(), _notify_context_after_turn=AsyncMock(), _send_task_error_response=AsyncMock(), _schedule_after_action_report_batch_review=AsyncMock(), _pending_work_task=None, _continue_pending_work=AsyncMock(), _recovery_retry_deadline_seconds=lambda: None, _parse_iso_timestamp=lambda raw: datetime.fromisoformat(raw) if raw else None, should_exit=SimpleNamespace(is_set=lambda: False), _processed_task_steering_ids=set(), _pending_interrupt_responses={}, paused=False, subtask_watchdog_interval_seconds=60.0, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_artifact_offloader=None, conversation_summary_generator=None, schedule_store=SimpleNamespace(get_earliest_fire_time=lambda **_kw: None)))
 
 
 def _setup_objective_for_task(mgr: TaskManager, task_id: str) -> None:

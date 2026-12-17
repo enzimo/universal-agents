@@ -979,7 +979,7 @@ async def start_live_agent_protocol1_work(
         def _inbox_ready() -> bool:
             if getattr(agent, "paused", False):
                 return False
-            should_exit = getattr(agent, "_should_exit", None)
+            should_exit = agent.should_exit
             if should_exit is not None and should_exit.is_set():
                 return False
             with contextlib.suppress(Exception):
@@ -1020,7 +1020,7 @@ async def start_live_agent_protocol1_work(
             )
             refresh = getattr(agent, "_refresh_self_agent_state", None)
             if callable(refresh):
-                should_exit = getattr(agent, "_should_exit", None)
+                should_exit = agent.should_exit
                 await refresh(is_exiting=bool(should_exit.is_set()) if should_exit is not None else False)
             if status is ReplayStatus.NEW:
                 _wake_agent()
@@ -1141,7 +1141,7 @@ async def start_live_agent_protocol1_work(
         agent_role="lead" if is_lead else "worker",
     )
 
-    agent_should_exit = getattr(agent, "_should_exit", None)
+    agent_should_exit = agent.should_exit
     if subscribe_inbox:
         inbox_cons = next(
             c for c in agent_consumers(tr, team_id, agent_id, partitions) if c.config["durable_name"].startswith("agent~")

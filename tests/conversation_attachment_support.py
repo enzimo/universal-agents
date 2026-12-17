@@ -125,7 +125,7 @@ def _lead(tmp_path: Path, layout: InstanceLayout):
     tasks = TaskManager(db_path=db_path)
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks, instance_root=str(layout.root))
-    agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
+    agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
     agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
     agent.supports_image_input = True
     # The engine reads the conversation store it was built with.
@@ -167,7 +167,7 @@ async def _answer(agent, task_id: str, answer: str) -> None:
     info = agent.task_manager.get_task_info(task_id)
     info.task.answer = answer
     await finalize_conversation_turn(
-        conversation_store=agent._conversation_store,
+        conversation_store=agent.stores.conversation_store,
         conversation_compactor=None,
         conversation_artifact_offloader=None,
         strands_messages=[],

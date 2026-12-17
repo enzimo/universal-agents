@@ -135,7 +135,7 @@ def _lead(tmp_path: Path, layout: InstanceLayout, storage: StorageSettings) -> A
     from tests.test_turn_action_outbox import _make_agent
 
     agent = _make_agent(tmp_path, task_manager=_task_manager(tmp_path, storage), instance_root=str(layout.root))
-    agent._conversation_store = ConversationStore(
+    agent.stores.conversation_store = ConversationStore(
         str(tmp_path / "tasks.db"), artifacts_dir=tmp_path / "conversation_artifacts", storage_settings=storage
     )
     # The engine reads the conversation store it was built with.
@@ -176,7 +176,7 @@ def _restored(tmp_path: Path, storage: StorageSettings, task_id: str) -> Task:
 
 
 def _turn(agent: Any, task_id: str = TASK) -> dict[str, Any]:
-    return agent._conversation_store.get_turn_by_task_id(task_id)
+    return agent.stores.conversation_store.get_turn_by_task_id(task_id)
 
 
 def _files_section(agent: Any, task_id: str = TASK) -> str:
@@ -220,14 +220,14 @@ async def test_a_record_outside_the_upload_folders_is_dropped_from_the_task_and_
     turn = _turn(agent)
     assert [item["attachment_id"] for item in turn["attachments"]] == [page.attachment_id]
     assert turn["attachments_recorded"] is False
-    scope = TaskAttachments.load(info, agent._conversation_store)
+    scope = TaskAttachments.load(info, agent.stores.conversation_store)
     assert scope.own == (page,)
     assert delegated_files(scope, None) == [page]  # a delegation naming no ids sends only the kept file
     assert _not_kept_counts(_restored(tmp_path, storage, TASK)) == [1]
     assert REQUEST_FILES_NOT_KEPT_NOTE.format(count=1) in _files_section(agent)
     # A later request in the conversation finds that turn among those whose request files are not all known.
     await _admit(agent, task_id=FOLLOW_UP, text="What was in the photo?", attachments=[])
-    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent._conversation_store)
+    later = TaskAttachments.load(agent.task_manager.get_task_info(FOLLOW_UP), agent.stores.conversation_store)
     assert later.last_unrecorded_turn() == turn["turn_index"]
     assert later.find([outside.attachment_id]) == ([], [outside.attachment_id])
     follow_up = _files_section(agent, FOLLOW_UP)

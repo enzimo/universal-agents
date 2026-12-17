@@ -417,7 +417,7 @@ def team_lead(tmp_path: Path, monkeypatch, model_id: str, presentation: str, ski
         Task(task_id="task-live", task_type=MessageMetaType.REQUEST), MessageHeader(), meta, owner_person_id="usr_live_owner"
     )
     bind_task("task-live")
-    agent._conversation_store.ensure_thread(
+    agent.stores.conversation_store.ensure_thread(
         conversation_id="conv-live", team_id="team_live", owner_agent_id=agent.id, owner_agent_name=agent.name,
         requester_name="Live test owner", requester_id="usr_live_owner", root_task_id="task-live",
         owner_canonical_user_id="usr_live_owner",

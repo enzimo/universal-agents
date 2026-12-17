@@ -58,7 +58,7 @@ def prepared_turn(background_command):
     """Use the production turn executor and active-execution bookkeeping."""
 
     host = TurnHost(
-        id="independent", _logger=LOGGER, _should_exit=asyncio.Event(),
+        id="independent", logger=LOGGER, should_exit=asyncio.Event(),
         _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(),
     )
     children = []

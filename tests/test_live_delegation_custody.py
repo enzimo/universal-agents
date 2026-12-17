@@ -1710,9 +1710,9 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
         msg_host_stub = SimpleNamespace(nc=lead_conn.nc, live=None)
         host_stub = SimpleNamespace(
             team=TEAM,
-            _joined=joined_event,
+            joined_event=joined_event,
             host=msg_host_stub,
-            _on_host_loop=None,
+            run_on_host_loop=None,
         )
 
         storage = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "ctl.db")))
@@ -1737,7 +1737,7 @@ async def test_live_operator_worker_pool_controller_scales_from_real_ua1_pool_wo
             _pool_rate_limited_types=set(),
             _pool_refusals_in_row={},
             _worker_pool_snapshot={},
-            _logger=logging.getLogger("test.live.7a.poolctl"),
+            logger=logging.getLogger("test.live.7a.poolctl"),
         )
 
         settings = WorkerPoolsConfig(scale_up_wait_seconds=0)
@@ -1921,7 +1921,7 @@ async def test_live_operator_confirmation_timeout_not_started_handback(
             task_manager=lead_tm,
             deferred_inbox=SimpleNamespace(__len__=lambda _self: 0, capacity=16),
             _protocol1_host=lead_host_stub,
-            _logger=logging.getLogger("test.live.7a.lead"),
+            logger=logging.getLogger("test.live.7a.lead"),
             team_comms=SimpleNamespace(nats_ack_wait_seconds=15.0),
             schedule_workers=ScheduleWorkersConfig(),
             _runtime_loop=None,

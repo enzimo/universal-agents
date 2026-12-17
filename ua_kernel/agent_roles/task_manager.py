@@ -10,9 +10,10 @@ from typing import Any, Protocol
 class TaskLookup(Protocol):
     """Read-only lookup operations on a task manager."""
 
-    db_path: str
-    task_archive_repository: Any
-
+    @property
+    def db_path(self) -> str: ...
+    @property
+    def task_archive_repository(self) -> Any: ...
     @property
     def current_task_id(self) -> str | None: ...
     def get_task_info(self, task_id: str) -> Any: ...
@@ -47,9 +48,10 @@ class TaskQueueStats(Protocol):
 class TaskStatePredicates(Protocol):
     """State classification predicates and runtime state containers on a task manager."""
 
-    task_state: Any
-    execution_state: Any
-
+    @property
+    def task_state(self) -> Any: ...
+    @property
+    def execution_state(self) -> Any: ...
     @staticmethod
     def is_executing_state(state: Any) -> bool: ...
     @staticmethod
@@ -64,8 +66,8 @@ class TaskStatePredicates(Protocol):
 class TaskCommands(Protocol):
     """State-mutating task queue, history, and terminalization commands."""
 
-    logger: logging.Logger
-
+    @property
+    def logger(self) -> logging.Logger: ...
     def enqueue_task(self, task_id: str, *, front: bool = False) -> bool: ...
     def update_main_task_state(self, task_id: str, new_state: Any, timestamp: str) -> bool: ...
     def append_history_entry(self, task_id: str, summary: str, **kwargs: Any) -> Any: ...
@@ -97,31 +99,49 @@ class TaskCommands(Protocol):
 
 
 class TaskPlanLinks(Protocol):
-    """Plan and objective coordinators and link state exposed by a task manager."""
+    """Read-only view of plan and objective coordinators and link state on a task manager."""
 
-    plan_coordinator: Any
-    objective_coordinator: Any
-    plan_state: Any
-    objective_state: Any
-    identity: Any
+    @property
+    def plan_coordinator(self) -> Any: ...
+    @property
+    def objective_coordinator(self) -> Any: ...
+    @property
+    def plan_state(self) -> Any: ...
+    @property
+    def objective_state(self) -> Any: ...
+    @property
+    def identity(self) -> Any: ...
 
 
 class TaskLifecycleCallbacks(Protocol):
-    """In-process task lifecycle callback lists owned by a task manager."""
-
-    task_archive_callbacks: list[Callable[[str, str], None]]
-    task_custody_confirmed_callbacks: list[Callable[[str], None]]
-    task_terminal_callbacks: list[Callable[[str, Any, str], None]]
-    task_release_callbacks: list[Callable[[str, str | None], None]]
+    """In-process task lifecycle callback registration and isolated execution (C11)."""
 
     def add_archive_callback(self, callback: Callable[[str, str], None]) -> None: ...
+    def run_archive_callbacks(
+        self, task_id: str, status: str, *, logger: logging.Logger | None = None
+    ) -> None: ...
     def add_custody_confirmed_callback(self, callback: Callable[[str], None]) -> None: ...
+    def run_custody_confirmed_callbacks(
+        self, task_id: str, *, logger: logging.Logger | None = None
+    ) -> None: ...
+    def add_terminal_callback(self, callback: Callable[[str, Any, str], None]) -> None: ...
+    def run_terminal_callbacks(
+        self, task_id: str, state: Any, timestamp: str, *, logger: logging.Logger | None = None
+    ) -> None: ...
+    def add_release_callback(self, callback: Callable[[str, str | None], None]) -> None: ...
+    def run_release_callbacks(
+        self, task_id: str, replacement_agent_id: str | None, *, logger: logging.Logger | None = None
+    ) -> None: ...
 
 
 class TaskLifecycleCallbackHost(Protocol):
     """Narrow task-manager view used by lifecycle callback and lineage helpers."""
 
-    lifecycle_callbacks: TaskLifecycleCallbacks
-    archived_lineage: Any
-    logger: logging.Logger
-    identity: Any
+    @property
+    def lifecycle_callbacks(self) -> TaskLifecycleCallbacks: ...
+    @property
+    def archived_lineage(self) -> Any: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def identity(self) -> Any: ...

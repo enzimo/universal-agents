@@ -2703,7 +2703,7 @@ async def test_wire_access_request_crash_retry_reuses_waiting_card_and_wakes_wit
     fake_agent = SimpleNamespace(
         id="worker-2",
         _runtime_loop=loop,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None)),
     )
@@ -2817,7 +2817,7 @@ async def test_wire_access_request_live_resume_after_reuse_sends_nothing_for_den
         fake_agent = SimpleNamespace(
             id="worker-1",
             _runtime_loop=loop,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             _owned_tasks=set(),
             task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
         )
@@ -2957,7 +2957,7 @@ async def test_wire_access_request_timeout_binds_interrupt_to_matching_stored_wa
         fake_agent = SimpleNamespace(
             id="worker-2",
             _runtime_loop=loop,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
             _owned_tasks=set(),
             task_manager=SimpleNamespace(get_task_info=lambda _tid: SimpleNamespace(meta=None, custody_token=None)),
         )

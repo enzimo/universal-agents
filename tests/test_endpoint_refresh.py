@@ -43,17 +43,31 @@ def _save(config_path: Path, team: str, *, own_type: str | None = None, own: str
 
 
 def _agent(config_path: Path, *, agent_type: str = "GeneralAssistant", fail: bool = False) -> SimpleNamespace:
+    from custom_agents.agent_runtime_state import AgentStoreRegistry
+
     agent = SimpleNamespace(
-        id="agent-1", named_agent_type=agent_type, instance_config_path=str(config_path), litellm_api_base=OLD,
-        _strands_model="old-model", rebuilt=[],
+        id="agent-1",
+        named_agent_type=agent_type,
+        instance_config_path=str(config_path),
+        litellm_api_base=OLD,
+        stores=AgentStoreRegistry(
+            conversation_compactor="old-compactor",
+            conversation_summary_generator="old-summary",
+        ),
+        _strands_model="old-model",
+        rebuilt=[],
     )
 
     def rebuild() -> None:
         if fail:
             agent._strands_model = "half-built"
+            agent.stores.conversation_compactor = "half-built-compactor"
+            agent.stores.conversation_summary_generator = "half-built-summary"
             raise RuntimeError("the provider library refused the address")
         agent.rebuilt.append(agent.litellm_api_base)
         agent._strands_model = "new-model"
+        agent.stores.conversation_compactor = "new-compactor"
+        agent.stores.conversation_summary_generator = "new-summary"
 
     agent._rebuild_runtime_llm_components = rebuild
     return agent
@@ -90,4 +104,6 @@ def test_a_failed_rebuild_keeps_the_old_endpoint_and_parts(tmp_path: Path, caplo
 
     assert refresh_team_endpoint(agent) is False
     assert (agent.litellm_api_base, agent._strands_model) == (OLD, "old-model")
+    assert agent.stores.conversation_compactor == "old-compactor"
+    assert agent.stores.conversation_summary_generator == "old-summary"
     assert "event=model_endpoint_switch_failed" in caplog.text

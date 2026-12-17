@@ -1598,9 +1598,9 @@ async def test_f6_live_end_to_end_cr4_credential_too_large_recovery(tmp_path: Pa
                 await w1_host.start(report=True)
                 auth_svc_mod.max_credential_bytes = lambda: tight_limit  # type: ignore[assignment]
                 process = AgentProcessHost(layout, w1_profile, TEAM_A, host=w1_host, loop=asyncio.get_running_loop())
-                process._stop = asyncio.Event()
-                process._joined = asyncio.Event()
-                process._joined.set()
+                process.stop_event = asyncio.Event()
+                process.joined_event = asyncio.Event()
+                process.joined_event.set()
                 process._partition_wake = asyncio.Event()
                 process.partitions = HostPartitionTracker(w1_host, TEAM_A)
                 w1_host.components = process._components

@@ -164,7 +164,7 @@ def _runtime_agent(tmp_path) -> SimpleNamespace:
         id="lead", name="Lead", team_id="team", paused=True, task_manager=manager,
         mid_turn_steering={"enabled": True}, _pending_proactive_task_steering={},
         _processed_task_steering_ids=set(), _agent_id_by_name={}, named_agent_type_queue_map={},
-        _logger=LOGGER,
+        logger=LOGGER,
     )
 
 

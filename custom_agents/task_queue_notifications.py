@@ -52,7 +52,7 @@ async def check_queue_pressure(agent: Any) -> None:
             await _notify_owners(agent, state)
         except Exception:
             # Accepted work must not be retried because an advisory failed to publish.
-            agent._logger.exception(
+            agent.logger.exception(
                 "Could not publish task queue warning. event=task_queue_warning_failed agent_id=%s",
                 agent.id,
             )
@@ -202,7 +202,7 @@ async def _send_warning(
     from custom_agents.protocol1_work import send_agent_outbound
 
     await send_agent_outbound(agent, message=envelope, routing_key=route)
-    agent._logger.warning(
+    agent.logger.warning(
         "Task queue capacity warning sent. event=task_queue_near_capacity agent_id=%s tracked=%s limit=%s waiting=%s",
         agent.id,
         count,

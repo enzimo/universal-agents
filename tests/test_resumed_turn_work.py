@@ -106,7 +106,7 @@ async def test_real_interrupt_resume_checks_waits_and_saves_work_before_dispatch
         return info.task
 
     agent = SimpleNamespace(
-        id="worker_1", turn_executor=executor, task_manager=manager, _logger=executor.logger,
+        id="worker_1", turn_executor=executor, task_manager=manager, logger=executor.logger,
         _apply_task_processing_result=AsyncMock(),
         _interrupted_turn_sessions={"run_1": session}, _strands_agent=sdk,
         # A resumed turn checks for unread guidance after its call (task_steering_runtime).

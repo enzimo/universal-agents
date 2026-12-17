@@ -46,6 +46,7 @@ from tests.broker_access_support import (
     signed_task_token,
     use_scheduler_key,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 BASE_TIME = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 TASK_ID = "task-timed-wait"
@@ -137,16 +138,7 @@ def _make_agent(
     tools: tuple[Any, ...] = (wait,),
     schedule_store: Any = None,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=AGENT_ID,
-        team_id=TEST_TEAM,
-        named_agent_type="Worker",
-        task_manager=manager,
-        timed_wait_limits=limits or TimedWaitLimits(),
-        authorization_config={"enabled": auth_enabled},
-        tools=list(tools),
-        _schedule_store=schedule_store,
-    )
+    return SimpleNamespace(id=AGENT_ID, team_id=TEST_TEAM, named_agent_type="Worker", task_manager=manager, timed_wait_limits=limits or TimedWaitLimits(), authorization_config={"enabled": auth_enabled}, tools=list(tools), stores=AgentStoreRegistry(schedule_store=schedule_store))
 
 
 # -- Pure rules (Unit 10) -------------------------------------------------------------------

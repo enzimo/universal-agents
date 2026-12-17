@@ -23,6 +23,7 @@ from custom_agents.conversation_store import (
     MAX_CONTEXT_EPOCHS_PER_CONVERSATION,
     ConversationStore,
 )
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 
 def _store(tmp_path: Path) -> tuple[ConversationStore, Path]:
@@ -620,21 +621,13 @@ def test_manual_compact_conversation_context_uses_after_turn_index_and_compact_m
             ),
         )
     )
-    fake_agent = SimpleNamespace(
-        id="lead",
-        team_id="team_1",
-        authorization_config={"enabled": False},
-        test_task_id="task_manual_current",
-        _conversation_store=store,
-        _conversation_compactor=compactor,
-        task_manager=SimpleNamespace(
+    fake_agent = SimpleNamespace(id="lead", team_id="team_1", authorization_config={"enabled": False}, test_task_id="task_manual_current", task_manager=SimpleNamespace(
             operations_runtime=TaskOperationRuntime(),
             get_task_info=lambda tid: current_task_info if tid == "task_manual_current" else None,
             storage_settings=resolve_storage_settings(
                 {"backend": "sqlite", "sqlite": {"path": str(store._db_path)}}
             ),
-        ),
-    )
+        ), stores=AgentStoreRegistry(conversation_store=store, conversation_compactor=compactor))
 
     set_agent_ref(fake_agent)
     try:
@@ -1159,7 +1152,7 @@ def test_turn_overflow_compaction_helper_notifies_once_via_turn_executor(tmp_pat
     agent = SimpleNamespace(
         id="lead",
         name="Nova",
-        _logger=logging.getLogger("test"),
+        logger=logging.getLogger("test"),
         task_manager=SimpleNamespace(operations_runtime=TaskOperationRuntime()),
         _context_engine=SimpleNamespace(conversation_store=store),
         publish=publish,

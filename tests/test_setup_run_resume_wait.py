@@ -83,7 +83,7 @@ def lead(tmp_path: Path) -> SimpleNamespace:
         _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.setup_run_resume_wait"),
+        logger=logging.getLogger("test.setup_run_resume_wait"),
     )
 
 
@@ -759,7 +759,7 @@ def _starting_lead(tmp_path: Path, *, draining: bool) -> SimpleNamespace:
     manager.set_owner_identity(DRAINING_LEAD, DRAINING_LEAD, "team", "TeamArchitect")
     agent = SimpleNamespace(
         id=DRAINING_LEAD, team_id="team", named_agent_type="TeamArchitect", same_role_runtime_takeover_enabled=True,
-        task_manager=manager, _logger=logging.getLogger("test.setup_run_resume_wait"),
+        task_manager=manager, logger=logging.getLogger("test.setup_run_resume_wait"),
         deferred_inbox=SimpleNamespace(stored_team_id=AsyncMock(return_value=None),
                                        restore_role=AsyncMock(return_value=False),
                                        restore=AsyncMock(return_value=False)),
@@ -909,7 +909,7 @@ async def test_c09_decision_in_flight_in_complete_access_steps_while_turn_pauses
         _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.setup_run_c09"),
+        logger=logging.getLogger("test.setup_run_c09"),
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         mid_turn_steering_config={},
@@ -1035,7 +1035,7 @@ async def test_f7_setup_run_settled_inside_stage_run_window_resumes_immediately_
         _running_turns={},
         schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
-        _logger=logging.getLogger("test.f7"),
+        logger=logging.getLogger("test.f7"),
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         mid_turn_steering_config={},
@@ -1290,7 +1290,7 @@ async def test_a2_unreadable_setup_run_access_decision_page_result_and_advance_p
             named_agent_type="TeamArchitect",
             task_manager=manager,
             _send_task_error_response=AsyncMock(),
-            _logger=logging.getLogger(f"test.{name}"),
+            logger=logging.getLogger(f"test.{name}"),
         )
 
     decided = AccessRequestV1(

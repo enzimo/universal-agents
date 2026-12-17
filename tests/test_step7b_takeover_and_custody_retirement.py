@@ -576,7 +576,7 @@ def test_a4_locally_started_scheduled_run_under_takeover_stays_runnable_without_
         )
         w2_identity = env["w2_id"].with_session("worker_2", "s-w2")
         worker_2 = _real_agent(storage_settings, agent_id="worker_2")
-        worker_2._schedule_store = store
+        worker_2.stores.schedule_store = store
 
         decide_calls: list[dict[str, Any]] = []
 
@@ -2636,8 +2636,8 @@ def test_c35_probe_h_pre_adoption_defers_drains_and_replays_subtask_result_answe
             TaskQuery(task_query_id=q_id, parent_task_id=q_parent, query_type=MessageMetaType.REQUEST, message="Confirm?"),
         )
 
-        worker_2._agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
-        worker_2._conversation_store = None
+        worker_2.stores.agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
+        worker_2.stores.conversation_store = None
         worker_2._resume_parent_task_if_ready = AsyncMock()
         worker_2._runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,
@@ -3200,7 +3200,7 @@ def test_c41_probe_u_post_adoption_retry_still_triggers_former_lead_inbox_drain_
             env, clock, monkeypatch, task_ids=[tid], is_team_lead=True
         )
         _add_confirmed_task(worker_1, tid, "work of gone lead")
-        worker_2._agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
+        worker_2.stores.agent_state_store = SimpleNamespace(query=lambda _q: [SimpleNamespace(self_id="worker_1")])
         taken_deferred_from: list[str] = []
 
         async def _restore_role(*, stale_owner_filter: Any) -> bool:
@@ -3426,7 +3426,7 @@ def test_c43_probe_q_gateway_answer_defers_durably_across_second_restart_and_tas
         worker_3.deferred_inbox.admit_with_replay = AsyncMock(
             side_effect=lambda env_msg, **_kw: (admitted_3.append(env_msg), ReplayStatus.NEW)[1]
         )
-        worker_3._conversation_store = None
+        worker_3.stores.conversation_store = None
         worker_3._resume_parent_task_if_ready = AsyncMock()
         worker_3._runtime_coordinator = lambda: SimpleNamespace(
             defer_envelope_if_blocked=lambda **_kw: False,

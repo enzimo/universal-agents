@@ -278,10 +278,10 @@ def call_tool_on_agent_loop(agent: Any, tool: Any, *args: Any, **kwargs: Any) ->
 
     async def scenario() -> Any:
         agent._runtime_loop = asyncio.get_running_loop()
-        agent._should_exit = asyncio.Event()
+        agent.should_exit = asyncio.Event()
         agent._owned_tasks = set()
         if not hasattr(agent, "_logger"):
-            agent._logger = logging.getLogger("tests.pending_work_support")
+            agent.logger = logging.getLogger("tests.pending_work_support")
         try:
             return await asyncio.to_thread(tool, *args, **kwargs)
         finally:

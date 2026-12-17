@@ -151,6 +151,7 @@ from tests.test_live_step7b_stops_handbacks import (
 )
 from tests.test_step8_objectives_operations import _seed_objective
 from tests.test_step8_people_set_standing import _seed_schedule
+from custom_agents.agent_runtime_state import AgentStoreRegistry
 
 pytestmark = [pytest.mark.integration, pytest.mark.live, pytest.mark.nats]
 
@@ -573,47 +574,7 @@ def _make_worker_stub(
     custody_repo: TeamCustodyRepository,
     logger_name: str,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=agent_id,
-        name=agent_id,
-        team_id=TEAM,
-        named_agent_type=agent_type,
-        is_team_lead=is_team_lead,
-        task_manager=tm,
-        _logger=logging.getLogger(logger_name),
-        _protocol1_control_coordinator=control,
-        _protocol1_custody_coordinator=coord,
-        _team_custody_repository=custody_repo,
-        _protocol1_work_bridge=None,
-        team_comms=None,
-        deferred_inbox=None,
-        _active_turn_registry=None,
-        _refresh_self_agent_state=AsyncMock(),
-        _notify_context_after_turn=AsyncMock(),
-        _finalize_conversation_turn=AsyncMock(),
-        named_agent_type_queue_map={},
-        _agent_id_by_name={},
-        _stop_reasons_by_task_id={},
-        _stop_reply_owner_counts={},
-        _pending_proactive_task_steering={},
-        _pending_interrupt_responses={},
-        _interrupted_turn_sessions={},
-        _conversation_store=None,
-        _conversation_compactor=None,
-        _conversation_summary_generator=None,
-        _conversation_artifact_offloader=None,
-        _running_turns={},
-        _active_tasks=set(),
-        _owned_tasks=set(),
-        mid_turn_steering_enabled=True,
-        mid_turn_steering_config={"enabled": True},
-        _steering_retry_counts={},
-        _schedule_store=None,
-        paused=True,
-        _should_exit=asyncio.Event(),
-        _pending_work_task=None,
-        _pending_work_requested=False,
-    )
+    return SimpleNamespace(id=agent_id, name=agent_id, team_id=TEAM, named_agent_type=agent_type, is_team_lead=is_team_lead, task_manager=tm, logger=logging.getLogger(logger_name), _protocol1_control_coordinator=control, _protocol1_custody_coordinator=coord, _team_custody_repository=custody_repo, _protocol1_work_bridge=None, team_comms=None, deferred_inbox=None, _active_turn_registry=None, _refresh_self_agent_state=AsyncMock(), _notify_context_after_turn=AsyncMock(), _finalize_conversation_turn=AsyncMock(), named_agent_type_queue_map={}, _agent_id_by_name={}, _stop_reasons_by_task_id={}, _stop_reply_owner_counts={}, _pending_proactive_task_steering={}, _pending_interrupt_responses={}, _interrupted_turn_sessions={}, _running_turns={}, _active_tasks=set(), _owned_tasks=set(), mid_turn_steering_enabled=True, mid_turn_steering_config={"enabled": True}, _steering_retry_counts={}, paused=True, should_exit=asyncio.Event(), _pending_work_task=None, _pending_work_requested=False, stores=AgentStoreRegistry(conversation_store=None, conversation_compactor=None, conversation_summary_generator=None, conversation_artifact_offloader=None, schedule_store=None))
 
 
 def _gateway_blob_store_for(gw_live: LiveHost, gw_nc: Any) -> ClientBlobStore:

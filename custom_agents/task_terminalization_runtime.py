@@ -718,7 +718,7 @@ async def silent_complete_root_for_decision_ahead(
         return False
     ops = getattr(manager, "operations_runtime", None)
     run_ops = getattr(ops, "run", None) if ops is not None else None
-    active_logger = logger or getattr(agent, "_logger", None)
+    active_logger = logger or agent.logger
     if not callable(run_ops):
         if active_logger is not None:
             active_logger.warning(

@@ -275,29 +275,100 @@ class RuntimeOwnerIdentity:
     owner_named_agent_type: Optional[str] = None
 
 
+DEFAULT_ARCHIVED_LINEAGE_CACHE_SIZE = 1024
+
+_CALLBACK_LOGGER = logging.getLogger(__name__)
+
+
 @dataclass(slots=True, repr=False)
 class TaskLifecycleCallbackRegistry:
-    """In-process task lifecycle callbacks owned by a TaskManager instance."""
+    """In-process task lifecycle callbacks owned by a TaskManager instance (C11)."""
 
-    task_archive_callbacks: list[Callable[[str, str], None]] = field(default_factory=list)
-    task_custody_confirmed_callbacks: list[Callable[[str], None]] = field(default_factory=list)
-    task_terminal_callbacks: list[Callable[[str, Any, str], None]] = field(default_factory=list)
-    task_release_callbacks: list[Callable[[str, Optional[str]], None]] = field(default_factory=list)
+    _archive_callbacks: list[Callable[[str, str], None]] = field(default_factory=list)
+    _custody_confirmed_callbacks: list[Callable[[str], None]] = field(default_factory=list)
+    _terminal_callbacks: list[Callable[[str, Any, str], None]] = field(default_factory=list)
+    _release_callbacks: list[Callable[[str, Optional[str]], None]] = field(default_factory=list)
 
     def add_archive_callback(self, callback: Callable[[str, str], None]) -> None:
-        if callback not in self.task_archive_callbacks:
-            self.task_archive_callbacks.append(callback)
+        if callback not in self._archive_callbacks:
+            self._archive_callbacks.append(callback)
+
+    def run_archive_callbacks(
+        self, task_id: str, status: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._archive_callbacks):
+            try:
+                callback(task_id, status)
+            except Exception:
+                active_logger.exception(
+                    "Task archive callback failed. event=task_archive_callback_failed task_id=%s status=%s",
+                    task_id,
+                    status,
+                )
 
     def add_custody_confirmed_callback(self, callback: Callable[[str], None]) -> None:
-        if callback not in self.task_custody_confirmed_callbacks:
-            self.task_custody_confirmed_callbacks.append(callback)
+        if callback not in self._custody_confirmed_callbacks:
+            self._custody_confirmed_callbacks.append(callback)
+
+    def run_custody_confirmed_callbacks(
+        self, task_id: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        for callback in tuple(self._custody_confirmed_callbacks):
+            try:
+                callback(task_id)
+            except Exception:
+                if logger is not None:
+                    logger.exception(
+                        "Task custody-confirmed callback failed. event=task_custody_confirmed_callback_failed task_id=%s",
+                        task_id,
+                    )
+
+    def add_terminal_callback(self, callback: Callable[[str, Any, str], None]) -> None:
+        if callback not in self._terminal_callbacks:
+            self._terminal_callbacks.append(callback)
+
+    def run_terminal_callbacks(
+        self, task_id: str, state: Any, timestamp: str, *, logger: logging.Logger | None = None
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._terminal_callbacks):
+            try:
+                callback(task_id, state, timestamp)
+            except Exception:
+                active_logger.exception(
+                    "Task terminal callback failed. event=task_terminal_callback_failed task_id=%s state=%s",
+                    task_id,
+                    state,
+                )
+
+    def add_release_callback(self, callback: Callable[[str, Optional[str]], None]) -> None:
+        if callback not in self._release_callbacks:
+            self._release_callbacks.append(callback)
+
+    def run_release_callbacks(
+        self,
+        task_id: str,
+        replacement_agent_id: str | None,
+        *,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        active_logger = logger or _CALLBACK_LOGGER
+        for callback in tuple(self._release_callbacks):
+            try:
+                callback(task_id, replacement_agent_id)
+            except Exception:
+                active_logger.exception(
+                    "Task release callback failed. event=task_release_callback_failed task_id=%s",
+                    task_id,
+                )
 
 
 @dataclass(slots=True, repr=False)
 class ArchivedLineageCache:
     """Bounded in-process cache of archive row ids for skipped duplicate archives (not persisted)."""
 
-    maxsize: int = 1024
+    maxsize: int = DEFAULT_ARCHIVED_LINEAGE_CACHE_SIZE
     _entries: dict[str, str] = field(default_factory=dict)
 
     def remember(self, task_id: str, archive_id: str) -> None:

@@ -247,7 +247,7 @@ def _maintenance_agent(team_id: str, *, team_lead: bool, interval_seconds: int =
         named_agent_type=TEAM_ARCHITECT_AGENT_TYPE if team_lead else INTERNAL_IMPROVEMENT_AGENT_TYPE,
         schedule_maintenance={"internal_improvement_review_interval_seconds": interval_seconds},
         bootstrap_config={"instance_name": "alpha", "canonical_user_id": "usr_ana", "timezone": "UTC"},
-        default_request_timezone="UTC", _logger=logging.getLogger("test.maintenance"),
+        default_request_timezone="UTC", logger=logging.getLogger("test.maintenance"),
     )
 
 

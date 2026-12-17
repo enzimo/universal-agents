@@ -324,7 +324,7 @@ async def test_a_resumed_turn_stopped_after_its_model_call_ends_background_proce
         _strands_agent_replacement_required=False,
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),
-        _logger=LOGGER,
+        logger=LOGGER,
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,
             yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session

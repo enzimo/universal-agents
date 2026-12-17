@@ -23,15 +23,15 @@ from custom_messages.contracts.schedule_worker_v1 import utc_now
 def plan_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
     limits = current_worker_limits(agent)
     report = []
-    for row in agent._schedule_store.get_all():
+    for row in agent.stores.schedule_store.get_all():
         if row.get("claim_team_id") != agent.team_id:
             continue
-        schedule = agent._schedule_store.get_scheduled_message(row["schedule_id"])
+        schedule = agent.stores.schedule_store.get_scheduled_message(row["schedule_id"])
         memory = is_memory_review_timer(schedule)
         if not memory and not supports_local_worker(schedule):
             continue
         target = MEM_REVIEW_AGENT_TYPE if memory else schedule.claim_named_agent_type
-        binding = agent._schedule_store.worker_records.get_binding(
+        binding = agent.stores.schedule_store.worker_records.get_binding(
             schedule.schedule_id, team_id=agent.team_id
         )
         reason = _upgrade_reason(
@@ -109,7 +109,7 @@ def apply_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
     for item in report:
         if item["action"] != "upgrade":
             continue
-        old = agent._schedule_store.get_scheduled_message(item["schedule_id"])
+        old = agent.stores.schedule_store.get_scheduled_message(item["schedule_id"])
         candidate = old.model_copy(deep=True)
         if is_memory_review_timer(old):
             candidate.claim_named_agent_type = MEM_REVIEW_AGENT_TYPE
@@ -123,7 +123,7 @@ def apply_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
             require_unclaimed=True,
         )
         item["action"] = "upgraded" if changed else "preserved"
-        agent._logger.info(
+        agent.logger.info(
             "Local schedule upgrade. event=local_schedule_upgraded schedule_id=%s target_agent_type=%s action=%s",
             item["schedule_id"],
             item["target_agent_type"],

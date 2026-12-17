@@ -296,7 +296,7 @@ async def test_managed_skill_mutation_eagerly_reloads_the_agents_skills(
         ),
         team_id="team_skills",
         _runtime_loop=object(),
-        _logger=__import__("logging").getLogger(__name__),
+        logger=__import__("logging").getLogger(__name__),
         id="agent_skills",
     )
     runtime._refresh_skills_plugins = lambda force=False: setattr(

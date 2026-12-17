@@ -166,7 +166,7 @@ def _sections(assembly: Any) -> dict[str, str]:
 
 
 def _turn_files_of(agent: Any, task_id: str) -> list[str]:
-    return [item["attachment_id"] for item in agent._conversation_store.get_turn_by_task_id(task_id)["attachments"]]
+    return [item["attachment_id"] for item in agent.stores.conversation_store.get_turn_by_task_id(task_id)["attachments"]]
 
 
 # --- End to end: Web Chat to the team lead ---------------------------------------------------------
@@ -374,7 +374,7 @@ async def test_a_web_chat_answer_with_a_file_reaches_the_request_named_by_id_and
     assert notes.attachment_id in _turn_files_of(agent, task_id)
     [entry] = _files_entries(agent.task_manager, task_id)
     assert (entry.details["message_id"], entry.details["message_type"]) == (answer.task_query_id, QUESTION_ANSWER_MESSAGE_TYPE)
-    assert notes.attachment_id in _own(agent.task_manager, agent._conversation_store, task_id)
+    assert notes.attachment_id in _own(agent.task_manager, agent.stores.conversation_store, task_id)
     stored = agent.task_manager.get_task_queries(task_id)[-1]
     assert (stored.query_type, stored.attachments) == (MessageMetaType.RESPONSE, [notes])
     # The model's turn names it by id under the answer, and lists it, never by path.
@@ -542,7 +542,7 @@ async def test_a_deferred_answer_keeps_its_files_once_when_handled_from_the_runt
     await coordinator._process_mailbox_event(event)
 
     assert _turn_files(asking_lead).count(notes.attachment_id) == 1
-    assert _own(asking_lead.task_manager, asking_lead._conversation_store).count(notes.attachment_id) == 1
+    assert _own(asking_lead.task_manager, asking_lead.stores.conversation_store).count(notes.attachment_id) == 1
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
 
 
@@ -555,7 +555,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
     # turn; the delivery comes again and is recorded once.
     notes = _upload(layout, "list.png")
     answer = _answer_to([notes])
-    store = asking_lead._conversation_store
+    store = asking_lead.stores.conversation_store
     failures = iter([OSError("database is locked")])
 
     def merge_once_failing(**kwargs):
@@ -564,7 +564,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
             raise error
         return store.merge_turn_attachments(**kwargs)
 
-    asking_lead._conversation_store = SimpleNamespace(merge_turn_attachments=merge_once_failing)
+    asking_lead.stores.conversation_store = SimpleNamespace(merge_turn_attachments=merge_once_failing)
     with pytest.raises(OSError):
         await _deliver(asking_lead, answer, _answer_meta(answer))
 
@@ -574,7 +574,7 @@ async def test_a_store_error_leaves_the_answer_unrecorded_and_the_resend_records
     assert answers() == []
     assert asking_lead.process_llm_interaction.prompts == []
 
-    asking_lead._conversation_store = store
+    asking_lead.stores.conversation_store = store
     await _deliver(asking_lead, answer, _answer_meta(answer))
 
     assert [query.attachments for query in answers()] == [[notes]]
@@ -593,7 +593,7 @@ async def test_records_outside_the_upload_folders_are_not_kept_with_an_answer(
         await _deliver(asking_lead, answer, _answer_meta(answer))
 
     assert asking_lead.task_manager.get_task_queries(TASK)[-1].attachments == [notes]
-    assert _own(asking_lead.task_manager, asking_lead._conversation_store) == [notes.attachment_id]
+    assert _own(asking_lead.task_manager, asking_lead.stores.conversation_store) == [notes.attachment_id]
     assert _messages(caplog, "attachment_missing_blob_ref")
 
 

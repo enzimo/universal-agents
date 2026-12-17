@@ -45,18 +45,18 @@ async def report_failed_admission(
         if full
         else "Your message could not be queued. "
     )
-    agent._logger.warning(
+    agent.logger.warning(
         "Task admission rejected. event=task_admission_rejected task_id=%s capacity_full=%s limit=%s",
         task.task_id,
         full,
         limit,
     )
     message += QUEUE_RECOVERY_MESSAGE
-    if conversation_admitted and agent._conversation_store is not None:
+    if conversation_admitted and agent.stores.conversation_store is not None:
         # Context validation created this turn before the final admission check.
         # Do not leave its history claiming acceptance after a capacity race.
         await agent.task_manager.operations_runtime.run(
-            agent._conversation_store.update_turn_completion,
+            agent.stores.conversation_store.update_turn_completion,
             task_id=task.task_id,
             task_status=ProgressState.FAILED.value,
             final_answer_text=message,

@@ -681,7 +681,7 @@ async def _invoke_ask_about_change_tool(
         storage_settings=env.storage,
         _protocol1_work_bridge=env.lead_bridge,
         _runtime_loop=loop,
-        _should_exit=asyncio.Event(),
+        should_exit=asyncio.Event(),
         _owned_tasks=set(),
         task_manager=SimpleNamespace(
             storage_settings=env.storage,
@@ -1184,7 +1184,7 @@ async def test_live_phase4_step7_stop_withdraw_restart_recovery_and_r3_schedule(
             _interrupted_turn_sessions={},
             _has_pending_work=False,
             paused=True,
-            _should_exit=asyncio.Event(),
+            should_exit=asyncio.Event(),
         )
         resumed = await resume_decided_change_reviews(restarted_agent, now=100.0)
         assert resumed == 1

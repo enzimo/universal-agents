@@ -154,7 +154,7 @@ def _worker(tmp_path: Path, layout: InstanceLayout, *, agent_id: str = WORKER_ID
         )
     sequences = itertools.count(1)
     agent.team_comms = SimpleNamespace(send_message=AsyncMock(side_effect=lambda **_kwargs: next(sequences)))
-    agent._conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
+    agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / f"{agent_id}_artifacts")
     from tests.conversation_attachment_support import _TestUploadDirBlobStore
 
     agent._blob_store = _TestUploadDirBlobStore(layout.uploads_dir)
@@ -602,7 +602,7 @@ async def test_an_answer_to_a_job_runs_escalation_keeps_its_file_on_the_escalati
         escalation_id,
         ESCALATION_RESULT_MESSAGE_TYPE,
     )
-    store = worker._conversation_store
+    store = worker.stores.conversation_store
     assert [item["attachment_id"] for item in store.get_turn_by_task_id("task_run")["attachments"]] == [notes.attachment_id]
     assert any("task_id=task_run" in message for message in _messages(caplog, "conversation_turn_attachments_merged"))
     assert notes.attachment_id in _own(worker.task_manager, store, "task_run")
@@ -847,7 +847,7 @@ async def test_a_maintenance_run_keeps_none_of_the_files_its_escalations_answer_
     with caplog.at_level(logging.WARNING):
         await keep_escalation_result_files(worker, escalation, result)
 
-    store = worker._conversation_store
+    store = worker.stores.conversation_store
     assert _files_entries(worker.task_manager, "task_maintenance_1") == []
     assert _own(worker.task_manager, store, "task_maintenance_1") == []
     assert store.get_turn_by_task_id("task_maintenance_1")["attachments"] == []
@@ -1055,7 +1055,7 @@ async def test_f15_protocol1_escalation_answer_with_attachment_admits_onto_task_
         named_agent_type="Researcher",
         task_manager=tm,
         deferred_inbox=_FakeInbox(),
-        _logger=logging.getLogger("test.f15"),
+        logger=logging.getLogger("test.f15"),
     )
     host_stub = SimpleNamespace(
         profile=SimpleNamespace(runtime="worker-host-1"),

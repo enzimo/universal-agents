@@ -294,7 +294,7 @@ def _install_objective_work_schedule(
                     owner_canonical_user_id=owner_canonical_user_id,
                 )
             except Exception as rollback_exc:
-                getattr(agent, "_logger", logger).error(
+                (agent.logger or logger).error(
                     "Objective work schedule rollback failed. schedule_id=%s objective_id=%s error=%s",
                     schedule_id,
                     policy.objective_id,
@@ -462,7 +462,7 @@ def _enable_sessions(
                 policy=policy,
                 previous_policy=previous_policy,
             )
-            getattr(agent, "_logger", logger).error(
+            (agent.logger or logger).error(
                 "Objective work schedule installation failed; restored or disabled policy %s for Objective %s: %s",
                 policy.policy_id,
                 resolved_objective_id,

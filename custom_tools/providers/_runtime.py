@@ -443,7 +443,7 @@ def _get_current_task_info(agent: "UniversalAgent"):
 
 
 def _schedule_store(agent: "UniversalAgent") -> ScheduleStore:
-    store = agent._schedule_store
+    store = agent.stores.schedule_store
     if store is None:
         raise ValueError("ScheduleStore not initialized on this agent.")
     return store
