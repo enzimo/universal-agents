@@ -35,7 +35,6 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -125,16 +124,32 @@ class _TestUploadDirBlobStore:
         raise BlobNotFound(f"blob not found: {wanted}")
 
 
+_TEST_AGENT_BLOB_STORES: dict[int, tuple[Any, Any]] = {}
+
+
 def set_test_blob_store(agent: Any, blob_store: Any) -> None:
-    """Attach a test blob store onto ``agent.protocol1.work_bridge`` where production reads it."""
-    bridge = agent.protocol1.work_bridge
-    if bridge is None:
-        agent.protocol1.work_bridge = SimpleNamespace(_blob_store=blob_store)
-    else:
-        bridge._blob_store = blob_store
+    """Register a test blob store for ``agent`` read via ``agent_requests.agent_blob_store`` (C25).
+
+    Leaves ``agent.protocol1.work_bridge`` untouched so Protocol 1 branches stay inactive unless
+    the test explicitly wires a bridge. Cleared after every test by ``tests/conftest.py``.
+    """
+    _TEST_AGENT_BLOB_STORES[id(agent)] = (agent, blob_store)
 
 
-def _lead(tmp_path: Path, layout: InstanceLayout, *, attach_blob_bridge: bool = True):
+def get_test_blob_store(agent: Any) -> Any:
+    """Return the test blob store registered for ``agent``, if any."""
+    entry = _TEST_AGENT_BLOB_STORES.get(id(agent))
+    if entry is not None and entry[0] is agent:
+        return entry[1]
+    return None
+
+
+def clear_test_blob_stores() -> None:
+    """Clear per-test agent blob store registrations."""
+    _TEST_AGENT_BLOB_STORES.clear()
+
+
+def _lead(tmp_path: Path, layout: InstanceLayout):
     """The team lead as the admission path sees it, with its stores in the instance's task database."""
 
     from tests.test_turn_action_outbox import _make_agent
@@ -144,8 +159,7 @@ def _lead(tmp_path: Path, layout: InstanceLayout, *, attach_blob_bridge: bool = 
     tasks.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
     agent = _make_agent(tmp_path, task_manager=tasks, instance_root=str(layout.root))
     agent.stores.conversation_store = ConversationStore(db_path, artifacts_dir=tmp_path / "conversation_artifacts")
-    if attach_blob_bridge:
-        set_test_blob_store(agent, _TestUploadDirBlobStore(layout.uploads_dir))
+    set_test_blob_store(agent, _TestUploadDirBlobStore(layout.uploads_dir))
     agent.supports_image_input = True
     # The engine reads the conversation store it was built with.
     agent._create_context_engine()

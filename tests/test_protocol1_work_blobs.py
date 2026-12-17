@@ -1411,7 +1411,7 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
     from custom_messages.contracts.attachments_v1 import AttachmentStorageRef
     from custom_tools.user_attachment_tools import inspect_user_attachment
     from runtime_settings.interactive_apps import WebChatAttachmentSettings
-    from tests.conversation_attachment_support import _lead
+    from tests.conversation_attachment_support import _lead, set_test_blob_store
     from tests.task_work_support import use_agent
 
     # 1. Retired contracts and modules are gone.
@@ -1454,7 +1454,7 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
         lead = _lead(tmp_path / "lead_u9", h["config"].layout)
         lead.team_id = TEAM
         lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
-        lead.protocol1.work_bridge = SimpleNamespace(_blob_store=h["blob_store"])
+        set_test_blob_store(lead, h["blob_store"])
         lead.task_manager.add_task(
             admitted_task,
             h["admitted_requests"][-1].envelope.msg_header,
@@ -1470,7 +1470,7 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
         assert "storage_refs" not in json.dumps(payload)
 
         # Corrupt the blob bytes behind UA1_BLOBS -> inspect_user_attachment refuses with reason=corrupted!
-        lead.protocol1.work_bridge = SimpleNamespace(_blob_store=_TamperedBlobStore(h["blob_store"]))
+        set_test_blob_store(lead, _TamperedBlobStore(h["blob_store"]))
         bad_res = inspect_user_attachment._tool_func(attachment_id=blob_att.attachment_id)
         assert bad_res["status"] == "error"
         bad_payload = json.loads(bad_res["content"][0]["text"])
@@ -1510,7 +1510,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     )
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_tools.user_attachment_tools import inspect_user_attachment
-    from tests.conversation_attachment_support import _lead
+    from tests.conversation_attachment_support import _lead, set_test_blob_store
     from tests.task_work_support import use_agent
     from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 
@@ -1698,7 +1698,7 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         lead.team_id = TEAM
         lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
         # Strictly FakeJetStream UA1_BLOBS store — never _TestUploadDirBlobStore!
-        lead.protocol1.work_bridge = SimpleNamespace(_blob_store=h["blob_store"])
+        set_test_blob_store(lead, h["blob_store"])
         root_token = AuthorityTokenRecord.model_validate(
             _alice_root_token(h, "task_root_c61", "req_root_c61")
         )
@@ -1770,7 +1770,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
         BlobNotFound,
         BlobTooLarge,
     )
-    from tests.conversation_attachment_support import _lead
+    from tests.conversation_attachment_support import _lead, set_test_blob_store
     from tests.task_work_support import use_agent
 
     h = _make_harness(tmp_path)
@@ -1846,7 +1846,7 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
 
     for exc in transient_errors:
         store = _RaisingStore(exc)
-        lead.protocol1.work_bridge = SimpleNamespace(_blob_store=store)
+        set_test_blob_store(lead, store)
 
         # _direct_image_input skips the image gracefully instead of crashing the turn.
         blocks, audit = await _direct_image_input(

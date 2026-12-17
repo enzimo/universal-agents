@@ -27,9 +27,9 @@ from custom_agents.agent_runtime_state import (
     AgentWorkerPoolState,
 )
 from custom_agents.agent_state_store import AgentStateStore
+from custom_agents.answer_files_helpers import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.conversation_attachments import (
     ESCALATION_RESULT_MESSAGE_TYPE,
-    QUESTION_ANSWER_MESSAGE_TYPE,
     task_files_details,
 )
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
@@ -761,7 +761,9 @@ async def test_the_check_reads_no_upload_so_a_fault_reading_one_is_not_logged_on
             calls.append(True)
             raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
 
-    lead.protocol1.work_bridge = SimpleNamespace(_blob_store=_ExplodingBlobStore())
+    from tests.conversation_attachment_support import set_test_blob_store
+
+    set_test_blob_store(lead, _ExplodingBlobStore())
     save(lead, "lead", "TeamArchitect", [record("root", state=ProgressState.WAITING, files=[kept])])
     caplog.set_level(logging.INFO)
     now = datetime.now(timezone.utc)

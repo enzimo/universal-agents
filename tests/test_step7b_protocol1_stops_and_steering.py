@@ -703,7 +703,7 @@ def test_protocol1_task_steer_hold_guidance_with_blobs_and_release(tmp_path: Pat
             e for e in task_info.task.execution_history if (e.details or {}).get("event") == "task_files_accepted"
         ]
         assert len(file_entries) == 1
-        from custom_agents.conversation_attachments import TASK_FILES_KEY
+        from custom_agents.answer_files_helpers import TASK_FILES_KEY
 
         assert file_entries[0].details[TASK_FILES_KEY][0]["attachment_id"] == "att_steer_1"
         block = await consume_pending_proactive_guidance_message(worker, "sub_steer")

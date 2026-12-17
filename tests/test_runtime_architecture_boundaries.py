@@ -2196,8 +2196,13 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "coerce_attachment_items": "custom_messages.contracts.attachment_paths",
     "extract_attachment_paths": "custom_messages.contracts.attachment_paths",
     "run_agent_coroutine": "custom_agents.agent_coroutine_runtime",
+    "QUESTION_ANSWER_MESSAGE_TYPE": "custom_agents.answer_files_helpers",
+    "TASK_FILES_EVENT": "custom_agents.answer_files_helpers",
+    "TASK_FILES_KEY": "custom_agents.answer_files_helpers",
     "answer_files": "custom_agents.answer_files_helpers",
+    "recorded_files": "custom_agents.answer_files_helpers",
     "result_with_answer_files": "custom_agents.answer_files_helpers",
+    "written_by_this_task": "custom_agents.answer_files_helpers",
 }
 
 

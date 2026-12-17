@@ -49,8 +49,8 @@ from assistant_gateway.inbound_attachments import (
     store_inbound_attachment_bytes_with_policy,
 )
 from custom_agents import task_message_runtime, task_steering_runtime
+from custom_agents.answer_files_helpers import TASK_FILES_EVENT
 from custom_agents.conversation_attachments import (
-    TASK_FILES_EVENT,
     TaskAttachments,
     UploadFolder,
     admit_request_files,
@@ -109,6 +109,7 @@ from tests.conversation_attachment_support import (
     TEAM,
     _admit,
     _lead,
+    get_test_blob_store,
 )
 from tests.task_work_support import use_agent
 from tests.test_conversation_summary import _RecordingSummaryModel
@@ -267,7 +268,11 @@ async def _send(agent, steering: TaskSteering, *, blob_store: Any = None) -> str
         verify_and_keep_protocol1_steer_attachments,
         blob_store=blob_store
         if blob_store is not None
-        else (getattr(agent.protocol1.work_bridge, "_blob_store", None) or _TEST_BLOBS),
+        else (
+            get_test_blob_store(agent)
+            or getattr(agent.protocol1.work_bridge, "_blob_store", None)
+            or _TEST_BLOBS
+        ),
     )
     return await apply_person_task_steer(agent, task_info=task_info, decoded=decoded, keep_files=keep_files)
 
@@ -426,10 +431,7 @@ def _seed_worker_custody_and_steer_bridge(lead: Any, db_path: str, *, task_id: s
         sent_steers.append(dict(kwargs))
         return SimpleNamespace(published=True, entry_id=f"steer_{len(sent_steers)}")
 
-    lead.protocol1.work_bridge = SimpleNamespace(
-        send_task_steer=_send_task_steer,
-        _blob_store=getattr(lead.protocol1.work_bridge, "_blob_store", None),
-    )
+    lead.protocol1.work_bridge = SimpleNamespace(send_task_steer=_send_task_steer)
     return sent_steers
 
 

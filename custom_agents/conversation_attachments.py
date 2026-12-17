@@ -157,7 +157,6 @@ from access_control.ownership import (
     sent_files_access,
 )
 from custom_agents.answer_files_helpers import (
-    QUESTION_ANSWER_MESSAGE_TYPE,
     TASK_FILES_EVENT,
     TASK_FILES_KEY,
     recorded_files as _recorded_files,
@@ -1342,15 +1341,12 @@ __all__ = [
     "ESCALATION_RESULT_MESSAGE_TYPE",
     "INVENTORY_LIMIT",
     "NOT_AN_ANSWER_REASON",
-    "QUESTION_ANSWER_MESSAGE_TYPE",
     "REQUEST_FILES_NOT_KEPT_EVENT",
     "REQUEST_FILES_NOT_KEPT_KEY",
     "REQUEST_FILES_NOT_KEPT_NOTE",
     "ROOT_DELEGATED",
     "ROOT_NOT_HELD",
     "ROOT_OTHER_PERSON",
-    "TASK_FILES_EVENT",
-    "TASK_FILES_KEY",
     "TASK_NOT_FOUND_REASON",
     "UPLOAD_CORRUPTED",
     "UPLOAD_CORRUPTED_MESSAGE",

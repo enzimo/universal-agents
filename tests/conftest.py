@@ -364,3 +364,28 @@ def prerelease_protocol(monkeypatch: pytest.MonkeyPatch) -> str:
     label = "1.0-pre"
     monkeypatch.setattr(wire_trust, "PROTOCOL", label)
     return label
+
+
+@pytest.fixture(autouse=True)
+def _wire_test_agent_blob_stores(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None]:
+    """Route ``agent_requests.agent_blob_store`` to per-agent test stores without faking ``work_bridge``."""
+
+    from custom_agents import agent_requests
+
+    original = agent_requests.agent_blob_store
+
+    def _patched_agent_blob_store(agent: Any, *, host: Any = None, timeout: float = 30.0) -> Any:
+        support = sys.modules.get("tests.conversation_attachment_support")
+        if support is not None:
+            registered = support.get_test_blob_store(agent)
+            if registered is not None:
+                return registered
+        return original(agent, host=host, timeout=timeout)
+
+    monkeypatch.setattr(agent_requests, "agent_blob_store", _patched_agent_blob_store)
+    try:
+        yield
+    finally:
+        support = sys.modules.get("tests.conversation_attachment_support")
+        if support is not None:
+            support.clear_test_blob_stores()

@@ -56,7 +56,7 @@ from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.translation import ChannelInboundMessage
 from custom_agents import task_message_runtime, task_steering_runtime
 from custom_agents.context_engine import ContextAssemblyRequest
-from custom_agents.conversation_attachments import QUESTION_ANSWER_MESSAGE_TYPE
+from custom_agents.answer_files_helpers import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.task_context_runtime import context_verifier
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
 from custom_messages.contracts.envelope_v1 import CommsMessage, MessageEnvelope

@@ -45,8 +45,8 @@ from custom_agents.task_custody import (
 from custom_agents.task_custody import check_admission as check_task_custody
 from storage.task_custody_repository import TaskCustodyFinished
 from custom_agents.worker_handback_runtime import apply_redispatch_notice
+from custom_agents.answer_files_helpers import QUESTION_ANSWER_MESSAGE_TYPE
 from custom_agents.conversation_attachments import (
-    QUESTION_ANSWER_MESSAGE_TYPE,
     TASK_NOT_FOUND_REASON,
     UploadFolder,
     admit_request_files,
