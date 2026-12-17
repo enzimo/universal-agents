@@ -60,8 +60,10 @@ from ua_kernel.gateway_domain.request_state import (
 )
 from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from custom_messages.contracts.routing_v1 import DELIVERY_MODE_INTERACTIVE
+from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
 from custom_messages.contracts.task_v1 import (
     TaskQuery,
     TaskQueryChoiceOption,
@@ -255,10 +257,11 @@ class GatewayClarificationCore:
         session_key: str,
         conversation_id: str | None,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
         attachments: Sequence[UserTaskAttachment] = (),
         asking_agent_id: str | None = None,
         asking_agent_role: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Send the person's answer, with the files they sent with it, to the question's task.
 
         The answer's signed context names the question's task as
@@ -282,6 +285,19 @@ class GatewayClarificationCore:
             route=GatewaySessionRoute(),
             enforce_owner_scope=False,
         )
+        effective_view = knowledge_view
+        if effective_view is not None and not (
+            session.channel_name == DELIVERY_CHANNEL_WEBSITE
+            and session.chat_id == "web-chat"
+            and bool(str(session.owner_canonical_user_id or "").strip())
+        ):
+            self._logger.warning(
+                "Dropping knowledge_view on non-Web-Chat or unsigned clarification answer. "
+                "event=gateway_answer_knowledge_view_non_web_chat_dropped session_key=%s channel_name=%s",
+                session.session_key,
+                session.channel_name or "-",
+            )
+            effective_view = None
         source_attachments = tuple(attachments)
         answer_attachments = [a.to_blob_attachment() for a in source_attachments]
         answer = TaskQuery(
@@ -289,6 +305,7 @@ class GatewayClarificationCore:
             query_type=MessageMetaType.RESPONSE,
             message=response_text,
             replied_message=replied_message,
+            knowledge_view=effective_view,
             attachments=answer_attachments,
             parent_task_id=task_query.parent_task_id,
             choice_mode=task_query.choice_mode,
@@ -343,6 +360,7 @@ class GatewayClarificationCore:
                 source_attachments=source_attachments,
                 selected_choice_ids=tuple(answer.selected_choice_ids or ()),
                 replied_message=replied_message,
+                knowledge_view=effective_view,
             ),
             current_lead_id=manager_id,
             is_agent_live=live_fn,
@@ -356,6 +374,7 @@ class GatewayClarificationCore:
             followup_to_task_id=task_query.parent_task_id,
             status="responded",
         )
+        return effective_view is not None
 
 
 class GatewayClarificationApplication:
@@ -395,6 +414,7 @@ class GatewayClarificationApplication:
         task_query_id: str,
         response_text: str,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
         attachments: Sequence[UserTaskAttachment] = (),
     ) -> GatewayResponse:
         """Send ``response_text``, and the files the person sent with it, as the answer.
@@ -448,13 +468,14 @@ class GatewayClarificationApplication:
         published = False
         try:
             async with self._manager.response_channel(correlation_id, task_id=question.parent_task_id):
-                await self._core.reply_to_task_query(
+                sent_view = await self._core.reply_to_task_query(
                     stored_task_query(question),
                     correlation_id=correlation_id,
                     response_text=response_text,
                     session_key=session_key,
                     conversation_id=question.conversation_id,
                     replied_message=replied_message,
+                    knowledge_view=knowledge_view,
                     attachments=attachments,
                     asking_agent_id=question.asking_agent_id,
                     asking_agent_role=question.asking_agent_role,
@@ -473,12 +494,15 @@ class GatewayClarificationApplication:
                 # answer again. Different tasks sharing this correlation
                 # have separate reply queues.
                 await self._questions.show_next(session_key)
-                return await self._responses.await_terminal_response(
+                response = await self._responses.await_terminal_response(
                     correlation_id=correlation_id,
                     session_key=session_key,
                     query_handler=None,
                     response_task_id=question.parent_task_id,
                 )
+                if sent_view:
+                    response = dataclasses.replace(response, knowledge_view_sent=True)
+                return response
         except TargetWorkerEndedError:
             return not_sent(
                 await self._handle_worker_ended(

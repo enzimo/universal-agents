@@ -26,3 +26,4 @@ class GatewayResponse:
     transcript_text: str | None = None
     transient_action: GatewayTransientAction | None = None
     live_applied: bool | None = None
+    knowledge_view_sent: bool = False

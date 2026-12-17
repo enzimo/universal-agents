@@ -315,6 +315,7 @@ def _discard_task_steering_memory(
         task_id, None
     )
     getattr(agent, "_consumed_task_steering_ids", {}).pop(task_id, None)
+    getattr(agent, "_consumed_turn_guidance_view_sessions", {}).pop(task_id, None)
     from custom_agents.worker_steering_hold import get_worker_hold_registry
 
     # C28: Drop per-task steering hold state, closed-session markers, and sequence counters on terminalization.
@@ -1526,10 +1527,22 @@ async def consume_pending_proactive_guidance_message(
     }
     guidance_by_key.update(saved)
     guidance_by_key = {key: item for key, item in guidance_by_key.items() if key not in consumed}
+    if not hasattr(agent, "_consumed_turn_guidance_view_sessions"):
+        agent._consumed_turn_guidance_view_sessions = {}
     guidance = list(guidance_by_key.values())
     if not guidance:
+        agent._consumed_turn_guidance_view_sessions.pop(task_id, None)
         return ""
     text = await _guidance_block(agent, task_id, guidance, openable)
+    rendered_view_sessions = frozenset(
+        item.person_steering_id
+        for item in guidance
+        if item.person_steering_id and item.knowledge_view is not None
+    )
+    if rendered_view_sessions:
+        agent._consumed_turn_guidance_view_sessions[task_id] = rendered_view_sessions
+    else:
+        agent._consumed_turn_guidance_view_sessions.pop(task_id, None)
     consumed.update(guidance_by_key)
     remaining = [
         item for item in agent._pending_proactive_task_steering.get(task_id, [])

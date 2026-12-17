@@ -1,10 +1,22 @@
 from __future__ import annotations
 import asyncio
-from assistant_gateway.interactive_apps.website_support import require_website_runtime
+from collections.abc import Mapping
 import json
 import logging
+import re
 from typing import Any
 from aiohttp import web
+from assistant_gateway.interactive_apps.website_support import require_website_runtime
+from assistant_gateway.application.knowledge_pages import (
+    KNOWLEDGE_OFF_TEXT,
+    GatewayKnowledgeRefused,
+)
+from assistant_gateway.application.route_context import GatewayRouteContextV1
+from assistant_gateway.application.team_commands import (
+    TeamCommandRefused,
+    TeamServicesNoAnswer,
+    TeamServicesUnavailable,
+)
 from assistant_gateway.attachment_media import (
     attachment_disposition_for_content_type,
     attachment_response_content_type,
@@ -49,6 +61,18 @@ from assistant_gateway.inbound_attachments import (
 from assistant_gateway.interactive_apps.host_ports import (
     InteractiveAppRuntimeContext,
 )
+from custom_messages.contracts.control_v1 import (
+    KnowledgeCommandAction,
+    KnowledgeCommandPayload,
+)
+from custom_messages.contracts.knowledge_view_v1 import (
+    KNOWLEDGE_VIEW_PAGE_PATTERN,
+    KNOWLEDGE_VIEW_TITLE_MAX_CHARS,
+    KnowledgeView,
+    KnowledgeViewValidationError,
+    encode_knowledge_view,
+    parse_knowledge_view,
+)
 from custom_messages.contracts.runtime_v1 import (
     DELIVERY_CHANNEL_WEBSITE,
 )
@@ -59,6 +83,7 @@ from assistant_gateway.interactive_apps.website_support import (
     _WEB_CHAT_ALLOWED_COMMANDS,
     _WEB_CHAT_COMMAND_NOT_AVAILABLE,
 )
+from .knowledge import REFUSAL_STATUS
 from .off_loop import off_loop
 from .operations import WebsiteConversationHandlersOperations
 from .event_stream import stream_events
@@ -66,6 +91,59 @@ from .workspace_download import (
     build_content_disposition,
     download_security_headers,
 )
+
+
+_KNOWLEDGE_VIEW_PAGE_RE = re.compile(KNOWLEDGE_VIEW_PAGE_PATTERN)
+_CONTROL_OR_WHITESPACE_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\s]+")
+
+_KNOWLEDGE_VIEW_HTTP_ERRORS: dict[int, type[web.HTTPException]] = {
+    400: web.HTTPBadRequest,
+    403: web.HTTPForbidden,
+    404: web.HTTPNotFound,
+    409: web.HTTPConflict,
+    422: web.HTTPUnprocessableEntity,
+    500: web.HTTPInternalServerError,
+    503: web.HTTPServiceUnavailable,
+}
+
+
+def _safe_knowledge_view_log_summary(raw_view: Any) -> tuple[str, str, int, int]:
+    """Return safe log metadata (page, revision, block_count, selection_len); never logs page text (C02)."""
+
+    if isinstance(raw_view, KnowledgeView):
+        sel_len = len(raw_view.selection.text) if raw_view.selection is not None else 0
+        return raw_view.page, str(raw_view.revision), len(raw_view.blocks_in_view), sel_len
+    if not isinstance(raw_view, Mapping):
+        return "<invalid>", "<invalid>", 0, 0
+    raw_page = raw_view.get("page")
+    page = raw_page if isinstance(raw_page, str) and _KNOWLEDGE_VIEW_PAGE_RE.fullmatch(raw_page) else "<invalid>"
+    raw_rev = raw_view.get("revision")
+    revision = (
+        str(raw_rev)
+        if isinstance(raw_rev, int) and not isinstance(raw_rev, bool)
+        else "<invalid>"
+    )
+    raw_blocks = raw_view.get("blocks_in_view")
+    block_count = len(raw_blocks) if isinstance(raw_blocks, list) else 0
+    raw_sel = raw_view.get("selection")
+    selection_len = (
+        len(raw_sel["text"])
+        if isinstance(raw_sel, Mapping) and isinstance(raw_sel.get("text"), str)
+        else 0
+    )
+    return page, revision, block_count, selection_len
+
+
+def _sanitize_knowledge_title(raw_title: str | None) -> str | None:
+    cleaned = _CONTROL_OR_WHITESPACE_RE.sub(" ", str(raw_title or "")).strip()
+    if not cleaned:
+        return None
+    return cleaned[:KNOWLEDGE_VIEW_TITLE_MAX_CHARS].strip() or None
+
+
+def _raise_knowledge_view_http_error(status: int, message: str) -> None:
+    exc_cls = _KNOWLEDGE_VIEW_HTTP_ERRORS.get(status, web.HTTPBadRequest)
+    raise exc_cls(text=message)
 
 
 def transient_action_fields(action: GatewayTransientAction) -> dict[str, Any]:
@@ -540,9 +618,22 @@ class WebsiteConversationHandlers:
             return early_response
 
         # A "?" with files is an ordinary message, not a progress question.
+        is_progress_query = (
+            not uploads and self.application.is_task_progress_status_request(text)
+        )
+        # Commands (handled above) and "?" progress checks ignore knowledge_view
+        # without reading the knowledge base (C06). All other routes validate and
+        # authorize knowledge_view BEFORE storing uploads or dispatching work (A5).
+        validated_knowledge_view: KnowledgeView | None = None
+        if not is_progress_query and payload.get("knowledge_view") is not None:
+            validated_knowledge_view = await self._validate_and_authorize_knowledge_view(
+                owner=owner,
+                session_key=session_key,
+                raw_view=payload["knowledge_view"],
+            )
         waiting_question_id = (
             None
-            if not uploads and self.application.is_task_progress_status_request(text)
+            if is_progress_query
             else await self.application.waiting_question_id(session_key)
         )
         # Saved under the checked conversation's own key, which names its owner
@@ -580,12 +671,14 @@ class WebsiteConversationHandlers:
                 task_text=task_text,
                 attachments=attachments,
                 waiting_question_id=waiting_question_id,
+                knowledge_view=validated_knowledge_view,
             )
         except TimeoutError as exc:
             raise web.HTTPGatewayTimeout(text=str(exc)) from exc
         if isinstance(submission, web.Response):
             return submission
         response, messages = submission
+        knowledge_view_sent = bool(getattr(response, "knowledge_view_sent", False))
         response_payload: dict[str, Any] = {
             "status": "ok",
             "session_key": session_key,
@@ -594,7 +687,12 @@ class WebsiteConversationHandlers:
                 self._transcript_message_payload(message) for message in messages
             ],
             "event_cursor": self.application.transcripts.snapshot_cursor(),
+            "knowledge_view_sent": knowledge_view_sent,
         }
+        if knowledge_view_sent and validated_knowledge_view is not None:
+            response_payload["knowledge_view"] = encode_knowledge_view(
+                validated_knowledge_view
+            )
         transient_payload = self._transient_action_payload(response, messages=messages)
         if transient_payload is not None:
             response_payload["transient"] = transient_payload
@@ -641,6 +739,152 @@ class WebsiteConversationHandlers:
             )
         return session_key, existing_session
 
+    async def _validate_and_authorize_knowledge_view(
+        self,
+        *,
+        owner: str,
+        session_key: str,
+        raw_view: Any,
+    ) -> KnowledgeView:
+        """Strictly validate ``knowledge_view`` and verify person read access to the named page and revision."""
+
+        try:
+            parsed = parse_knowledge_view(raw_view)
+        except KnowledgeViewValidationError as exc:
+            page, revision, block_count, selection_len = _safe_knowledge_view_log_summary(
+                raw_view
+            )
+            self._logger.warning(
+                "Refused Web Chat message with invalid knowledge_view. "
+                "event=web_chat_knowledge_view_invalid owner=%s session_key=%s "
+                "page=%s revision=%s block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page,
+                revision,
+                block_count,
+                selection_len,
+            )
+            raise web.HTTPBadRequest(text=str(exc)) from exc
+
+        knowledge = getattr(self.application, "knowledge", None)
+        if knowledge is None or not getattr(knowledge, "enabled", False):
+            page, revision, block_count, selection_len = _safe_knowledge_view_log_summary(
+                parsed
+            )
+            self._logger.warning(
+                "Refused Web Chat knowledge_view because the knowledge base is unavailable. "
+                "event=web_chat_knowledge_view_refused owner=%s session_key=%s "
+                "page=%s revision=%s code=knowledge_off block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page,
+                revision,
+                block_count,
+                selection_len,
+            )
+            raise web.HTTPServiceUnavailable(text=KNOWLEDGE_OFF_TEXT)
+
+        context = GatewayRouteContextV1(
+            session_key=session_key,
+            channel_name=self.channel_name,
+            user_id=owner,
+            chat_id="web-chat",
+            canonical_user_id=owner,
+        )
+        read_payload = KnowledgeCommandPayload(
+            action=KnowledgeCommandAction.READ,
+            space=parsed.space.value,
+            page=parsed.slug,
+            revision=parsed.revision,
+        )
+        page_ref, revision_str, block_count, selection_len = _safe_knowledge_view_log_summary(
+            parsed
+        )
+        try:
+            result = await knowledge.run(context, read_payload)
+        except GatewayKnowledgeRefused as refused:
+            status = REFUSAL_STATUS.get(refused.code, 400)
+            self._logger.warning(
+                "Refused Web Chat knowledge_view after KnowledgeService read refusal. "
+                "event=web_chat_knowledge_view_refused owner=%s session_key=%s "
+                "page=%s revision=%s code=%s block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page_ref,
+                revision_str,
+                refused.code,
+                block_count,
+                selection_len,
+            )
+            message = (refused.message or "").strip() or (
+                "You cannot share that knowledge page view with this message."
+            )
+            _raise_knowledge_view_http_error(status, message)
+        except PermissionError as exc:
+            self._logger.warning(
+                "Refused Web Chat knowledge_view because person lacks permission. "
+                "event=web_chat_knowledge_view_refused owner=%s session_key=%s "
+                "page=%s revision=%s code=authorization_denied block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page_ref,
+                revision_str,
+                block_count,
+                selection_len,
+            )
+            raise web.HTTPForbidden(
+                text="You do not have permission to read that knowledge page."
+            ) from exc
+        except (TeamServicesNoAnswer, TeamServicesUnavailable, TeamCommandRefused) as exc:
+            self._logger.warning(
+                "Refused Web Chat knowledge_view because team services could not verify page access. "
+                "event=web_chat_knowledge_view_refused owner=%s session_key=%s "
+                "page=%s revision=%s code=runtime_error block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page_ref,
+                revision_str,
+                block_count,
+                selection_len,
+            )
+            raise web.HTTPServiceUnavailable(
+                text="The team services could not verify access to that knowledge page right now. Try again in a moment."
+            ) from exc
+
+        page_detail = getattr(result, "page", None)
+        actual_revision = (
+            int(page_detail.shown_revision or page_detail.revision)
+            if page_detail is not None
+            else 0
+        )
+        if page_detail is None or actual_revision != parsed.revision:
+            self._logger.warning(
+                "Refused Web Chat knowledge_view because returned revision did not match request. "
+                "event=web_chat_knowledge_view_refused owner=%s session_key=%s "
+                "page=%s revision=%s code=not_found block_count=%d selection_len=%d",
+                owner,
+                session_key,
+                page_ref,
+                revision_str,
+                block_count,
+                selection_len,
+            )
+            raise web.HTTPNotFound(
+                text=f"{parsed.page} has no revision {parsed.revision}."
+            )
+
+        updates: dict[str, Any] = {
+            "title": _sanitize_knowledge_title(getattr(page_detail, "title", None)),
+        }
+        resolved_space = str(getattr(page_detail, "space", "") or "").strip()
+        resolved_slug = str(getattr(page_detail, "page", "") or "").strip()
+        if resolved_space and resolved_slug:
+            canonical_ref = f"{resolved_space}/{resolved_slug}"
+            if _KNOWLEDGE_VIEW_PAGE_RE.fullmatch(canonical_ref):
+                updates["page"] = canonical_ref
+        return parse_knowledge_view(parsed.model_copy(update=updates))
+
     async def _submit_web_chat_turn(
         self,
         *,
@@ -652,22 +896,28 @@ class WebsiteConversationHandlers:
         task_text: str,
         attachments: list[UserTaskAttachment],
         waiting_question_id: str | None,
+        knowledge_view: KnowledgeView | None = None,
     ) -> (
         tuple[GatewayApplicationResponse, tuple[WebTranscriptMessageV1, ...]]
         | web.Response
     ):
         if waiting_question_id is None:
+            send_kwargs: dict[str, Any] = {
+                "session_key": session_key,
+                "conversation_id": conversation_id,
+                "channel_name": self.channel_name,
+                "user_id": owner,
+                "chat_id": "web-chat",
+                "thread_id": None,
+                "original_message_id": client_request_id,
+                "canonical_user_id": owner,
+                "attachments": attachments,
+            }
+            if knowledge_view is not None:
+                send_kwargs["knowledge_view"] = knowledge_view
             response = await self.application.send_user_message(
                 task_text,
-                session_key=session_key,
-                conversation_id=conversation_id,
-                channel_name=self.channel_name,
-                user_id=owner,
-                chat_id="web-chat",
-                thread_id=None,
-                original_message_id=client_request_id,
-                canonical_user_id=owner,
-                attachments=attachments,
+                **send_kwargs,
             )
             exchange = self.application.transcripts.get_exchange(
                 owner_canonical_user_id=owner,
@@ -710,12 +960,15 @@ class WebsiteConversationHandlers:
             )
         # The answer names the question found before the send was accepted,
         # and brings the files sent with it (files alone answer with task_text).
-        response = await self.application.reply_to_pending_query(
-            session_key=session_key,
-            task_query_id=waiting_question_id,
-            response_text=task_text,
-            attachments=attachments,
-        )
+        reply_kwargs: dict[str, Any] = {
+            "session_key": session_key,
+            "task_query_id": waiting_question_id,
+            "response_text": task_text,
+            "attachments": attachments,
+        }
+        if knowledge_view is not None:
+            reply_kwargs["knowledge_view"] = knowledge_view
+        response = await self.application.reply_to_pending_query(**reply_kwargs)
         # Record the reply before this code next pauses (no await in between):
         # messages still queued when the answer's reply wait closed are passed
         # on only after that pause (reply_leftovers), so the history keeps the
@@ -936,6 +1189,7 @@ class WebsiteConversationHandlers:
                 self._transcript_message_payload(message) for message in exchange
             ],
             "event_cursor": self.application.transcripts.snapshot_cursor(),
+            "knowledge_view_sent": False,
         }
         if response_message_type in {
             AUTH_COMMAND_MESSAGE_TYPE,
@@ -1093,6 +1347,15 @@ class WebsiteConversationHandlers:
         for key, value in form.items():
             if hasattr(value, "file") and hasattr(value, "filename"):
                 uploads.append(value)
+            elif str(key) == "knowledge_view":
+                raw_text = str(value).strip()
+                if raw_text:
+                    try:
+                        payload["knowledge_view"] = json.loads(raw_text)
+                    except json.JSONDecodeError as exc:
+                        raise web.HTTPBadRequest(
+                            text="Knowledge view must be a JSON object."
+                        ) from exc
             else:
                 payload[str(key)] = str(value)
         return payload, uploads

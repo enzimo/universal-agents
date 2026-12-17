@@ -1507,3 +1507,552 @@ def test_team_architect_prompt_includes_knowledge_view_and_citation_guidance() -
     # Existing core sections remain intact.
     for heading in ("## Operating Loop (OODA)", "## Alignment And Autonomy", "## Delegation", "## Access"):
         assert heading in text
+
+
+@pytest.mark.asyncio
+async def test_woken_lead_steering_turn_deduplicates_knowledge_view() -> None:
+    """C40: woken lead turn renders the queued session's knowledge_view once instead of duplicating it."""
+
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from custom_agents.lead_steering_runtime import build_turn_steering_instruction
+    from custom_agents.task_steering_runtime import consume_pending_proactive_guidance_message
+    from custom_messages.contracts.task_v1 import TaskSteering
+    from custom_messages.enums import TaskSteeringType
+    from storage.team_steering_sql import SteeringSessionRecord
+
+    view_1 = parse_knowledge_view(_valid_view_dict())
+    view_2 = KnowledgeView(
+        page="team/other-page",
+        revision=2,
+        title="Other Page",
+        section_heading="Other section",
+        section_slug="other-section",
+        blocks_in_view=[KnowledgeViewBlock(id="b9", label="Other block")],
+        selection=KnowledgeViewSelection(
+            text="Unique second-session excerpt.",
+            block_id="b9",
+            char_count=30,
+            shortened=False,
+        ),
+    )
+
+    def _session(ps_id: str, root_id: str, text: str, view: KnowledgeView) -> SteeringSessionRecord:
+        now = datetime(2026, 12, 17, 2, 0, 0, tzinfo=timezone.utc)
+        return SteeringSessionRecord(
+            team_id="team_alpha",
+            person_steering_id=ps_id,
+            root_task_id=root_id,
+            request_id="req_1",
+            lead_agent_id="lead_1",
+            person_ref="pref_alice",
+            text=text,
+            attachments_json="[]",
+            replied_message_json=None,
+            state="awaiting_lead",
+            holds_sent=1,
+            direct_forwarded_count=0,
+            account_wait_until=None,
+            hold_until=datetime(2026, 12, 17, 3, 0, 0, tzinfo=timezone.utc),
+            extension_used=False,
+            lead_notified_at=now,
+            lead_message_id=None,
+            decided_at=None,
+            decided_note=None,
+            timed_out_at=None,
+            created_at=now,
+            updated_at=now,
+            knowledge_view_json=json.dumps(encode_knowledge_view(view)),
+        )
+
+    class _FakeCustodyRepo:
+        def __init__(self, sessions_list: list[SteeringSessionRecord]) -> None:
+            self._sessions = sessions_list
+
+        def list_open_steering_sessions_for_root(
+            self, _team_id: str, root_task_id: str
+        ) -> list[SteeringSessionRecord]:
+            return [s for s in self._sessions if s.root_task_id == root_task_id]
+
+        def list_steering_targets(self, _team_id: str, _ps_id: str) -> list[Any]:
+            return []
+
+        def get_request_intent(self, _team_id: str, _root_task_id: str) -> None:
+            return None
+
+        def list_by_root_tasks(self, _team_id: str, _root_ids: list[str]) -> list[Any]:
+            return []
+
+    repo = _FakeCustodyRepo(
+        [
+            _session("ps-woken-1", "root-1", "Check this passage", view_1),
+            _session("ps-earlier-2", "root-1", "Also check the other page", view_2),
+        ]
+    )
+
+    class _SyncRuntime:
+        async def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    task_info = SimpleNamespace(
+        task=Task(task_id="root-1", task_type=MessageMetaType.REQUEST, problem_statement="Help"),
+        history=[],
+    )
+
+    class _FakeTaskManager:
+        def __init__(self) -> None:
+            self.operations_runtime = _SyncRuntime()
+            self.runtime_operations_coordinator = SimpleNamespace(
+                get_turn_action_batch=lambda _batch_id: None
+            )
+
+        def get_task_info(self, task_id: str) -> Any:
+            return task_info if task_id == "root-1" else None
+
+        def append_history_entry(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    agent = SimpleNamespace(
+        id="lead_1",
+        team_id="team_alpha",
+        is_team_lead=True,
+        task_manager=_FakeTaskManager(),
+        _pending_proactive_task_steering={
+            "root-1": [
+                TaskSteering(
+                    steering_id="st-1",
+                    person_steering_id="ps-woken-1",
+                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+                    guidance_text="Check this passage",
+                    knowledge_view=view_1,
+                    idempotency_key="ps-woken-1",
+                )
+            ]
+        },
+        _consumed_task_steering_ids={},
+    )
+
+    # Turn 1: ps-woken-1 is queued as proactive guidance AND open in steering sessions;
+    # ps-earlier-2 is only in open steering sessions (already consumed earlier).
+    queued_guidance = await consume_pending_proactive_guidance_message(agent, "root-1")
+    lead_context = await build_turn_steering_instruction(agent, "root-1", custody_repo=repo)
+    assert queued_guidance
+    assert lead_context
+    assembled = "\n".join([queued_guidance, lead_context])
+    # ps-woken-1 appears once (in guidance) and ps-earlier-2 appears once (in session block).
+    assert assembled.count("<<<BEGIN SELECTED PASSAGE>>>") == 2
+    assert queued_guidance.count("<<<BEGIN SELECTED PASSAGE>>>") == 1
+    assert lead_context.count("<<<BEGIN SELECTED PASSAGE>>>") == 1
+    assert "error rate exceeds 1%" not in lead_context
+    assert "Unique second-session excerpt." in lead_context
+    assert "- knowledge_view: page=team/release-process, revision=7 (see the guidance above)" in lead_context
+
+    # Single-session woken lead check: exact count == 1.
+    repo_single = _FakeCustodyRepo([_session("ps-only", "root-2", "Focus here", view_1)])
+    task_info_2 = SimpleNamespace(
+        task=Task(task_id="root-2", task_type=MessageMetaType.REQUEST, problem_statement="Help"),
+        history=[],
+    )
+    agent_2 = SimpleNamespace(
+        id="lead_1",
+        team_id="team_alpha",
+        is_team_lead=True,
+        task_manager=SimpleNamespace(
+            operations_runtime=_SyncRuntime(),
+            runtime_operations_coordinator=SimpleNamespace(get_turn_action_batch=lambda _b: None),
+            get_task_info=lambda tid: task_info_2 if tid == "root-2" else None,
+            append_history_entry=lambda *_a, **_kw: True,
+        ),
+        _pending_proactive_task_steering={
+            "root-2": [
+                TaskSteering(
+                    steering_id="st-only",
+                    person_steering_id="ps-only",
+                    steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+                    guidance_text="Focus here",
+                    knowledge_view=view_1,
+                    idempotency_key="ps-only",
+                )
+            ]
+        },
+        _consumed_task_steering_ids={},
+    )
+    queued_2 = await consume_pending_proactive_guidance_message(agent_2, "root-2")
+    ctx_2 = await build_turn_steering_instruction(agent_2, "root-2", custody_repo=repo_single)
+    assert ctx_2 is not None
+    assembled_2 = "\n".join([queued_2, ctx_2])
+    assert assembled_2.count("<<<BEGIN SELECTED PASSAGE>>>") == 1
+    assert assembled_2.count("<<<BEGIN KNOWLEDGE VIEW>>>") == 1
+
+    # Turn 2 (no newly queued guidance): session block renders full view again.
+    queued_turn2 = await consume_pending_proactive_guidance_message(agent_2, "root-2")
+    assert queued_turn2 == ""
+    ctx_turn2 = await build_turn_steering_instruction(agent_2, "root-2", custody_repo=repo_single)
+    assert ctx_turn2 is not None
+    assert ctx_turn2.count("<<<BEGIN SELECTED PASSAGE>>>") == 1
+    assert "see the guidance above" not in ctx_turn2
+
+
+@pytest.mark.asyncio
+async def test_gateway_interactive_submission_clarification_and_guidance_carry_knowledge_view(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CP 4: gateway submission, clarification answer, and thread guidance forward knowledge_view and honor channel/signer rules."""
+
+    from datetime import datetime, timezone
+    from contextlib import asynccontextmanager
+    import logging
+    from types import SimpleNamespace
+
+    from assistant_gateway.application.clarification import (
+        GatewayClarificationApplication,
+        GatewayClarificationCore,
+        GatewayClarificationSettings,
+    )
+    from assistant_gateway.application.interactive_submission import (
+        GatewayInteractiveSubmissionRequest,
+        GatewayInteractiveSubmissionService,
+        GatewayInteractiveSubmissionSettings,
+    )
+    from assistant_gateway.application.local_responses import (
+        GatewayLocalResponseFactory,
+        GatewayLocalResponseSettings,
+    )
+    from assistant_gateway.application.pending_questions import GatewayPendingQuestions
+    from assistant_gateway.application.request_context import GatewayRequestRoute
+    from assistant_gateway.application.request_service import GatewayRequestService
+    from assistant_gateway.application.response_models import GatewayResponse
+    from assistant_gateway.application.session_service import GatewaySessionService
+    from assistant_gateway.application.thread_guidance import (
+        GatewayThreadGuidance,
+        GatewayThreadGuidanceSettings,
+    )
+    from assistant_gateway.application.transcript_service import GatewayTranscriptService
+    from access_control.ownership import answer_context_id, request_context_id
+    from assistant_gateway.store import GatewayStateStore
+    from custom_messages.contracts.envelope_v1 import MessageEnvelope
+    from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
+    from custom_messages.contracts.runtime_v1 import DELIVERY_CHANNEL_WEBSITE
+    from assistant_gateway.runtime_ports import UuidGatewayIdGenerator
+
+    class _AllowAuthorizer:
+        def check(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(allowed=True)
+
+        def is_allowed(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    store = GatewayStateStore(str(tmp_path / "gw.db"))
+    id_gen = UuidGatewayIdGenerator()
+    sessions = GatewaySessionService(
+        repository=store.session_repository,
+        id_generator=id_gen,
+        authorizer=_AllowAuthorizer(),
+        team_id="team_alpha",
+    )
+    requests = GatewayRequestService(
+        repository=store.request_repository,
+        unit_of_work_factory=store,
+    )
+    transcripts = GatewayTranscriptService(
+        repository=store.transcript_repository,
+        unit_of_work_factory=store,
+        session_repository=store.session_repository,
+        id_generator=id_gen,
+    )
+    local_responses = GatewayLocalResponseFactory(
+        settings=GatewayLocalResponseSettings(instance_name="inst", response_route="gw"),
+        id_generator=id_gen,
+    )
+
+    class _FakeClock:
+        def now_utc(self) -> datetime:
+            return datetime(2026, 12, 17, 2, 0, 0, tzinfo=timezone.utc)
+
+    class _FakeRequestContext:
+        users_enabled = False
+
+        def admit_interactive_route(self, _route: Any) -> Any:
+            return SimpleNamespace(allowed=True, rejection_code=None, message=None)
+
+        def canonical_user_id(self, route: GatewayRequestRoute) -> str:
+            return route.canonical_user_id or "person_alice"
+
+        def requester_presentation_for_session(self, session: Any, route: GatewayRequestRoute) -> Any:
+            return SimpleNamespace(
+                canonical_user_id=route.canonical_user_id or session.owner_canonical_user_id,
+                display_name="Alice",
+                timezone="UTC",
+            )
+
+        async def ensure_signer_ready(self) -> None:
+            return None
+
+        def build_gateway_context(self, **kwargs: Any) -> Any:
+            return SimpleNamespace(
+                delivery_ref="dref_1",
+                task_context=SimpleNamespace(
+                    person="pref_alice",
+                    root_task_id=kwargs["root_task_id"],
+                    request_id=kwargs["context_id"],
+                ),
+            )
+
+    class _FakeManager:
+        manager_id = "lead_1"
+
+        @asynccontextmanager
+        async def response_channel(self, _cid: str, *, task_id: str | None = None) -> Any:
+            del task_id
+            yield
+
+    class _FakeResponses:
+        async def await_terminal_response(
+            self, *, correlation_id: str, session_key: str, query_handler: Any, response_task_id: str
+        ) -> GatewayResponse:
+            del session_key, query_handler
+            return GatewayResponse(
+                correlation_id=correlation_id,
+                conversation_id="conv_1",
+                task_id=response_task_id,
+                message_type="response",
+                text="Done",
+                raw_envelope=MessageEnvelope(
+                    msg_content=Task(
+                        task_id=response_task_id,
+                        task_type=MessageMetaType.REQUEST,
+                        problem_statement="Done",
+                    ),
+                    msg_meta=MessageMeta(from_agent_name="lead_1", msg_correlation_id=correlation_id),
+                    msg_header=MessageHeader(from_agent_id="lead_1", to_routing_path="gw"),
+                ),
+            )
+
+    sent_requests: list[Any] = []
+    sent_answers: list[Any] = []
+    steer_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeP1Work:
+        async def send_task_request(self, dispatch: Any) -> None:
+            sent_requests.append(dispatch)
+
+        async def send_task_answer(self, dispatch: Any, **_kwargs: Any) -> None:
+            sent_answers.append(dispatch)
+
+    class _FakeTeamCommands:
+        async def resolve_person_ref(self, _person_id: str, *, kind: str) -> str:
+            del kind
+            return "pref_alice"
+
+        async def request(self, kind: str, body: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+            steer_calls.append((kind, body))
+            return {"outcome": "ok", "state": "accepted"}
+
+    class _FakeEventOutput:
+        async def emit(self, _event: Any) -> None:
+            return None
+
+    class _FakeProgress:
+        def is_progress_request(self, text: str, attachments: Any) -> bool:
+            return text.strip() == "?" and not attachments
+
+        async def request(self, _req: Any) -> GatewayResponse:
+            return local_responses.create(text="Still running.")
+
+    class _NoPersonalSetup:
+        async def before_request(self, _person_id: str, *, session: Any) -> None:
+            del session
+            return None
+
+    req_ctx = _FakeRequestContext()
+    manager = _FakeManager()
+    responses = _FakeResponses()
+    p1 = _FakeP1Work()
+    guidance = GatewayThreadGuidance(
+        settings=GatewayThreadGuidanceSettings(),
+        requests=requests,
+        sessions=store.session_repository,
+        manager=manager,
+        request_context=req_ctx,
+        local_responses=local_responses,
+        event_output=_FakeEventOutput(),
+        clock=_FakeClock(),
+        team_commands=_FakeTeamCommands(),
+        protocol1_work=p1,
+    )
+    submission = GatewayInteractiveSubmissionService(
+        settings=GatewayInteractiveSubmissionSettings(
+            response_route="gw",
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="person_alice",
+        ),
+        sessions=sessions,
+        session_repository=store.session_repository,
+        requests=requests,
+        transcript=transcripts,
+        manager=manager,
+        request_context=req_ctx,
+        responses=responses,
+        local_responses=local_responses,
+        progress=_FakeProgress(),
+        guidance=guidance,
+        id_generator=id_gen,
+        refresh_delivery_preferences=lambda: None,
+        personal_setup=_NoPersonalSetup(),
+        request_sent=lambda _tid: None,
+        protocol1_work=p1,
+    )
+
+    view = parse_knowledge_view(_valid_view_dict())
+    web_session = store.session_repository.create_session(
+        session_key="web_chat:ask-1",
+        conversation_id="conv_1",
+        manager_agent_id="lead_1",
+        channel_name=DELIVERY_CHANNEL_WEBSITE,
+        user_id="person_alice",
+        chat_id="web-chat",
+        owner_canonical_user_id="person_alice",
+    )
+
+    # 1. New request over Web Chat forwards knowledge_view and binds request_context_id.
+    res_req = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Explain this section",
+            session_key=web_session.session_key,
+            conversation_id=web_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id="web-chat",
+                original_message_id="cid-1",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert res_req.knowledge_view_sent is True
+    assert len(sent_requests) == 1
+    assert sent_requests[0].knowledge_view == view
+    expected_task = Task(
+        task_id=sent_requests[0].task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Explain this section",
+        knowledge_view=view,
+    )
+    assert sent_requests[0].request_id == request_context_id(expected_task, conversation_id="conv_1")
+
+    # 2. Second message while request is running goes through GatewayThreadGuidance -> tasks.steer with knowledge_view.
+    res_steer = await submission.submit(
+        GatewayInteractiveSubmissionRequest(
+            text="Actually focus on step 2",
+            session_key=web_session.session_key,
+            conversation_id=web_session.conversation_id,
+            route=GatewayRequestRoute(
+                channel_name=DELIVERY_CHANNEL_WEBSITE,
+                user_id="person_alice",
+                chat_id="web-chat",
+                original_message_id="cid-2",
+                canonical_user_id="person_alice",
+            ),
+            knowledge_view=view,
+        )
+    )
+    assert res_steer.knowledge_view_sent is True
+    assert len(steer_calls) == 1
+    assert steer_calls[0][0] == "tasks.steer"
+    assert steer_calls[0][1]["knowledge_view"] == encode_knowledge_view(view)
+
+    # 3. Non-Web-Chat channel drops knowledge_view (A5 defense in depth).
+    tg_session = store.session_repository.create_session(
+        session_key="telegram:chat-1",
+        conversation_id="conv_tg",
+        manager_agent_id="lead_1",
+        channel_name="telegram",
+        user_id="tg_1",
+        chat_id="chat-1",
+        owner_canonical_user_id="person_alice",
+    )
+    with caplog.at_level(logging.WARNING):
+        res_tg = await submission.submit(
+            GatewayInteractiveSubmissionRequest(
+                text="From telegram",
+                session_key=tg_session.session_key,
+                conversation_id=tg_session.conversation_id,
+                route=GatewayRequestRoute(
+                    channel_name="telegram",
+                    user_id="tg_1",
+                    chat_id="chat-1",
+                    original_message_id="cid-tg",
+                    canonical_user_id="person_alice",
+                ),
+                knowledge_view=view,
+            )
+        )
+    assert res_tg.knowledge_view_sent is False
+    assert sent_requests[-1].knowledge_view is None
+    assert "event=gateway_knowledge_view_non_web_chat_dropped" in caplog.text
+
+    # 4. Clarification answer over Web Chat forwards knowledge_view and binds answer_context_id.
+    questions = GatewayPendingQuestions(
+        repository=store.request_repository,
+        sessions=store.session_repository,
+        event_output=_FakeEventOutput(),
+        clock=_FakeClock(),
+        timeout_seconds=None,
+    )
+    store.request_repository.add_pending_query(
+        session_key=web_session.session_key,
+        correlation_id="corr-q-1",
+        task_query_id="q-ask-1",
+        parent_task_id=sent_requests[0].task_id,
+        conversation_id=web_session.conversation_id,
+        query_text="Which paragraph do you mean?",
+        owner_canonical_user_id="person_alice",
+        asking_agent_id="lead_1",
+        asking_agent_role="lead",
+    )
+    stored_q = questions.get("q-ask-1")
+    assert stored_q is not None
+    questions.mark_shown(stored_q)
+    clar_core = GatewayClarificationCore(
+        settings=GatewayClarificationSettings(
+            default_session_key="web_chat:default",
+            default_owner_canonical_user_id="person_alice",
+            manager_unavailable_text="Manager unavailable.",
+        ),
+        sessions=sessions,
+        session_repository=store.session_repository,
+        requests=requests,
+        questions=questions,
+        manager=manager,
+        request_context=req_ctx,
+        id_generator=id_gen,
+        protocol1_work=p1,
+    )
+    clar_app = GatewayClarificationApplication(
+        core=clar_core,
+        questions=questions,
+        manager=manager,
+        responses=responses,
+        local_responses=local_responses,
+    )
+    res_ans = await clar_app.reply(
+        session_key=web_session.session_key,
+        task_query_id="q-ask-1",
+        response_text="This one right here",
+        knowledge_view=view,
+    )
+    assert res_ans.knowledge_view_sent is True
+    assert len(sent_answers) == 1
+    assert sent_answers[0].knowledge_view == view
+    expected_answer = TaskQuery(
+        task_query_id="q-ask-1",
+        query_type=MessageMetaType.RESPONSE,
+        message="This one right here",
+        knowledge_view=view,
+        parent_task_id=sent_requests[0].task_id,
+    )
+    assert sent_answers[0].request_id == answer_context_id(expected_answer)
+

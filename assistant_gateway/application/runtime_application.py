@@ -52,6 +52,7 @@ from assistant_gateway.application.task_progress import (
 from ua_kernel.gateway_domain.sessions import SessionRecord
 from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.knowledge_view_v1 import KnowledgeView
 from custom_messages.contracts.replied_message_v1 import RepliedMessage
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 
@@ -110,6 +111,7 @@ def gateway_response_view(response: GatewayResponse) -> GatewayApplicationRespon
         attachments=response.attachments,
         transcript_text=response.transcript_text,
         transient_action=response.transient_action,
+        knowledge_view_sent=response.knowledge_view_sent,
     )
 
 
@@ -318,6 +320,7 @@ class GatewayRuntimeApplication:
         task_query_id: str,
         response_text: str,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
         attachments: list[UserTaskAttachment] | None = None,
     ) -> GatewayApplicationResponse:
         return gateway_response_view(
@@ -326,6 +329,7 @@ class GatewayRuntimeApplication:
                 task_query_id=task_query_id,
                 response_text=response_text,
                 replied_message=replied_message,
+                knowledge_view=knowledge_view,
                 attachments=tuple(attachments or ()),
             )
         )
@@ -540,6 +544,7 @@ class GatewayRuntimeApplication:
         attachments: list[UserTaskAttachment] | None = None,
         query_handler: GatewayQueryHandler | None = None,
         replied_message: RepliedMessage | None = None,
+        knowledge_view: KnowledgeView | None = None,
     ) -> GatewayApplicationResponse:
         response = await self._submission.submit(
             GatewayInteractiveSubmissionRequest(
@@ -557,6 +562,7 @@ class GatewayRuntimeApplication:
                 query_handler=query_handler,
                 attachments=tuple(attachments or ()),
                 replied_message=replied_message,
+                knowledge_view=knowledge_view,
             )
         )
         return gateway_response_view(response)
