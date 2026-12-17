@@ -6,7 +6,7 @@ import { DiffBlock, ReviewFlagList } from "./DiffBlock.jsx";
 export function PageEditorShell({
   mode, // "edit" | "create"
   space,
-  theme = "paper",
+  theme = "light",
   initialPage, // existing page object (edit) or { slug, title } (create)
   apiClient,
   VisualEditorComponent = null,

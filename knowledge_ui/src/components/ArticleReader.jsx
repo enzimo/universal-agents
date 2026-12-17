@@ -13,7 +13,7 @@ import { ReviewFlagList } from "./DiffBlock.jsx";
 
 export function ArticleReader({
   page,
-  theme = "paper",
+  theme = "light",
   apiClient,
   previewCacheRef,
   onOpenPage,

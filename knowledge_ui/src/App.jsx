@@ -8,16 +8,16 @@ import {
 } from "./api/session.mjs";
 import { extractToc } from "./markdown/index.mjs";
 import {
-  FONTS,
-  THEMES,
-  WIDTHS,
   applyPreferencesToDocument,
+  cycleReadingWidth,
   formatLocationUrl,
   loadPreferences,
   parseLocationState,
+  resolveMermaidTheme,
   savePreferences,
   titleFromSlug,
 } from "./workspace/preferences.mjs";
+import { handleWorkspaceKeydown } from "./workspace/shortcuts.mjs";
 import { formatRefusalMessage } from "./workspace/proposals.mjs";
 import { Sidebar } from "./components/Sidebar.jsx";
 import { TocRail } from "./components/TocRail.jsx";
@@ -27,6 +27,7 @@ import { WikiHealthView } from "./components/WikiHealthView.jsx";
 import { ProposalsView } from "./components/ProposalsView.jsx";
 import { CommandPalette } from "./components/CommandPalette.jsx";
 import { PageEditorShell } from "./components/PageEditorShell.jsx";
+import { PreferencesPopover } from "./components/PreferencesPopover.jsx";
 import { QuietMarkdownEditor } from "./editor/QuietMarkdownEditor.jsx";
 
 export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {}) {
@@ -62,15 +63,21 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
   const [actionBusy, setActionBusy] = useState(false);
   const [statusNotice, setStatusNotice] = useState("");
 
-  // Proposals badge, palette, export, TOC active slug
+  // Proposals badge, palette, preferences popover, toast, export, TOC active slug
   const [pendingProposals, setPendingProposals] = useState(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const [toastMessage, setToastMessage] = useState("");
+  const [mediaTick, setMediaTick] = useState(0);
   const [exportBusy, setExportBusy] = useState(false);
   const [exportNotice, setExportNotice] = useState("");
   const [activeHeadingSlug, setActiveHeadingSlug] = useState("");
 
   const previewCacheRef = useRef(new Map());
   const editorDirtyRef = useRef(false);
+  const toastTimerRef = useRef(null);
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
   const currentUrlRef = useRef(formatLocationUrl(initialLoc));
   const subModeRef = useRef(subMode);
   subModeRef.current = subMode;
@@ -125,6 +132,8 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
       setDirPages([]);
       setDirTotal(0);
       setPendingProposals(0);
+      setPrefsOpen(false);
+      setToastMessage("");
       setSubMode("read");
       setCreateSeed(null);
       setBootState({
@@ -161,6 +170,43 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     setPrefs(saved);
   }, []);
 
+  const showToast = useCallback(message => {
+    setToastMessage(String(message || ""));
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage("");
+      toastTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  // Re-apply System appearance and OS high-contrast changes live.
+  useEffect(() => {
+    if (typeof window.matchMedia !== "function") return undefined;
+    const darkMq = window.matchMedia("(prefers-color-scheme: dark)");
+    const contrastMq = window.matchMedia("(prefers-contrast: more)");
+    const onMediaChange = () => {
+      applyPreferencesToDocument(prefsRef.current);
+      setMediaTick(t => t + 1);
+    };
+    darkMq.addEventListener?.("change", onMediaChange);
+    contrastMq.addEventListener?.("change", onMediaChange);
+    return () => {
+      darkMq.removeEventListener?.("change", onMediaChange);
+      contrastMq.removeEventListener?.("change", onMediaChange);
+    };
+  }, []);
+
+  const mermaidTheme = useMemo(
+    () => resolveMermaidTheme(prefs, typeof window !== "undefined" ? window : undefined),
+    [prefs, mediaTick],
+  );
+
   // Bootstrap session on mount
   useEffect(() => {
     let cancelled = false;
@@ -184,17 +230,34 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
     };
   }, [apiClient]);
 
-  // Global Cmd/Ctrl+K shortcut
+  // Global workspace shortcuts (Cmd/Ctrl+K, Esc, W, [, Cmd/Ctrl+J)
   useEffect(() => {
     function onKeyDown(e) {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setPaletteOpen(o => !o);
-      }
+      handleWorkspaceKeydown(e, {
+        paletteOpen,
+        prefsOpen,
+        askOpen: false,
+        onTogglePalette: () =>
+          setPaletteOpen(o => {
+            if (!o) setPrefsOpen(false);
+            return !o;
+          }),
+        onClosePrefs: () => setPrefsOpen(false),
+        onCycleWidth: () => {
+          const current = prefsRef.current;
+          const next = cycleReadingWidth(current.width);
+          updatePrefs({ ...current, width: next.width });
+          showToast(`Reading width: ${next.label}`);
+        },
+        onToggleSidebar: () => {
+          const current = prefsRef.current;
+          updatePrefs({ ...current, sidebar: !current.sidebar });
+        },
+      });
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [paletteOpen, prefsOpen, updatePrefs, showToast]);
 
   // Warn before closing or refreshing the tab while a draft has unsaved changes (C77.2).
   useEffect(() => {
@@ -639,58 +702,39 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         onChangeOffset={setDirOffset}
         onSelectPage={(s, slug) => openPage(s, slug, null)}
         onNewPage={() => openCreateMissingPage(space, "")}
-        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenPalette={() => {
+          setPrefsOpen(false);
+          setPaletteOpen(true);
+        }}
         onDownloadExport={handleDownloadExport}
       />
 
       <main className="kb-main">
         <div className="kb-topbar" aria-label="Reading controls">
-          <div className="kb-brand-sub">
-            {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
+          <div className="kb-topbar-left">
+            <button
+              type="button"
+              className="kb-btn kb-btn-sm"
+              aria-label={prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+              title="Toggle sidebar ([)"
+              aria-pressed={prefs.sidebar}
+              onClick={() => updatePrefs({ ...prefs, sidebar: !prefs.sidebar })}
+              data-testid="toggle-sidebar-btn"
+            >
+              {prefs.sidebar ? "Hide sidebar" : "Show sidebar"}
+            </button>
+            <div className="kb-brand-sub">
+              {bootState.session?.displayName ? `Signed in as ${bootState.session.displayName}` : "Knowledge Workspace"}
+            </div>
           </div>
           <div className="kb-pref-group">
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Theme"
-              value={prefs.theme}
-              onChange={e => updatePrefs({ ...prefs, theme: e.target.value })}
-              data-testid="theme-select"
-            >
-              {THEMES.map(t => (
-                <option key={t.id} value={t.id}>
-                  {t.label}
-                </option>
-              ))}
-            </select>
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Font family"
-              value={prefs.font}
-              onChange={e => updatePrefs({ ...prefs, font: e.target.value })}
-              data-testid="font-select"
-            >
-              {FONTS.map(f => (
-                <option key={f.id} value={f.id}>
-                  {f.label}
-                </option>
-              ))}
-            </select>
-            <select
-              className="kb-select"
-              style={{ width: "auto", padding: "4px 8px", fontSize: "0.82rem" }}
-              aria-label="Reading width"
-              value={prefs.width}
-              onChange={e => updatePrefs({ ...prefs, width: e.target.value })}
-              data-testid="width-select"
-            >
-              {WIDTHS.map(w => (
-                <option key={w.id} value={w.id}>
-                  {w.label}
-                </option>
-              ))}
-            </select>
+            <PreferencesPopover
+              open={prefsOpen}
+              prefs={prefs}
+              onToggleOpen={() => setPrefsOpen(o => !o)}
+              onClose={() => setPrefsOpen(false)}
+              onUpdatePrefs={updatePrefs}
+            />
           </div>
         </div>
 
@@ -749,7 +793,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
               }
               mode={subMode}
               space={space}
-              theme={prefs.theme}
+              theme={mermaidTheme}
               initialPage={subMode === "create" ? createSeed : page}
               apiClient={apiClient}
               VisualEditorComponent={VisualEditorComponent}
@@ -836,7 +880,7 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
           ) : (
             <ArticleReader
               page={page}
-              theme={prefs.theme}
+              theme={mermaidTheme}
               apiClient={apiClient}
               previewCacheRef={previewCacheRef}
               onOpenPage={(s, slug, rev = null) => openPage(s, slug, rev)}
@@ -896,6 +940,12 @@ export function KnowledgeApp({ VisualEditorComponent = QuietMarkdownEditor } = {
         onUpdatePrefs={updatePrefs}
         onDownloadExport={handleDownloadExport}
       />
+
+      {toastMessage ? (
+        <div className="kb-toast" role="status" aria-live="polite" data-testid="kb-toast">
+          {toastMessage}
+        </div>
+      ) : null}
     </div>
   );
 }

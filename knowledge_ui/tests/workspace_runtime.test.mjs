@@ -32,11 +32,34 @@ test("preferences persist safely, normalize unknown values, and format person-fr
   };
 
   assert.deepEqual(loadPreferences(fakeStorage), DEFAULT_PREFERENCES);
-  savePreferences({ theme: "ink", font: "serif", width: "wide" }, fakeStorage);
-  assert.deepEqual(loadPreferences(fakeStorage), { theme: "ink", font: "serif", width: "wide" });
+  assert.equal(DEFAULT_PREFERENCES.width, "wide");
+  savePreferences(
+    {
+      mode: "dark",
+      width: "full",
+      size: "l",
+      sidebar: false,
+      rail: false,
+      designs: false,
+      highContrast: true,
+    },
+    fakeStorage,
+  );
+  assert.deepEqual(loadPreferences(fakeStorage), {
+    mode: "dark",
+    width: "full",
+    size: "l",
+    sidebar: false,
+    rail: false,
+    designs: false,
+    highContrast: true,
+  });
 
   // Invalid stored values fall back cleanly.
-  fakeStorage.setItem(PREFERENCES_STORAGE_KEY, JSON.stringify({ theme: "neon", font: "comic", width: "huge" }));
+  fakeStorage.setItem(
+    PREFERENCES_STORAGE_KEY,
+    JSON.stringify({ mode: "neon", width: "huge", size: "xl", sidebar: "no", highContrast: 1 }),
+  );
   assert.deepEqual(loadPreferences(fakeStorage), DEFAULT_PREFERENCES);
 
   // Storage throwing errors never crashes.
@@ -49,13 +72,31 @@ test("preferences persist safely, normalize unknown values, and format person-fr
     },
   };
   assert.deepEqual(loadPreferences(brokenStorage), DEFAULT_PREFERENCES);
-  assert.deepEqual(savePreferences({ theme: "sepia" }, brokenStorage).theme, "sepia");
+  assert.equal(savePreferences({ mode: "dark" }, brokenStorage).mode, "dark");
 
   const dom = new JSDOM("<!doctype html><html><body></body></html>");
-  applyPreferencesToDocument({ theme: "contrast", font: "serif", width: "wide" }, dom.window.document);
-  assert.equal(dom.window.document.documentElement.getAttribute("data-theme"), "contrast");
-  assert.equal(dom.window.document.documentElement.getAttribute("data-font"), "serif");
-  assert.equal(dom.window.document.documentElement.getAttribute("data-width"), "wide");
+  applyPreferencesToDocument(
+    {
+      mode: "dark",
+      width: "comfortable",
+      size: "s",
+      sidebar: false,
+      rail: true,
+      designs: false,
+      highContrast: true,
+    },
+    dom.window.document,
+    dom.window,
+  );
+  const root = dom.window.document.documentElement;
+  assert.equal(root.getAttribute("data-color-mode"), "dark");
+  assert.equal(root.getAttribute("data-color-pref"), "dark");
+  assert.equal(root.getAttribute("data-width"), "comfortable");
+  assert.equal(root.getAttribute("data-size"), "s");
+  assert.equal(root.getAttribute("data-sidebar"), "off");
+  assert.equal(root.getAttribute("data-rail"), "on");
+  assert.equal(root.getAttribute("data-designs"), "off");
+  assert.equal(root.getAttribute("data-vl-contrast"), "high");
 
   assert.deepEqual(parseLocationState("?space=personal&page=notes&revision=3"), {
     view: "article",
@@ -162,7 +203,7 @@ test("resolveArticleHashTarget resolves footnote references before matching head
   assert.equal(headingTarget?.element?.getAttribute("data-heading-slug"), "fn-src");
 });
 
-test("renderMermaidBlocks re-initializes Mermaid with high-contrast dark colors on Ink and High Contrast themes (C04, C74)", async () => {
+test("renderMermaidBlocks re-initializes Mermaid with high-contrast colors on Dark and High Contrast modes (C04, C74)", async () => {
   const dom = new JSDOM("<!doctype html><html><body><div id='root'></div></body></html>");
   const purifier = createDOMPurify(dom.window);
   const root = dom.window.document.getElementById("root");
@@ -190,30 +231,40 @@ test("renderMermaidBlocks re-initializes Mermaid with high-contrast dark colors 
   await renderMermaidBlocks(root, rendered.mermaidBlocks, {
     mermaidLib: fakeMermaid,
     dompurify: purifier,
-    theme: "paper",
+    theme: "light",
   });
   await renderMermaidBlocks(root, rendered.mermaidBlocks, {
     mermaidLib: fakeMermaid,
     dompurify: purifier,
-    theme: "ink",
+    theme: "dark",
   });
   await renderMermaidBlocks(root, rendered.mermaidBlocks, {
     mermaidLib: fakeMermaid,
     dompurify: purifier,
-    theme: "contrast",
+    theme: "high-contrast-dark",
+  });
+  await renderMermaidBlocks(root, rendered.mermaidBlocks, {
+    mermaidLib: fakeMermaid,
+    dompurify: purifier,
+    theme: "high-contrast-light",
   });
 
-  assert.ok(initCalls.length >= 2);
-  const inkCfg = initCalls.find(c => c.theme === "dark" && c.themeVariables?.background === "#1b1d22");
-  const contrastCfg = initCalls.find(
+  assert.ok(initCalls.length >= 4);
+  const darkCfg = initCalls.find(c => c.theme === "dark" && c.themeVariables?.background === "#181a1e");
+  const hcDarkCfg = initCalls.find(
     c => c.theme === "dark" && c.themeVariables?.background === "#000000",
   );
-  assert.ok(inkCfg, "Ink theme should initialize Mermaid with dark theme variables");
-  assert.equal(inkCfg.securityLevel, "strict");
-  assert.ok(inkCfg.secure.includes("theme"));
-  assert.ok(contrastCfg, "High Contrast theme should initialize Mermaid with pure white lines on black");
-  assert.equal(contrastCfg.themeVariables.lineColor, "#ffffff");
-  assert.equal(contrastCfg.themeVariables.primaryTextColor, "#ffffff");
+  const hcLightCfg = initCalls.find(
+    c => c.theme === "default" && c.themeVariables?.lineColor === "#000000",
+  );
+  assert.ok(darkCfg, "Dark mode should initialize Mermaid with dark theme variables");
+  assert.equal(darkCfg.securityLevel, "strict");
+  assert.ok(darkCfg.secure.includes("theme"));
+  assert.ok(hcDarkCfg, "High Contrast Dark should initialize Mermaid with pure white lines on black");
+  assert.equal(hcDarkCfg.themeVariables.lineColor, "#ffffff");
+  assert.equal(hcDarkCfg.themeVariables.primaryTextColor, "#ffffff");
+  assert.ok(hcLightCfg, "High Contrast Light should initialize Mermaid with pure black lines on white");
+  assert.equal(hcLightCfg.themeVariables.background, "#ffffff");
 });
 
 test("oversized Mermaid blocks skip cleanup and Mermaid rendering and show the error fallback immediately (C113)", async () => {

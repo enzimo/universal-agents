@@ -49,7 +49,7 @@ const EMPTY_TOOLBAR_STATE = Object.freeze({
 export function QuietMarkdownEditor({
   markdown,
   space = "team",
-  theme = "paper",
+  theme = "light",
   apiClient,
   onChangeMarkdown,
   onVisualDirtyChange = null,

@@ -355,6 +355,12 @@
       "expect_error": "byte-order mark"
     },
     {
+      "id": "refuse-yaml-unindented-hash-in-quoted-scalar",
+      "kind": "callout",
+      "source": "title: \"x\n# c\n y\"\nbody: ok\n",
+      "expect_error": "Invalid YAML syntax"
+    },
+    {
       "id": "refuse-cards-bom-javascript-href",
       "kind": "cards",
       "data": {

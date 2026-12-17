@@ -170,7 +170,7 @@ export function MermaidBlockNodeView({ node, updateAttributes, deleteNode }) {
   const [editing, setEditing] = useState(!attrSource.trim());
   const [svgHtml, setSvgHtml] = useState("");
   const [errorText, setErrorText] = useState("");
-  const theme = useContext(EditorThemeContext) || "paper";
+  const theme = useContext(EditorThemeContext) || "light";
   const hasRenderedRef = useRef(false);
   const prevThemeRef = useRef(theme);
 

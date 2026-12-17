@@ -99,6 +99,30 @@ class _SubsetEventParser:
                 f"YAML block exceeds the limit of {self._max_nodes} items."
             )
 
+    @staticmethod
+    def _is_valid_flow_continuation_line(
+        raw: str,
+        *,
+        is_end_line: bool,
+        parent_block_indent: int,
+        allow_closing_delim_at_parent: bool,
+        allow_comment_lines: bool,
+    ) -> bool:
+        stripped = raw.lstrip(" ")
+        if not stripped:
+            return True
+        if allow_comment_lines and stripped.startswith("#"):
+            return True
+        indent = len(raw) - len(stripped)
+        if indent > parent_block_indent:
+            return True
+        return (
+            allow_closing_delim_at_parent
+            and is_end_line
+            and stripped[0] in ("]", "}")
+            and indent >= parent_block_indent
+        )
+
     def _check_flow_continuation_indent(
         self,
         start_event: yaml.Event,
@@ -106,6 +130,7 @@ class _SubsetEventParser:
         *,
         parent_block_indent: int | None,
         allow_closing_delim_at_parent: bool,
+        allow_comment_lines: bool,
     ) -> None:
         """Enforce YAML 1.2 flow continuation indentation inside block collections."""
         if parent_block_indent is None:
@@ -115,20 +140,15 @@ class _SubsetEventParser:
         if start_mark is None or end_mark is None or end_mark.line <= start_mark.line:
             return
         end_line = end_mark.line
-        for line_idx in range(start_mark.line + 1, min(end_line + 1, len(self._source_lines))):
-            raw = self._source_lines[line_idx]
-            stripped = raw.lstrip(" ")
-            if not stripped or stripped.startswith("#"):
-                continue
-            indent = len(raw) - len(stripped)
-            if (
-                allow_closing_delim_at_parent
-                and line_idx == end_line
-                and stripped[0] in ("]", "}")
-                and indent >= parent_block_indent
+        limit = min(end_line + 1, len(self._source_lines))
+        for line_idx in range(start_mark.line + 1, limit):
+            if not self._is_valid_flow_continuation_line(
+                self._source_lines[line_idx],
+                is_end_line=(line_idx == end_line),
+                parent_block_indent=parent_block_indent,
+                allow_closing_delim_at_parent=allow_closing_delim_at_parent,
+                allow_comment_lines=allow_comment_lines,
             ):
-                continue
-            if indent <= parent_block_indent:
                 problem_mark = end_mark if isinstance(end_mark, yaml.Mark) else None
                 raise yaml.parser.ParserError(
                     problem="flow continuation line must be indented past enclosing block collection",
@@ -167,6 +187,7 @@ class _SubsetEventParser:
                 end_event,
                 parent_block_indent=parent_block_indent,
                 allow_closing_delim_at_parent=True,
+                allow_comment_lines=True,
             )
         return result
 
@@ -186,6 +207,7 @@ class _SubsetEventParser:
                     first_event,
                     parent_block_indent=parent_block_indent,
                     allow_closing_delim_at_parent=False,
+                    allow_comment_lines=False,
                 )
             return str(first_event.value)
         if isinstance(first_event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
@@ -209,6 +231,14 @@ class _SubsetEventParser:
             _check_event_forbidden(key_event)
             if not isinstance(key_event, yaml.ScalarEvent):
                 raise YamlSubsetError("YAML mapping keys must be strings.")
+            if key_event.style in ('"', "'"):
+                self._check_flow_continuation_indent(
+                    key_event,
+                    key_event,
+                    parent_block_indent=block_indent,
+                    allow_closing_delim_at_parent=False,
+                    allow_comment_lines=False,
+                )
             self._bump_node()
             key = str(key_event.value)
             if not key:

@@ -542,6 +542,80 @@
       },
       "expected_design": null,
       "expected_stripped_body": "Body.\n"
+    },
+    {
+      "id": "syntax-unindented-hash-double-quoted-is-body",
+      "source": "---\nt: \"x\n# c\n y\"\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nt: \"x\n# c\n y\"\n---\nB\n"
+    },
+    {
+      "id": "syntax-unindented-hash-quoted-in-flow-seq-is-body",
+      "source": "---\nt: [\"x\n# y\", 2]\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nt: [\"x\n# y\", 2]\n---\nB\n"
+    },
+    {
+      "id": "syntax-unindented-hash-single-quoted-is-body",
+      "source": "---\nt: 'x\n#y'\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nt: 'x\n#y'\n---\nB\n"
+    },
+    {
+      "id": "syntax-underindented-hash-quoted-in-seq-is-body",
+      "source": "---\nd:\n  - \"x\n # y\"\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\nd:\n  - \"x\n # y\"\n---\nB\n"
+    },
+    {
+      "id": "syntax-unindented-hash-quoted-with-design-is-body",
+      "source": "---\ndesign:\n  style: studio\nt: \"a\n# b\"\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\ndesign:\n  style: studio\nt: \"a\n# b\"\n---\nB\n",
+      "expect_error": "Invalid YAML syntax"
+    },
+    {
+      "id": "syntax-unindented-hash-explicit-quoted-key-is-body",
+      "source": "---\n? \"k1\n# c\n k2\"\n: v\n---\nB\n",
+      "has_front_matter": false,
+      "expected_data": {},
+      "expected_design": null,
+      "expected_stripped_body": "---\n? \"k1\n# c\n k2\"\n: v\n---\nB\n"
+    },
+    {
+      "id": "valid-comment-lines-in-flow-collections",
+      "source": "---\nt: [1,\n# c\n 2]\nm: {a: 1,\n# c\n b: 2}\n---\nB\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "t": ["1", "2"],
+        "m": {
+          "a": "1",
+          "b": "2"
+        }
+      },
+      "expected_design": null,
+      "expected_stripped_body": "B\n"
+    },
+    {
+      "id": "valid-indented-hash-in-quoted-scalar",
+      "source": "---\nt: \"x\n # c\n y\"\nd:\n  - \"x\n   # y\"\n---\nB\n",
+      "has_front_matter": true,
+      "expected_data": {
+        "t": "x # c y",
+        "d": ["x # y"]
+      },
+      "expected_design": null,
+      "expected_stripped_body": "B\n"
     }
   ],
   "rewrite_cases": [

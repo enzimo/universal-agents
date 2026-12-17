@@ -86,6 +86,13 @@ test("front_matter.json parse_cases match Python parser and validator identicall
         },
         `expected validatePageDesign to throw for ${tc.id}`,
       );
+      if (tc.has_front_matter === false) {
+        assert.equal(
+          resolvePageDesignLenient(tc.source),
+          null,
+          `resolvePageDesignLenient should be null for unparsed ${tc.id}`,
+        );
+      }
     } else {
       const design = validatePageDesign(tc.source);
       assert.deepEqual(design, tc.expected_design, `validatePageDesign mismatch: ${tc.id}`);
