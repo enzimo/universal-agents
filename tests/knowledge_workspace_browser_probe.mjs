@@ -189,6 +189,116 @@ async function getSubstringRectInEditor(page, needle, subNeedle) {
   return rect;
 }
 
+/**
+ * Measure rendered WCAG 2.1 contrast ratios in Chromium for F2 / F11 / C53:
+ * Ask bubble, Send button, Ask avatar, Ask & Preferences switch thumbs (on/off),
+ * and the active article canvas's visual-language link/accent pairs.
+ */
+async function assertRenderedContrast(page, modeLabel, minRatio) {
+  // Wait briefly for CSS color transitions on switches to settle.
+  await page.waitForTimeout(240);
+  const results = await page.evaluate(() => {
+    function parseRgb(raw) {
+      const m = String(raw || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+))?\s*\)/);
+      if (!m) return null;
+      return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+    }
+    function composite(fg, bg) {
+      const a = fg[3];
+      return [
+        Math.round(fg[0] * a + bg[0] * (1 - a)),
+        Math.round(fg[1] * a + bg[1] * (1 - a)),
+        Math.round(fg[2] * a + bg[2] * (1 - a)),
+        1,
+      ];
+    }
+    function lum(rgb) {
+      const [r, g, b] = rgb.slice(0, 3).map(c => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    }
+    function ratio(fg, bg) {
+      const la = lum(fg);
+      const lb = lum(bg);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+    function resolveVarColor(el, propName, backdrop = [255, 255, 255, 1]) {
+      const probe = document.createElement("span");
+      probe.style.color = `var(${propName})`;
+      probe.style.display = "none";
+      el.appendChild(probe);
+      const computed = getComputedStyle(probe).color;
+      probe.remove();
+      const parsed = parseRgb(computed);
+      return parsed ? composite(parsed, backdrop) : null;
+    }
+
+    const pairs = [];
+    const checkEl = (name, selector) => {
+      const el = document.querySelector(selector);
+      if (!el) {
+        pairs.push({ name, missing: true });
+        return;
+      }
+      const st = getComputedStyle(el);
+      const fg = parseRgb(st.color);
+      const bg = parseRgb(st.backgroundColor);
+      pairs.push({ name, ratio: fg && bg ? ratio(fg, bg) : 0, fg: st.color, bg: st.backgroundColor });
+    };
+    const checkSwitchThumb = (name, trackSelector) => {
+      const track = document.querySelector(trackSelector);
+      if (!track) {
+        pairs.push({ name, missing: true });
+        return;
+      }
+      const trackBg = parseRgb(getComputedStyle(track).backgroundColor);
+      const thumbBg = parseRgb(getComputedStyle(track, "::after").backgroundColor);
+      pairs.push({
+        name,
+        ratio: thumbBg && trackBg ? ratio(thumbBg, trackBg) : 0,
+        fg: getComputedStyle(track, "::after").backgroundColor,
+        bg: getComputedStyle(track).backgroundColor,
+      });
+    };
+
+    checkEl("ask-user-bubble", ".kb-ask-bubble");
+    checkEl("ask-send-btn", '[data-testid="ask-send-btn"]');
+    checkEl("ask-avatar", ".kb-ask-avatar");
+    checkSwitchThumb("ask-share-switch-on", ".kb-ask-share-switch.is-on .kb-ask-switch-track");
+    checkSwitchThumb("pref-switch-on", '[data-testid="pref-toggle-sidebar"] .kb-pref-switch-track');
+    checkSwitchThumb("pref-switch-off", '[data-testid="pref-toggle-rail"] .kb-pref-switch-track');
+
+    const canvas = document.querySelector('[data-testid="article-canvas"]');
+    if (canvas) {
+      const vlBg = resolveVarColor(canvas, "--vl-bg");
+      const vlSurface = resolveVarColor(canvas, "--vl-surface", vlBg || [255, 255, 255, 1]);
+      const vlAcc = resolveVarColor(canvas, "--vl-acc");
+      const vlOnAcc = resolveVarColor(canvas, "--vl-on-acc");
+      const vlLink = resolveVarColor(canvas, "--vl-link");
+      if (vlOnAcc && vlAcc) {
+        pairs.push({ name: "canvas-vl-on-acc-on-acc", ratio: ratio(vlOnAcc, vlAcc) });
+      }
+      if (vlLink && vlBg) {
+        pairs.push({ name: "canvas-vl-link-on-bg", ratio: ratio(vlLink, vlBg) });
+      }
+      if (vlLink && vlSurface) {
+        pairs.push({ name: "canvas-vl-link-on-surface", ratio: ratio(vlLink, vlSurface) });
+      }
+    }
+    return pairs;
+  });
+
+  for (const item of results) {
+    assert.equal(item.missing, undefined, `Contrast check [${modeLabel}]: missing element for ${item.name}`);
+    assert.ok(
+      item.ratio >= minRatio,
+      `Contrast check [${modeLabel}] failed for ${item.name}: ${item.ratio.toFixed(2)}:1 < ${minRatio}:1 (fg=${item.fg}, bg=${item.bg})`,
+    );
+  }
+}
+
 async function main() {
   const baseUrl = process.argv[2];
   if (!baseUrl) {
@@ -1077,6 +1187,35 @@ async function main() {
     assert.ok(propCardText.includes("Proposed edit: Home"), `Unexpected proposal card text: ${propCardText}`);
     await saveShot(page, "07-ask-window-reply-citation-proposal.png");
     page.off("request", onAskChatReq);
+
+    // F2/F11/C53: Verify real Chromium computed WCAG contrast across all four modes
+    // (Light, Dark, Light High Contrast, Dark High Contrast) on Ask bubble, Send button,
+    // avatar, switch thumbs (on & off), and the designed article canvas tokens.
+    await page.fill('[data-testid="ask-input"]', "Contrast check");
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]');
+    await page.click('[data-testid="pref-toggle-rail"]'); // keep one OFF switch visible alongside ON switches
+    await assertRenderedContrast(page, "light", 4.5);
+
+    await page.click('[data-testid="pref-mode-dark"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "dark");
+    await assertRenderedContrast(page, "dark", 4.5);
+
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "high");
+    await assertRenderedContrast(page, "dark-high-contrast", 7.0);
+
+    await page.click('[data-testid="pref-mode-light"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-color-mode") === "light");
+    await assertRenderedContrast(page, "light-high-contrast", 7.0);
+
+    await page.click('[data-testid="pref-toggle-high-contrast"]');
+    await page.waitForFunction(() => document.documentElement.getAttribute("data-vl-contrast") === "normal");
+    await page.click('[data-testid="pref-toggle-rail"]'); // restore rail ON
+    await page.click('[data-testid="prefs-trigger-btn"]');
+    await page.waitForSelector('[data-testid="prefs-popover"]', { state: "detached" });
+    await page.fill('[data-testid="ask-input"]', "");
+    checks.push("F2/F11/C53: Rendered WCAG contrast verified in Chromium across Light, Dark, Light High Contrast, and Dark High Contrast");
 
     // Navigating to another page while Ask is open adds a 'Now looking at <Page>' divider.
     await page.locator('[data-testid="knowledge-workspace"] button', { hasText: "Release process" }).first().click();
