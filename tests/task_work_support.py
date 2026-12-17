@@ -183,12 +183,18 @@ def attach_fake_access_bridge(agent: Any) -> Any:
     import threading
 
     if agent is not None:
-        if not (agent.protocol1.work_bridge is not None):
+        if not hasattr(agent, "protocol1") or getattr(agent, "protocol1", None) is None:
             try:
-                agent.protocol1.work_bridge = FakeProtocol1AccessBridge(agent)
+                setattr(agent, "protocol1", AgentProtocol1Collaborators())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "turn_execution"):
+        protocol1 = getattr(agent, "protocol1", None)
+        if protocol1 is not None and protocol1.work_bridge is None:
+            try:
+                protocol1.work_bridge = FakeProtocol1AccessBridge(agent)
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "turn_execution") or getattr(agent, "turn_execution", None) is None:
             try:
                 setattr(
                     agent,
@@ -207,22 +213,37 @@ def attach_fake_access_bridge(agent: Any) -> Any:
                 turn_exec.runtime_loop = _ensure_fake_agent_loop()
         if not hasattr(agent, "should_exit"):
             try:
-                setattr(agent, 'should_exit', threading.Event())
+                setattr(agent, "should_exit", threading.Event())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "pending_work"):
+        if not hasattr(agent, "pending_work") or getattr(agent, "pending_work", None) is None:
             try:
                 setattr(agent, "pending_work", AgentPendingWorkState())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "strands_runtime"):
+        if not hasattr(agent, "strands_runtime") or getattr(agent, "strands_runtime", None) is None:
             try:
                 setattr(agent, "strands_runtime", AgentStrandsRuntimeState())
             except (AttributeError, TypeError):
                 pass
-        if not hasattr(agent, "stores"):
+        if not hasattr(agent, "stores") or getattr(agent, "stores", None) is None:
             try:
                 setattr(agent, "stores", AgentStoreRegistry())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "worker_pool_state") or getattr(agent, "worker_pool_state", None) is None:
+            try:
+                setattr(agent, "worker_pool_state", AgentWorkerPoolState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "runtime_housekeeping") or getattr(agent, "runtime_housekeeping", None) is None:
+            try:
+                setattr(agent, "runtime_housekeeping", AgentRuntimeHousekeepingState())
+            except (AttributeError, TypeError):
+                pass
+        if not hasattr(agent, "logger") or getattr(agent, "logger", None) is None:
+            try:
+                setattr(agent, "logger", logging.getLogger("test.agent"))
             except (AttributeError, TypeError):
                 pass
     return agent

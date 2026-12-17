@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,15 @@ from access_control.entities import PersonPrincipal
 from access_control.starter_profiles import REASON_PREFIX, apply_starter_profile
 from tests.task_work_support import bind_task
 from custom_agents.access_runtime import AccessDecisionHook, decide_call
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_messages.contracts.access_v2 import GrantStatus, TargetKind, TargetRefV1
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
@@ -76,6 +86,14 @@ def agent(storage, *, agent_type="WebResearchAgent", lead=False, role="worker", 
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,
         instance_root=None,
+        logger=logging.getLogger(f"test.{agent_type}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
 
 

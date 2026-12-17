@@ -1131,7 +1131,7 @@ def test_c24_assign_partition_agent_id_honors_should_exit_while_waiting_for_join
     host.wait_for_usable_partition = _empty_usable  # type: ignore[method-assign]
     monkeypatch.setattr("custom_agents.agent_host.process_host", lambda: host)
 
-    # Start a real background loop for the host with _joined, _stop, _drain_started all unset.
+    # Start a real background loop for the host with joined_event, stop_event, drain_started_event all unset.
     bg_loop = asyncio.new_event_loop()
     loop_ready = threading.Event()
 

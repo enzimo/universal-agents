@@ -166,6 +166,7 @@ def _make_ua_agent(
         named_agent_type=agent_type,
         team_id=TEAM,
         is_team_lead=lead,
+        logger=logging.getLogger(f"test.{agent_type}"),
         access_role="team_lead" if lead else "worker",
         authorization_config={"enabled": enabled, "cedar_binary_path": str(BINARY)},
         task_manager=task_manager,

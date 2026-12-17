@@ -476,7 +476,7 @@ class FakeSchedulerHost:
             raise RuntimeError("No active agent or bound ScheduleOperations for in-process schedules.install.")
         store = agent.stores.schedule_store
         if store is None:
-            raise RuntimeError("Active test agent has no _schedule_store.")
+            raise RuntimeError("Active test agent has no stores.schedule_store.")
         team_id = str(getattr(agent, "team_id", "") or authority.get("audience", {}).get("team") or self.team)
         storage = getattr(getattr(agent, "task_manager", None), "storage_settings", None)
         people_store: Any = broker_people_store()

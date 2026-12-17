@@ -374,7 +374,7 @@ def _is_takeover_replacement_for_owner(
 ) -> bool:
     """Whether ``agent`` is a takeover replacement launched specifically for ``owner_agent_id`` (F1, C31).
 
-    Pool, schedule, and manual launched workers keep their own ``_started_at`` startup grace
+    Pool, schedule, and manual launched workers keep their own ``started_at`` startup grace
     so an overnight restart never lets a pool or scheduled worker steal a restarting configured
     worker's saved work (C13, C16). Only a ``delegation`` replacement whose ``launch_id``
     matches ``orphaned_work_takeover``'s attempt for ``owner_agent_id`` (which already passed
@@ -409,7 +409,7 @@ def is_restarting_active_stable_agent(
     messages) so an idle sibling or pool/schedule worker cannot steal a restarting configured
     agent's saved work — including after downtime longer than ``owner_gone_after``. The grace
     clock starts at the later of the owner's last proof of life and this agent's start time
-    (``agent._started_at``), except for a ``delegation`` takeover replacement launched
+    (``agent.started_at``), except for a ``delegation`` takeover replacement launched
     specifically for ``owner_agent_id`` (whose grace already elapsed before the lead launched
     it). Retired rows, IDs this agent just reassigned away from
     (``_recovered_previous_agent_ids``), and non-stable ephemeral workers remain eligible.

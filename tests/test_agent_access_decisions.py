@@ -39,8 +39,12 @@ from access_control.requests import AccessRequests
 from custom_agents import access_request_runtime, access_runtime
 from custom_agents.agent_runtime_state import (
     AgentPendingWorkState,
+    AgentProtocol1Collaborators,
     AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
     AgentTurnExecutionState,
+    AgentWorkerPoolState,
 )
 from custom_agents.protocol1_control_work import (
     DecodedAccessDecision,
@@ -192,6 +196,10 @@ def _make_agent(
         main_lane_busy=False,
         should_exit=asyncio.Event(),
         pending_work=AgentPendingWorkState(task=None),
+        stores=AgentStoreRegistry(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
         continue_pending_work=AsyncMock(),
         mid_turn_steering={},
         runtime_housekeeping=AgentRuntimeHousekeepingState(agent_id_by_name={}),

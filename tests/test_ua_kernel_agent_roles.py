@@ -101,6 +101,11 @@ def _static_protocol_conformance_checks() -> None:
 def test_state_holder_repr_does_not_dump_internal_fields() -> None:
     """State holders use repr=False so logs/tracebacks never leak clients or stores (C05)."""
     secret_sentinel = "SECRET_MODEL_CLIENT_TOKEN_XYZ"
+    callbacks = TaskLifecycleCallbackRegistry()
+    callbacks.add_archive_callback(lambda _tid, _status: None)
+    callbacks.add_release_callback(lambda _tid, _reason: None)
+    lineage = ArchivedLineageCache()
+    lineage.remember("task-1", secret_sentinel)
     holders = (
         AgentStoreRegistry(conversation_store=cast(Any, secret_sentinel)),
         AgentPendingWorkState(provider_cooldown={"token": secret_sentinel}),
@@ -109,8 +114,8 @@ def test_state_holder_repr_does_not_dump_internal_fields() -> None:
         AgentProtocol1Collaborators(work_bridge=cast(Any, secret_sentinel)),
         AgentWorkerPoolState(snapshot={"secret": secret_sentinel}),
         AgentRuntimeHousekeepingState(stop_reasons_by_task_id={"t1": secret_sentinel}),
-        TaskLifecycleCallbackRegistry(),
-        ArchivedLineageCache(),
+        callbacks,
+        lineage,
     )
     for holder in holders:
         rendered = repr(holder)
@@ -118,6 +123,9 @@ def test_state_holder_repr_does_not_dump_internal_fields() -> None:
         assert "conversation_store" not in rendered
         assert "strands_model" not in rendered
         assert "work_bridge" not in rendered
+        assert "_entries" not in rendered
+        assert "_archive_callbacks" not in rendered
+        assert "_release_callbacks" not in rendered
 
 
 def test_archived_lineage_cache_eviction() -> None:
@@ -177,9 +185,9 @@ def test_lifecycle_callback_registry_deduplicates_and_isolates_failures(
     assert terminal_seen == [("t3", ProgressState.FAILED, "2026-01-01T00:00:00Z")]
 
     release_seen: list[tuple[str, str | None]] = []
-    registry.add_release_callback(lambda tid, rep: release_seen.append((tid, rep)))
-    registry.run_release_callbacks("t4", "agent-next")
-    assert release_seen == [("t4", "agent-next")]
+    registry.add_release_callback(lambda tid, reason: release_seen.append((tid, reason)))
+    registry.run_release_callbacks("t4", "reassigned")
+    assert release_seen == [("t4", "reassigned")]
 
 
 def test_housekeeping_state_consume_stop_reason() -> None:

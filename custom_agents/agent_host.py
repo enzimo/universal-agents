@@ -148,7 +148,26 @@ from custom_agents.agent_requests import (
 )
 from custom_transport.protocol1.team_agents import TeamAgents
 from release_version import release_version
+from ua_kernel.agent_roles import Protocol1Collaborators
 from ua_kernel.instance_layout import InstanceLayout
+
+
+class _HostStateAgent(Protocol):
+    """Minimal agent view read by host state reporting helpers."""
+
+    @property
+    def id(self) -> str: ...
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
+
+
+class _HostDefinitionAgent(Protocol):
+    """Minimal agent view read to compute an agent's placement definition digest."""
+
+    @property
+    def named_agent_type(self) -> str | None: ...
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
 
 # The team lead's process: the lead and the workers it starts as threads.
 LEAD_HOST_RUNTIME = "lead"
@@ -3586,7 +3605,7 @@ class AgentProcessHost:
         return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(work(), agent_loop))
 
 
-def agent_record_state(agent: Any) -> tuple[str, bool]:
+def agent_record_state(agent: _HostStateAgent) -> tuple[str, bool]:
     """The agent's state for its record: paused, busy or idle, and whether it accepts work.
 
     A worker winding down after a lost launch lease takes no work, nor does an agent whose
@@ -3607,7 +3626,7 @@ def agent_record_state(agent: Any) -> tuple[str, bool]:
     return state, state != "paused" and not is_winding_down(agent) and not is_contract_draining(agent)
 
 
-def report_agent_state(agent: Any) -> None:
+def report_agent_state(agent: _HostStateAgent) -> None:
     """Tell this process's host the agent's state and the people's requests its turns run for
     (``custom_agents.working_requests``); it writes the record when either changed."""
 
@@ -3673,7 +3692,7 @@ async def _first_of(*events: asyncio.Event) -> None:
             wait.cancel()
 
 
-def agent_definition_sha256(agent: Any) -> str:
+def agent_definition_sha256(agent: _HostDefinitionAgent) -> str:
     """The agent's definition digest for its placement: the launch digest of its type's definition."""
 
     from custom_agents.schedule_definition_identity import launch_definition_digest

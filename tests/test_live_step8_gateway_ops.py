@@ -1512,7 +1512,7 @@ async def test_live_step8_tasks_steer_end_to_end_blob_forwarding_and_clarificati
         assert clarify_reply["state"] == "accepted"
         await _wait_until(
             lambda: root_id in lead_stub.turn_execution.pending_interrupt_responses,
-            message="lead routed tasks.steer clarifying answer to _pending_interrupt_responses",
+            message="lead routed tasks.steer clarifying answer to turn_execution.pending_interrupt_responses",
         )
         answer_payload = lead_stub.turn_execution.pending_interrupt_responses[root_id]
         assert answer_payload.guidance_text == "Q4 2026 only."

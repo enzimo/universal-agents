@@ -254,6 +254,12 @@ class TaskManagerTerminalizationMixin:
     logger: logging.Logger
     lifecycle_callbacks: TaskLifecycleCallbackRegistry
     archived_lineage: ArchivedLineageCache
+    identity: Any
+    task_state: Any
+    execution_state: Any
+    plan_state: Any
+    objective_state: Any
+    task_archive_repository: Any
     _owner_agent_id: Optional[str]
     _owner_agent_name: Optional[str]
     objective_work_coordinator: Any
@@ -263,9 +269,25 @@ class TaskManagerTerminalizationMixin:
     runtime_snapshot_coordinator: RuntimeSnapshotCoordinator
     after_action_report_coordinator: AfterActionReportCoordinator
     get_task_info: Callable[[str], Optional[TaskInfo]]
-    is_terminal_state: Callable[[ProgressState], bool]
+    is_waiting_on_task_query: Callable[[str], bool]
+    is_locally_executable_task: Callable[[str], bool]
+    has_pending_subtasks: Callable[[str], bool]
+    enqueue_task: Callable[..., bool]
+    update_main_task_state: Callable[[str, Any, str], bool]
     append_history_entry: Callable[..., Any]
+    record_execution_graph_cancelled: Callable[..., None]
+    build_history_entry: Callable[..., Any]
+    take_main_slot: Callable[[str, str], None]
     _emit_activity: Callable[..., Any]
+    if TYPE_CHECKING:
+        @staticmethod
+        def is_executing_state(state: Any) -> bool: ...
+        @staticmethod
+        def is_runnable_state(state: Any) -> bool: ...
+        @staticmethod
+        def is_terminal_state(state: Any) -> bool: ...
+        @staticmethod
+        def is_blocked_state(state: Any) -> bool: ...
 
     def _remember_archived_lineage(self, task_id: str, archive_id: str) -> None:
         """Remember the archive row id of a task whose archive insert was skipped as already present."""

@@ -165,3 +165,41 @@ def test_system_worker_binding_cannot_bypass_exact_schedule_permission(lead):
         lead.stores.schedule_store.worker_records.get_binding("job", team_id="team").revision
         == 1
     )
+
+
+def test_upgrade_local_schedules_script_stand_in_plans_and_applies(lead, tmp_path):
+    """scripts/upgrade_local_schedules.py builds a valid stand-in for plan + apply_with_backup (F2)."""
+    from datetime import datetime, timezone
+
+    from custom_agents.local_schedule_upgrade import plan_local_schedule_upgrade
+    from scripts.upgrade_local_schedules import apply_with_backup, build_upgrade_agent, read_upgrade_state
+
+    memory_timer(lead)
+    storage = lead.task_manager.storage_settings
+    backup, read_only_store = read_upgrade_state(storage, "team")
+    agent = build_upgrade_agent(
+        team_id="team",
+        store=read_only_store,
+        schedule_workers=get_config().get("agent.schedule_workers") or {},
+        catalog=lead.definitions,
+    )
+    planned = plan_local_schedule_upgrade(agent)
+    assert len(planned) == 1
+    assert planned[0]["action"] == "upgrade"
+    assert planned[0]["target_agent_type"] == "MemReviewAgent"
+
+    backup_path = tmp_path / "upgrade_backup.json"
+    now = datetime.now(timezone.utc)
+    applied, _review = apply_with_backup(
+        agent,
+        storage,
+        backup,
+        str(backup_path),
+        set(),
+        cutoff=now,
+        now=now,
+    )
+    assert backup_path.is_file()
+    assert len(applied) == 1
+    assert applied[0]["action"] == "upgraded"
+    assert agent.stores.schedule_store.worker_records.get_binding("job", team_id="team") is not None

@@ -36,6 +36,15 @@ from access_control.decisions import AccessService, FolderCheck, OperationCheck
 from access_control.entities import PersonPrincipal
 from custom_agents import access_runtime, call_access_checks, code_access, folder_access
 from custom_agents.access_runtime import AccessDecisionHook, active_call_for
+from custom_agents.agent_runtime_state import (
+    AgentPendingWorkState,
+    AgentProtocol1Collaborators,
+    AgentRuntimeHousekeepingState,
+    AgentStoreRegistry,
+    AgentStrandsRuntimeState,
+    AgentTurnExecutionState,
+    AgentWorkerPoolState,
+)
 from custom_agents.call_access_checks import (
     UNCONFINED_RESOLUTION,
     _FOLDER_CHECK_PLANNERS,
@@ -309,6 +318,14 @@ class _HookTestEnv:
             instance_root=str(self.layout.root),
             instance_config_path=instance_config_path,
             work_id=signed.bound_to.request_id,
+            logger=logging.getLogger(f"test.{agent_type}"),
+            stores=AgentStoreRegistry(),
+            pending_work=AgentPendingWorkState(),
+            turn_execution=AgentTurnExecutionState(),
+            strands_runtime=AgentStrandsRuntimeState(),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         if with_knowledge:
             agent.knowledge_config = {"enabled": True}
@@ -479,6 +496,14 @@ def _make_exec_env(
         instance_root=str(instance.root),
         instance_config_path=str(instance.config_path),
         work_id=signed.bound_to.request_id,
+        logger=logging.getLogger(f"test.{LEAD_TYPE}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     worker = SimpleNamespace(
         id="agent-worker-exec",
@@ -492,6 +517,14 @@ def _make_exec_env(
         instance_root=str(instance.root),
         instance_config_path=str(instance.config_path),
         work_id=signed.bound_to.request_id,
+        logger=logging.getLogger(f"test.{WORKER_TYPE}"),
+        stores=AgentStoreRegistry(),
+        pending_work=AgentPendingWorkState(),
+        turn_execution=AgentTurnExecutionState(),
+        strands_runtime=AgentStrandsRuntimeState(),
+        protocol1=AgentProtocol1Collaborators(),
+        worker_pool_state=AgentWorkerPoolState(),
+        runtime_housekeeping=AgentRuntimeHousekeepingState(),
     )
     repo = AccessRepository(storage)
     cedar = CedarAccessClient(binary=str(BINARY))
@@ -4433,6 +4466,14 @@ async def test_e2e_strands_web_research_through_real_broker_http_spend_one_time_
             instance_root=instance,
             workspace_dir=str(instance / "workspaces"),
             work_id=signed.bound_to.request_id,
+            logger=logging.getLogger(f"test.{WORKER_TYPE}"),
+            stores=AgentStoreRegistry(),
+            pending_work=AgentPendingWorkState(),
+            turn_execution=AgentTurnExecutionState(),
+            strands_runtime=AgentStrandsRuntimeState(),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
 
         broker_cedar = CedarAccessClient(binary=str(BINARY))
@@ -4750,6 +4791,14 @@ async def test_e2e_strands_set_up_tools_through_real_broker_http_and_resume_spen
             instance_root=instance,
             workspace_dir=str(instance / "workspaces"),
             work_id=signed.bound_to.request_id,
+            logger=logging.getLogger(f"test.{LEAD_TYPE}"),
+            stores=AgentStoreRegistry(),
+            pending_work=AgentPendingWorkState(),
+            turn_execution=AgentTurnExecutionState(),
+            strands_runtime=AgentStrandsRuntimeState(),
+            protocol1=AgentProtocol1Collaborators(),
+            worker_pool_state=AgentWorkerPoolState(),
+            runtime_housekeeping=AgentRuntimeHousekeepingState(),
         )
         access_runtime.runtime_access(lead).service.clock = _clock
 

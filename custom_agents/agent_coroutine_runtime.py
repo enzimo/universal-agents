@@ -7,7 +7,11 @@ import concurrent.futures
 import logging
 from typing import Any, NoReturn
 
-from custom_agents.pending_work_runtime import AgentStopping, run_as_owned_task
+from custom_agents.pending_work_runtime import (
+    AgentStopping,
+    _on_event_loop_thread,
+    run_as_owned_task,
+)
 from ua_kernel.agent_roles import AgentPendingWorkHost
 
 logger = logging.getLogger(__name__)
@@ -17,14 +21,6 @@ _SEND_REFUSALS = {
     "agent_not_running": "the agent is not running",
 }
 _SHUTTING_DOWN = "the agent is shutting down, so the message was not sent"
-
-
-def _on_event_loop_thread() -> bool:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
 
 
 def _refuse_tool_send(agent: AgentPendingWorkHost, coroutine: Any, reason: str) -> NoReturn:

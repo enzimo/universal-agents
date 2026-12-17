@@ -11,9 +11,11 @@ schedule table marks ``local_worker`` (``custom_messages.system_schedules``,
 today memory review): ``local_system_timer_spec`` finds their row.
 """
 
-from typing import Any
+import logging
+from typing import Any, Protocol
 
 from custom_agents.agent_instantiation_service import default_type_allowed
+from ua_kernel.agent_roles import AgentStores, Protocol1Collaborators
 from custom_agents.schedule_definition_identity import (
     authored_definition_digest,
     build_definition_record,
@@ -85,8 +87,21 @@ def supports_local_worker(schedule: Any) -> bool:
     return spec is not None and schedule.claim_named_agent_type == spec.agent_type
 
 
+class _LocalSchedulePolicyAgent(Protocol):
+    """Minimal agent view required to install default local schedule startup policies."""
+
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def stores(self) -> AgentStores: ...
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
+
+
 def install_schedule_default(
-    agent: Any,
+    agent: _LocalSchedulePolicyAgent,
     schedule: Any,
     *,
     require_unclaimed: bool = False,
@@ -101,21 +116,22 @@ def install_schedule_default(
     definition = agent.protocol1.local_team_runtime.resolve_definition(
         schedule.claim_named_agent_type
     )
-    if not owner or schedule.claim_team_id != agent.team_id or definition is None:
+    team_id = agent.team_id
+    if not team_id or not owner or schedule.claim_team_id != team_id or definition is None:
         return False
     if not default_type_allowed(agent, schedule.claim_named_agent_type, definition):
         return False
     digest = authored_definition_digest(definition)
     binding = ScheduleWorkerBindingV1(
         schedule_id=schedule.schedule_id,
-        team_id=agent.team_id,
+        team_id=team_id,
         owner_canonical_user_id=owner,
         target_agent_type=schedule.claim_named_agent_type,
         definition_digest=digest,
         execution_digest=execution_digest(schedule, digest),
         revision=1,
         policy=ScheduleWorkerPolicySpecV1(),
-        actor_principal_id=local_schedule_service_id(agent.team_id),
+        actor_principal_id=local_schedule_service_id(team_id),
         authority_mode="runtime_default",
     )
     previous = previous_schedule or schedule
@@ -125,7 +141,7 @@ def install_schedule_default(
         authority_mode=ScheduleMutationAuthorityMode.TRUSTED_RUNTIME,
         actor_principal_id=binding.actor_principal_id,
         owner_canonical_user_id=owner,
-        team_id=agent.team_id,
+        team_id=team_id,
         candidate=schedule,
     )
     records.configure(
@@ -138,7 +154,7 @@ def install_schedule_default(
         definition_record=build_definition_record(
             definition,
             schedule_id=schedule.schedule_id,
-            team_id=agent.team_id,
+            team_id=team_id,
             policy_revision=binding.revision,
         ),
     )

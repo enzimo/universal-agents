@@ -1582,8 +1582,9 @@ _R1_OWNERS: dict[str, tuple[str, frozenset[str]]] = {
     "AgentProcessHost": (
         "custom_agents.agent_host",
         frozenset({
-            "host", "self.host", "self._host", "agent_host", "self._agent_host",
-            "agent._agent_host", "self.agent._agent_host", "self._agent._agent_host",
+            "host", "self.host", "self._host", "agent_host",
+            "self.protocol1.agent_host", "agent.protocol1.agent_host",
+            "self.agent.protocol1.agent_host", "self._agent.protocol1.agent_host",
         }),
     ),
     "TaskManager": (
@@ -2845,10 +2846,12 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     }
 
     # 18. ua_kernel/agent_roles Protocol AST guard catches >10 own members, >10 combined inherited
-    #     members, and any leading-underscore private attribute or method name.
+    #     members, any leading-underscore private attribute or method name, members declared inside
+    #     if TYPE_CHECKING / try blocks, self.<attr>: T annotations inside methods, nested Protocols,
+    #     and unresolved external Protocol bases.
     planted_roles = {
         "ua_kernel/agent_roles/sneaky.py": ast.parse(
-            "from typing import Protocol\n"
+            "from typing import TYPE_CHECKING, Protocol\n"
             "class TooWide(Protocol):\n"
             "    a1: int\n    a2: int\n    a3: int\n    a4: int\n    a5: int\n"
             "    a6: int\n    a7: int\n    a8: int\n    a9: int\n    a10: int\n    a11: int\n"
@@ -2859,6 +2862,19 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
             "class HasPrivate(Protocol):\n"
             "    _secret: int\n"
             "    def _hidden(self) -> None: ...\n"
+            "class HiddenInTypeChecking(Protocol):\n"
+            "    if TYPE_CHECKING:\n"
+            "        _tc_secret: int\n"
+            "        t1: int\n        t2: int\n        t3: int\n        t4: int\n        t5: int\n"
+            "        t6: int\n        t7: int\n        t8: int\n        t9: int\n        t10: int\n"
+            "class MethodSelfAnn(Protocol):\n"
+            "    def setup(self) -> None:\n"
+            "        self._sneaky_attr: int\n"
+            "class ExternalBaseRole(SomeExternalProtocol, Protocol):\n"
+            "    ok: int\n"
+            "def factory() -> None:\n"
+            "    class NestedPrivate(Protocol):\n"
+            "        _nested_secret: int\n"
             "class GoodRole(Protocol):\n"
             "    ok: int\n"
             "    def run(self) -> None: ...\n"
@@ -2869,6 +2885,11 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("InheritedEleven" in item and "11" in item for item in role_violations), role_violations
     assert any("HasPrivate._secret" in item for item in role_violations), role_violations
     assert any("HasPrivate._hidden" in item for item in role_violations), role_violations
+    assert any("HiddenInTypeChecking._tc_secret" in item for item in role_violations), role_violations
+    assert any("HiddenInTypeChecking" in item and "11" in item for item in role_violations), role_violations
+    assert any("MethodSelfAnn._sneaky_attr" in item for item in role_violations), role_violations
+    assert any("ExternalBaseRole" in item and "SomeExternalProtocol" in item for item in role_violations), role_violations
+    assert any("NestedPrivate._nested_secret" in item for item in role_violations), role_violations
     assert not any("GoodRole" in item for item in role_violations), role_violations
 
     # 19. Removed agent-context private-name guard (C01, C07, C08, C13) catches attribute access,
@@ -2932,6 +2953,42 @@ def test_new_architecture_ratchets_catch_planted_violations() -> None:
     assert any("lead._logger" in item for item in removed_hits), removed_hits
     assert any("TUPLE_REF" in item or "_protocol1_work_bridge" in item for item in removed_hits), removed_hits
     assert any("_configure_model" in item for item in removed_hits), removed_hits
+
+    # 20. Dynamic undeclared owner private-attribute ratchet catches all 4 patterns:
+    #     (a) direct undeclared owner._x, (b) literal & module-constant getattr/setattr/hasattr/
+    #     delattr/object.__setattr__/object.__getattribute__, (c) unresolved <dynamic-name>,
+    #     and (d) private identifier string literals passed alongside an owner receiver —
+    #     while excluding declared owner private fields (covered by R1).
+    planted_dynamic = {
+        "custom_agents.strands_agent": ast.parse(
+            "class UniversalAgent:\n"
+            "    def __init__(self):\n"
+            "        self._declared_on_owner = 1\n"
+        ),
+        "custom_agents.agent_host": ast.parse(
+            "class AgentProcessHost:\n"
+            "    def __init__(self):\n"
+            "        self._declared_host_field = 1\n"
+        ),
+        "custom_agents.sneaky_dynamic": ast.parse(
+            "CONST_ATTR = '_from_const'\n"
+            "def f(agent, dyn_name):\n"
+            "    ok_declared = agent._declared_on_owner\n"
+            "    ok_declared_host = agent.protocol1.agent_host._declared_host_field\n"
+            "    a = agent._direct_undeclared\n"
+            "    b = agent.protocol1.agent_host._host_undeclared\n"
+            "    c = getattr(agent, '_lit_get', None)\n"
+            "    d = hasattr(agent, CONST_ATTR)\n"
+            "    object.__setattr__(agent, '_obj_set', 1)\n"
+            "    e = getattr(agent, dyn_name, None)\n"
+            "    g = helper(agent, '_passed_str')\n"
+            "    return ok_declared, ok_declared_host, a, b, c, d, e, g\n"
+        ),
+    }
+    dyn_names, dyn_sites, dyn_by_mod = _count_dynamic_owner_private_attr_accesses(planted_dynamic)
+    assert dyn_by_mod == {"custom_agents.sneaky_dynamic": 7}, (dyn_names, dyn_sites, dyn_by_mod)
+    assert dyn_names == 7, (dyn_names, dyn_sites, dyn_by_mod)
+    assert dyn_sites == 7, (dyn_names, dyn_sites, dyn_by_mod)
 
 
 _REMOVED_TASK_MANAGER_FORWARDERS: frozenset[str] = frozenset(
@@ -3486,6 +3543,15 @@ _REQUIRED_UA_KERNEL_AGENT_ROLE_PROTOCOLS: frozenset[str] = frozenset(
 )
 
 
+def _is_protocol_base_expr(base: ast.expr) -> bool:
+    rendered = ast.unparse(base)
+    return (
+        rendered in {"Protocol", "Generic"}
+        or rendered.endswith((".Protocol", ".Generic"))
+        or rendered.startswith(("Protocol[", "typing.Protocol[", "Generic[", "typing.Generic["))
+    )
+
+
 def _is_protocol_class(node: ast.ClassDef) -> bool:
     for base in node.bases:
         rendered = ast.unparse(base)
@@ -3497,63 +3563,103 @@ def _is_protocol_class(node: ast.ClassDef) -> bool:
 def _direct_class_member_names(cls_node: ast.ClassDef) -> list[tuple[str, int]]:
     members: list[tuple[str, int]] = []
     seen: set[str] = set()
-    for stmt in cls_node.body:
-        name: str | None = None
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            name = stmt.name
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-            name = stmt.target.id
-        elif isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if isinstance(target, ast.Name) and target.id not in seen:
-                    seen.add(target.id)
-                    members.append((target.id, stmt.lineno))
-            continue
-        if name is not None and name not in seen:
+
+    def _add(name: str, lineno: int) -> None:
+        if name not in seen:
             seen.add(name)
-            members.append((name, stmt.lineno))
+            members.append((name, lineno))
+
+    def _collect_stmts(stmts: list[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _add(stmt.name, stmt.lineno)
+                for sub in ast.walk(stmt):
+                    if (
+                        isinstance(sub, ast.AnnAssign)
+                        and isinstance(sub.target, ast.Attribute)
+                        and isinstance(sub.target.value, ast.Name)
+                        and sub.target.value.id == "self"
+                    ):
+                        _add(sub.target.attr, sub.lineno)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                _add(stmt.target.id, stmt.lineno)
+            elif isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name):
+                        _add(target.id, stmt.lineno)
+            elif isinstance(stmt, ast.If):
+                _collect_stmts(stmt.body)
+                _collect_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                _collect_stmts(stmt.body)
+                for handler in stmt.handlers:
+                    _collect_stmts(handler.body)
+                _collect_stmts(stmt.orelse)
+                _collect_stmts(stmt.finalbody)
+
+    _collect_stmts(cls_node.body)
     return members
 
 
 def _find_ua_kernel_agent_role_protocol_violations(
     trees_by_rel: dict[str, ast.AST],
 ) -> list[str]:
-    """Enforce <=10 combined members (own + inherited) and zero leading-underscore private names."""
+    """Enforce <=10 combined members (own + inherited), zero private names, and local-only bases."""
     classes: dict[str, tuple[str, ast.ClassDef]] = {}
+    all_class_nodes: list[tuple[str, ast.ClassDef]] = []
     for rel, tree in sorted(trees_by_rel.items()):
-        for node in getattr(tree, "body", ()):
+        for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
-                classes[node.name] = (rel, node)
+                all_class_nodes.append((rel, node))
+                classes.setdefault(node.name, (rel, node))
 
-    def _combined_members(cls_name: str, visiting: set[str]) -> set[str]:
-        if cls_name in visiting or cls_name not in classes:
+    def _base_class_name(base: ast.expr) -> str | None:
+        if isinstance(base, ast.Subscript):
+            base = base.value
+        if isinstance(base, ast.Name):
+            return base.id
+        if isinstance(base, ast.Attribute):
+            return base.attr
+        return None
+
+    def _combined_members(cls_node: ast.ClassDef, visiting: set[int]) -> set[str]:
+        node_id = id(cls_node)
+        if node_id in visiting:
             return set()
-        visiting.add(cls_name)
-        _, cls_node = classes[cls_name]
+        visiting.add(node_id)
         members = {name for name, _ in _direct_class_member_names(cls_node)}
         for base in cls_node.bases:
-            base_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else None)
+            if _is_protocol_base_expr(base):
+                continue
+            base_name = _base_class_name(base)
             if base_name and base_name in classes:
-                members |= _combined_members(base_name, visiting)
-        visiting.discard(cls_name)
+                members |= _combined_members(classes[base_name][1], visiting)
+        visiting.discard(node_id)
         return members
 
     violations: list[str] = []
-    for rel, tree in sorted(trees_by_rel.items()):
-        for node in getattr(tree, "body", ()):
-            if not isinstance(node, ast.ClassDef) or not _is_protocol_class(node):
+    for rel, node in all_class_nodes:
+        if not _is_protocol_class(node):
+            continue
+        for base in node.bases:
+            if _is_protocol_base_expr(base):
                 continue
-            for member_name, lineno in _direct_class_member_names(node):
-                if member_name.startswith("_") and not member_name.startswith("__"):
-                    violations.append(
-                        f"{rel}:{lineno} Protocol {node.name}.{member_name} uses a leading-underscore private name"
-                    )
-            combined = _combined_members(node.name, set())
-            if len(combined) > _MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS:
+            base_name = _base_class_name(base)
+            if not base_name or base_name not in classes:
                 violations.append(
-                    f"{rel}:{node.lineno} Protocol {node.name} has {len(combined)} combined members "
-                    f"(max {_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS}): {sorted(combined)}"
+                    f"{rel}:{node.lineno} Protocol {node.name} inherits external or unresolved base {ast.unparse(base)!r}"
                 )
+        for member_name, lineno in _direct_class_member_names(node):
+            if member_name.startswith("_") and not member_name.startswith("__"):
+                violations.append(
+                    f"{rel}:{lineno} Protocol {node.name}.{member_name} uses a leading-underscore private name"
+                )
+        combined = _combined_members(node, set())
+        if len(combined) > _MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS:
+            violations.append(
+                f"{rel}:{node.lineno} Protocol {node.name} has {len(combined)} combined members "
+                f"(max {_MAX_UA_KERNEL_ROLE_PROTOCOL_MEMBERS}): {sorted(combined)}"
+            )
     return violations
 
 
@@ -3926,7 +4032,9 @@ def test_removed_agent_context_private_names_are_not_referenced() -> None:
     violations: list[str] = []
     seen_allowed: set[tuple[str, str, str]] = set()
     scan_paths = sorted(
-        set(_production_module_map().values()) | set((REPO_ROOT / "tests").rglob("*.py"))
+        set(_production_module_map().values())
+        | set((REPO_ROOT / "tests").rglob("*.py"))
+        | set((REPO_ROOT / "scripts").rglob("*.py"))
     )
     for path in scan_paths:
         rel = path.relative_to(REPO_ROOT).as_posix()

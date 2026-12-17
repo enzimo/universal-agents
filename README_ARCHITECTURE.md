@@ -88,7 +88,9 @@ holders rather than private fields on the facade classes:
   restore and adoption merge), alongside public `db_path`, `logger`, and
   coordinator interfaces.
 - `AgentProcessHost` (`ua_kernel.agent_roles.HostRuntime`): public lifecycle
-  and loop-marshaling surface (`joined`, `stop`, `drain_started`, `on_host_loop`).
+  events and loop-marshaling methods (`joined_event`, `stop_event`,
+  `drain_started_event`, `run_on_host_loop`, `loop`, `team`, `register_blob`,
+  and `blob_store_handle`).
 
 `tests/test_runtime_architecture_boundaries.py` enforces zero external access to
 declared private fields on these three owners (`test_r1_external_private_field_access_ratchet`),
@@ -5459,7 +5461,7 @@ That check is needed because the turn decision is not always a tool call:
 providers that enforce structured output themselves (Anthropic, Bedrock) can
 answer Strands' forced decision as JSON text. Guidance that arrives after the
 check is found only when the task's result is applied
-(`_apply_task_processing_result`), after the decision's actions, a final
+(`apply_task_processing_result`), after the decision's actions, a final
 answer included, were carried out; the task then runs again with it. A tool
 call that resumes after its pause (`set_up_tools` waiting for setup pages,
 `request_access` or `apply_change` waiting for a decision, any local Strands
@@ -9127,7 +9129,7 @@ reading the store, and scheduled runs and system work report nothing. The signed
 text, replied message, conversation and files (`access_control.ownership.request_context_id`),
 which the gateway does not keep.
 Turn start and end report the agent's state (`turn_registry`, through the agent's own
-`_report_record_state`); a changed set rewrites the record within the 2-second rule but
+`report_record_state`); a changed set rewrites the record within the 2-second rule but
 does not move `since`, which says when the state began. Ids reported since the last
 write are named once in the next record, so a turn shorter than the interval still
 reaches one. Only ids the contract takes go in (`RecordId`, at most 16): an id it refused

@@ -1,7 +1,9 @@
 """Explicit offline transition of existing local timers and startup policies."""
 
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+import logging
+from typing import Any, Protocol
 
 from custom_agents.agent_instantiation_service import (
     current_worker_limits,
@@ -18,9 +20,25 @@ from custom_messages.contracts.runtime_v1 import (
     TEAM_ARCHITECT_AGENT_TYPE,
 )
 from custom_messages.contracts.schedule_worker_v1 import utc_now
+from ua_kernel.agent_roles import AgentStores, Protocol1Collaborators
 
 
-def plan_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
+class _LocalScheduleUpgradeAgent(Protocol):
+    """Minimal agent view required by local schedule upgrade planning and apply."""
+
+    @property
+    def team_id(self) -> str | None: ...
+    @property
+    def logger(self) -> logging.Logger: ...
+    @property
+    def schedule_workers(self) -> Mapping[str, Any]: ...
+    @property
+    def stores(self) -> AgentStores: ...
+    @property
+    def protocol1(self) -> Protocol1Collaborators: ...
+
+
+def plan_local_schedule_upgrade(agent: _LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
     limits = current_worker_limits(agent)
     report = []
     for row in agent.stores.schedule_store.get_all():
@@ -60,7 +78,7 @@ def plan_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
 
 
 def _upgrade_reason(
-    agent: Any,
+    agent: _LocalScheduleUpgradeAgent,
     schedule: Any,
     row: dict[str, Any],
     target: str | None,
@@ -102,7 +120,7 @@ def _upgrade_reason(
     return None
 
 
-def apply_local_schedule_upgrade(agent: Any) -> list[dict[str, Any]]:
+def apply_local_schedule_upgrade(agent: _LocalScheduleUpgradeAgent) -> list[dict[str, Any]]:
     report = plan_local_schedule_upgrade(agent)
     if any(item["reason"] == "active_schedule_claim" for item in report):
         raise ValueError("Wait for active schedule claims to finish before upgrading")
