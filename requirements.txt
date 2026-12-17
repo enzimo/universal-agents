@@ -27,15 +27,15 @@ sqlite-vec==0.1.9
 pysqlite3==0.6.1; sys_platform == "darwin"
 
 # Model providers
-# Strands' Anthropic adapter (llm.provider: anthropic); defer major 2.x migration to its own PR.
-anthropic>=0.40.0,<1.0.0
+# Strands' Anthropic adapter (llm.provider: anthropic).
+anthropic>=2.22.0,<3
 # GenAI v3 changes automatic function calling; keep the current adapter contract.
 google-genai>=2.34.0,<3
 # LiteLLM 1.113+ permits filelock 4.x, allowing patched filelock>=4.5.3 (fixing CVE-2026-144333..144405).
 litellm>=1.113.4
 filelock>=4.5.3
-# OpenAI v3 changes the HTTP client contract; defer major 3.x migration to its own PR.
-openai>=2.54.0,<3
+# OpenAI v3 uses httpx2; compatible with strands-agents 1.70+ and litellm 1.113+.
+openai>=3.72.0,<4
 tiktoken>=0.13.0
 # Own the hf CLI contract and generated skill, previously only transitive.
 huggingface-hub>=1.28.0,<1.29

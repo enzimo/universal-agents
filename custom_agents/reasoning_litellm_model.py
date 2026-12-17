@@ -554,7 +554,7 @@ class ReasoningAwareLiteLLMModel(LiteLLMModel):
 
             user_messages_with_images: list[dict[str, Any]] = []
             for tool_msg in formatted_tool_messages:
-                tool_msg_clean, user_msg_with_images = self._split_tool_message_images(tool_msg)
+                tool_msg_clean, user_msg_with_images = self._split_tool_message_media(tool_msg)
                 formatted_messages.append(tool_msg_clean)
                 if user_msg_with_images:
                     user_messages_with_images.append(user_msg_with_images)
