@@ -44,7 +44,7 @@ from secure_tool_broker.credential_state import (
 )
 from secure_tool_broker.x_sign_in import SIGN_IN_COMMAND as X_SIGN_IN_COMMAND
 from secure_tool_broker.x_sign_in import X_SIGN_IN_SESSION_KEY, X_TOOL, person_sign_in
-from secure_tools.chat_commands import ACCOUNTS_SHARE, accounts_command
+from ua_kernel.chat_commands import ACCOUNTS_SHARE, accounts_command
 from secure_tools.hub_providers import (
     AUTH_STATUS,
     FILE_DOWNLOAD,

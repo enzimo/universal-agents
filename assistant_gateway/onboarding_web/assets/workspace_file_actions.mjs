@@ -42,7 +42,7 @@ export const FILES_API = "/api/web-chat/files";
 export const FILES_PEOPLE_PATH = `${FILES_API}/people`;
 export const FILES_SHARE_PATH = `${FILES_API}/share`;
 export const FILES_SEND_PATH = `${FILES_API}/send`;
-// Top-level folders below workspaces/ (runtime_settings.instance_layout).
+// Top-level folders below workspaces/ (ua_kernel.instance_layout).
 export const USERS_FOLDER = "users";
 export const TEAM_FOLDER = "team";
 

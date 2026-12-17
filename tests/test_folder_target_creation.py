@@ -93,7 +93,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from custom_tools.providers.access import request_access
 from id_generation import new_id
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (

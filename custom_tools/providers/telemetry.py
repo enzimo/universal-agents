@@ -34,7 +34,7 @@ from custom_agents.telemetry_capture import (
     _is_system_origin,
     _lookup_active_task_and_info,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import get_agent_ref
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.telemetry import ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV

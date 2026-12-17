@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 import custom_agents.stuck_tasks as stuck_tasks_module
 from custom_agents.agent_state_store import AgentStateStore
 from custom_agents.conversation_attachments import (
@@ -25,7 +25,7 @@ from custom_agents.conversation_attachments import (
     QUESTION_ANSWER_MESSAGE_TYPE,
     task_files_details,
 )
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_task_controls import QUEUE_PAUSE_EVENT
 from custom_agents.schedule_store import ScheduleStore
 from custom_agents.stuck_tasks import (
@@ -55,7 +55,14 @@ from custom_agents.task_steering_runtime import (
 from custom_agents import paused_wait_resume, tool_setup_run_runtime
 from custom_agents.task_wait_reasons import SavedWork, WaitReason, saved_wait_reason
 from custom_agents.timed_waits import WAIT_TOOL_NAME, timed_wait_record
-from custom_agents.tool_setup_runs import DONE, RUN_FINISHED, RUN_WAITING, TOOL_SETUP_RUN_KIND, RunPieceV1, ToolSetupRunV1
+from custom_messages.records.tool_setup_runs import (
+    DONE,
+    RUN_FINISHED,
+    RUN_WAITING,
+    TOOL_SETUP_RUN_KIND,
+    RunPieceV1,
+    ToolSetupRunV1,
+)
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccessRequestStatus,
@@ -826,10 +833,10 @@ def strand_the_incidents_request(lead, started):
     clear_human_interaction_blocker(manager, "root")
     manager.update_main_task_state("root", ProgressState.IN_PROGRESS, moment(10))
     manager.append_history_entry("root", "Resumed.", timestamp=moment(10), details={"event": INTERRUPT_RESUMED_EVENT})
-    form = manager.create_turn_action_batch("root", [{"action_type": "secure_credential_collection_request"}])
-    manager.mark_turn_action_batch_status(form.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
-    answer = manager.create_turn_action_batch("root", [{"action_type": "task_response"}])
-    manager.mark_turn_action_batch_status(answer.batch_id, "completed")
+    form = manager.runtime_operations_coordinator.create_turn_action_batch("root", [{"action_type": "secure_credential_collection_request"}])
+    manager.runtime_operations_coordinator.mark_turn_action_batch_status(form.batch_id, BATCH_WAITING_EXTERNAL_RESULT)
+    answer = manager.runtime_operations_coordinator.create_turn_action_batch("root", [{"action_type": "task_response"}])
+    manager.runtime_operations_coordinator.mark_turn_action_batch_status(answer.batch_id, "completed")
     manager.update_main_task_state("root", ProgressState.ACCEPTED, moment(20))
     assert manager.enqueue_task("root", front=True)
     manager.update_main_task_state("root", ProgressState.WAITING, moment(21))

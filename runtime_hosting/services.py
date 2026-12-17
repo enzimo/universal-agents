@@ -12,7 +12,7 @@ from runtime_hosting.authorization import (
     ExecutionAccessGuard,
     ExecutionAuthorizationDenied,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ExecutionProfileV1,
     ExecutionRevisionV1,
     ManagedServiceV1,

@@ -264,7 +264,7 @@ def _objective_from_task(manager: TaskManager) -> ObjectiveRecord:
         MessageMeta(from_agent_name="user", conversation_id="c1"),
         owner_person_id=None,
     )
-    return manager.create_objective(
+    return manager.objective_coordinator.create_objective(
         title="Ship it", desired_outcome="It ships.", why="Asked.", task_id="task_root",
         success_criteria=[{"criterion_id": "crit_1", "description": "Tests pass."}],
     )
@@ -296,7 +296,7 @@ def lead(settings):
     bind_task(manager.task_state.current_in_progress_task_id)
     agent = _FakeAgent(manager)
     set_agent_ref(agent)
-    created = manager.create_objective(
+    created = manager.objective_coordinator.create_objective(
         title="Ship it", desired_outcome="It ships.", why="Asked.", task_id=task.task_id,
         success_criteria=[{"criterion_id": "crit_1", "description": "Tests pass."}],
     )
@@ -334,7 +334,7 @@ def test_the_tools_refuse_a_change_from_an_older_read(lead) -> None:
         assert refused["error_code"] == "changed_since_read"
         assert refused["objective_id"] == objective_id
         assert "changed since you read it" in refused["error"]
-    stored = manager.get_objective(objective_id)
+    stored = manager.objective_coordinator.get_objective(objective_id)
     assert (stored.success_criteria[0].status.value, stored.status) == ("met", ObjectiveStatus.ACTIVE)
     # Read again, the change goes through.
     redone = tool_json(

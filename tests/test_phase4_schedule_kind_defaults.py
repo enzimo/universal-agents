@@ -32,7 +32,7 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_tools.runtime_context import set_agent_ref, task_work
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import PostgresStorageSettings, SqliteStorageSettings, StorageSettings
 from storage.schedule_repository import (
     ScheduleRepository,

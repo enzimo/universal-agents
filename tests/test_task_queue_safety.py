@@ -32,7 +32,6 @@ from custom_messages.enums import (
     ProgressState,
     TaskSteeringType,
 )
-from custom_tools.tool_stop import ToolStop
 
 
 @pytest.fixture
@@ -162,11 +161,11 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         ],
     )
 
-    async def dispatch(**kwargs):
-        assert manager.begin_final_review_if_needed(
+    async def dispatch(_agent, **kwargs):
+        assert manager.plan_coordinator.begin_final_review_if_needed(
             task.task_id, attempted_answer="Audit complete with caveats"
         )
-        manager.project_task_state_after_batch(
+        manager.runtime_operations_coordinator.project_task_state_after_batch(
             task.task_id, batch_id="batch_review", reason="Resumed output committed"
         )
         return Task(
@@ -185,12 +184,12 @@ async def test_access_resume_clears_old_blocker_before_final_review(
         _pending_proactive_task_steering={},
         _strands_agent=sdk,
         _strands_agent_replacement_required=True,
-        _set_active_execution_context=lambda task_id: ToolStop(agent_id="manager", task_id=task_id),
-        _clear_active_execution_context=lambda: None,
+        is_executing=False,
+        _running_turns={},
+        schedule_workers={},
         _logger=logging.getLogger(__name__),
         _refresh_self_agent_state=AsyncMock(),
         _apply_task_processing_result=AsyncMock(),
-        _execute_turn_decision_outbox=dispatch,
         turn_executor=SimpleNamespace(
             _apply_agent_result_transformer=lambda _, result: result,
             yield_for_missing_work_skills=AsyncMock(return_value=None),  # no work session
@@ -202,7 +201,10 @@ async def test_access_resume_clears_old_blocker_before_final_review(
             ),
         ),
     )
-    await resume_interrupted_task_turn(agent, task.task_id)
+    from unittest.mock import patch
+
+    with patch("custom_agents.turn_action_outbox_runtime._execute_turn_decision_outbox", new=dispatch):
+        await resume_interrupted_task_turn(agent, task.task_id)
     if interrupt_again:
         agent.turn_executor.prepare_turn_decision.assert_not_awaited()
         assert (
@@ -226,7 +228,7 @@ async def test_access_resume_clears_old_blocker_before_final_review(
     assert manager.get_task_info(task.task_id).state == ProgressState.PARTIAL
     assert manager.get_next_task_to_process() == task.task_id
     manager.update_main_task_state(task.task_id, ProgressState.IN_PROGRESS, now)
-    assert manager.begin_final_review_if_needed(task.task_id) is None
+    assert manager.plan_coordinator.begin_final_review_if_needed(task.task_id) is None
 
 
 def test_failed_dequeue_persistence_keeps_ready_task(manager, monkeypatch):
@@ -235,7 +237,7 @@ def test_failed_dequeue_persistence_keeps_ready_task(manager, monkeypatch):
     def unavailable():
         raise OSError("Database temporarily unavailable")
 
-    monkeypatch.setattr(manager, "_persist_runtime_state", unavailable)
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", unavailable)
     with pytest.raises(OSError):
         manager.get_next_task_to_process()
     assert list(manager.task_state.task_queue) == [task.task_id]

@@ -41,7 +41,7 @@ from dataclasses import dataclass
 
 from aiohttp import web
 
-from secure_tool_broker.defaults import AUTH_PAGE_STATUS_ROUTE
+from ua_kernel.broker_defaults import AUTH_PAGE_STATUS_ROUTE
 from secure_tools.broker_pages import (
     BROKER_PAGE_PREFIXES,
     CARD_COLOR_MODE_PARAM,

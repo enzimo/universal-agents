@@ -7,7 +7,7 @@ import pytest
 import yaml
 from aiohttp.test_utils import TestClient, TestServer
 
-from assistant_gateway.config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
+from runtime_settings.instance_config import GatewayInstanceConfig, INSTANCE_CONFIG_SCHEMA_VERSION
 from assistant_gateway.onboarding_web import provider_test
 from model_providers import connection_test
 from assistant_gateway.onboarding_web.server import OnboardingWebService, OnboardingWebSettings

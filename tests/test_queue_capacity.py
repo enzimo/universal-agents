@@ -29,7 +29,7 @@ import nats
 import pytest
 from nats.js.errors import ServiceUnavailableError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime, NatsGatewayManagerRuntimeSettings
 from assistant_gateway.queue_capacity import QueueCapacity, build_queue_capacity
 from assistant_gateway.status_page import StatusPage

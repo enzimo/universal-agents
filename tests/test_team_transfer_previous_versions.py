@@ -24,9 +24,9 @@ from pathlib import Path
 import pytest
 
 from team_transfer.access import AccessSection
-from team_transfer.container import TransferFileError, TransferReader
-from team_transfer.crypto import new_key_derivation
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.container import TransferFileError, TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.knowledge import KnowledgeSection
 from team_transfer.people import PeopleSection
 from team_transfer.registry import TRANSFER_SECTIONS

@@ -13,7 +13,7 @@ from pathlib import Path
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Iterator, Optional, Protocol
 
-from custom_agents.conversation_delivery_states import (
+from ua_kernel.conversation_delivery_states import (
     MODEL_VISIBLE_TIMER_DELIVERY_STATES,
 )
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
@@ -30,7 +30,7 @@ from storage.protocol1_replay_ledger import (
     ensure_replay_ledger_table,
 )
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from .config import StorageSettings
 from .postgres_connection import (
     CONVERSATION_TAG_WRITE_LOCK_KEY,

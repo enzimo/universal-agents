@@ -24,7 +24,7 @@ from activity_collector.binary import (
     UA_TELEMETRY_BIN_ENV,
     inject_collector_postgres_dsn,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from runtime_hosting.manifest_rendering import (
     render_activity_collector_runtime_manifest,
     write_runtime_manifest,

@@ -37,7 +37,7 @@ from model_providers.connection_test import (
     run_provider_call,
 )
 from custom_messages.endpoints import EndpointKind
-from runtime_settings.model_request_options import normalize_litellm_api_mode, normalize_reasoning_summary
+from ua_kernel.model_request_options import normalize_litellm_api_mode, normalize_reasoning_summary
 
 # Onboarding's provider names -> the endpoint kind, and whether the endpoint
 # takes the current chat parameters (max_completion_tokens).

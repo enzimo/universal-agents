@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Final, Mapping
 
 from access_control.entities import AGENT_ROLE_SYSTEM, role_id
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.tool_setup_states import (
     HOW_TEAM_LINK,
     SOURCE_PERIODIC_CHECK,
@@ -79,7 +79,7 @@ from secure_tool_broker.credential_links import (
     link_matches_scope,
     tool_display_name,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tool_broker.sealbox_cli import (
     SEALBOX_TIMEOUT_ERROR_CODE,
     first_json_value,

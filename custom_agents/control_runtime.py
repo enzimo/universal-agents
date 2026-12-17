@@ -264,7 +264,7 @@ async def _execution_graph_for_task(
     requested_task_id = task_info.task.task_id
     root_task_id = (
         await agent.task_manager.operations_runtime.run(
-            agent.task_manager.resolve_root_task_id, requested_task_id
+            agent.task_manager.runtime_operations_coordinator.resolve_root_task_id, requested_task_id
         )
         or requested_task_id
     )
@@ -564,7 +564,8 @@ async def handle_interrupted_turn(
         # stop_task_execution(send_response=True). A no-reply stop (e.g. cut-off
         # deadline stop_task_execution(send_response=False)) archives immediately so
         # recovery sweeps never emit a duplicate cancelled result (C07).
-        await agent._cancel_task_tree_locally(
+        await cancel_task_tree_locally(
+            agent,
             task_info=task_info,
             reason=cancel_reason,
             signal_pending_subtasks=False,
@@ -665,7 +666,7 @@ async def stop_task_execution(
     requested_task_id = task_info.task.task_id
     task_id = (
         await agent.task_manager.operations_runtime.run(
-            agent.task_manager.resolve_root_task_id, requested_task_id
+            agent.task_manager.runtime_operations_coordinator.resolve_root_task_id, requested_task_id
         )
         or requested_task_id
     )

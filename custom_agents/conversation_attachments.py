@@ -172,7 +172,7 @@ from custom_transport.protocol1.blob_errors import (
     sha256_unpadded,
     validate_sha256,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.turn_attachments import INVENTORY_LIMIT, TurnAttachment, attachment_summary
 
 logger = logging.getLogger(__name__)
@@ -368,7 +368,7 @@ class RequestLink:
     """The request a plan step, recovery task or delegated task runs for, as this agent holds it.
 
     Found by ``linked_request`` only through the task manager's plan-step,
-    recovery and delegation links (``TaskManager.resolve_root_task_id``),
+    recovery and delegation links (``TaskManager.runtime_operations_coordinator.resolve_root_task_id``),
     never from a message or a model. ``root_task_id`` is the task it runs for
     (None when the task is its own request, or its parent is not held here);
     ``info`` is that task when it may share the task's files: a request
@@ -410,7 +410,7 @@ def linked_request(task_manager: Any, task_info: Any, *, is_team_lead: bool) -> 
     """
 
     task_id = task_info.task.task_id
-    root_id = task_manager.resolve_root_task_id(task_id)
+    root_id = task_manager.runtime_operations_coordinator.resolve_root_task_id(task_id)
     if not root_id or root_id == task_id:
         return RequestLink()
     root_info = task_manager.get_task_info(root_id)

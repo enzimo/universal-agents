@@ -41,7 +41,7 @@ needs_nats_server = pytest.mark.skipif(shutil.which("nats-server") is None, reas
 
 
 def _start(tmp_path: Path) -> subprocess.Popen[bytes]:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     # Like the launcher, pass a full environment without NATS credentials.
     env = {key: value for key, value in os.environ.items() if not key.startswith("NATS_")}

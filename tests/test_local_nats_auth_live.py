@@ -30,7 +30,7 @@ from custom_transport.protocol1.nats_operator import (
     load_nats_account_signing_keys,
     sign_authority_user_jwt,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.owned_processes import stopped_at_exit
 
 

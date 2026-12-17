@@ -4,7 +4,7 @@ import json
 from strands import tool
 
 from custom_agents.memory_review_cleanup_service import MemoryReviewCleanupService
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import active_task_context, get_agent_ref
 
 

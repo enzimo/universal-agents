@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from custom_agents.scratch_retention import SECONDS_PER_DAY, prune_scratch_folders
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 NOW = time.time()
 OLD = NOW - 30 * SECONDS_PER_DAY

@@ -12,7 +12,7 @@ was made for, and the SHA-256 of each file.
 
 The site host (``user_docs.service`` on the Web Chat origin) finds a page only
 through its record, opens each file below ``workspaces/`` one component at a
-time without following links (``access_control.safe_open``), and serves it
+time without following links (``ua_kernel.safe_open``), and serves it
 only while its digest matches. Agent code therefore cannot change what the
 Web Chat origin serves, nor point it at another file.
 
@@ -38,9 +38,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
-from runtime_settings.instance_layout import sites_folder_parts
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
+from ua_kernel.instance_layout import sites_folder_parts
 
 LOGGER = logging.getLogger(__name__)
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from custom_agents.governance.authorized_operations import atomic_write_bytes, sha256_bytes
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from file_locking import exclusive_file_lock
 
 

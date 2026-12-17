@@ -16,7 +16,8 @@ import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
-from access_control import folders, safe_open
+from access_control import folders
+from ua_kernel import safe_open
 
 _DIR_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -148,7 +149,7 @@ def fake_stat_with_dev(info: os.stat_result, st_dev: int) -> os.stat_result:
 
 
 class _CaseInsensitiveOsProxy:
-    """Proxy for ``os`` inside ``access_control.safe_open`` to reproduce CI lookup on ext4."""
+    """Proxy for ``os`` inside ``ua_kernel.safe_open`` to reproduce CI lookup on ext4."""
 
     def __init__(self, sim: SimulatedFS) -> None:
         self._sim = sim

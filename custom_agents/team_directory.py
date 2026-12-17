@@ -251,7 +251,7 @@ async def _fail_untaken(agent: Any, untaken: list[_Untaken]) -> None:
     for item in untaken:
         task_id = item.subtask.task.task_id
         try:
-            request = await task_manager.operations_runtime.run(task_manager.resolve_root_task_id, task_id)
+            request = await task_manager.operations_runtime.run(task_manager.runtime_operations_coordinator.resolve_root_task_id, task_id)
         except Exception as error:
             agent._logger.error("[%s] A subtask left in the mailbox of an agent that left for good could not be "
                                 "failed (its request could not be read); it is left to the subtask watchdog. "
@@ -279,7 +279,10 @@ async def _fail_in_order(agent: Any, untaken: list[_Untaken]) -> None:
                                   "and its parent task goes on. event=team_agent_left_subtask_failed agent_id=%s "
                                   "task_id=%s subtask_id=%s departed_agent_id=%s reason=%s", agent.id, agent.id,
                                   parent_task_id, task_id, departed_id, reason)
-            await agent._fail_subtask_and_reconcile_parent(
+            from custom_agents import subtask_watchdog_runtime
+
+            await subtask_watchdog_runtime._fail_subtask_and_reconcile_parent(
+                agent,
                 parent_task_id=parent_task_id,
                 subtask_info=subtask_info,
                 error_message=f"Delegated subtask failed because agent {label} left before taking it.",

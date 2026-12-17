@@ -18,7 +18,7 @@ naming the owner who exported the team (owner's decision 2026-10-05). The
 notice id is derived from the export, so running the import again does not
 repeat it.
 
-Under a new team id (owner's decision 103, ``team_transfer.team_ids``): the
+Under a new team id (owner's decision 103, ``ua_kernel.team_ids``): the
 credentials are stored after the first import, so their team id is the one
 that import recorded in its receipt, whichever way the file is opened. The
 broker, which alone decrypts the records, files the export's team-owned
@@ -43,7 +43,7 @@ from typing import Any, ClassVar, Mapping
 from pydantic import BaseModel
 
 from secure_tool_broker.credential_transfer import renamed_credential_owners, upgrade_v2_to_v3
-from team_transfer.errors import TransferError
+from ua_kernel.transfer.errors import TransferError
 from team_transfer.sections import (
     SECTION_UPGRADES,
     TEAM_ID_RENAMES,
@@ -53,10 +53,10 @@ from team_transfer.sections import (
     SectionExport,
     SectionFiles,
     SectionRecords,
-    encrypted_member,
 )
+from ua_kernel.transfer.format import encrypted_member
 from team_transfer.team_id_choice import recorded_team_ids
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 
@@ -90,7 +90,7 @@ def broker_endpoint(config: Any, layout: Any) -> BrokerEndpoint:
     """The broker address and an operator token, from the instance's own settings and secrets."""
 
     from internal_credentials import parse_env_file
-    from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+    from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 
     environment: Mapping[str, str]
     if config.launch.secrets_from_environment:
@@ -112,7 +112,7 @@ def supervisor_broker_endpoint(environment: Mapping[str, str]) -> BrokerEndpoint
     its export processes do.
     """
 
-    from secure_tool_broker.defaults import resolve_secure_tool_broker_internal_base_url
+    from ua_kernel.broker_defaults import resolve_secure_tool_broker_internal_base_url
 
     return _operator_endpoint(
         environment, environment.get(_BASE_URL_ENV) or resolve_secure_tool_broker_internal_base_url(None)
@@ -171,7 +171,7 @@ class BrokerCredentialsSection:
     record_model: ClassVar[type[BaseModel]] = _record_model()
 
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-        from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE
+        from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE
 
         reply = call_broker(
             broker_endpoint(source.config, source.layout),
@@ -285,7 +285,7 @@ def import_credential_bundle(
     selected_keys: list[str] | None = None,
     dry_run: bool = False,
 ) -> CredentialImportReport:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     manifest = bundle.manifest
     config = GatewayInstanceConfig.load_for_process(config_path)
@@ -312,7 +312,7 @@ def import_credential_bundle(
                     bundle, config, team_ids, selected_keys=selected_keys, dry_run=True
                 )
         from team_transfer.batches import import_lock, previous_records
-        from team_transfer.private_files import write_private_json
+        from ua_kernel.transfer.private_files import write_private_json
 
         with import_lock(config.layout):
             previous = previous_records(context)
@@ -340,7 +340,7 @@ def import_credential_bundle(
 def _import_with_config(
     bundle: CredentialBundle, config: Any, team_ids: TeamIds, *, selected_keys: list[str] | None, dry_run: bool
 ) -> CredentialImportReport:
-    from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_IMPORT_ROUTE
+    from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_IMPORT_ROUTE
 
     manifest = bundle.manifest
     reply = call_broker(

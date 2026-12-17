@@ -31,7 +31,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from access_control.people_directory import PeopleDirectory
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.person_departure_runtime import (
@@ -45,7 +45,7 @@ from custom_messages.contracts.access_v2 import AccessNoticeKind, AccessNoticeV1
 from custom_messages.contracts.control_v1 import PersonWorkOutcomeV1
 from custom_messages.wire.frame import VerifiedFrame, body_model
 from custom_messages.wire.refusals import FrameRefused
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.objective_repository import ObjectiveRepository
 from storage.person_departure_repository import PersonDepartureLockTimeout, PersonDepartureRepository
@@ -343,10 +343,12 @@ class PersonStandingOperations:
             body_model("people.set_standing.reply")[0].validate_python(reply)
             return await asyncio.to_thread(once.final, reply) if once is not None else reply
 
-        body = verified.raw["body"]
-        request_id = str(body["request_id"])
-        target_ref = str(body["person"])
-        expected_standing = str(body["expected_standing"])
+        from custom_messages.wire.models import PeopleSetStandingBody
+
+        body = verified.require_body(PeopleSetStandingBody)
+        request_id = body.request_id
+        target_ref = body.person
+        expected_standing = body.expected_standing
 
         target = await asyncio.to_thread(self._people.person_by_ref, target_ref)
         if target is None:

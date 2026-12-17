@@ -230,7 +230,7 @@ def request_titles_tx(
 ) -> dict[str, str]:
     """Load bounded display titles for ``request_ids`` from ``change_requests`` (C62)."""
 
-    from storage.change_ledger import CHANGE_REQUESTS_TABLE
+    from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE
     from storage.coordination_repository import CHANGE_REQUESTS_TITLE_COLUMN
 
     unique_ids = sorted({str(r) for r in request_ids if r})

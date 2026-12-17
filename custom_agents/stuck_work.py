@@ -48,7 +48,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Callable, Protocol
 
-from access_control.people import PERSON_ROLE_ADMIN, effective_roles
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN, effective_roles
 from custom_agents.access_runtime import send_runtime_notice_once
 from custom_agents.task_context_runtime import people_directory
 from custom_messages.contracts.access_v2 import AccessNoticeKind

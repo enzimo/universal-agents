@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Dict, List, Optional
 
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.runtime_state_store import RuntimeStateStore
 from custom_agents.task_manager_runtime_operations import RuntimeOperationsCoordinator
 from custom_agents.task_records import TaskInfo
@@ -55,7 +55,7 @@ class TaskManagerRuntimeControlMixin:
         """Return execution order without exposing the mutable task queue."""
         positions: dict[str, int] = {}
         for task_id in self.task_state.task_queue:
-            root_id = self.resolve_root_task_id(task_id) or task_id
+            root_id = self.runtime_operations_coordinator.resolve_root_task_id(task_id) or task_id
             if root_id not in positions:
                 positions[root_id] = len(positions) + 1
         return positions

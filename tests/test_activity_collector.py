@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 import aiohttp
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from storage.sqlite_connection import connect_sqlite

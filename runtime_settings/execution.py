@@ -5,7 +5,7 @@ import ipaddress
 from typing import Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 from default_values import EXECUTION_CONTROL_DEFAULTS
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ExecutionProfileV1,
     validate_ssh_host_syntax,
     validate_ssh_username,

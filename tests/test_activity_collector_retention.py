@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from runtime_hosting.manifest_rendering import render_activity_collector_runtime_manifest

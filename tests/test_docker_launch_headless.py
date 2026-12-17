@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from runtime_settings.transport import TransportSettings
-from assistant_gateway.config import (
+from runtime_settings.instance_config import (
     GatewayInstanceConfig,
 )
 from docker import message_hosts
@@ -602,7 +602,7 @@ def _supervised_with_message_services(tmp_path: Path, monkeypatch, *, restart_te
     """
 
     from installation_authority.expected_hosts import ExpectedHost, read_expected_hosts
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     events: list[str] = []
     handlers: dict = {}
@@ -1077,7 +1077,7 @@ def test_each_agent_process_is_told_its_host(tmp_path: Path, monkeypatch) -> Non
     """The launcher passes each agent process the host id it listed for the authority."""
 
     import docker.launch_headless as lh
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config_path = _prepare_launch(tmp_path, monkeypatch, team_id="team_test", env={})
     config = GatewayInstanceConfig.load_for_process(config_path)
@@ -1144,7 +1144,7 @@ def test_scoped_environment_logs_count_at_info_and_withheld_names_at_debug_witho
 def _export_request(requests_dir: Path, export_id: str, minute: int) -> None:
     from datetime import datetime, timezone
 
-    from team_transfer.export_requests import TeamExportRequestV1, write_export_request
+    from ua_kernel.transfer.export_requests import TeamExportRequestV1, write_export_request
 
     write_export_request(
         requests_dir,
@@ -1207,7 +1207,7 @@ def test_in_app_restart_refreshes_activity_collector_manifest_and_config_dsn(
         run_supervised,
     )
     from runtime_hosting.manifest_rendering import write_runtime_manifests
-    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
+    from ua_kernel.storage_backends import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
 
     def _write_config_with_dsn(cfg: GatewayInstanceConfig, path: Path) -> None:
         raw = cfg.to_yaml_dict()
@@ -1357,14 +1357,14 @@ def test_upgrade_adds_missing_agent_query_token_once_and_warns_for_environment_m
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """C72 / C74: Upgraded team.env gains ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN once; read-only and environment modes warn cleanly."""
-    from assistant_gateway.instance_secrets import (
+    from runtime_settings.instance_secrets import (
         generate_credentials_command,
         internal_credential_request,
     )
     from instance_upgrades import telemetry_credentials as tc
     from instance_upgrades.telemetry_credentials import ensure_agent_query_token_for_launch
     from internal_credentials import parse_env_file
-    from runtime_settings.secrets_source import SECRETS_SOURCE_ENVIRONMENT
+    from ua_kernel.secrets_source import SECRETS_SOURCE_ENVIRONMENT
 
     config = _make_config(tmp_path)
     env_path = tmp_path / "instance" / "team.env"

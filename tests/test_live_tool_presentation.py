@@ -158,7 +158,7 @@ def _seed_quiet_hours_disabled(agent: Any) -> None:
     ``true`` a real change rather than a no-op.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     instance_root = Path(agent.instance_root)
     config = GatewayInstanceConfig.create(

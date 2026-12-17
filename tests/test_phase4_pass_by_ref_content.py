@@ -34,7 +34,7 @@ def _fake_verified_request(
         "topology": "hub_and_spoke",
     }
     if is_person:
-        work["delivery_ref"] = "dref-alice-1"
+        work["delivery_ref"] = "dr_alice_0123456789abcdef"
     if parent_task_id:
         work["parent_task_id"] = parent_task_id
     if root_request_blob is not None:
@@ -47,8 +47,13 @@ def _fake_verified_request(
     }
     if attachments:
         body["attachments"] = attachments
-    return SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    return make_test_verified_frame(
+        "task.request",
+        body,
         frame=SimpleNamespace(
+            kind="task.request",
             message_id=f"msg-{task_id}",
             idempotency_key=f"idem-{task_id}",
             issuer=SimpleNamespace(
@@ -67,7 +72,6 @@ def _fake_verified_request(
             ),
             raw={"token_id": "tok-1"},
         ),
-        raw={"body": body},
     )
 
 
@@ -75,10 +79,8 @@ def test_cg4_instructions_override_gated_strictly_on_person_request_and_delegati
     """CG-4: work.root_request overrides instructions ONLY for origin=='person_request'; delegations keep lead instructions."""
 
     root_blob = {
-        "blob_id": "blob_root_1",
-        "bucket": "UA1_BLOBS",
-        "sha256": "a" * 64,
-        "size_bytes": 50000,
+        "sha256": "a" * 43,
+        "size": 50000,
         "media_type": "text/plain",
         "name": "root_request.txt",
     }
@@ -651,10 +653,16 @@ def test_forward_subtask_passes_file_form_answer_and_artifacts_by_reference_and_
             caption="Q4 revenue chart",
         )
     ]
-    verified_result = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified_result = make_test_verified_frame(
+        "task.result",
+        wire_body,
         frame=SimpleNamespace(
+            kind="task.result",
             message_id="msg-root-res-1",
             idempotency_key="idem-root-res-1",
+            issued_at=now,
             issuer=SimpleNamespace(runtime="lead-rt", agent="lead-1"),
         ),
         raw={"body": wire_body, "issued_at": now},
@@ -763,10 +771,7 @@ async def test_c21_short_person_request_materializes_root_request_blob_on_first_
         team_id="team-1",
         is_team_lead=True,
         _protocol1_work_bridge=bridge,
-        task_manager=SimpleNamespace(
-            get_task_info=lambda tid: root_info if tid == "root-short-1" else None,
-            resolve_root_task_id=lambda _tid: "root-short-1",
-        ),
+        task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-short-1" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-short-1")),
         named_agent_type_queue_map={"researcher": "team-1_researcher"},
     )
 
@@ -1029,10 +1034,7 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             team_id="team-1",
             is_team_lead=True,
             _protocol1_work_bridge=bridge,
-            task_manager=SimpleNamespace(
-                get_task_info=lambda tid: root_info if tid == "root-c26" else None,
-                resolve_root_task_id=lambda _tid: "root-c26",
-            ),
+            task_manager=SimpleNamespace(get_task_info=lambda tid: root_info if tid == "root-c26" else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-c26")),
             named_agent_type_queue_map={"researcher": "team-1_researcher"},
         )
 
@@ -1099,15 +1101,12 @@ async def test_c26_short_root_request_ref_persists_across_restart_and_blob_failu
             _blob_store=_FailingBlobStore(),
             send_delegated_task_request=_send_del,
         ),
-        task_manager=SimpleNamespace(
-            get_task_info=lambda tid: SimpleNamespace(
+        task_manager=SimpleNamespace(get_task_info=lambda tid: SimpleNamespace(
                 task=Task(task_id="root-outage", task_type=MessageMetaType.REQUEST, problem_statement="Short ask"),
                 meta=MessageMeta(),
             )
             if tid == "root-outage"
-            else None,
-            resolve_root_task_id=lambda _tid: "root-outage",
-        ),
+            else None, runtime_operations_coordinator=SimpleNamespace(resolve_root_task_id=lambda _tid: "root-outage")),
         named_agent_type_queue_map={"researcher": "team-1_researcher"},
     )
     caplog.clear()

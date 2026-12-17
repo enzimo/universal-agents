@@ -41,7 +41,7 @@ from custom_messages.contracts.access_v2 import (
     LinkOwnerKind,
     ToolDefinitionV1,
 )
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.providers import ToolContext, ToolResult
 
 UNAUTHORIZED = 401

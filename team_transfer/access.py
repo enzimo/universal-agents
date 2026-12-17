@@ -38,7 +38,7 @@ before the index existed) has its older link refused with the newer one
 named; the newer one is the one that was in use.
 
 When the import gives the team a new team id (owner's decision 103,
-``team_transfer.team_ids``), every record follows it as it is read: the
+``ua_kernel.team_ids``), every record follows it as it is read: the
 ``team_id`` of each record, the owner of a team account link, and each subject
 that names the team (a team subject is the id itself; role, agent type and
 schedule subjects are ``<team>/<name>``) in ``subject``, ``delegate_to``,
@@ -76,9 +76,9 @@ import yaml
 from pydantic import BaseModel, Field, JsonValue
 
 from custom_messages.contracts.access_v2 import MODEL_KEYS_SHARING_SUBJECT, LinkOwnerKind, LinkPurpose, SubjectKind
-from secure_tools.chat_commands import ACCOUNTS_SHARE, accounts_command
-from team_transfer.format import TransferModel
-from team_transfer.errors import TransferError
+from ua_kernel.chat_commands import ACCOUNTS_SHARE, accounts_command
+from ua_kernel.transfer.format import TransferModel
+from ua_kernel.transfer.errors import TransferError
 from team_transfer.sections import (
     SECTION_UPGRADES,
     TEAM_ID_RENAMES,
@@ -90,7 +90,7 @@ from team_transfer.sections import (
     SectionFiles,
     SectionRecords,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 logger = logging.getLogger(__name__)
 
@@ -284,7 +284,7 @@ class AccessSection:
     def apply(
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         accepted = {
             record.key for record in plan if record.outcome is not RecordOutcome.REFUSED
@@ -438,7 +438,7 @@ class _Known:
         return ""
 
     def folder_problem(self, folder_id: str) -> str:
-        from runtime_settings.instance_layout import person_folder_name
+        from ua_kernel.instance_layout import person_folder_name
 
         if folder_id.startswith(_USERS_FOLDER):
             owner_folder = folder_id[len(_USERS_FOLDER) :].split("/", 1)[0]

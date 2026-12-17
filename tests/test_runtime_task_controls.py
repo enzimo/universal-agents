@@ -96,7 +96,7 @@ async def command(agent, action="list_tasks", **kwargs):
         return SimpleNamespace(success=reply["outcome"] == "ok", task_total=reply["total"],
                                finished_tasks=[SimpleNamespace(**row) for row in reply["tasks"]])
     body.update(seen_queue_digest=kwargs.get("inventory_digest"), task_id=kwargs.get("target_task_id"))
-    return await _task_control(agent, action, body, CommandPerson(
+    return await _task_control(agent, action, SimpleNamespace(**body), CommandPerson(
         canonical_user_id="owner", team_id="team", roles=("member",)))
 
 

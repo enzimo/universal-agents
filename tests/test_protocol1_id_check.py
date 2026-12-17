@@ -35,16 +35,16 @@ import yaml
 import docker.launch_headless as launch_headless
 import docker.run_bundle as run_bundle
 from assistant_cli import _collect_onboarding_answers, build_parser
-from assistant_gateway.config import GatewayInstanceConfig, migrate_instance_config_file
+from runtime_settings.instance_config import GatewayInstanceConfig, migrate_instance_config_file
 from assistant_gateway.onboarding_engine import OnboardingTemplate, normalize_onboarding_answers
 from custom_messages.wire.ids import AGENT_ID, AGENT_TYPE, TEAM_ID
 from instance_upgrades.protocol1_ids import (
-    Protocol1IdCheckFailed,
     check_due,
     check_ids_before_upgrade,
     load_saved_for_check,
     stored_agent_ids_over_cap,
 )
+from team_transfer.id_caps import Protocol1IdCheckFailed
 from storage.config import StorageSettings, resolve_storage_settings
 
 TEAM = "team_ids"
@@ -498,7 +498,7 @@ def test_the_bundle_upgrades_the_file_and_starts_once_the_ids_fit(tmp_path, monk
 
     assert _run_bundle(path) == 0
 
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
 
     assert started.calls == ["nats", "seed", "launcher"]
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION
@@ -568,7 +568,7 @@ def test_a_file_upgraded_before_the_check_gets_the_backup_to_put_back(tmp_path) 
 
     lines = (check_ids_before_upgrade(config, lambda: storage) or "").splitlines()
 
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
 
     assert lines[1] == (
         f"The configuration file {path} was already upgraded to schema_version {INSTANCE_CONFIG_SCHEMA_VERSION} for this version, which 0.9.x "
@@ -597,7 +597,7 @@ def test_once_the_check_passed_a_startup_type_that_does_not_fit_gets_a_short_ref
 
     path = _version_12_file(tmp_path, team=TEAM, types=(AT_TYPE_CAP,))
     _Started(monkeypatch)
-    from assistant_gateway.config import INSTANCE_CONFIG_SCHEMA_VERSION
+    from runtime_settings.instance_config import INSTANCE_CONFIG_SCHEMA_VERSION
 
     assert _run_bundle(path) == 0
     assert yaml.safe_load(path.read_text(encoding="utf-8"))["schema_version"] == INSTANCE_CONFIG_SCHEMA_VERSION

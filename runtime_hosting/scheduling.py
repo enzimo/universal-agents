@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from croniter import croniter  # type: ignore[import-untyped]
 
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AutomationJobV2,
     AutomationScheduleKind,
     MissedRunPolicy,

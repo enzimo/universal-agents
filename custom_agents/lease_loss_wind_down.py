@@ -546,8 +546,10 @@ async def _finish_answered_task(agent: Any, state: LeaseLossWindDown, task_id: s
     await _interrupt_active_execution(
         agent, root_task_id=task_id, graph_task_ids={task_id}, reason=ANSWERED_TASK_FINISHED_REASON
     )
+    from custom_agents import subtask_watchdog_runtime
+
     state.interrupting_task_ids.discard(task_id)
-    finished = await agent._complete_local_task_finalization_after_dispatch(task_id=task_id)
+    finished = await subtask_watchdog_runtime._complete_local_task_finalization_after_dispatch(agent, task_id=task_id)
     agent._logger.warning(
         "A running task's final answer was already sent; it was completed here "
         "instead of being handed back. event=worker_wind_down_answered_task_finished "

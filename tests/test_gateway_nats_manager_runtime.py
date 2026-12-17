@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.nats_manager_runtime import NatsGatewayManagerRuntime
 from custom_transport.dead_letters import StoppedReceiver
 from custom_transport.nats_adapter import JetStreamStreamList

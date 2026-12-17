@@ -13,7 +13,7 @@ from assistant_gateway.application.commands import (
 )
 from assistant_gateway.application.response_coordinator import QueryHandler
 from assistant_gateway.application.response_models import GatewayResponse
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 
 
 @runtime_checkable

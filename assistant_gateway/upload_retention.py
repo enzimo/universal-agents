@@ -18,7 +18,7 @@ would pile up forever. The gateway deletes uploads older than
 The gateway is the only writer of ``state/uploads``. Agents copy an upload into
 their own folder to work on it (``custom_tools.user_attachment_tools``), and
 those copies are not touched. No link is followed (``old_file_cleanup``,
-``access_control.safe_open``).
+``ua_kernel.safe_open``).
 
 Administrators change the number of days in Settings > Team
 (``assistant_gateway.file_retention``); the next run uses the new number.
@@ -34,8 +34,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar, Protocol
 
-from access_control import safe_open
-from access_control.safe_open import UnsafePath
+from ua_kernel import safe_open
+from ua_kernel.safe_open import UnsafePath
 from assistant_gateway.attachments import (
     AttachmentCopiesSweepResult,
     sweep_orphaned_attachment_copies,

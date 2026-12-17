@@ -97,7 +97,7 @@ def test_real_objective_work_records_preserve_durable_manager_owners(
         ("objectives.work_sessions.enable", "policy", policy),
         ("objectives.work_sessions.start", "session", session),
         ("objectives.record_checkpoint", "checkpoint", checkpoint),
-        ("objectives.get", "objective", manager.get_objective(objective.objective_id)),
+        ("objectives.get", "objective", manager.objective_coordinator.get_objective(objective.objective_id)),
     ]:
         file = f"bodies/{kind}.reply.schema.json"
         node = schemas[file]["oneOf"][0]["properties"][field]
@@ -107,7 +107,7 @@ def test_real_objective_work_records_preserve_durable_manager_owners(
         body = {"outcome": "ok", field: payload}
         if kind == "objectives.get":
             body.update(objective_id=objective.objective_id, seen_version=objective_version(record),
-                        markdown={"type": "inline", "text": manager.render_objective_markdown(objective.objective_id)})
+                        markdown={"type": "inline", "text": manager.objective_coordinator.render_objective_markdown(objective.objective_id)})
         checked(kind + ".reply", body)
 
 
@@ -220,12 +220,12 @@ def test_complete_objective_files_keep_existing_large_criteria_and_constraints(
             success_criteria_json=json.dumps(items), constraints_json=json.dumps(items), non_goals_json=json.dumps(items),
         ))
         assert "error" not in result, result
-        saved = manager.get_objective(result["objective"]["objective_id"])
+        saved = manager.objective_coordinator.get_objective(result["objective"]["objective_id"])
         assert saved is not None
         file = "bodies/objectives.get.reply.schema.json"
         node = EXPORT.load_schemas()[file]["oneOf"][0]["properties"]["objective"]
         payload = record_payload(saved.model_dump(mode="json"), file, node)["value"]
-        markdown = manager.render_objective_markdown(saved.objective_id).encode()
+        markdown = manager.objective_coordinator.render_objective_markdown(saved.objective_id).encode()
         extra = {"objective_id": saved.objective_id, "seen_version": objective_version(saved), "markdown": {
             "type": "blob", "ref": {"sha256": b64url(hashlib.sha256(markdown).digest()), "size": len(markdown),
                                      "media_type": "text/plain"},
@@ -279,7 +279,7 @@ def test_creation_preserves_structured_criteria_and_runtime_defaults(
     finally:
         set_agent_ref(None)
     assert "error" not in result, result
-    saved = manager.get_objective(result["objective"]["objective_id"])
+    saved = manager.objective_coordinator.get_objective(result["objective"]["objective_id"])
     assert saved is not None
     first, text_only, defaulted = saved.success_criteria
     assert (first.criterion_id, first.status.value, first.evidence_summary) == (
@@ -293,7 +293,7 @@ def test_creation_preserves_structured_criteria_and_runtime_defaults(
         assert item.criterion_id and item.updated_at and item.evidence_summary is None
     _checked_record("objectives.get", "objective", saved.model_dump(mode="json"), {
         "objective_id": saved.objective_id, "seen_version": objective_version(saved),
-        "markdown": {"type": "inline", "text": manager.render_objective_markdown(saved.objective_id)},
+        "markdown": {"type": "inline", "text": manager.objective_coordinator.render_objective_markdown(saved.objective_id)},
     })
 
 

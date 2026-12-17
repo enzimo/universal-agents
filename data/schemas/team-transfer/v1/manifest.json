@@ -6,7 +6,7 @@
     {
       "filename": "TransferManifestV1.schema.json",
       "model": "TransferManifestV1",
-      "sha256": "352861276fb73bc205e6d9a0f5bad0267fc9b3c5567b0df79d7572ad3b9a85f9"
+      "sha256": "c7750eb5a09f4d89259c01cbb28f58bf0b76919cd295e99f4ea98b84afcfc8de"
     },
     {
       "filename": "SectionDocumentV1.schema.json",

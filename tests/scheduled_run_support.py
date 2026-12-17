@@ -17,7 +17,6 @@ import asyncio
 import hashlib
 import logging
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Optional
@@ -33,7 +32,7 @@ from custom_agents import access_runtime, agent_requests
 from custom_agents.agent_requests import configure_process_host
 from custom_agents.heartbeat_store import HeartbeatStore
 from custom_agents.schedule_store import ScheduleStore
-from custom_agents.scheduled_runtime import _fire_claimed_schedule, enqueue_fired_scheduled_task
+from custom_agents.scheduled_runtime import _fire_claimed_schedule
 from custom_agents.task_manager import TaskManager
 from custom_messages.contracts.access_v2 import PersonStanding, TeamPersonV1
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
@@ -77,13 +76,25 @@ def fake_verified_frame(
     sender_agent: Optional[str],
     team: str = TEAM,
 ) -> Any:
-    """Build a minimal VerifiedFrame double carrying ``issuer.agent`` and ``raw['body']``."""
+    """Build a minimal VerifiedFrame double carrying ``issuer.agent`` and typed ``body``."""
 
-    return SimpleNamespace(
-        frame=SimpleNamespace(
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+
+    typed_body = body_model(kind)[0].validate_python(dict(body))
+    return VerifiedFrame(
+        frame=SimpleNamespace(  # type: ignore[arg-type]
             kind=kind,
-            issuer=SimpleNamespace(agent=sender_agent, team=team),
+            message_id="msg_fake_1",
+            idempotency_key=f"{kind}:fake",
+            body_digest="0" * 43,
+            issuer=SimpleNamespace(agent=sender_agent, team=team, runtime="lead"),
         ),
+        body=typed_body,
+        certificate=None,
+        session=None,
+        authority=None,
+        replay_key=ReplayKey(installation="inst_test", runtime="lead", membership_epoch=1, message_id="msg_fake_1"),
+        frame_digest="0" * 64,
         raw={"body": dict(body)},
     )
 
@@ -165,7 +176,9 @@ def _verified_team_frame(
 ) -> Any:
     """Validate ``body`` and ``authority`` with the real contract models and trust store."""
 
-    body_model(kind)[0].validate_python(dict(body))
+    from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+
+    typed_body = body_model(kind)[0].validate_python(dict(body))
     now = datetime.now(timezone.utc)
     token = AuthorityToken.model_validate(dict(authority))
     verified_authority = verify_authority_token(
@@ -188,18 +201,30 @@ def _verified_team_frame(
         runtime="lead",
         roles=resolved_roles,
     )
-    return SimpleNamespace(
-        frame=SimpleNamespace(
+    idem = f"{kind}:{request_id}"
+    return VerifiedFrame(
+        frame=SimpleNamespace(  # type: ignore[arg-type]
             kind=kind,
+            message_id=request_id,
+            idempotency_key=idem,
+            body_digest=digest,
             issuer=SimpleNamespace(agent=sender_agent, team=team, runtime="lead"),
         ),
+        body=typed_body,
         authority=verified_authority,
-        certificate=sender_cert,
-        session=SimpleNamespace(agent_role=resolved_session_role, agent_type="TeamArchitect"),
+        certificate=sender_cert,  # type: ignore[arg-type]
+        session=SimpleNamespace(agent_role=resolved_session_role, agent_type="TeamArchitect"),  # type: ignore[arg-type]
+        replay_key=ReplayKey(
+            installation=verified_authority.certificate.installation,
+            runtime="lead",
+            membership_epoch=1,
+            message_id=request_id,
+        ),
+        frame_digest="0" * 64,
         raw={
             "kind": kind,
             "body": dict(body),
-            "idempotency_key": f"{kind}:{request_id}",
+            "idempotency_key": idem,
             "body_digest": digest,
         },
     )
@@ -709,7 +734,6 @@ def worker_agent(tasks: TaskManager, store: ScheduleStore, agent_id: str) -> Sim
         _ensure_request_timezone=lambda meta, top_level_request: meta,
         _logger=logging.getLogger("test.worker"),
     )
-    worker._enqueue_fired_scheduled_task = partial(enqueue_fired_scheduled_task, worker)
     return worker
 
 

@@ -39,6 +39,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
 from tests.broker_access_support import signed_task_token
 from tests.change_approval_support import use_signed_contexts
+from custom_agents import turn_action_outbox_runtime
 
 REPORT = "Audit findings: linked the home page to five pages."
 
@@ -185,7 +186,7 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     agent = _make_agent(tmp_path, task_manager=manager)
     agent.named_agent_type = "WebResearchAgent"
     agent.named_agent_type_queue_map[TEAM_ARCHITECT_AGENT_TYPE] = "test_team_TeamArchitect"
-    mark = manager.mark_turn_action_record
+    mark = manager.runtime_operations_coordinator.mark_turn_action_record
     failed = False
 
     def fail_completion_once(*args, **kwargs):
@@ -195,19 +196,20 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
             raise sqlite3.OperationalError("report completion save unavailable")
         return mark(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "mark_turn_action_record", fail_completion_once)
+    monkeypatch.setattr(manager.runtime_operations_coordinator, "mark_turn_action_record", fail_completion_once)
     decision = ModelWorkerTurnDecision.model_validate(
         _decision(_report_action(), {**_RESPONSE, "suppress_outbound_dispatch": False})
     ).to_runtime_decision()
     info = manager.get_task_info(parent.task_id)
     with pytest.raises(TurnActionRecoveryScheduled):
-        await agent._execute_turn_decision_outbox(
+        await turn_action_outbox_runtime._execute_turn_decision_outbox(
+            agent,
             decision=decision, incoming_content=parent, incoming_header=info.header, incoming_meta=info.meta,
         )
     report_record = next(record for record in manager.execution_state.turn_action_outbox.values() if record.action_type == "delegate_task")
     assert not report_record.side_effects.get(PUBLISH_CONFIRMED)
     assert "delegated_task_id" not in report_record.side_effects
-    manager.mark_turn_action_record(report_record.action_id, next_retry_at="2000-01-01T00:00:00+00:00")
+    manager.runtime_operations_coordinator.mark_turn_action_record(report_record.action_id, next_retry_at="2000-01-01T00:00:00+00:00")
     assert await agent._drain_due_turn_action_outbox()
     reports = [
         call.kwargs["message"].msg_content
@@ -222,4 +224,4 @@ async def test_report_retry_after_publish_keeps_its_id_without_delegation_state(
     assert final_answer.task_type is MessageMetaType.RESPONSE
     assert final_answer.task_id == parent.task_id
     assert manager.get_task_info(parent.task_id) is None  # Completed work was pruned.
-    assert manager.get_turn_action_record(report_record.action_id) is None
+    assert manager.runtime_operations_coordinator.get_turn_action_record(report_record.action_id) is None

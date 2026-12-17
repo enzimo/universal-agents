@@ -13,7 +13,7 @@ from custom_agents.team_templates import load_team_templates, summarize_team_tem
 from custom_messages.contracts.control_v1 import AGENT_STATUS_RUNTIME_ONLY_FIELDS, AgentCreationRequest
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
 from custom_tools.agent_team_port import current_agent_type_map
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.runtime_context import (
     bound_task_id,
     get_agent_ref,

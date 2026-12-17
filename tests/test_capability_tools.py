@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 import custom_agents.agent_catalog  # noqa: F401 - installs the agent catalog lookup, as runtime composition does
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents import access_runtime
 from custom_messages.contracts.access_v2 import SubjectKind, SubjectRefV1, TargetKind, TargetRefV1
 from custom_tools.providers.capabilities import (

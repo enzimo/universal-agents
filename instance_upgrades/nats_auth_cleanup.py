@@ -47,13 +47,10 @@ from docker.nats_service import (
 )
 from instance_upgrades.protocol1_ids import load_saved_for_check
 from internal_credentials import remove_env_file_keys
-from runtime_settings.instance_layout import InstanceLayout
-from runtime_settings.secrets_source import resolve_launch_env_file_path
+from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.secrets_source import resolve_launch_env_file_path
 from runtime_settings.transport import (
-    REMOVED_NATS_AUTH_ENV_VARS,
     drop_retired_nats_auth_settings,
-    is_local_nats_endpoint,
-    nats_endpoint_host,
     present_removed_nats_auth_env_vars,
     reject_plaintext_remote_nats_config,
     reject_plaintext_remote_nats_env_vars,
@@ -61,9 +58,11 @@ from runtime_settings.transport import (
     split_nats_servers,
     transport_config_non_local_nats_signal,
 )
+from ua_kernel.removed_env_vars import REMOVED_NATS_AUTH_ENV_VARS
+from ua_kernel.nats_endpoints import is_local_nats_endpoint, nats_endpoint_host
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 EnvResolver = Callable[["GatewayInstanceConfig", str | None], Path | None]
 EnvLoader = Callable[[Path | None], dict[str, str]]

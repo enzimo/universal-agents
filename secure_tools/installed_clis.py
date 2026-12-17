@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from access_catalog.cli_commands import argv_from_params
+from ua_kernel.cli_argv import argv_from_params
 from secure_tools.providers import ActionSpec, ToolContext, ToolResult, ValidatedAction
 
 INSTALLED_CLI_ACTION = "exec"

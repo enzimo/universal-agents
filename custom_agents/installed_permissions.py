@@ -42,7 +42,7 @@ from custom_messages.contracts.common_v1 import (
 )
 from custom_agents.runtime_paths import resolve_runtime_instance_root
 from id_generation import new_id, new_id_suffix
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 INSTALLED_PERMISSION_COMPONENT = "installed_permission_executor"

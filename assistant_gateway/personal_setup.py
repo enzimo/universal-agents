@@ -48,7 +48,7 @@ from access_control.account_sharing import TeamAccountSharing
 from access_control.person_settings import PersonSettings
 from access_control.tool_setup_states import HOW_SIGNED_IN, ToolSetupStates
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
-from assistant_gateway.domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
+from ua_kernel.gateway_domain.message_types import SYSTEM_NOTIFICATION_MESSAGE_TYPE
 from custom_messages.contracts.access_v2 import (
     MODEL_KEYS_SHARING_SUBJECT,
     AccountMode,
@@ -59,7 +59,7 @@ from custom_messages.contracts.access_v2 import (
     ToolSetupState,
 )
 from id_generation import new_id
-from secure_tools.auth_methods import tool_sign_in
+from ua_kernel.auth_methods import tool_sign_in
 from secure_tools.chat_commands import OWN_MODEL_COMMAND, SETUP_COMMAND, link_command
 from storage.access_repository import AccessRepository
 

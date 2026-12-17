@@ -12,7 +12,7 @@ import os
 import secrets
 from pathlib import Path
 
-from access_control import safe_open
+from ua_kernel import safe_open
 
 TEMPORARY_FILE_PREFIX = ".credential-write-"
 

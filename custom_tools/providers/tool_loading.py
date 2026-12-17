@@ -29,7 +29,7 @@ from strands import tool
 from access_catalog.catalog import mcp_tool_id
 from access_catalog.tool_functions import functions_of_tools, mcp_function_names, mcp_tool_ids
 from custom_messages.contracts.access_v2 import AccessLevel, TargetKind, TargetRefV1
-from custom_tools.provider_contract import ToolProvider, tool_name
+from ua_kernel.provider_contract import ToolProvider, tool_name
 from custom_tools.runtime_context import get_agent_ref
 from custom_tools.tool_search import document, rank
 from custom_agents.tool_presentation import CALL_TOOL_NAME, on_request_groups, withheld_functions

@@ -20,7 +20,7 @@ from custom_tools.path_policy import (
     ensure_allowed_path,
 )
 from tests.task_work_support import set_agent_ref
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 @pytest.fixture

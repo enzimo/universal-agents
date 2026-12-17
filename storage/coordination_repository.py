@@ -37,12 +37,8 @@ from typing import Any, Literal, Optional, Sequence, get_args
 
 from id_generation import new_id
 from custom_messages.enums import ChangeRecordKind
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
-from storage.change_ledger import (
-    CHANGE_REQUESTS_TABLE,
-    RequestState,
-    ensure_ledger_tables,
-)
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from storage.change_ledger_schema import CHANGE_REQUESTS_TABLE, RequestState, ensure_ledger_tables
 from storage.config import StorageSettings
 from storage.operation_outcomes import (
     CommandOutcome,

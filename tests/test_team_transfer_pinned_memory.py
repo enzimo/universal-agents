@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from storage.pinned_memory_repository import COREMEM_BANK, USERMEM_BANK, create_pinned_memory_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.pinned_memory import PinnedMemorySection
 from team_transfer.sections import RecordOutcome
@@ -53,7 +53,7 @@ def _transfer(tmp_path: Path, config_path: Path, *, dry_run: bool = False) -> tu
 
 
 def test_pinned_facts_arrive_under_the_same_people(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     plan, target = _transfer(tmp_path, _old_instance(tmp_path))
 
@@ -81,7 +81,7 @@ def test_pinned_facts_arrive_under_the_same_people(tmp_path: Path) -> None:
 
 
 def test_derived_fact_summaries_are_omitted_from_transfer(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.pinned_memory_repository import pinned_memory_record_digest
 
     old_path = _old_instance(tmp_path)

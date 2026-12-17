@@ -10,15 +10,15 @@ from assistant_gateway.application.delivery_service import GatewayDeliveryServic
 from assistant_gateway.application.gateway_application import GatewayDeliveryEvent
 from assistant_gateway.application.manager_client import GatewayManagerClient
 from assistant_gateway.application.ports import GatewayClock, GatewayEventOutput
-from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
+from ua_kernel.gateway_domain.protocol1_ports import GatewayProtocol1WorkPort
 from assistant_gateway.delivery import summarize_delivery_batch
 from assistant_gateway.delivery_receipts import (
     build_protocol1_delivery_receipt_dispatch,
     is_receiptable_delivery,
 )
-from assistant_gateway.domain.delivery import DeliveryRecord
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.delivery import DeliveryRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from assistant_gateway.application.ports import GatewayMessageServerReconnecting
 

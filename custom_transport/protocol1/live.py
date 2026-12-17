@@ -80,7 +80,7 @@ from custom_transport.protocol1.ids import new_message_id
 from custom_transport.protocol1.replay import LiveReplayRecord, accepted_until
 from custom_transport.protocol1.trust_state import PersistentTrustStore
 from custom_transport.send_barrier import before_send
-from runtime_settings.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
+from ua_kernel.protocol_features import FEDERATION_INACTIVE_MESSAGE, federation_active
 
 _SUBJECT_ROOT = SUBJECT_PREFIX.split("{team}", 1)[0]
 _CURRENT_REPLY_SUBJECT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(

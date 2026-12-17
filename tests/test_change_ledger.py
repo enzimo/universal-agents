@@ -24,7 +24,7 @@ from uuid import uuid4
 import pytest
 
 from custom_messages.enums import ChangeRefusal
-from knowledge_base.records import KnowledgeActor, KnowledgeError
+from custom_messages.records.knowledge import KnowledgeActor, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
 from runtime_settings.knowledge import KnowledgeSettings
 from storage.change_ledger import (
@@ -32,10 +32,10 @@ from storage.change_ledger import (
     LEDGER_RETENTION,
     ChangeRequestStore,
     ChangeWriterKind,
-    RequestState,
     close_request,
     prune,
 )
+from storage.change_ledger_schema import RequestState
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.knowledge_repository import create_knowledge_repository
 from storage.postgres_connection import connect_postgres

@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 import pytest
 
 from custom_messages.enums import ChangeRefusal
-from storage.change_ledger import ChangeRefused, ChangeRequestStore, ChangeWriter, ChangeWriterKind, RequestState
+from storage.change_ledger import ChangeRefused, ChangeRequestStore, ChangeWriter, ChangeWriterKind
+from storage.change_ledger_schema import RequestState
 from storage.config import StorageSettings
 from storage.pinned_memory_changes import MemoryWriter
 from storage.pinned_memory_repository import (

@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from assistant_gateway.application.response_coordinator import (
     MESSAGE_NOT_SENT_RECONNECTING_TEXT,
 )
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     REQUEST_STATUS_NOT_SENT,
     RUN_STATE_FINISHED,
 )

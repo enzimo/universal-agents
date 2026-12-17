@@ -10,7 +10,7 @@ from assistant_gateway.application.activity_notices import (
     GatewayActivityNoticeCoordinator,
     MAX_SEEN_EVENT_IDS,
 )
-from assistant_gateway.domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.sessions import SessionRecord
 
 
 class _NullSource:

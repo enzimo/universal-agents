@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from custom_messages.enums import ChangeRecordKind
+from storage.change_ledger_schema import ALL_FIELDS
 from storage.change_ledger import (
-    ALL_FIELDS,
     ChangeType,
     ChangeWriter,
     ChangeWriterKind,

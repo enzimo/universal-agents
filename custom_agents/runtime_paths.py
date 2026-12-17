@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Mapping
 
-from runtime_settings.instance_layout import WORKSPACES_DIRNAME, InstanceLayout
+from ua_kernel.instance_layout import WORKSPACES_DIRNAME, InstanceLayout
 
 
 def resolve_runtime_instance_root(

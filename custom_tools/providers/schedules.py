@@ -52,7 +52,10 @@ from custom_agents.schedule_fields import (
 )
 from access_control.ownership import PRIVATE_READ, PRIVATE_UPDATE, system_work_schedule_access
 from custom_agents.access_runtime import agent_principal, verified_task_context
-from custom_agents.schedule_management import SystemScheduleMutationDenied, is_system_managed_schedule
+from storage.schedule_permits import (
+    SystemScheduleMutationDenied,
+    is_system_managed_schedule,
+)
 from custom_agents.schedule_observations import (
     SCHEDULE_FAILURE_OUTCOMES,
     record_run_observation,
@@ -86,7 +89,7 @@ from custom_messages.enums import (
     TaskHistoryImportance,
     TaskHistoryType,
 )
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_agents.pending_work_runtime import wake_scheduler
 from custom_tools.call_arg_rules import parse_bool_arg

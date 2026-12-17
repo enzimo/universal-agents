@@ -6,7 +6,7 @@ from pathlib import Path
 
 from assistant_gateway.application.ports import GatewayClock
 from assistant_gateway.people_directory_sync import PeopleDirectorySync
-from assistant_gateway.ports.repositories import IdentityRepository
+from ua_kernel.gateway_domain.repositories import IdentityRepository
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 

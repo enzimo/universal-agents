@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from config_loader import resolve_agent_type_settings
 from custom_agents.runtime_setting_registry import OPERATOR_ONLY_RUNTIME_SETTINGS
 from default_values import (
@@ -23,7 +23,7 @@ from default_values import (
     MIN_STEERING_HOLD_SECONDS,
 )
 from runtime_settings.agents import AgentRuntimeDefaultsSettings, AgentRuntimeOverrideSettings
-from team_transfer.format import SectionDocumentV1
+from ua_kernel.transfer.format import SectionDocumentV1
 from team_transfer.settings import SettingsSection
 from team_transfer.sections import upgrade_records
 

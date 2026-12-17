@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from access_control.ownership import conversation_continuation
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from default_values import STORAGE_DEFAULTS
 from id_generation import new_id
 from storage.config import StorageSettings, resolve_storage_settings

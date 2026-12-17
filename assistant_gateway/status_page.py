@@ -93,9 +93,9 @@ from typing import Any, Awaitable, Callable, Iterable, Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from access_control.people import PERSON_ROLE_ADMIN
+from ua_kernel.person_roles import PERSON_ROLE_ADMIN
 from access_control.person_settings import PersonSettings
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.model_key_endpoints import configured_model_endpoints
 from assistant_gateway.queue_capacity import QueueCapacity
 from assistant_gateway.storage_capacity import StorageCapacity, tells_administrators
@@ -208,7 +208,7 @@ class PreviousProblems:
         return self._ids
 
     def save(self, ids: frozenset[str]) -> None:
-        from custom_agents.governance.authorized_operations import atomic_write_bytes
+        from ua_kernel.atomic_io import atomic_write_bytes
 
         self._ids = ids
         content = _PreviousProblemsFile(finding_ids=sorted(ids)).model_dump_json(indent=2) + "\n"

@@ -25,7 +25,7 @@ from strands import Agent, tool
 from strands.hooks import BeforeToolCallEvent
 from strands.models.model import Model
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.activity_callbacks import ActivityPhaseCallbackHandler
 from custom_agents.activity_client import (
     ActivityCollectorClient,
@@ -73,7 +73,7 @@ from custom_messages.enums import (
     TaskActivityType,
 )
 from custom_tools.runtime_context import task_work
-from knowledge_base.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 from tests.telemetry_support import RunningTelemetryCollector
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

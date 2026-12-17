@@ -32,7 +32,7 @@ from uuid import uuid4
 from custom_agents.otel_runtime import current_trace_context
 from custom_messages.contracts.routing_v1 import PERSON_GATEWAY_FIELDS
 from custom_messages.enums import RequesterType
-from knowledge_base.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
 LOGGER = logging.getLogger(__name__)
 

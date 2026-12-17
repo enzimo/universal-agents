@@ -50,7 +50,7 @@ from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import Receiver, body_model, verify_frame
 from custom_messages.wire.kinds import KINDS
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
 from storage.config import SqliteStorageSettings, StorageSettings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger

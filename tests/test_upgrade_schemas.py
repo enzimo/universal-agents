@@ -438,7 +438,7 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
     import psycopg
     from psycopg.conninfo import make_conninfo
     from scripts.capture_postgres_schema import open_all_postgres_stores, recording_psycopg_driver
-    from storage.change_ledger import ensure_ledger_tables
+    from storage.change_ledger_schema import ensure_ledger_tables
     from storage.postgres_connection import connect_postgres
     from storage.sql_dialect import POSTGRES
 
@@ -463,7 +463,7 @@ def test_postgres_store_initializers_import_and_open_cleanly_with_recording_driv
         )
     assert errors == []
     assert len(opened) >= 35
-    assert "storage.change_ledger.ensure_ledger_tables" in opened
+    assert "storage.change_ledger_schema.ensure_ledger_tables" in opened
     assert "changed_fields" in fresh_state.tables_cols.get("change_ledger", set())
     assert "knowledge_page_search" in fresh_state.tables_cols
 
@@ -563,7 +563,7 @@ def test_live_postgres_upgrade_from_previous_minor_fixture(tmp_path: Path):
             strict=True,
         )
         assert errors_upg == []
-        assert "storage.change_ledger.ensure_ledger_tables" in opened_upg
+        assert "storage.change_ledger_schema.ensure_ledger_tables" in opened_upg
 
         _opened_fresh, errors_fresh = open_all_postgres_stores(
             fresh_dsn,

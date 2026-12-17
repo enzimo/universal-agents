@@ -17,9 +17,11 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, RequesterType
 from custom_transport.protocol1.host_runtime import MessageHost
 from custom_transport.nats_adapter import NatsTransportConfig
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from runtime_settings.transport import TransportSettings
-from team_services.process import TEAM_SERVICES_RUNTIME, serve_team, team_services_profile
+from team_services.process import serve_team
+from team_services.profile import team_services_profile
+from custom_transport.protocol1.host_runtime import TEAM_SERVICES_RUNTIME
 from tests import test_live_multi_agent_state_boundaries as boundary
 from tests.test_live_agent_controls import DEFINITION, _until, stand_in
 from tests.test_live_team_services import TEAM, broker, connect, installation  # noqa: F401

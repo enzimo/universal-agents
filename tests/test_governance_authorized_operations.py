@@ -8,10 +8,10 @@ from pydantic import BaseModel
 
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
-    atomic_write_bytes,
     canonical_json,
     model_digest,
 )
+from ua_kernel.atomic_io import atomic_write_bytes
 
 
 class _Plan(BaseModel):
@@ -60,7 +60,7 @@ def test_atomic_write_bytes_removes_temporary_artifact_on_replace_failure(
         raise OSError("disk unavailable")
 
     monkeypatch.setattr(
-        "custom_agents.governance.authorized_operations.os.replace", fail_replace
+        "ua_kernel.atomic_io.os.replace", fail_replace
     )
 
     with pytest.raises(OSError, match="disk unavailable"):

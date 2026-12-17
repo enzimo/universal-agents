@@ -8,14 +8,14 @@ import fcntl
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
-from team_transfer.errors import TransferError
-from team_transfer.format import TransferManifestV1
+from ua_kernel.transfer.errors import TransferError
+from ua_kernel.transfer.format import TransferManifestV1
 from team_transfer.sections import ExportSource, ImportContext
 from team_transfer.selection import keyed_records
-from team_transfer.team_ids import RECEIPT_TEAM_ID
+from ua_kernel.team_ids import RECEIPT_TEAM_ID
 
 if TYPE_CHECKING:
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
 
 def import_receipt(layout: "InstanceLayout", manifest: TransferManifestV1) -> dict[str, Any]:
@@ -59,7 +59,7 @@ class _SnapshotFiles:
         self.context = context
 
     def add(self, relative: str, data: bytes) -> str:
-        from team_transfer.format import section_files_prefix
+        from ua_kernel.transfer.format import section_files_prefix
 
         name = section_files_prefix(self.section) + relative
         self.context.baseline_files[name] = data

@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from typing import Any, MutableMapping
 
-from assistant_gateway.instance_secrets import (
+from runtime_settings.instance_secrets import (
     generate_credentials_command,
     internal_credential_request,
 )
@@ -15,7 +15,7 @@ from internal_credentials import (
     merge_env_file,
     parse_env_file,
 )
-from runtime_settings.secrets_source import SECRETS_SOURCE_ENV_FILE
+from ua_kernel.secrets_source import SECRETS_SOURCE_ENV_FILE
 from runtime_settings.telemetry import ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV
 
 LOGGER = logging.getLogger(__name__)

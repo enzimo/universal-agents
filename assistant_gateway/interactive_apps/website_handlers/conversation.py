@@ -17,7 +17,7 @@ from assistant_gateway.application.transient_presentation import GatewayTransien
 from assistant_gateway.application.commands.account_link import ACCOUNT_LINK_COMMAND
 from secure_tools.broker_pages import card_view_url
 from secure_tools.chat_commands import UPGRADE_COMMAND
-from assistant_gateway.domain.message_types import (
+from ua_kernel.gateway_domain.message_types import (
     ACCOUNT_LINK_COMMAND_MESSAGE_TYPE,
     AUTH_COMMAND_MESSAGE_TYPE,
     COMMAND_REPLY_MESSAGE_TYPE,

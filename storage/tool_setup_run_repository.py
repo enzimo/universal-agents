@@ -1,6 +1,6 @@
 """The stored state of ``set_up_tools`` runs on SQLite or PostgreSQL.
 
-One row per run (``custom_agents.tool_setup_runs.ToolSetupRunV1``), in the
+One row per run (``custom_messages.records.tool_setup_runs.ToolSetupRunV1``), in the
 manager's database next to the task it pauses, so a run survives restarts
 of the agent and of the gateway: setup results and access decisions that
 arrive later still find it. A compare-and-swap version fences concurrent
@@ -15,7 +15,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     RUN_STOPPED,
     RUN_WAITING,
     TASK_ENDED_STOP_REASON,

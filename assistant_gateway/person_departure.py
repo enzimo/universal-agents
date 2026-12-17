@@ -44,7 +44,7 @@ from access_control.held_person_folders import (
     restore_folder,
 )
 from access_control.requests import AccessRequests
-from access_control.safe_open import UnsafePath
+from ua_kernel.safe_open import UnsafePath
 from assistant_gateway.application.identity_service import GatewayIdentityService
 from assistant_gateway.application.person_lifecycle import (
     ForgottenRecords,
@@ -68,8 +68,8 @@ from assistant_gateway.application.team_commands import (
     TeamCommandRefused,
     TeamServicesUnavailable,
 )
-from assistant_gateway.config import GatewayInstanceConfig
-from assistant_gateway.domain.identity import PendingDepartureRefsRecord
+from runtime_settings.instance_config import GatewayInstanceConfig
+from ua_kernel.gateway_domain.identity import PendingDepartureRefsRecord
 from assistant_gateway.personal_setup import GatewayPersonalSetup
 from assistant_gateway.person_setup import GatewayPersonSetupStore
 from assistant_gateway.store import GatewayStateStore
@@ -85,7 +85,7 @@ from custom_messages.contracts.access_v2 import (
     SubjectRefV1,
 )
 from custom_messages.contracts.control_v1 import MovedTeamScheduleV1, PersonWorkOutcomeV1
-from runtime_settings.instance_layout import InstanceLayout, person_folder_name
+from ua_kernel.instance_layout import InstanceLayout, person_folder_name
 from storage.access_repository import AccessRepository
 from storage.person_departure_repository import PersonDepartureRepository, PersonHold
 

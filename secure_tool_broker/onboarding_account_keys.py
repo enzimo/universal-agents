@@ -34,7 +34,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from access_control.account_sharing import TeamAccountSharing
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from secure_tool_broker.model_key_page import team_model_key_store
 from secure_tool_broker.model_keys import ModelKeyStoreError, StoredModelKey
 from secure_tool_broker.account_links import (

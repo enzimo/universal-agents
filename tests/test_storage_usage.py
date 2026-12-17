@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.transcript import TranscriptAppendRequest
+from ua_kernel.gateway_domain.transcript import TranscriptAppendRequest
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.storage_usage import (
     StorageUsageNotices,
@@ -262,7 +262,7 @@ def test_the_gateway_tells_active_people_through_the_access_store(tmp_path: Path
     """The gateway's own wiring, on real SQLite stores: only active people are measured and told, once."""
 
     import assistant_gateway.storage_usage as storage_usage
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.access_repository import AccessRepository
 
     monkeypatch.setattr(storage_usage, "GIGABYTE", 10)  # a step of 1 "GB" is 10 bytes here

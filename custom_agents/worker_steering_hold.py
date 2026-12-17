@@ -396,7 +396,7 @@ def is_custody_window_held_tool(
         return True
     if resolution.tool_id in _CUSTODY_WINDOW_SANDBOXED_CODE_TOOL_IDS:
         from custom_tools.call_arg_rules import parse_bool_arg
-        from custom_tools.non_interactive_shell import _security_layer_mode
+        from runtime_settings.security import security_layer_mode as _security_layer_mode
         from runtime_settings.security import SECURITY_LAYER_MODE_OPENSHELL
 
         if parse_bool_arg(args_dict.get("unconfined"), default=False):

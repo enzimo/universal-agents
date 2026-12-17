@@ -7,8 +7,10 @@ import shutil
 from pathlib import Path
 from typing import Mapping
 
-from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
-from storage.backends import STORAGE_BACKEND_POSTGRES
+from ua_kernel.storage_backends import (
+    ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+    STORAGE_BACKEND_POSTGRES,
+)
 
 UA_TELEMETRY_BIN_ENV = "UA_TELEMETRY_BIN"
 UA_TELEMETRY_BINARY_NAME = "ua-telemetry"

@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import GatewayDeliveryEvent
 from tests.application_test_doubles import (
     application_from as GatewayApplicationFacade,

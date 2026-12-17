@@ -41,7 +41,7 @@ from custom_agents.team_config_helpers import build_system_prompt
 from custom_agents.tool_index import index_text
 from custom_agents.tool_loading import loadable_tools_text, shown_names
 from custom_agents.tool_presentation import withheld_functions
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from runtime_settings.tool_presentation_contract import (
     TOOL_PRESENTATION_FULL_DEFINITIONS,

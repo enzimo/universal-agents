@@ -22,8 +22,8 @@ from pathlib import Path
 
 import pytest
 
-from assistant_gateway.domain.sessions import ThreadHiddenAs
-from assistant_gateway.domain.history import ConversationCut, GatewayHistoryScope
+from ua_kernel.gateway_domain.sessions import ThreadHiddenAs
+from ua_kernel.gateway_domain.history import ConversationCut, GatewayHistoryScope
 from assistant_gateway.history_cleanup import GatewayHistoryCleanup, gateway_scope, notice_text
 from custom_messages.contracts.access_v2 import AccessNoticeKind, ChangeApprovalMode
 from storage.access_repository import AccessRepository
@@ -352,7 +352,7 @@ def test_the_notice_names_counts_and_how_it_was_approved_never_content(tmp_path:
     assert order is not None
     scope = gateway_scope(order.plan)
     assert scope is not None and scope.kept_conversation_ids == ("conv_asked",) and scope.older_than is not None
-    from assistant_gateway.domain.history import GatewayHistoryDeleted
+    from ua_kernel.gateway_domain.history import GatewayHistoryDeleted
 
     title, summary = notice_text(order, GatewayHistoryDeleted(transcript_messages=3, transcript_chars=1500))
     assert title == "TeamLead deleted part of your chat history"

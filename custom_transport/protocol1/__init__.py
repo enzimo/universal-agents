@@ -6,7 +6,7 @@ running host what it needs to use them:
 
 - ``host_keys``: each host's application key and NATS key, and the installation
   authority's key, kept in the instance's ``trust/`` folder
-  (``runtime_settings.instance_layout``);
+  (``ua_kernel.instance_layout``);
 - ``bootstrap``: the bundle every host starts from (the authority keys and the
   records a new host needs before it has a certificate);
 - ``trust_state``: a trust store that keeps the newest revocations record and block

@@ -45,7 +45,7 @@ from custom_messages.contracts.access_v2 import (
     ClassificationSource,
     OperationResolutionV1,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     AutomationJobV2,
     EnrolledSSHTargetV1,

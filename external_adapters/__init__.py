@@ -19,8 +19,13 @@ from external_adapters.base import (
     ExternalTeamAdapter,
     build_outside_agent_task_request,
     check_outside_party_standing_access,
-    default_adapter_registry,
 )
+
+
+def default_adapter_registry() -> AdapterRegistry:
+    registry = AdapterRegistry()
+    registry.register("a2a", A2AEdgeAdapter)
+    return registry
 
 __all__ = [
     "A2AEdgeAdapter",

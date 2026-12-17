@@ -21,7 +21,7 @@ def test_a_name_that_is_no_tool_function_is_refused(model, field) -> None:
 
 
 def test_the_instance_configuration_refuses_it_at_load(tmp_path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = GatewayInstanceConfig.create(
         instance_name="tool-lists", instance_root=str(tmp_path / "instance"), team_id="team_lists", timezone="UTC"

@@ -302,7 +302,7 @@ async def test_observe_and_rejoin_defer_on_unjoined_agent_process_host_with_nc_a
 
     from custom_agents.agent_host import AgentProcessHost
     from custom_transport.protocol1.host_runtime import HostProfile
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     class _AssertingMessageHost:
         def __init__(self, nc: Any) -> None:
@@ -610,7 +610,7 @@ def _saved_p1_pool_agent(
     max_backoff_seconds: float,
 ) -> tuple[SimpleNamespace, AgentLaunchRepository, Any]:
     """Protocol 1 team-lead stub backed by a real saved instance_config.yaml."""
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from storage.worker_pool_repository import WorkerPoolRepository
 
     instance_root = tmp_path / "instance"

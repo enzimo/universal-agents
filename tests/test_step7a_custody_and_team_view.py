@@ -31,8 +31,8 @@ from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused
 from custom_messages.wire.models import MISSING
 from custom_transport.protocol1.authority_tokens import root_task_token, schedule_permit_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
@@ -216,6 +216,21 @@ def _delivery_from_signed(
     now: datetime,
     scope: str = f"team~{TEAM}",
 ) -> DurableDelivery:
+    from custom_messages.wire.frame import VerifiedFrame
+    from tests.team_services_support import make_test_verified_frame
+
+    if not isinstance(verified, VerifiedFrame):
+        verified = make_test_verified_frame(
+            verified.frame.kind,
+            verified.raw["body"],
+            frame=verified.frame,
+            certificate=getattr(verified, "certificate", None),
+            session=getattr(verified, "session", None),
+            authority=getattr(verified, "authority", None),
+            raw=verified.raw,
+            replay_key=getattr(verified, "replay_key", None),
+            frame_digest=str(getattr(verified, "frame_digest", "0" * 64)),
+        )
     return DurableDelivery(
         verified=verified,
         admission=ReplayAdmission.from_verified(scope, verified, now=now),
@@ -1057,7 +1072,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
                 "body": {
                     "task_id": "task_root_web_1",
                     "sequence": 1,
-                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "inline", "text": "spoof"}},
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "spoof"}},
                 }
             },
         )
@@ -1096,7 +1111,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
                 "body": {
                     "task_id": "task_root_web_1",
                     "sequence": 1,
-                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "inline", "text": "done"}},
+                    "outcome": {"state": "completed", "custody_token": 1, "answer": {"form": "text", "text": "done"}},
                 }
             },
         )
@@ -1138,6 +1153,7 @@ def test_team_view_writer_work_inbox_custody_and_departure_lifecycle(tmp_path: P
                 "issued_at": format_timestamp(clock.now),
                 "body": {
                     "receipt_id": "rcpt_1",
+                    "delivered_message_id": "019a0000-0000-7000-8000-000000000099",
                     "task_id": "task_root_web_1",
                     "conversation_id": "conv_web_1",
                     "via": "immediate",
@@ -1561,11 +1577,14 @@ def test_scheduler_run_context_sign_root_task_id_and_claim_purpose_authorization
             roles: frozenset[str],
             session_role: str,
         ) -> Any:
-            return SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            return make_test_verified_frame(
+                "run_context.sign",
+                body,
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent=agent)),
                 certificate=SimpleNamespace(roles=roles),
                 session=SimpleNamespace(agent_role=session_role),
-                raw={"body": body},
             )
 
         # 1. Standard claim checks and binds root_task_id against the claimed occurrence's deterministic id.
@@ -3009,11 +3028,14 @@ def test_f3_run_context_sign_admin_role_and_cross_person_f18_guards(tmp_path: Pa
         )
 
         def _req(body: dict[str, Any]) -> Any:
-            return SimpleNamespace(
+            from tests.team_services_support import make_test_verified_frame
+
+            return make_test_verified_frame(
+                "run_context.sign",
+                body,
                 frame=SimpleNamespace(kind="run_context.sign", issuer=SimpleNamespace(agent="lead_1")),
                 certificate=SimpleNamespace(roles=frozenset({"lead_host"})),
                 session=SimpleNamespace(agent_role="lead"),
-                raw={"body": body},
             )
 
         # 1. Demoted non-admin owner is refused on lead_owner_escalation.

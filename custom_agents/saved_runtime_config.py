@@ -25,8 +25,8 @@ def current_launch_config(agent: Any) -> Config:
     from config_loader import get_config
 
     if getattr(agent, "instance_config_path", None):
-        from assistant_gateway.config import GatewayInstanceConfig
-        from assistant_gateway.runtime_config import (
+        from runtime_settings.instance_config import GatewayInstanceConfig
+        from runtime_settings.runtime_config import (
             build_runtime_config_from_instance_config,
         )
 

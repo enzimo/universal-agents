@@ -49,7 +49,7 @@ from assistant_gateway.application.model_keys import (
     model_key_page_options,
     model_key_status_text,
 )
-from secure_tools.auth_methods import (
+from ua_kernel.auth_methods import (
     SIGN_IN_TOOL_BY_PROVIDER,
     TEAM_CLIENT_METHOD,
     TEAM_CLIENT_PROVIDERS,

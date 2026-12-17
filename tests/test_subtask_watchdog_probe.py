@@ -24,6 +24,7 @@ from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState
 from custom_messages.wire.refusals import FrameRefused
 from custom_transport.protocol1.live import ServiceUnavailable
+from custom_agents import subtask_watchdog_runtime
 
 
 class _View:
@@ -137,7 +138,9 @@ async def test_without_a_message_host_the_probe_cannot_ask_and_that_does_not_cle
 # -- the watchdog's decision on an overdue subtask ----------------------------------------
 
 
-def _lead_with_overdue_subtask(tmp_path, *, overdue_seconds: float, timeout_seconds: int = 1200):
+def _lead_with_overdue_subtask(
+    tmp_path, monkeypatch, *, overdue_seconds: float, timeout_seconds: int = 1200
+):
     from tests.test_runtime_pause_recovery import _manager
     from tests.test_turn_action_outbox import _make_agent
 
@@ -150,21 +153,21 @@ def _lead_with_overdue_subtask(tmp_path, *, overdue_seconds: float, timeout_seco
     manager.update_main_task_state(child.task_id, ProgressState.WAITING, since)
     lead = _make_agent(tmp_path, task_manager=manager, subtask_timeout_seconds=timeout_seconds)
     decided = AsyncMock()
-    object.__setattr__(lead, "_fail_subtask_and_reconcile_parent", decided)
+    monkeypatch.setattr(subtask_watchdog_runtime, "_fail_subtask_and_reconcile_parent", decided)
     object.__setattr__(lead, "_send_runtime_pause_query", decided)
     return lead, manager, decided
 
 
 @pytest.mark.asyncio
-async def test_an_overdue_subtask_waits_while_this_process_cannot_ask_yet(tmp_path, caplog) -> None:
-    lead, manager, decided = _lead_with_overdue_subtask(tmp_path, overdue_seconds=300)
+async def test_an_overdue_subtask_waits_while_this_process_cannot_ask_yet(tmp_path, monkeypatch, caplog) -> None:
+    lead, manager, decided = _lead_with_overdue_subtask(tmp_path, monkeypatch, overdue_seconds=300)
     probe = AsyncMock(side_effect=TaskProbeNotPossible("agent lead_1 has no session yet", clears=True))
-    object.__setattr__(lead, "_probe_subtask_task_status", probe)
+    monkeypatch.setattr(subtask_watchdog_runtime, "_probe_subtask_task_status", probe)
     history = len(manager.get_task_history_entries("root", limit=None))
 
     with caplog.at_level(logging.DEBUG):
-        await lead._recover_stalled_subtasks()
-        await lead._recover_stalled_subtasks()
+        await subtask_watchdog_runtime._recover_stalled_subtasks(lead)
+        await subtask_watchdog_runtime._recover_stalled_subtasks(lead)
 
     assert probe.await_count == 2 and decided.await_count == 0
     assert manager.get_task_info("child").state == ProgressState.WAITING
@@ -176,25 +179,28 @@ async def test_an_overdue_subtask_waits_while_this_process_cannot_ask_yet(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_past_the_limit_the_watchdog_decides_as_if_nobody_answered(tmp_path, caplog) -> None:
-    lead, _manager, decided = _lead_with_overdue_subtask(tmp_path, overdue_seconds=1300)
-    object.__setattr__(lead, "_probe_subtask_task_status",
-                       AsyncMock(side_effect=TaskProbeNotPossible("agent lead_1 has no session yet", clears=True)))
+async def test_past_the_limit_the_watchdog_decides_as_if_nobody_answered(tmp_path, monkeypatch, caplog) -> None:
+    lead, _manager, decided = _lead_with_overdue_subtask(tmp_path, monkeypatch, overdue_seconds=1300)
+    monkeypatch.setattr(
+        subtask_watchdog_runtime,
+        "_probe_subtask_task_status",
+        AsyncMock(side_effect=TaskProbeNotPossible("agent lead_1 has no session yet", clears=True)),
+    )
 
     with caplog.at_level(logging.WARNING):
-        await lead._recover_stalled_subtasks()
+        await subtask_watchdog_runtime._recover_stalled_subtasks(lead)
 
     assert decided.await_count == 1
     assert "event=subtask_task_probe_not_possible" in caplog.text
 
 
 @pytest.mark.asyncio
-async def test_an_agent_without_a_message_host_still_times_out_its_subtasks(tmp_path, caplog) -> None:
+async def test_an_agent_without_a_message_host_still_times_out_its_subtasks(tmp_path, monkeypatch, caplog) -> None:
     agent_requests.configure_process_host(None)
-    lead, _manager, decided = _lead_with_overdue_subtask(tmp_path, overdue_seconds=60)
+    lead, _manager, decided = _lead_with_overdue_subtask(tmp_path, monkeypatch, overdue_seconds=60)
 
     with caplog.at_level(logging.WARNING):
-        await lead._recover_stalled_subtasks()
+        await subtask_watchdog_runtime._recover_stalled_subtasks(lead)
 
     assert decided.await_count == 1
     assert "event=subtask_task_probe_not_possible" in caplog.text and "no message host" in caplog.text
@@ -205,7 +211,11 @@ async def test_a_failing_watchdog_step_does_not_end_the_scheduler_pass(monkeypat
     from tests.test_schedule_tools import _LoopAgent
 
     agent = _LoopAgent(can_start=False)
-    agent._recover_stalled_subtasks = AsyncMock(side_effect=RuntimeError("history write failed"))
+    monkeypatch.setattr(
+        subtask_watchdog_runtime,
+        "_recover_stalled_subtasks",
+        AsyncMock(side_effect=RuntimeError("history write failed")),
+    )
     handbacks = AsyncMock()
     monkeypatch.setattr(scheduled_runtime, "process_pending_handbacks", handbacks)
 

@@ -30,7 +30,7 @@ from custom_agents.shared_work_text import (
 from custom_agents.task_authority import resolve_active_root_task_authority
 from custom_messages.enums import ChangeRefusal
 from custom_tools.runtime_context import active_tool_call, bound_task_id
-from storage.backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings
 from storage.coordination_repository import (
     MAX_LIST_ITEMS,

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from custom_agents.schedule_management import (
+from storage.schedule_permits import (
     ScheduleMutationAuthorityMode,
     ScheduleMutationOperation,
     SystemScheduleMutationDenied,

@@ -21,7 +21,7 @@ TRANSPORT = json.loads(nats_service.CONTRACT_TRANSPORT_PATH.read_text(encoding="
 def test_the_server_configuration_applies_the_contracts_server_settings(tmp_path: Path) -> None:
     from custom_transport.protocol1 import nats_jwt
     from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     operator_keys, account_signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
     config = nats_service.write_local_nats_server_config(
@@ -50,7 +50,7 @@ def test_the_server_configuration_applies_the_contracts_server_settings(tmp_path
 @pytest.mark.parametrize("count", [0, 129, True, "96"])
 def test_no_server_configuration_is_written_for_a_count_no_installation_may_choose(tmp_path: Path, count) -> None:
     from custom_transport.protocol1.nats_operator import ensure_bundled_nats_operator_keys
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     operator_keys, account_signing_keys, _ = ensure_bundled_nats_operator_keys(InstanceLayout.at(tmp_path / "inst"))
     service_root = tmp_path / "nats"

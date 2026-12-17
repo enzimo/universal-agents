@@ -17,10 +17,16 @@ from pydantic import ValidationError
 
 from custom_messages.wire.encoding import b64url
 from custom_messages.wire.frame import MAX_FRAME_BYTES, FrameRefused, body_model, format_timestamp, sign_frame
-from knowledge_base.records import CODE_CONFLICT, KnowledgeError
+from custom_messages.records.knowledge import CODE_CONFLICT, KnowledgeError
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ContributionKind, ContributionStatus, NoteStatus, PageStatus
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from ua_kernel.knowledge.vocabulary import (
+    ContributionKind,
+    ContributionStatus,
+    NoteStatus,
+    PageStatus,
+)
+from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
 from storage.knowledge_repository import create_knowledge_repository
 from tests.knowledge_support import NOW, agent, knowledge_storage, person
 from tests import message_contract_support as fixtures

@@ -114,8 +114,20 @@ class _RenewingLive:
         self.bodies: list[dict] = []
 
     async def request(self, kind, body, audience, *, team):
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import ReplyErrorNotAllowed
+
         self.bodies.append(body)
-        return SimpleNamespace(raw={"body": {"outcome": "denied"}})
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=ReplyErrorNotAllowed.model_construct(outcome="denied"),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_one", "authority", 1, "renew-denied"),
+            frame_digest="d",
+            raw={"body": {"outcome": "denied"}},
+        )
 
 
 async def _renewal_id(certificate, contract_sha256: str = host_runtime.CONTRACT_SHA256) -> str:
@@ -212,11 +224,44 @@ class _MismatchLive:
                 **{**vars(certificate), "membership_epoch": epoch, "agent_types": frozenset(), "session_limit": 0})))
 
     async def request(self, kind, body, audience, *, team):
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame
+        from custom_messages.wire.models import (
+            CertificateDocument,
+            HostRenewReplyOk,
+            ReplyErrorProtocolMismatchDetails,
+        )
+
         self.bodies.append(body)
         if len(self.bodies) == 1:
-            return SimpleNamespace(raw={"body": {"outcome": "protocol_mismatch", "accepted": PROTOCOL,
-                                                 "accepted_contract_sha256": OTHER_CONTRACT}})
-        return SimpleNamespace(raw={"body": {"outcome": "ok", "certificate": {"body": {"membership_epoch": 4}}}})
+            raw_body = {
+                "outcome": "protocol_mismatch",
+                "accepted": PROTOCOL,
+                "accepted_contract_sha256": OTHER_CONTRACT,
+            }
+            return VerifiedFrame(
+                frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+                body=ReplyErrorProtocolMismatchDetails.model_construct(**raw_body),
+                certificate=None,
+                session=None,
+                authority=None,
+                replay_key=ReplayKey("install_one", "authority", 1, "renew-mismatch"),
+                frame_digest="d",
+                raw={"body": raw_body},
+            )
+        ok_body = {"outcome": "ok", "certificate": {"body": {"membership_epoch": 4}}}
+        return VerifiedFrame(
+            frame=SimpleNamespace(kind=kind),  # type: ignore[arg-type]
+            body=HostRenewReplyOk.model_construct(
+                outcome="ok",
+                certificate=CertificateDocument.model_construct(body=SimpleNamespace(membership_epoch=4)),
+            ),
+            certificate=None,
+            session=None,
+            authority=None,
+            replay_key=ReplayKey("install_one", "authority", 1, "renew-ok"),
+            frame_digest="d",
+            raw={"body": ok_body},
+        )
 
 
 @pytest.mark.asyncio

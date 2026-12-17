@@ -26,7 +26,7 @@ from assistant_gateway.application.procedures import (
     ProcedureListRequestV1,
 )
 from assistant_gateway.application.route_context import GatewayRouteContextV1
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.installed_procedures import GatewayInstalledProcedures
 from custom_agents import access_runtime
 from custom_agents.installed_permission_registry import load_trusted_installed_permission_registry

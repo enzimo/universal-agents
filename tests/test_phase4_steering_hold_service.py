@@ -28,8 +28,8 @@ from typing import Any, Mapping, Optional, cast
 import pytest
 
 from custom_messages.wire.frame import body_model
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
-from custom_transport.protocol1.durable_receiver import DurableDelivery
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox
+from protocol1_durable.durable_receiver import DurableDelivery
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission
 from storage.team_custody_repository import TeamCustodyRepository
@@ -187,7 +187,11 @@ def _signed_worker_delivery(
     body_model(kind)[0].validate_python(dict(body))
     subject = f"ua.v1.{TEAM}.work.team"
     msg_id = f"msg_{replay_key}"
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        kind,
+        dict(body),
         frame=SimpleNamespace(
             kind=kind,
             message_id=msg_id,
@@ -931,24 +935,30 @@ async def test_f2_zero_hold_session_with_unreachable_subtasks_stays_with_lead_un
         assert prog["steering"]["state"] == "with_lead"
 
         # Now steering.decide can decide the unreachable subtask cleanly!
-        lead_decide_frame = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        dec_body = {
+            "request_id": "req_f2_dec",
+            "person_steering_id": "ps_f2",
+            "root_task_id": "root_f2",
+            "decision": {
+                "type": "decided",
+                "actions": [{"task_id": "sub_off", "action": {"type": "stop", "reason": "Offline"}}],
+            },
+        }
+        lead_decide_frame = make_test_verified_frame(
+            "steering.decide",
+            dec_body,
             raw={
                 "kind": "steering.decide",
                 "idempotency_key": "steering.decide:req_f2_dec",
                 "body_digest": "digest_f2_dec",
-                "body": {
-                    "request_id": "req_f2_dec",
-                    "person_steering_id": "ps_f2",
-                    "root_task_id": "root_f2",
-                    "decision": {
-                        "type": "decided",
-                        "actions": [{"task_id": "sub_off", "action": {"type": "stop", "reason": "Offline"}}],
-                    },
-                },
+                "body": dec_body,
             },
             frame=SimpleNamespace(
                 kind="steering.decide",
                 idempotency_key="steering.decide:req_f2_dec",
+                body_digest="digest_f2_dec",
                 issuer=SimpleNamespace(runtime="lead-host-1", agent="lead_1", session="s-lead-1"),
             ),
             certificate=SimpleNamespace(roles=("lead_host",)),

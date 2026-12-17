@@ -468,21 +468,27 @@ class _ClusterFixture:
         return sessions, partitions
 
     def open_frame(self, runtime: str, agent: str, agent_type: str = "researcher") -> Any:
+        from tests.team_services_support import make_test_verified_frame
+
         cert = self.trust.store.host_certificate(INSTALLATION, runtime, self.host_epochs[runtime])
         assert cert is not None
-        return SimpleNamespace(
+        return make_test_verified_frame(
+            "sessions.open",
+            {"request_id": f"open-{agent}", "agent": agent, "agent_type": agent_type, "definition_sha256": DEFINITION_SHA},
             certificate=cert,
-            frame=SimpleNamespace(kind="sessions.open", issuer=SimpleNamespace(team=TEAM)),
-            raw={"body": {"agent": agent, "agent_type": agent_type, "definition_sha256": DEFINITION_SHA}},
+            frame=SimpleNamespace(kind="sessions.open", issuer=SimpleNamespace(team=TEAM, runtime=runtime)),
         )
 
     def close_frame(self, runtime: str, session_id: str, reason: str = "handed_over") -> Any:
+        from tests.team_services_support import make_test_verified_frame
+
         cert = self.trust.store.host_certificate(INSTALLATION, runtime, self.host_epochs[runtime])
         assert cert is not None
-        return SimpleNamespace(
+        return make_test_verified_frame(
+            "sessions.close",
+            {"request_id": f"close-{session_id}", "session": session_id, "reason": reason},
             certificate=cert,
-            frame=SimpleNamespace(kind="sessions.close", issuer=SimpleNamespace(team=TEAM)),
-            raw={"body": {"session": session_id, "reason": reason}},
+            frame=SimpleNamespace(kind="sessions.close", issuer=SimpleNamespace(team=TEAM, runtime=runtime)),
         )
 
     def agent_in_partition(self, target_partition: int, prefix: str = "ag") -> str:

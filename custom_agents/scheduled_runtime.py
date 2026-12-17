@@ -75,7 +75,7 @@ from custom_agents.schedule_store import (
     owner_canonical_user_id_for_schedule,
     schedule_stopped_reason,
 )
-from custom_agents.schedule_management import is_system_managed_schedule
+from storage.schedule_permits import is_system_managed_schedule
 from custom_messages.contracts.delivery_v1 import UserNotification
 from custom_messages.contracts.envelope_v1 import MessageEnvelope
 from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
@@ -145,7 +145,7 @@ async def _objective_work_schedule_is_inactive(
         return False
     objective_id = scheduled_message.objective_id or ""
     objective = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.get_objective, objective_id
+        agent.task_manager.objective_coordinator.get_objective, objective_id
     )
     repository = agent.task_manager.objective_work_repository
     policy = (
@@ -427,7 +427,7 @@ async def _coalesce_into_run_elsewhere(
         return False
     target = live[0]
     await agent.task_manager.operations_runtime.run(
-        agent.task_manager._persist_runtime_state,
+        agent.task_manager.runtime_snapshot_coordinator._persist_runtime_state,
         schedule_admission=schedule_admission.model_copy(
             update={"coalesced_into_task_id": target.task_id}
         ),
@@ -467,7 +467,7 @@ async def _coalesce_scheduled_fire_if_active(
     state_value = getattr(active_state, "value", active_state)
     if schedule_admission is not None:
         await agent.task_manager.operations_runtime.run(
-            agent.task_manager._persist_runtime_state,
+            agent.task_manager.runtime_snapshot_coordinator._persist_runtime_state,
             schedule_admission=schedule_admission.model_copy(update={"coalesced_into_task_id": active_task_id}),
         )
     logger = getattr(agent, "_logger", None)
@@ -523,7 +523,7 @@ async def _heartbeat_item_objective_is_inactive(agent: Any, item: Any) -> bool:
     if not objective_id:
         return False
     objective = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.get_objective, objective_id
+        agent.task_manager.objective_coordinator.get_objective, objective_id
     )
     return bool(
         objective is None
@@ -542,7 +542,9 @@ async def _dispatch_heartbeat_item_to_worker(
 ) -> Optional[bool]:
     if not item.target_agent_type:
         return None
-    target_available = await agent._verify_delegation_target(item.target_agent_type)
+    from custom_agents import delegation_runtime
+
+    target_available = await delegation_runtime._verify_delegation_target(agent, item.target_agent_type)
     if not target_available:
         agent._logger.error(
             "[%s] Heartbeat item %s was not dispatched because target role %s "
@@ -636,7 +638,7 @@ async def _heartbeat_objective_allowed(
     if not item.objective_id:
         return True
     objective = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.get_objective, item.objective_id
+        agent.task_manager.objective_coordinator.get_objective, item.objective_id
     )
     if objective is not None and objective_access(
         person_id=person_id,
@@ -1292,7 +1294,7 @@ async def _deferred_while_blocked(
             str(scheduled_message.schedule_name or "")
         )
         root_task_id = scheduled_message_root_task_id(
-            agent.task_manager.resolve_root_task_id, scheduled_message
+            agent.task_manager.runtime_operations_coordinator.resolve_root_task_id, scheduled_message
         )
         return bool(
             await agent.task_manager.operations_runtime.run(
@@ -1736,7 +1738,7 @@ async def prepare_after_action_report_batch_review(
     batch_id = parts[1]
     task_id = scheduled_message.payload.task_id
     closed = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.close_after_action_report_batch_collection_for_review,
+        agent.task_manager.after_action_report_coordinator.close_after_action_report_batch_collection_for_review,
         batch_id,
         scheduled_review_task_id=task_id,
     )
@@ -1754,7 +1756,7 @@ async def prepare_after_action_report_batch_review(
     if not review_runs_for_batch_person(closed, scheduled_message, schedule_id=schedule_id):
         return SKIP_AFTER_ACTION_REPORT_REVIEW
     pending_count = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.count_pending_after_action_report_reviews_for_batch, batch_id
+        agent.task_manager.after_action_report_coordinator.count_pending_after_action_report_reviews_for_batch, batch_id
     )
     if pending_count <= 0:
         agent._logger.info(
@@ -1765,7 +1767,7 @@ async def prepare_after_action_report_batch_review(
         )
         return SKIP_AFTER_ACTION_REPORT_REVIEW
     review_task = await agent.task_manager.operations_runtime.run(
-        agent.task_manager.build_after_action_report_batch_review_task,
+        agent.task_manager.after_action_report_coordinator.build_after_action_report_batch_review_task,
         batch_id,
         task_id=task_id,
     )
@@ -1849,7 +1851,7 @@ async def enqueue_isolated_recovery_checkpoint(
         agent_id=agent.id,
     )
     await agent.task_manager.operations_runtime.run(
-        agent.task_manager.record_plan_action,
+        agent.task_manager.plan_coordinator.record_plan_action,
         original_task_id,
         PlanActionType.ASK_USER,
         "Asked the user whether to continue isolated recovery, return partial findings, or abort.",
@@ -2035,7 +2037,9 @@ async def _scheduler_pass(
     await check_queue_pressure(agent)
     # A failing watchdog step must not skip the steps below on every pass while its cause lasts.
     try:
-        await agent._recover_stalled_subtasks()
+        from custom_agents import subtask_watchdog_runtime
+
+        await subtask_watchdog_runtime._recover_stalled_subtasks(agent)
     except Exception:
         agent._logger.exception(
             "The delegated-task watchdog failed in this pass; the pass goes on. "
@@ -2244,7 +2248,8 @@ async def _fire_claimed_schedule(
             from custom_agents.schedule_worker_controller import schedule_ready_for_admission
 
             if await agent.task_manager.operations_runtime.run(partial(schedule_ready_for_admission, agent), scheduled_message):
-                accepted = await agent._enqueue_fired_scheduled_task(
+                accepted = await enqueue_fired_scheduled_task(
+                    agent,
                     schedule_id, scheduled_message,
                     **({"schedule_admission": admission} if admission is not None else {}),
                     claim_token=claim_token,

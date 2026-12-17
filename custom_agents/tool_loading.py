@@ -78,7 +78,7 @@ from access_catalog.tool_functions import functions_of_tools
 from custom_agents.model_runtime_profile import DEFAULT_MAX_TOOLS_PER_REQUEST
 from custom_agents.tool_presentation import index_enabled, on_request_groups, withheld_functions
 from custom_agents.tool_signatures import append_signature_hint_on_error
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.tool_script_context import in_tool_script
 
 logger = logging.getLogger(__name__)
@@ -542,7 +542,7 @@ class ToolLimitHook(HookProvider):
             self._report(count, limit, provider, model_id)
 
     def _report(self, count: int, limit: int, provider: str, model_id: str) -> None:
-        from access_control.people import PERSON_ROLE_ADMIN
+        from ua_kernel.person_roles import PERSON_ROLE_ADMIN
         from custom_agents.access_runtime import send_runtime_notice_once
         from custom_messages.contracts.access_v2 import AccessNoticeKind
 

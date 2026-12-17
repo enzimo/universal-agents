@@ -39,7 +39,7 @@ from assistant_gateway.application.task_progress import (
     GatewayTaskProgressRequest,
 )
 from assistant_gateway.application.team_commands import TeamServicesUnavailable
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.message_host import (
     GatewayHostUnavailable,
@@ -64,7 +64,7 @@ from custom_messages.wire.authority_bindings import (
 from custom_messages.wire.models import AuthorityToken
 from custom_transport.protocol1.authority_tokens import root_task_token
 from custom_transport.protocol1.trust_reader import TrustReader, trust_reader_transport_config
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from storage.runtime_state_repository import create_runtime_state_repository

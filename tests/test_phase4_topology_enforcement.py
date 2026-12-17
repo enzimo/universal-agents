@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_agents.live_controls import _may_probe_task
 from custom_agents.protocol1_routing import (
     DEFAULT_THREAD_TOPOLOGY,
@@ -58,14 +58,14 @@ from custom_messages.wire.trust import sign_state
 from custom_tools.providers.communication import notify_user
 from custom_tools.runtime_context import _agent_ctx, set_agent_ref, task_work
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
 )
 from custom_transport.protocol1.live import build_frame, request_subject
-from storage.backends import STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
@@ -1744,11 +1744,29 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
     worker_thread_store = ThreadRecordStore(worker_store, team_id=TEAM, owner_agent_id="worker_1")
 
     # 1. Lead -> worker_1 escalation replies classify as 'down' and pass Layer 2 + Layer 3.
-    esc_body_result = {"task_id": "esc_c28", "parent_task_id": "worker_root_1", "text": "Approved"}
+    esc_body_result = {
+        "task_id": "esc_c28",
+        "sequence": 1,
+        "outcome": {
+            "state": "completed",
+            "custody_token": 1,
+            "answer": {"form": "text", "text": "Approved"},
+        },
+    }
     for kind, body in (
-        ("task.claimed", {"task_id": "esc_c28", "worker_agent_id": "lead_1"}),
+        ("task.claimed", {"task_id": "esc_c28", "claim_id": "claim_c28", "recovered": False}),
         ("task.result", esc_body_result),
-        ("task.question", {"task_id": "esc_c28", "question_id": "q_esc_1", "text": "Which account?"}),
+        (
+            "task.question",
+            {
+                "task_id": "esc_c28",
+                "question_id": "q_esc_1",
+                "sequence": 1,
+                "can_answer": "lead",
+                "purpose": {"type": "input", "allow_free_text": True},
+                "text": "Which account?",
+            },
+        ),
     ):
         audience = {"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "worker_1"}
         decision = classify_outbound_publish(
@@ -1768,7 +1786,11 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
             audience=audience,
             agent="lead_1",
         )
-        fake_verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        fake_verified = make_test_verified_frame(
+            kind,
+            body,
             frame=SimpleNamespace(
                 kind=kind,
                 issuer=SimpleNamespace(kind="agent", id="lead_1", agent="lead_1", team=TEAM),
@@ -1835,14 +1857,7 @@ async def test_c28_lead_escalation_replies_to_worker_use_down_edge_and_unknown_t
         message_id="msg_c28_topo",
         side_effects={},
     )
-    fake_tm = SimpleNamespace(
-        operations_runtime=_Ops(),
-        get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None,
-        block_turn_actions_after=lambda batch_id, idx, reason="": None,
-        mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)),
-        mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status)),
-        append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)),
-    )
+    fake_tm = SimpleNamespace(operations_runtime=_Ops(), append_history_entry=lambda tid, summary, **kw: history_entries.append((tid, summary, kw)), runtime_operations_coordinator=SimpleNamespace(get_turn_action_record=lambda aid: action_record if aid == "act_c28_topo" else None, block_turn_actions_after=lambda batch_id, idx, reason="": None, mark_turn_action_record=lambda aid, **kw: marked_records.append((aid, kw)), mark_turn_action_batch_status=lambda bid, status, **kw: marked_batches.append((bid, status))))
     fake_agent = SimpleNamespace(
         id="lead_1",
         name="TeamLead",
@@ -2248,7 +2263,11 @@ async def test_c34_plan_step_and_recovery_inherit_owning_task_origin_not_delegat
     for _subj, raw_bytes, _hdrs in worker_js.published:
         frame_dict = json.loads(raw_bytes.decode("utf-8"))
         assert frame_dict["body"]["task_id"] == "worker_sched_root"
-        fake_gw_verified = SimpleNamespace(
+        from tests.team_services_support import make_test_verified_frame
+
+        fake_gw_verified = make_test_verified_frame(
+            "person.notify",
+            frame_dict["body"],
             frame=SimpleNamespace(
                 kind="person.notify",
                 issuer=SimpleNamespace(kind="agent", id="worker_1", agent="worker_1", team=TEAM),
@@ -2289,10 +2308,14 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
             "recipient": {"type": "person", "delivery_ref": "dr_alice_0123456789abcdef"},
             "text": "Bypass attempt omitting task_id",
             "urgency": "normal",
-            "reason": {"source": "model", "text": "status_update"},
+            "reason": {"source": "agent", "note": "status_update"},
         },
     }
-    verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    verified = make_test_verified_frame(
+        "person.notify",
+        raw_frame["body"],
         frame=SimpleNamespace(
             kind="person.notify",
             message_id="msg_f1_omit",
@@ -2354,16 +2377,16 @@ async def test_f1_gateway_layer3_refuses_delegated_worker_person_notify_omitting
 
     # 4. C38: A genuinely taskless person.notify with a non-root_task token (e.g. command-bound)
     # is refused immediately (never deferred with DeferDelivery) even when team_view_tasks is cold.
-    cmd_token_verified = SimpleNamespace(
-        frame=verified.frame,
-        session=verified.session,
-        authority=SimpleNamespace(
+    from dataclasses import replace as dc_replace
+
+    cmd_token_verified = dc_replace(
+        verified,
+        authority=SimpleNamespace(  # type: ignore[arg-type]
             token=SimpleNamespace(
                 schedule_id="sched_worker_f1",
                 bound_to=SimpleNamespace(type="command", id="cmd_f1"),
             )
         ),
-        raw=raw_frame,
     )
     with pytest.raises(DeliveryRefused) as exc4:
         await enforce_inbound_topology_on_gateway(
@@ -2575,7 +2598,17 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
     assert bridge._self_topology_role() == "worker"
 
     # F8(b): handle_control_delivery runs Layer 3 BEFORE calling _on_control_delivery.
-    ctrl_verified = SimpleNamespace(
+    from tests.team_services_support import make_test_verified_frame
+
+    ctrl_body = {
+        "task_id": "sub_f8",
+        "stop_id": "stop_f8",
+        "reason": "sideways",
+        "cascade_to_subtasks": True,
+    }
+    ctrl_verified = make_test_verified_frame(
+        "task.stop",
+        ctrl_body,
         frame=SimpleNamespace(
             kind="task.stop",
             message_id="msg_f8_ctrl",
@@ -2583,16 +2616,7 @@ async def test_f5_worker_outbound_fails_closed_and_f8_bridge_role_and_control_or
             audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="agent", id="worker_on_lead_host"),
         ),
         session=SimpleNamespace(agent="worker_2", agent_role="worker", agent_type="Researcher"),
-        raw={
-            "kind": "task.stop",
-            "team": TEAM,
-            "body": {
-                "task_id": "sub_f8",
-                "stop_id": "stop_f8",
-                "reason": "sideways",
-                "cascade_to_subtasks": True,
-            },
-        },
+        raw={"kind": "task.stop", "team": TEAM, "body": ctrl_body},
     )
     ctrl_delivery = DurableDelivery(
         message=SimpleNamespace(),

@@ -35,7 +35,7 @@ from custom_agents.timed_waits import (
     wait_result,
     wait_summary_text,
 )
-from custom_tools.provider_contract import ToolProvider, tool_name
+from ua_kernel.provider_contract import ToolProvider, tool_name
 from custom_tools.runtime_context import (
     bound_task_id,
     get_agent_ref,

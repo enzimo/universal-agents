@@ -34,7 +34,8 @@ from typing import Any, Callable, Literal, Mapping, Optional
 from access_control.people_directory import PeopleDirectory, PersonNow
 from custom_messages.contracts.access_v2 import PersonStanding
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame
+from custom_messages.wire.frame import VerifiedFrame, wire_optional
+from custom_messages.wire.models import BlobsRegisterBody
 from custom_transport.protocol1.blobs import (
     STREAM_NAME,
     BlobConcurrentWrite,
@@ -1058,15 +1059,15 @@ class BlobOperations:
         await self._service.maintain()
 
     async def handle_register(self, verified: VerifiedFrame) -> dict[str, Any]:
-        body = verified.raw["body"]
-        raw_owner = body["owner"]
-        owner_type = raw_owner["type"]
-        person_ref = body.get("person")
+        body = verified.require_body(BlobsRegisterBody)
+        raw_owner = body.owner
+        owner_type = raw_owner.type
+        person_ref = wire_optional(body.person)
         try:
             if owner_type == "request":
-                owner = BlobOwner(request_id=str(raw_owner["request_id"]), person_ref=person_ref)
+                owner = BlobOwner(request_id=str(raw_owner.request_id), person_ref=person_ref)
             elif owner_type == "agent":
-                owner = BlobOwner(agent_id=str(raw_owner["agent_id"]), person_ref=person_ref)
+                owner = BlobOwner(agent_id=str(raw_owner.agent_id), person_ref=person_ref)
             else:
                 return {"outcome": "not_allowed", "message": f"Unsupported blob owner type: {owner_type!r}."}
         except ValueError as exc:
@@ -1074,15 +1075,15 @@ class BlobOperations:
 
         try:
             result = await self._service.register(
-                sha256=str(body["sha256"]),
-                size=int(body["size"]),
+                sha256=body.sha256,
+                size=int(body.size),
                 owner=owner,
             )
         except Exception as exc:
             self._logger.exception(
                 "Blob registration failed unexpectedly. event=blob_register_failed team=%s sha256=%s",
                 self._service.team_id,
-                body.get("sha256"),
+                body.sha256,
             )
             return {"outcome": "runtime_error", "message": _short_message(f"Blob registration failed: {exc}")}
 

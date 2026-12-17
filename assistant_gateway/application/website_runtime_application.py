@@ -35,7 +35,7 @@ from assistant_gateway.application.website_application import (
     WebSessionApplication,
     WebTranscriptApplication,
 )
-from assistant_gateway.ports.repositories import DeliveryRepository, SessionRepository
+from ua_kernel.gateway_domain.repositories import DeliveryRepository, SessionRepository
 
 
 class WebsiteRuntimeApplication(GatewayRuntimeApplication):

@@ -223,7 +223,7 @@ async def test_a_wake_skips_a_parent_another_path_resumed_while_it_waited(tmp_pa
         async with agent._execution_scope():
             gate.waiting.clear()
             await gate.waiting.wait()  # the wake is now waiting for the slot
-            manager.try_transition_task_state(
+            manager.runtime_operations_coordinator.try_transition_task_state(
                 "child_0", allowed_from={ProgressState.ACCEPTED, ProgressState.IN_PROGRESS},
                 to_state=ProgressState.COMPLETED, timestamp=_iso(), reason="result", source="test",
             )

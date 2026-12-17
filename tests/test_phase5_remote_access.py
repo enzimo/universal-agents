@@ -825,7 +825,7 @@ async def test_live_block_list_publish_watch_and_access_changed_over_nats(tmp_pa
     import nats
     from nats.js.api import KeyValueConfig
 
-    from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox
+    from protocol1_durable.durable_outbox import Protocol1DurableOutbox
     from custom_transport.protocol1.identity import HostIdentity, HostKeys
 
     fx = _make_trust_fixture(tmp_path, host_tools=("fn:files", "fn:publishing"))

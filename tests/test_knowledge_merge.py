@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from knowledge_base.records import (
+from custom_messages.records.knowledge import (
     CODE_CONFLICT,
     CODE_INVALID,
     CODE_MERGED,
@@ -15,8 +15,9 @@ from knowledge_base.records import (
     KnowledgeError,
 )
 from knowledge_base.service import DraftInput, KnowledgeService
-from knowledge_base.vocabulary import ChangeKind, ContributionStatus, PageStatus
-from runtime_settings.knowledge import KnowledgeSettings, KnowledgeWriteLimits
+from ua_kernel.knowledge.vocabulary import ChangeKind, ContributionStatus, PageStatus
+from runtime_settings.knowledge import KnowledgeSettings
+from ua_kernel.knowledge.limits import KnowledgeWriteLimits
 from storage.knowledge_repository import create_knowledge_repository
 from tests.knowledge_support import BACKENDS, NOW, agent, knowledge_storage
 

@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 import assistant_cli
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
 from tests.telemetry_support import (

@@ -576,7 +576,7 @@ def test_removing_a_person_deletes_the_stored_replies_of_their_commands_only(tea
 
 @pytest.mark.asyncio
 async def test_memory_commands_use_the_team_leads_own_memory_settings(tmp_path: Path) -> None:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_settings.agent_types import AgentTypeRuntimeSettings
     from team_services.process import team_operations
 

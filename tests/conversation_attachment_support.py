@@ -55,7 +55,7 @@ from custom_messages.contracts.envelope_v1 import CommsMessage
 from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_context,

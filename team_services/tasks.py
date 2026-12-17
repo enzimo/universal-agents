@@ -65,13 +65,23 @@ from access_control.ownership import (
     private_access,
 )
 from access_control.people_directory import PeopleDirectory
-from custom_agents.durable_owner_scope import manager_durable_scope_id
+from ua_kernel.durable_owner_scope import manager_durable_scope_id
 from custom_agents.person_schedule_controls import schedule_owned_by
 from custom_agents.schedule_store import ScheduleStore
 from custom_messages.contracts.access_v2 import AccessRequestStatus
 from custom_messages.contracts.schedule_v1 import ScheduledMessage
 from custom_messages.wire.encoding import format_timestamp
-from custom_messages.wire.frame import VerifiedFrame, body_model
+from custom_messages.wire.frame import VerifiedFrame, body_model, wire_dump, wire_optional
+from custom_messages.wire.models import (
+    AccessWithdrawBody,
+    RequestsPauseBody,
+    RequestsResumeBody,
+    TasksCancelBody,
+    TasksInventoryBody,
+    TasksProbeBody,
+    TasksProgressBody,
+    TasksSteerBody,
+)
 from custom_messages.wire.sizes import REPLY_BODY_MAX_BYTES, encoded_size
 from custom_messages.wire.values import parse_timestamp
 from storage.access_repository import AccessRepository, AccessStoreConflict
@@ -959,7 +969,7 @@ class TaskOperations:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
         if check.person is None:
             return _message_reply("runtime_error", check.reason)
-        body = verified.raw["body"]
+        body = verified.require_body(TasksInventoryBody)
         try:
             return await asyncio.to_thread(self._build_inventory, check.person, body)
         except Exception:
@@ -970,11 +980,11 @@ class TaskOperations:
             )
             return _message_reply("runtime_error", "Active work could not be listed.")
 
-    def _build_inventory(self, person: CommandPerson, body: Mapping[str, Any]) -> dict[str, Any]:
-        offset = max(0, int(body["offset"]))
-        limit = max(1, min(100, int(body["limit"])))
-        child_offset = max(0, int(body["child_offset"]))
-        child_limit = max(1, min(200, int(body["child_limit"])))
+    def _build_inventory(self, person: CommandPerson, body: TasksInventoryBody) -> dict[str, Any]:
+        offset = max(0, int(body.offset))
+        limit = max(1, min(100, int(body.limit)))
+        child_offset = max(0, int(body.child_offset))
+        child_limit = max(1, min(200, int(body.child_limit)))
 
         # DOC-1: contract specifies a combined sequence [roots..., schedules...], each ordered
         # ascending by id, with total counting both kinds and dynamic frame-budget packing.
@@ -1188,7 +1198,7 @@ class TaskOperations:
 
     async def _handle_cancel(self, verified: VerifiedFrame) -> dict[str, Any]:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
-        body = verified.raw["body"]
+        body = verified.require_body(TasksCancelBody)
 
         once: Optional[CommandOnce] = None
         if check.person_id is not None:
@@ -1212,9 +1222,9 @@ class TaskOperations:
         if check.person is None:
             return _message_reply("runtime_error", check.reason)
 
-        request_id = str(body["request_id"])
-        reason = str(body.get("reason") or "Stop requested by user.")
-        selector = body["selector"]
+        request_id = str(body.request_id)
+        reason = str(wire_optional(body.reason) or "Stop requested by user.")
+        selector = wire_dump(body.selector)
 
         try:
             receipts = await self._stopper.stop_matching(
@@ -1261,7 +1271,7 @@ class TaskOperations:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
         if check.person is None:
             return _message_reply("not_allowed", check.reason)
-        body = verified.raw["body"]
+        body = verified.require_body(TasksProgressBody)
         try:
             reply = await asyncio.to_thread(self._build_progress, check.person, body)
         except Exception:
@@ -1270,15 +1280,15 @@ class TaskOperations:
                 "event=team_tasks_progress_failed team=%s person=%s conversation_id=%s",
                 self._team_id,
                 check.person.person_id,
-                body.get("conversation_id"),
+                body.conversation_id,
             )
             raise
         body_model("tasks.progress.reply")[0].validate_python(reply)
         return reply
 
-    def _build_progress(self, person: CommandPerson, body: Mapping[str, Any]) -> dict[str, Any]:
-        conversation_id = str(body["conversation_id"])
-        delivery_ref = str(body.get("delivery_ref") or "") or None
+    def _build_progress(self, person: CommandPerson, body: TasksProgressBody) -> dict[str, Any]:
+        conversation_id = str(body.conversation_id)
+        delivery_ref = str(wire_optional(body.delivery_ref) or "") or None
         trees = self._owned_trees(person)
         matching = [
             self._root_tree(root_id, rows)
@@ -1422,7 +1432,7 @@ class TaskOperations:
         unknown: dict[str, Any] = {"outcome": "ok", "known": False}
         if check.person is None:
             return unknown
-        task_id = str(verified.raw["body"]["task_id"])
+        task_id = str(verified.require_body(TasksProbeBody).task_id)
         try:
             reply = await asyncio.to_thread(self._build_probe, check.person, task_id)
         except Exception:
@@ -1454,7 +1464,7 @@ class TaskOperations:
 
     async def _handle_steer(self, verified: VerifiedFrame) -> dict[str, Any]:
         check = await asyncio.to_thread(command_person, verified, self._people, self._logger)
-        body = verified.raw["body"]
+        body = verified.require_body(TasksSteerBody)
         if check.person_id is None:
             return _message_reply("not_allowed", check.reason)
         once = CommandOnce.for_frame(
@@ -1530,12 +1540,12 @@ class TaskOperations:
         activity = self._activity.read_root(RootTree(root_task_id=row.task_id, root_row=row, rows=(row,)))
         return bool(activity.waits_on_requester)
 
-    def _check_steer(self, person: CommandPerson, body: Mapping[str, Any]) -> TeamTaskCustodyRecord | dict[str, Any]:
+    def _check_steer(self, person: CommandPerson, body: TasksSteerBody) -> TeamTaskCustodyRecord | dict[str, Any]:
         """The claimed custody row the guidance goes to, or the command's answer (module docstring)."""
 
-        if not str(body.get("text") or "").strip():
+        if not str(body.text or "").strip():
             return _message_reply("not_allowed", STEER_EMPTY)
-        task_id = str(body["task_id"])
+        task_id = str(body.task_id)
         row = self._custody_repository.get(self._team_id, task_id)
         if row is None:
             # The request's task.request copy may not have reached work.team yet: the gateway retries.
@@ -1574,9 +1584,11 @@ class TaskOperations:
         activity = self._activity.read_root(RootTree(root_task_id=row.task_id, root_row=row, rows=(row,)))
         return activity.waits_on_requester
 
-    async def _attachments_owned(self, row: TeamTaskCustodyRecord, body: Mapping[str, Any]) -> bool:
+    async def _attachments_owned(self, row: TeamTaskCustodyRecord, body: TasksSteerBody) -> bool:
+        raw_attachments = wire_optional(body.attachments)
+        attachments = [wire_dump(item) for item in raw_attachments] if raw_attachments else ()
         return await verify_attachments_owned_by_person(
-            body.get("attachments") or (),
+            attachments,
             person_ref=row.person_ref,
             attachment_owned_by=self._attachment_owned_by,
             team_id=self._team_id,
@@ -1586,7 +1598,7 @@ class TaskOperations:
             logger=self._logger,
         )
 
-    def _steer_refusal(self, error: Exception, body: Mapping[str, Any]) -> dict[str, Any]:
+    def _steer_refusal(self, error: Exception, body: TasksSteerBody) -> dict[str, Any]:
         if isinstance(error, PersonSteerRefused):
             if error.code == "request_finished":
                 if error.row is not None and error.row.stop_requested:
@@ -1597,8 +1609,8 @@ class TaskOperations:
             "A person's guidance could not be stored; asking the gateway to send it again. "
             "event=team_tasks_steer_failed team=%s task_id=%s steer_id=%s",
             self._team_id,
-            body.get("task_id"),
-            body.get("steer_id"),
+            body.task_id,
+            body.steer_id,
             exc_info=error,
         )
         return _message_reply("not_started", STEER_NOT_RECORDED)
@@ -1648,9 +1660,9 @@ class TaskOperations:
         """Pause a lead's own open request, update ``UA1_TEAM_VIEW_<team>``, and cache reply by ``request_id`` (A4)."""
 
         lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
-        body = verified.raw["body"]
-        target_root = str(body["root_task_id"]).strip()
-        reason = body.get("reason")
+        body = verified.require_body(RequestsPauseBody)
+        target_root = str(body.root_task_id).strip()
+        reason = wire_optional(body.reason)
         once = CommandOnce.for_frame(
             self._custody_repository,
             verified,
@@ -1715,9 +1727,9 @@ class TaskOperations:
         """Resume a lead's own paused request, update ``UA1_TEAM_VIEW_<team>``, and cache reply by ``request_id`` (A4)."""
 
         lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
-        body = verified.raw["body"]
-        target_root = str(body["root_task_id"]).strip()
-        reason = body.get("reason")
+        body = verified.require_body(RequestsResumeBody)
+        target_root = str(body.root_task_id).strip()
+        reason = wire_optional(body.reason)
         once = CommandOnce.for_frame(
             self._custody_repository,
             verified,
@@ -1782,9 +1794,9 @@ class TaskOperations:
         """Withdraw a waiting access request owned by the lead's root task and deliver decision/fact (A4, C06, C07)."""
 
         lead_agent_id, token_root_id, actor_key = self._verify_lead_root_authority(verified)
-        body = verified.raw["body"]
-        access_request_id = str(body["access_request_id"]).strip()
-        reason = str(body.get("reason") or "Withdrawn by team lead.").strip()[:500]
+        body = verified.require_body(AccessWithdrawBody)
+        access_request_id = str(body.access_request_id).strip()
+        reason = str(wire_optional(body.reason) or "Withdrawn by team lead.").strip()[:500]
         once = CommandOnce.for_frame(
             self._custody_repository,
             verified,
@@ -1817,7 +1829,7 @@ class TaskOperations:
             return _message_reply("not_found", "Access request storage is unavailable.")
 
         access_repo = self._access_repository
-        cmd_request_id = str(body["request_id"]).strip()
+        cmd_request_id = str(body.request_id).strip()
         withdraw_tag = lead_withdraw_note_tag(cmd_request_id)
 
         def _load_and_withdraw() -> tuple[dict[str, Any], Optional[Any]]:

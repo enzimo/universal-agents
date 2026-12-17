@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from strands.hooks import AfterToolCallEvent
 
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 
 
 def _artifact_root(tmp_path):

@@ -17,7 +17,7 @@ from typing import Callable
 
 from pydantic import BaseModel, ConfigDict
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from storage.access_repository import AccessRepository, DecisionRecovery
 
 logger = logging.getLogger(__name__)

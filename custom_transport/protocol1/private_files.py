@@ -17,7 +17,7 @@ as each host's own folder (plan 13B.3).
 refuses anything but a regular file readable only by its owner.
 
 The broker has its own writer (``secure_tool_broker.private_files``), which opens
-folders below a trusted root through ``access_control.safe_open``; the trust folder is
+folders below a trusted root through ``ua_kernel.safe_open``; the trust folder is
 the launcher's, not an agent-reachable one, and needs owner-only folders, so it uses
 this one.
 """

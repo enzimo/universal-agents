@@ -59,7 +59,7 @@ from custom_agents.timed_waits import (
     WaitLedger,
     timed_wait_record,
 )
-from custom_agents.tool_setup_runs import (
+from custom_messages.records.tool_setup_runs import (
     TOOL_SETUP_RUN_KIND,
     TOOL_SETUP_RUN_RESPONSE_KIND,
     WAITING,
@@ -83,7 +83,6 @@ from custom_messages.enums import (
 )
 from custom_tools.providers.timed_waits import wait
 from custom_tools.runtime_context import set_agent_ref, task_work
-from custom_tools.tool_stop import ToolStop
 from runtime_settings.timed_waits import TimedWaitLimits
 from tests.broker_access_support import (
     TEST_TEAM,
@@ -221,10 +220,9 @@ def _make_runtime_agent(
         _agent_id_by_name={},
         named_agent_type_queue_map={},
         team_comms=SimpleNamespace(send_message=AsyncMock()),
-        _set_active_execution_context=lambda tid: ToolStop(agent_id=AGENT_ID, task_id=tid),
-        _clear_active_execution_context=lambda: None,
+        _running_turns={},
+        schedule_workers={},
         _refresh_self_agent_state=AsyncMock(),
-        _recover_stalled_subtasks=AsyncMock(),
         _logger=logging.getLogger("test.timed_wait_runtime"),
     )
     return agent
@@ -234,6 +232,7 @@ async def _run_real_scheduler_pass(agent: Any, monkeypatch: pytest.MonkeyPatch) 
     """Invoke scheduled_runtime._scheduler_pass with unrelated housekeeping stubbed out."""
 
     monkeypatch.setattr(scheduled_runtime, "observe_liveness", lambda _a: None)
+    monkeypatch.setattr("custom_agents.subtask_watchdog_runtime._recover_stalled_subtasks", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "check_queue_pressure", AsyncMock())
     monkeypatch.setattr(scheduled_runtime, "resume_decided_access_waits", AsyncMock(return_value=0))
     monkeypatch.setattr(scheduled_runtime, "resume_ended_setup_runs", AsyncMock(return_value=0))
@@ -464,7 +463,7 @@ async def test_a3_restart_keeps_future_wait_and_resumes_due_wait_from_note(
     now_box[0] = BASE_TIME + timedelta(minutes=5)
     restarted_mgr = TaskManager(db_path=str(db_path))
     restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    restarted_mgr.restore_runtime_state()
+    restarted_mgr.runtime_snapshot_coordinator.restore_runtime_state()
     after = _make_runtime_agent(db_path, add_initial_task=False)
     after.task_manager = restarted_mgr
 
@@ -1005,7 +1004,7 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     # Reload from SQLite in a fresh process: state is still IN_PROGRESS, but charge and blocker are durable.
     restarted_mgr = TaskManager(db_path=str(db_path))
     restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    restarted_mgr.restore_runtime_state()
+    restarted_mgr.runtime_snapshot_coordinator.restore_runtime_state()
     pre_recovery = restarted_mgr.get_task_info(TASK_ID)
     assert pre_recovery is not None
     assert pre_recovery.state == ProgressState.IN_PROGRESS
@@ -1054,7 +1053,7 @@ async def test_crash_between_record_and_waiting_recovers_waits_and_delivers_note
     )
 
     async def record_decision(*, incoming_content: Task, start_notes: Any = None, **_kwargs: Any) -> Task:
-        assert restarted_mgr.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
+        assert restarted_mgr.runtime_operations_coordinator.create_turn_action_batch(incoming_content.task_id, [], release_notes=start_notes)
         return Task(task_id=incoming_content.task_id, task_type=MessageMetaType.RESPONSE, answer="done")
 
     executor.effects = dataclasses.replace(executor.effects, execute_turn_decision_outbox=record_decision)
@@ -1094,7 +1093,7 @@ async def test_retried_resume_from_note_adds_only_one_note(
     record_human_interaction_blocker(agent.task_manager, TASK_ID, rec)
 
     # First attempt fails during the single atomic persistence write: rolls back cleanly with no saved note.
-    orig_persist = agent.task_manager._persist_runtime_state
+    orig_persist = agent.task_manager.runtime_snapshot_coordinator._persist_runtime_state
     fail_once = [True]
 
     def flaky_persist(*args: Any, **kwargs: Any) -> None:
@@ -1103,7 +1102,7 @@ async def test_retried_resume_from_note_adds_only_one_note(
             raise RuntimeError("transient sqlite failure")
         orig_persist(*args, **kwargs)
 
-    monkeypatch.setattr(agent.task_manager, "_persist_runtime_state", flaky_persist)
+    monkeypatch.setattr(agent.task_manager.runtime_snapshot_coordinator, "_persist_runtime_state", flaky_persist)
     assert await resume_due_timed_waits(agent) == 0
     assert get_human_interaction_blocker(agent.task_manager, TASK_ID) is not None
     assert agent.task_manager.read_runtime_resume_directive(TASK_ID) is None
@@ -1179,7 +1178,7 @@ def _save_due_timed_wait_for_owner(db_path: Path, owner_id: str, task_id: str, r
         resume_at=(BASE_TIME + timedelta(minutes=2)).isoformat(),
     )
     record_human_interaction_blocker(manager, task_id, rec)
-    manager._persist_runtime_state()
+    manager.runtime_snapshot_coordinator._persist_runtime_state()
     return rec
 
 
@@ -1320,11 +1319,11 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
     db_path = tmp_path / "manager.db"
     agent = _make_runtime_agent(db_path)
     manager = agent.task_manager
-    before_snapshot = manager._export_runtime_state()
+    before_snapshot = manager.runtime_snapshot_coordinator._export_runtime_state()
 
     persist_calls: list[int] = []
     history_calls: list[int] = []
-    orig_persist = manager._persist_runtime_state
+    orig_persist = manager.runtime_snapshot_coordinator._persist_runtime_state
     orig_persist_history = manager.runtime_snapshot_coordinator.persist_task_history
     fail_once = [True]
 
@@ -1339,7 +1338,7 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
         history_calls.append(1)
         return orig_persist_history(*args, **kwargs)
 
-    monkeypatch.setattr(manager, "_persist_runtime_state", counting_persist)
+    monkeypatch.setattr(manager.runtime_snapshot_coordinator, "_persist_runtime_state", counting_persist)
     monkeypatch.setattr(manager.runtime_snapshot_coordinator, "persist_task_history", counting_history)
 
     reason = {
@@ -1358,13 +1357,13 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
     # Exactly one write attempted (no separate history write), full in-memory rollback, nothing charged on disk.
     assert len(persist_calls) == 1
     assert history_calls == []
-    assert manager._export_runtime_state() == before_snapshot
+    assert manager.runtime_snapshot_coordinator._export_runtime_state() == before_snapshot
     assert WaitLedger.from_history(manager.get_task_info(TASK_ID)).total_minutes == 0
     assert get_human_interaction_blocker(manager, TASK_ID) is None
 
     reloaded = TaskManager(db_path=str(db_path))
     reloaded.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    reloaded.restore_runtime_state()
+    reloaded.runtime_snapshot_coordinator.restore_runtime_state()
     assert WaitLedger.from_history(reloaded.get_task_info(TASK_ID)).total_minutes == 0
     assert get_human_interaction_blocker(reloaded, TASK_ID) is None
 
@@ -1384,7 +1383,7 @@ async def test_b2_charge_and_blocker_saved_in_one_write_and_failure_rolls_back_c
     # C11: prove both the budget charge and the blocker record arrived on disk together.
     reloaded_after = TaskManager(db_path=str(db_path))
     reloaded_after.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    reloaded_after.restore_runtime_state()
+    reloaded_after.runtime_snapshot_coordinator.restore_runtime_state()
     assert WaitLedger.from_history(reloaded_after.get_task_info(TASK_ID)).total_minutes == 10
     reloaded_blocker = get_human_interaction_blocker(reloaded_after, TASK_ID)
     assert reloaded_blocker is not None and reloaded_blocker["call_id"] == "call-after-restart"
@@ -1419,7 +1418,7 @@ async def test_f6_held_live_answer_then_crash_writes_single_timed_wait_ended_ent
     # Crash before the lane consumes the live answer; restart recovers via note-resume.
     restarted_mgr = TaskManager(db_path=str(db_path))
     restarted_mgr.set_owner_identity(AGENT_ID, "Worker", TEST_TEAM, "Worker")
-    restarted_mgr.restore_runtime_state()
+    restarted_mgr.runtime_snapshot_coordinator.restore_runtime_state()
     restarted = _make_runtime_agent(db_path, add_initial_task=False)
     restarted.task_manager = restarted_mgr
 

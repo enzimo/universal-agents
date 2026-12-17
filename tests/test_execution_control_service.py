@@ -20,7 +20,7 @@ from custom_agents.access_runtime import decide_call, verified_context_id
 from custom_agents.execution_control_service import ExecutionControlService
 from custom_messages.contracts.access_v2 import AccessLevel, ChangeApprovalMode, GrantLifetime
 from tests.task_work_support import set_agent_ref
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     AccessHolderV1,
     AutomationScheduleKind,
     AutomationScheduleV1,

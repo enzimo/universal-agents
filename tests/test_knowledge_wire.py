@@ -162,6 +162,7 @@ async def test_fit_and_decode_request_body_spills_over_inline_limit_and_deduplic
     # fit_request_body caches identical bytes so only one put runs, and decode_request_body fetches once.
     long_text = ("Ünïcode — ✓ 🚀 line\n" * 4_000)[:60_000]
     pub_body = {
+        "request_id": "req_pub_1",
         "contribution_id": "contrib_1",
         "edited": True,
         "content": {"type": "inline", "text": long_text},
@@ -172,10 +173,12 @@ async def test_fit_and_decode_request_body_spills_over_inline_limit_and_deduplic
     assert fitted_pub["content"]["type"] == "blob"
     assert fitted_pub["note"] == fitted_pub["content"]
 
-    decoded_pub = await decode_request_body("publish_contribution", fitted_pub, blobs)
+    from custom_messages.wire.models import KnowledgePublishContributionBody
+
+    typed_pub = KnowledgePublishContributionBody.model_validate(fitted_pub)
+    decoded_pub = await decode_request_body("publish_contribution", typed_pub, blobs)
     assert blobs.get_calls == 1
-    assert decoded_pub["content"] == {"type": "inline", "text": long_text}
-    assert decoded_pub["note"] == {"type": "inline", "text": long_text}
+    assert decoded_pub == {"content": long_text, "note": long_text}
 
     # Combined inline text under 32,768 chars each but exceeding tight max_bytes spills largest field.
     tight = {

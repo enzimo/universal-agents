@@ -29,8 +29,8 @@ from typing import Any, ClassVar, Final, Optional
 import yaml
 from pydantic import BaseModel, Field
 
-from team_transfer.container import TransferFileError
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.container import TransferFileError
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     TEAM_ID_RENAMES,
     ExportSource,

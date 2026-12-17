@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from knowledge_base.sensitive_content import SensitiveContentRules
+from ua_kernel.knowledge.sensitive_content import SensitiveContentRules
 
 RULES = SensitiveContentRules()
 

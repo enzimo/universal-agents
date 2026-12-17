@@ -35,10 +35,10 @@ from assistant_gateway.application.request_context import (
 )
 from assistant_gateway.application.request_service import GatewayRequestService
 from assistant_gateway.application.response_models import GatewayResponse
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.request_state import (
     RequestRecord,
 )
-from assistant_gateway.ports.repositories import SessionRepository
+from ua_kernel.gateway_domain.repositories import SessionRepository
 from custom_messages.contracts.control_v1 import AgentStatus, SystemStatusMessage
 from custom_messages.contracts.credentials_v1 import (
     SecureCredentialCollectionRequest,

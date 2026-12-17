@@ -62,17 +62,18 @@ def prepared_turn(background_command):
         _pending_work_task=None, _pending_work_timers=set(), _owned_tasks=set(),
     )
     children = []
-    from custom_agents.strands_agent import UniversalAgent
 
     async def invoke(prompt, **kwargs):
         children.append(background_command(kwargs["invocation_state"][TOOL_STOP_STATE_KEY]))
         return SimpleNamespace()
 
     executor, _ = build_turn_owner(invoke=invoke, guidance=deque(["", ""]), committed=[], cleared=[])
+    from custom_agents.turn_registry import end_turn, start_turn
+
     executor.effects = replace(
         executor.effects,
-        set_active_execution_context=lambda task_id: UniversalAgent._set_active_execution_context(host, task_id),
-        clear_active_execution_context=lambda: UniversalAgent._clear_active_execution_context(host),
+        set_active_execution_context=lambda task_id: start_turn(host, task_id),
+        clear_active_execution_context=lambda: end_turn(host),
     )
     return host, executor, children
 

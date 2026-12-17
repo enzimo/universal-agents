@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 
 from runtime_settings.interactive_apps import ExternalInteractiveAppSettings, InteractiveAppPluginConfiguration
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.interactive_apps.base import BaseInteractiveApp
 from assistant_gateway.interactive_apps.builtin_registry import (
     BUILTIN_INTERACTIVE_APP_DESCRIPTORS,

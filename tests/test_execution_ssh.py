@@ -37,7 +37,7 @@ from runtime_hosting.authorization import (
     ExecutionAuthorizationDenied,
     SSHCallerContext,
 )
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ActivationRecordV2,
     ExecutionActivationKind,
     InteractiveSessionStatus,
@@ -470,7 +470,7 @@ async def test_ssh_target_enrollment_and_bounded_delegation_end_to_end_with_real
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_messages.contracts.access_v2 import AccessReviewChoice
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         SSHSecretRecipe,
         SSHTargetLifecycle,
         SSHTargetPlatform,
@@ -797,7 +797,7 @@ def test_execution_access_guard_password_bootstrap_latch_and_host_key_mismatch()
     """A3 & A4: Guard refuses password bootstrap when disabled/latched and fails closed on host-key mismatch."""
 
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         SSHDelegationBoundsV1,
         SSHTargetLifecycle,
@@ -1031,7 +1031,7 @@ def test_ssh_target_enrollment_rejects_bad_credential_shapes_and_uses_readonly_c
 
     from custom_agents.execution_changes import SSHTargetEnrollChangeService
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.execution_contracts import SSHTargetLifecycle, SSHTargetPlatform
+    from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
         CatalogCredential,
@@ -1259,7 +1259,7 @@ def test_ssh_delegation_rejects_unknown_agent_types_invalid_targets_expired_sess
         SSHTargetEnrollChangeService,
     )
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         SSHSecretRecipe,
         SSHTargetLifecycle,
         SSHTargetPlatform,
@@ -1496,7 +1496,7 @@ def test_execution_access_guard_requires_caller_and_strict_person_matching() -> 
     """C45 & C44: Guard refuses missing caller on new capabilities, missing person_id, and Windows sudo."""
 
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         OwnerScopeKind,
         OwnerScopeV1,
@@ -1713,7 +1713,7 @@ async def test_ssh_target_enrollment_with_authorization_off_requires_agreement(
 
     from custom_agents.execution_changes import SSHTargetEnrollChangeService
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.execution_contracts import SSHTargetLifecycle, SSHTargetPlatform
+    from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
 
     exec_service = ExecutionControlService(lead)
     host_pub = _framed_ed25519_pub(b"\x81" * 32)
@@ -1915,7 +1915,7 @@ async def test_ssh_deleted_credential_at_apply_and_unreadable_catalog_report_cle
         SSHTargetEnrollChangeService,
     )
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.execution_contracts import SSHTargetLifecycle, SSHTargetPlatform
+    from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import CredentialCatalog
     from secure_tool_broker.credential_catalog_store import (
@@ -2278,7 +2278,7 @@ async def test_agent_ssh_tools_end_to_end_delegated_worker_primitives_and_shutdo
     from custom_tools.file_access import FILE_TOO_LARGE, NOT_A_REGULAR_FILE, PathPolicyError
     from custom_tools.providers import _execution_ssh
     from custom_tools.workspace_scope import current_workspace_scope
-    from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
+    from custom_messages.contracts.execution_v1 import ssh_public_key_sha256_fingerprint
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
         CatalogCredential,
@@ -2788,10 +2788,7 @@ async def test_c71_manager_env_cannot_resolve_sealbox_secret_while_secure_broker
     from custom_agents.execution_changes import SSHTargetEnrollChangeService
     from custom_agents.execution_control_service import ExecutionControlService
     from env_secrets import PROCESS_MANAGER, PROCESS_SECURE_BROKER, environment_for
-    from runtime_hosting.execution_contracts import (
-        SSHTargetLifecycle,
-        SSHTargetPlatform,
-    )
+    from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
     from runtime_hosting.ssh_credentials import make_catalog_secret_resolver
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
@@ -3998,7 +3995,7 @@ async def test_c82_tightened_network_rules_and_removed_pinned_target_stop_live_w
     import time
     from custom_agents.execution_changes import SSHTargetEnrollChangeService
     from custom_agents.execution_control_service import ExecutionControlService
-    from runtime_hosting.execution_contracts import SSHTargetLifecycle, SSHTargetPlatform
+    from custom_messages.contracts.execution_v1 import SSHTargetLifecycle, SSHTargetPlatform
     from runtime_hosting.ssh_network import SSHNetworkPolicy
     from runtime_settings.execution import ExecutionSSHTargetSettings
     from secure_tool_broker import credential_catalog
@@ -4281,7 +4278,7 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
 ) -> None:
     """C83: Edits saved between config load and settings-source creation are detected; shared strings and unused helper cleanup."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     import custom_tools.broker_execution_ssh as broker_client
     from runtime_hosting.authorization import (
         SSH_DISABLED_MESSAGE,
@@ -4289,7 +4286,7 @@ def test_c83_startup_revision_race_shared_strings_and_removed_unused_helper(
         SSHDisabledError,
         SSHSettingsUnusableError,
     )
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource, classify_ssh_error
 
     instance = execution_instance(tmp_path, authorization_enabled=False)
@@ -4341,7 +4338,7 @@ async def test_c84_shared_binding_pinned_target_enforcement_and_inflight_open_ra
     import time
     from custom_agents.execution_control_service import ExecutionControlService
     from custom_tools.providers import _execution_ssh as tools
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         SSHTargetLifecycle,
         SSHTargetPlatform,
@@ -4702,11 +4699,11 @@ async def test_c85_plan_unusable_config_startup_delete_and_start_disabled_enable
 ) -> None:
     """C85: plan_* classifies unusable config as ssh_settings_unusable, startup deletion fails closed, and starting with enabled=False then enabling live works."""
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import SSH_DISABLED_NEXT_STEP
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import ExecutionSSHSettingsSource
 
     use_signed_contexts(monkeypatch)
@@ -4831,10 +4828,10 @@ async def test_c86_execution_control_enabled_false_disables_broker_ssh_live_and_
     """C86: execution_control.enabled: false disables broker SSH at startup and during live reload, and non-boolean values fail closed."""
 
     import time
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.broker_execution_ssh import ExecutionSSHBrokerError, call_execution_ssh_broker
     from custom_tools.providers import _execution_ssh as tools
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
     from secure_tool_broker.execution_ssh import BrokerExecutionSSHConfig, ExecutionSSHSettingsSource
 
     use_signed_contexts(monkeypatch)
@@ -4978,10 +4975,10 @@ async def test_c87_inflight_recheck_run_sudo_enroll_key_and_unmonitored_open(
     from contextlib import contextmanager
     import subprocess
     import threading
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_tools.providers import _execution_ssh as tools
     from runtime_hosting.authorization import ExecutionAuthorizationDenied
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         ExecutionActivationKind,
         InteractiveSessionStatus,
@@ -5529,7 +5526,7 @@ exit 0
 async def test_c88_enforce_settings_partial_flag_preserves_unchecked_axes(tmp_path: Path) -> None:
     """C88: enforce_settings_on_live_work updates only the _checked_* axes that were actually checked."""
 
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         ExecutionActivationKind,
         InteractiveSessionV1,
         SSHConnectionTargetV1,
@@ -5653,14 +5650,14 @@ async def test_c89_settings_lock_no_rollback_and_shutdown_safety(
     import threading
     from contextlib import contextmanager
 
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         ExecutionActivationKind,
         SSHTargetLifecycle,
         SSHTargetPlatform,
         ssh_public_key_sha256_fingerprint,
     )
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
     from runtime_hosting.ssh import (
         CompositeSSHCredentialMaterialProvider,
         SSHCredentialMaterial,
@@ -6019,7 +6016,7 @@ async def test_f1_single_task_grant_lifetime_task_allows_lead_and_delegated_work
     from custom_messages.contracts.access_v2 import AccessLevel, GrantLifetime
     from custom_tools import agent_team_port
     from runtime_hosting.authorization import SSHCallerContext, SSHCapability
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         ActivationRecordV2,
         ChangeApprovalMode,
         ChangeApprovalRecordV1,
@@ -6163,7 +6160,7 @@ async def test_f4_cancellation_during_enforcement_and_monitor_tick_serialization
 
     import base64
     import threading
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         EnrolledSSHTargetV1,
         OwnerScopeKind,
         OwnerScopeV1,
@@ -6471,7 +6468,7 @@ async def test_f6_f10_terminal_session_lifecycle_and_open_preclaim_checks(
     from custom_agents.execution_changes import SSHInteractionChangeService
     from custom_agents.execution_control_service import ExecutionControlService
     from runtime_hosting.authorization import SSHCallerContext
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         ArtifactKind,
         ArtifactReferenceV1,
         ArtifactStorageBackend,
@@ -6699,7 +6696,7 @@ async def test_f11_long_running_command_renews_live_pty_lease_and_expiry_reason(
 
     import sys
     import time
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         SSHDelegationBoundsV1,
         ssh_interaction_resource_digest,
     )
@@ -6807,7 +6804,7 @@ async def test_c94_monitor_tick_isolates_lease_renewal_storage_errors(
     """C94: A transient storage error renewing one session's lease must not abort checks for remaining sessions, and fails closed on that session after consecutive failures."""
 
     import sys
-    from runtime_hosting.execution_contracts import (
+    from custom_messages.contracts.execution_v1 import (
         SSHDelegationBoundsV1,
         ssh_interaction_resource_digest,
     )
@@ -7042,7 +7039,7 @@ async def test_ssh_recipe_only_delegation_end_to_end_real_cedar(
         TargetRefV1,
     )
     from custom_tools import agent_team_port
-    from runtime_hosting.execution_contracts import ssh_public_key_sha256_fingerprint
+    from custom_messages.contracts.execution_v1 import ssh_public_key_sha256_fingerprint
     from secure_tool_broker import credential_catalog
     from secure_tool_broker.credential_catalog import (
         CatalogCredential,

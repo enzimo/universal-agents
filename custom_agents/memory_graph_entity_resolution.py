@@ -10,7 +10,7 @@ from custom_agents.embedding_service import (
     _build_local_embedding,
     _normalize_tokens,
 )
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     STORAGE_BACKEND_SQLITE,

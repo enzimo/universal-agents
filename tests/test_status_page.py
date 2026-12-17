@@ -23,7 +23,7 @@ from unittest import mock
 
 import pytest
 
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.status_page import StatusPage
 from custom_messages.contracts.access_v2 import AccessNoticeKind
 from custom_messages.contracts.control_v1 import AgentStatus

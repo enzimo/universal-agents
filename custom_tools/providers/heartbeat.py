@@ -23,7 +23,7 @@ from custom_agents.heartbeat_store import (
 from custom_agents.change_followups import after_saved_change
 from custom_agents.change_writers import agent_change_writer
 from custom_messages.enums import TaskHistorySource
-from custom_tools.provider_contract import ToolProvider
+from ua_kernel.provider_contract import ToolProvider
 from custom_tools.tool_results import failed
 from custom_tools.runtime_context import (
     bound_task_id,
@@ -140,7 +140,7 @@ def _heartbeat_runtime_state(agent: "UniversalAgent", source_id: str) -> dict[st
         return state
 
     try:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         config = GatewayInstanceConfig.load_for_process(config_path)
     except Exception as exc:

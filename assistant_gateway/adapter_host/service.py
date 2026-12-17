@@ -19,14 +19,14 @@ from assistant_gateway.adapter_host.channels import (
     validate_hosted_adapter_channel_name,
     validate_hosted_adapter_channel_names,
 )
-from assistant_gateway.adapter_host.domain import (
+from ua_kernel.adapter_host.domain import (
     AdapterHostHealthSnapshot,
     AdapterInboxRecord,
     AdapterOutboxRecord,
     AdapterRegistrationRecord,
     AdapterUploadRecord,
 )
-from assistant_gateway.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
+from ua_kernel.adapter_host.repository import AdapterHostRepository, AdapterHostRepositoryConflict
 from assistant_gateway.contracts.adapter_host_v1 import (
     ADAPTER_HOST_PROTOCOL_VERSION,
     AdapterAttachmentUploadAcceptedV1,

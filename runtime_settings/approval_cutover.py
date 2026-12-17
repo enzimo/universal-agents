@@ -45,7 +45,7 @@ from mcp_control.registry import (
     MCPConnectionRecordV1,
     resolve_mcp_connection_paths,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import StorageSettings
 
 OLD_APPROVAL_RECORDS_PRESENT = "old_approval_records_present"

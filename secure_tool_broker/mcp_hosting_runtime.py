@@ -25,7 +25,7 @@ import sys
 import time
 from typing import Any, Iterator
 
-from access_control import safe_open
+from ua_kernel import safe_open
 from mcp_control.hosting import (
     HostedMCPLifecycle,
     HostedMCPStartError,

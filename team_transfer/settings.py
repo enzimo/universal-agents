@@ -46,7 +46,7 @@ from runtime_settings.transport import (
     TLS_SETTING_PATHS,
     upgraded_replicas,
 )
-from team_transfer.format import TransferModel
+from ua_kernel.transfer.format import TransferModel
 from team_transfer.sections import (
     SECTION_UPGRADES,
     TEAM_ID_RENAMES,
@@ -59,10 +59,10 @@ from team_transfer.sections import (
     SectionRecords,
     read_section_records,
 )
-from team_transfer.team_ids import TeamIds
+from ua_kernel.team_ids import TeamIds
 
 if TYPE_CHECKING:
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +172,7 @@ class SettingsSection:
     # -- export ----------------------------------------------------------------
 
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
-        from assistant_gateway.config import GatewayInstanceConfig, read_upgraded_instance_config
+        from runtime_settings.instance_config import GatewayInstanceConfig, read_upgraded_instance_config
 
         # As this version reads the file: one the launcher has not rewritten since the
         # code was upgraded still holds settings this version removed.
@@ -198,7 +198,7 @@ class SettingsSection:
     def plan(
         self, records: SectionRecords, context: ImportContext
     ) -> list[PlannedRecord]:
-        from assistant_gateway.config import GatewayInstanceConfig
+        from runtime_settings.instance_config import GatewayInstanceConfig
 
         manifest = context.reader.manifest
         settings = [SettingV1.model_validate(record) for record in records]
@@ -279,10 +279,8 @@ class SettingsSection:
         self, records: SectionRecords, plan: list[PlannedRecord], context: ImportContext
     ) -> None:
         from assistant_gateway.bootstrap import bootstrap_instance
-        from assistant_gateway.instance_secrets import (
-            ensure_instance_sealbox_material,
-            ensure_internal_credential_env_file,
-        )
+        from runtime_settings.instance_secrets import ensure_internal_credential_env_file
+        from secure_tool_broker.sealbox_runtime import ensure_instance_sealbox_material
 
         config: GatewayInstanceConfig = context.scratch[_CONFIG_KEY]
         if context.existing:
@@ -323,7 +321,7 @@ def _destination_settings(context: ImportContext) -> dict[tuple[str, ...], Any]:
     chosen = context.destination.secrets_source
     if context.existing or not chosen:
         return {}
-    from runtime_settings.secrets_source import (
+    from ua_kernel.secrets_source import (
         SECRETS_SOURCE_ENVIRONMENT,
         normalize_secrets_source,
     )
@@ -437,7 +435,7 @@ def _valid_candidate(
             break
         blamed = _blame(failure, settings, refused)
         if not blamed:
-            from team_transfer.errors import TransferError
+            from ua_kernel.transfer.errors import TransferError
 
             raise TransferError(
                 "The carried settings cannot form a valid configuration for this version, and the problem is "
@@ -515,7 +513,7 @@ def _later_storage_problem(setting, base, context) -> str:
 def _refresh_unchanged_model_defaults(context, config):
     """A later model setting must not lose to unchanged bootstrap overrides."""
     from assistant_gateway.bootstrap import render_bootstrap_control_file
-    from runtime_settings.instance_layout import LLM_OVERRIDES_FILENAME
+    from ua_kernel.instance_layout import LLM_OVERRIDES_FILENAME
 
     path = context.layout.llm_overrides_path
     original = context.scratch["settings.original_config"]
@@ -595,7 +593,7 @@ def _absolute_paths(value: Any) -> Iterator[str]:
 
 
 def _validated(document: dict[str, Any], config_path: Path) -> "GatewayInstanceConfig":
-    from assistant_gateway.config import (
+    from runtime_settings.instance_config import (
         GatewayInstanceConfig,
         _migrate_instance_config_dict,
     )
@@ -698,7 +696,7 @@ def _require_storage_connection(
 
     from internal_credentials import parse_env_file
     from env_secrets import get_env_with_file_fallback
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
 
     backends = {
         str(
@@ -780,7 +778,7 @@ def require_empty_postgres(context: ImportContext) -> None:
 def _require_empty_postgres_database(dsn: str) -> None:
     from storage.postgres_connection import connect_postgres
     from storage.read_only import read_only_repositories
-    from team_transfer.errors import TransferError
+    from ua_kernel.transfer.errors import TransferError
 
     try:
         with read_only_repositories(), connect_postgres(dsn) as connection:
@@ -810,11 +808,11 @@ def planned_config(context: ImportContext) -> "GatewayInstanceConfig":
     before ``apply`` has written ``instance_config.yaml``, and while applying.
     """
 
-    from assistant_gateway.config import GatewayInstanceConfig
+    from runtime_settings.instance_config import GatewayInstanceConfig
 
     config = context.scratch.get(_CONFIG_KEY)
     if not isinstance(config, GatewayInstanceConfig):
-        from team_transfer.errors import TransferError
+        from ua_kernel.transfer.errors import TransferError
 
         raise TransferError(
             "The settings section must be part of the import and come before this one."

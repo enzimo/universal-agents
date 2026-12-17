@@ -58,7 +58,7 @@ from assistant_gateway.application.file_retention_page import (
     checked_warnings,
 )
 from assistant_gateway.application.ports import GatewayPersonChangeCheck
-from assistant_gateway.config import GatewayInstanceConfig, StorageWarningSettings
+from runtime_settings.instance_config import GatewayInstanceConfig, StorageWarningSettings
 from assistant_gateway.storage_capacity import StorageCapacity
 from assistant_gateway.storage_usage import StorageUsageNotices
 from assistant_gateway.upload_retention import UploadRetention

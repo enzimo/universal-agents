@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 import copy
-from typing import Any, Dict, Mapping, Optional
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional
 from pydantic import BaseModel, Field, field_validator
-from storage.backends import (
+from ua_kernel.storage_backends import (
     STORAGE_BACKEND_POSTGRES,
     STORAGE_BACKEND_POSTGRESQL_ALIAS,
     SUPPORTED_STORAGE_BACKENDS,
 )
-from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, STORAGE_DEFAULTS
+from default_values import ACTIVITY_COLLECTOR_DEFAULTS, OTEL_DEFAULTS, RETENTION_DEFAULTS, STORAGE_DEFAULTS
 from env_secrets import get_env_with_file_fallback
 from runtime_settings.common import _normalized_optional_string
+
+if TYPE_CHECKING:
+    from storage.config import StorageSettings
 
 
 ACTIVITY_COLLECTOR_USER_TOKEN_ENV = "ACTIVITY_COLLECTOR_USER_TOKEN"
@@ -26,7 +31,6 @@ ACTIVITY_COLLECTOR_INGEST_TOKEN_ENV = "ACTIVITY_COLLECTOR_INGEST_TOKEN"
 ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN_ENV = "ACTIVITY_COLLECTOR_AGENT_QUERY_TOKEN"
 
 
-ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV = "ACTIVITY_COLLECTOR_POSTGRES_DSN"
 
 # Shared preview size bounds matching Rust ActivityCollectorRuntimeManifestV1 (C121(3)).
 PREVIEW_MAX_CHARS_MIN = 64
@@ -281,3 +285,16 @@ class OTelSettings(BaseModel):
     @classmethod
     def _normalize_optional_strings(_cls, value: Any) -> Optional[str]:
         return _normalized_optional_string(value)
+
+
+@dataclass(frozen=True)
+class CollectorRuntimeSettings:
+    """Resolved settings consumed by the standalone activity collector."""
+
+    activity_collector: ActivityCollectorSettings
+    storage: StorageSettings
+    team_id: str
+    state_dir: Path | None = None
+    activity_events_days: int = RETENTION_DEFAULTS.activity_events_days.value
+    retention_record_path: Path | None = None
+    retention_grace_state_path: Path | None = None

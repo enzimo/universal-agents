@@ -73,14 +73,14 @@ from assistant_gateway.application.transient_presentation import (
     SECURE_CREDENTIAL_COLLECTION_READY_TEXT,
     GatewayTransientAction,
 )
-from assistant_gateway.domain.message_types import SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE
-from assistant_gateway.domain.protocol1_ports import GatewayProtocol1WorkPort
-from assistant_gateway.domain.sessions import SessionRecord
-from assistant_gateway.domain.request_state import (
+from ua_kernel.gateway_domain.message_types import SECURE_CREDENTIAL_RESULT_MESSAGE_TYPE
+from ua_kernel.gateway_domain.protocol1_ports import GatewayProtocol1WorkPort
+from ua_kernel.gateway_domain.sessions import SessionRecord
+from ua_kernel.gateway_domain.request_state import (
     CredentialCollectionRecord,
     CredentialCollectionWaiterRecord,
 )
-from assistant_gateway.ports.repositories import CredentialCollectionRepository, SessionRepository, ToolSetupRepository
+from ua_kernel.gateway_domain.repositories import CredentialCollectionRepository, SessionRepository, ToolSetupRepository
 from custom_messages.contracts.credentials_v1 import (
     CREDENTIAL_DECLINED,
     CREDENTIAL_DELETION_FLOWS,

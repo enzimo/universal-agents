@@ -17,10 +17,9 @@ from custom_agents.access_runtime import ActingAgent, acting_agent, runtime_acce
 from custom_agents.governance.authorized_operations import (
     FilePlanStore,
     GovernanceAuditEvent,
-    atomic_write_bytes,
     model_digest,
-    sha256_bytes,
 )
+from ua_kernel.atomic_io import atomic_write_bytes, sha256_bytes
 from custom_agents.governance.runtime_adapters import LoggingGovernanceAuditSink
 from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeProposalV1, summary_line
 from custom_messages.contracts.common_v1 import utc_now

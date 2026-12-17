@@ -143,7 +143,7 @@ async def test_f1_cancelled_and_failed_tasks_with_tombstone_survive_restart_and_
 
     # Simulate restart: both tasks and records must survive restore.
     mgr2 = _make_manager(db, owner_id="agent_a")
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert mgr2.get_task_info("task_cancel_1") is not None
     assert "task_cancel_1" in mgr2.execution_state.terminalization_records
     assert mgr2.get_task_info("task_failed_tomb") is not None
@@ -221,7 +221,7 @@ async def test_f1_failed_task_with_cancelled_custody_row_kept_and_archived_witho
     )
 
     mgr_restart = _manager_with_settings(settings, owner_id="agent_a", team_id=TEAM)
-    assert mgr_restart.restore_runtime_state() is not None
+    assert mgr_restart.runtime_snapshot_coordinator.restore_runtime_state() is not None
     assert mgr_restart.get_task_info("task_fa01") is not None
     assert "task_fa01" in mgr_restart.execution_state.terminalization_records
 
@@ -471,14 +471,14 @@ def test_f3_sync_existing_step_task_never_reverts_completed_step_after_save_fail
 
     # Plan DB recovers; retry2 executes and completes before step1's 30s spaced pass.
     mgr.complete_task(retry2_id, _step_utc(20))
-    plan_after_retry2 = mgr.get_plan(plan.plan_id)
+    plan_after_retry2 = mgr.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_retry2 is not None
     assert plan_after_retry2.plan_steps[0].status == ExecutionPlanItemStatus.COMPLETED
     assert retry2_id in plan_after_retry2.plan_steps[0].step_task_ids
 
     # Now at t+45s, spaced sweep finishes step1_id.
     mgr.finish_pending_terminalizations(now_ts=_step_utc(45), spaced_pass=True)
-    plan_after_sweep = mgr.get_plan(plan.plan_id)
+    plan_after_sweep = mgr.plan_coordinator.get_plan(plan.plan_id)
     assert plan_after_sweep is not None
     step_after = plan_after_sweep.plan_steps[0]
     assert step_after.status == ExecutionPlanItemStatus.COMPLETED
@@ -505,7 +505,7 @@ async def test_f4_stale_custody_moved_and_late_refusal_preserve_held_terminal_ta
         mgr, "t-held", custody_token=5, protocol1_custody=True, awaiting_custody=False
     )
     info.custody_sequence = 6
-    mgr._persist_runtime_state()
+    mgr.runtime_snapshot_coordinator._persist_runtime_state()
     _seed_custody_row(
         custody_repo,
         team_id=TEAM,
@@ -577,9 +577,7 @@ async def test_f4_stale_custody_moved_and_late_refusal_preserve_held_terminal_ta
 class _AwaitingHost(TaskManagerTerminalizationMixin):
     def __init__(self) -> None:
         self._logger = logging.getLogger("f5_test")
-
-    def _persist_runtime_state(self, *_a: Any, **_k: Any) -> None:
-        return None
+        self.runtime_snapshot_coordinator = SimpleNamespace(_persist_runtime_state=lambda *_a, **_k: None)
 
 
 def test_f5_awaiting_custody_bound_ignores_prior_owner_attempts_and_runs_before_failed_effects() -> None:
@@ -924,7 +922,7 @@ def test_f8_run_fail_task_sync_and_operator_cli_report_real_archive_state_for_aw
     assert result["unarchived_task_ids"] == ["task_cli_await"]
 
     mgr_check = _make_manager(db, owner_id="agent_a")
-    mgr_check.restore_runtime_state()
+    mgr_check.runtime_snapshot_coordinator.restore_runtime_state()
     rec = mgr_check.execution_state.terminalization_records.get("task_cli_await")
     assert rec is not None
     assert rec.requester_notified is True
@@ -1084,7 +1082,7 @@ def test_f11_objective_review_completion_mark_persisted_before_archive_write(
     # Restart on the same DB: OBJECTIVE_REVIEW must already be in the durable record.
     mgr2 = TaskManager(db_path=db)
     mgr2.set_owner_identity("agent-1", "Manager", TEAM, TEAM_ARCHITECT_AGENT_TYPE)
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     rec = mgr2.execution_state.terminalization_records["t_obj_1"]
     assert TerminalEffect.OBJECTIVE_REVIEW in rec.completed_effects
 
@@ -1102,7 +1100,7 @@ def test_f11_objective_review_completion_mark_persisted_before_archive_write(
         obj.event_log = obj.event_log[-200:]
         return True
 
-    stored_before = mgr2.get_objective(objective_id)
+    stored_before = mgr2.objective_coordinator.get_objective(objective_id)
     assert stored_before is not None
     updated_obj = mgr2.objective_repository.change_objective(
         objective_id,
@@ -1112,13 +1110,13 @@ def test_f11_objective_review_completion_mark_persisted_before_archive_write(
     assert updated_obj is not None
 
     review_calls = {"count": 0}
-    orig_review = mgr2.review_objective_after_task_terminal
+    orig_review = mgr2.objective_coordinator.review_objective_after_task_terminal
 
     def _count_review(*a: Any, **k: Any) -> Any:
         review_calls["count"] += 1
         return orig_review(*a, **k)
 
-    monkeypatch.setattr(mgr2, "review_objective_after_task_terminal", _count_review)
+    monkeypatch.setattr(mgr2.objective_coordinator, "review_objective_after_task_terminal", _count_review)
     mgr2.finish_pending_terminalizations(now_ts=_utc(300), spaced_pass=False)
     assert review_calls["count"] == 0
     assert mgr2.get_task_info("t_obj_1") is None
@@ -1178,7 +1176,7 @@ async def test_f14_retried_failure_reply_preserves_provider_limit_failure(
 
     # Simulate restart and sweep retry: retried reply MUST still carry provider_limited failure!
     mgr2 = _make_manager(db, owner_id="agent_a")
-    assert mgr2.restore_runtime_state() is not None
+    assert mgr2.runtime_snapshot_coordinator.restore_runtime_state() is not None
     agent2 = _fake_agent(mgr2, agent_id="agent_a")
     agent2._send_task_error_response = _flaky_send
 
@@ -1485,7 +1483,7 @@ async def test_c17_late_custody_confirmed_between_awaiting_timeout_and_archive_e
         awaiting_custody_since=_utc(0),
     )
     info_mid.protocol1_origin = "system_work"
-    mgr._persist_runtime_state()
+    mgr.runtime_snapshot_coordinator._persist_runtime_state()
 
     history_should_fail = {"flag": True}
     orig_append_history = mgr.append_history_entry
@@ -1689,7 +1687,7 @@ async def test_c19_pr277_confirm_callbacks_and_release_reason_coexist_with_c17_t
         awaiting_custody_since=_utc(0),
     )
     info_live.protocol1_origin = "system_work"
-    mgr._persist_runtime_state()
+    mgr.runtime_snapshot_coordinator._persist_runtime_state()
 
     # 2. Terminal awaiting task that times out and archives before late custody.confirmed arrives.
     _add_task(

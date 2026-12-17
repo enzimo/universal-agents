@@ -21,7 +21,7 @@ import logging
 import sqlite3
 from typing import List, Optional, Protocol
 
-from .backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
+from ua_kernel.storage_backends import STORAGE_BACKEND_POSTGRES, STORAGE_BACKEND_SQLITE
 
 from custom_messages.enums import AfterActionReportReviewBatchStatus, AfterActionReportReviewStatus
 from custom_messages.records.reviews import AfterActionReportReviewBatchRecord, AfterActionReportReviewRecord

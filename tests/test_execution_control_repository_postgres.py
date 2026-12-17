@@ -29,7 +29,7 @@ import pytest
 
 from custom_messages.contracts.access_v2 import ChangeApprovalMode
 from custom_messages.contracts.common_v1 import contract_sha256
-from runtime_hosting.execution_contracts import (
+from custom_messages.contracts.execution_v1 import (
     ArtifactKind,
     ArtifactReferenceV1,
     ArtifactStorageBackend,

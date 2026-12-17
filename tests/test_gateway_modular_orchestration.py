@@ -13,7 +13,7 @@ from assistant_gateway.application.private_resources import (
     PRIVATE_ACTION_UPDATE,
     RESOURCE_OBJECTIVE,
 )
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from custom_messages.contracts.credentials_v1 import SecureCredentialCollectionRequest
@@ -322,7 +322,7 @@ async def test_f8_poll_session_retires_permanently_unencodable_and_missing_sessi
 ) -> None:
     """F8 / FA-3 / DI-3: poll_session retires unsendable wire-error or missing-session collection rows instead of looping."""
 
-    from assistant_gateway.domain.request_state import CredentialCollectionRecord
+    from ua_kernel.gateway_domain.request_state import CredentialCollectionRecord
     from tests.protocol1_work_support import attach_gateway_protocol1_work
 
     config = _config(tmp_path)

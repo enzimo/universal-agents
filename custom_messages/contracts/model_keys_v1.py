@@ -3,7 +3,7 @@
 Keys live in the broker's credential store, one per endpoint address
 (``custom_messages.endpoints``). Processes that make model calls ask the
 broker for the key of the address they call (routes in
-``secure_tool_broker.defaults``) (``ModelKeyLookupV1`` ->
+``ua_kernel.broker_defaults``) (``ModelKeyLookupV1`` ->
 ``ModelKeyReplyV1``) and tell it which source they use and when a provider
 rejected a key (``ModelKeyReportV1``), naming environment variables but
 never holding their values. The gateway reads what the broker knows

@@ -84,8 +84,18 @@ async def test_a_team_event_reaches_every_agent_the_process_runs(tmp_path: Path)
             hosted = _hosted(agent.id)
             hosted.agent = agent
             process.agents[agent.id] = hosted
-        event = SimpleNamespace(frame=SimpleNamespace(kind="skills.changed"), raw={"body": body},
-                                session=SimpleNamespace(agent_role="lead", team=TEAM_ID, agent="agent_team_architect"))
+        from custom_messages.wire.frame import ReplayKey, VerifiedFrame, body_model
+
+        event = VerifiedFrame(
+            frame=SimpleNamespace(kind="skills.changed"),  # type: ignore[arg-type]
+            body=body_model("skills.changed")[0].validate_python(body),
+            raw={"body": body},
+            certificate=None,
+            authority=None,
+            session=SimpleNamespace(agent_role="lead", team=TEAM_ID, agent="agent_team_architect"),  # type: ignore[arg-type]
+            replay_key=ReplayKey(installation="inst", runtime="lead", membership_epoch=1, message_id="ev-1"),
+            frame_digest="0" * 64,
+        )
 
         assert await process._event(event) == {}
 

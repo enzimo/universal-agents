@@ -102,10 +102,10 @@ class CommandOnce:
 
         outcome = CommandOutcome(
             team_id=team_id,
-            retry_key=str(verified.raw["idempotency_key"]),
+            retry_key=verified.frame.idempotency_key,
             person_id=person_id,
             kind=verified.frame.kind,
-            body_digest=str(verified.raw["body_digest"]),
+            body_digest=verified.frame.body_digest,
             now=clock(),
             reply_for=reply_for,
             logger=logger,

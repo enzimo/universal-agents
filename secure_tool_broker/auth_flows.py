@@ -51,7 +51,7 @@ from secure_tool_broker.google_workspace import (
     store_person_client,
     store_person_token,
 )
-from secure_tool_broker.redaction import redact_text
+from ua_kernel.redaction import redact_text
 from secure_tool_broker.sign_in_pages import (
     SIGN_IN_PAGE_SECONDS,
     auth_link_html,
@@ -61,7 +61,7 @@ from secure_tool_broker.sign_in_pages import (
 from secure_tool_broker.model_key_page import ModelKeyFlow, PersonalModelKeyFlow
 from secure_tool_broker.team_export_page import TeamExportFlow
 from secure_tool_broker.x_sign_in import XTeamClientFlow, XWebSignInFlow
-from secure_tools.auth_methods import TEAM_CLIENT_METHOD, X_SIGN_IN_PROVIDER, sign_in_command
+from ua_kernel.auth_methods import TEAM_CLIENT_METHOD, X_SIGN_IN_PROVIDER, sign_in_command
 from secure_tools.providers import ToolResult
 
 

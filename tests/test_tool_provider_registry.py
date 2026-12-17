@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from custom_agents.agent_catalog import load_agent_catalog
-from custom_tools.provider_contract import tool_name
+from ua_kernel.provider_contract import tool_name
 from custom_tools.registry import ALL_PROVIDER_TOOLS, TOOL_PROVIDERS
 
 
@@ -54,7 +54,7 @@ def test_tool_providers_have_unique_names_and_tool_ownership() -> None:
 
 def test_provider_rejects_module_with_multiple_operations():
     from custom_tools import exa_tools
-    from custom_tools.provider_contract import ToolProvider
+    from ua_kernel.provider_contract import ToolProvider
 
     with pytest.raises(ValueError, match="concrete Strands operations"):
         ToolProvider("ambiguous", (exa_tools,))

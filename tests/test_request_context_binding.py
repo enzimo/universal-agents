@@ -90,13 +90,13 @@ from custom_messages.wire.authority_bindings import AuthorityTokenRecord
 from custom_messages.wire.encoding import format_timestamp
 from custom_messages.wire.frame import FrameRefused, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
-from custom_transport.protocol1.durable_receiver import (
+from protocol1_durable.durable_outbox import Protocol1DurableOutbox, sign_durable_frame
+from protocol1_durable.durable_receiver import (
     DeferDelivery,
     DeliveryRefused,
     DurableDelivery,
 )
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from storage.config import SqliteStorageSettings, StorageSettings, resolve_storage_settings
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
 from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
@@ -2077,6 +2077,7 @@ def test_scheduler_sign_or_refuse_checks_and_binds_root_task_id_across_branches(
             "request_id": f"req_{schedule_id}_{root_task_id or 'omit'}",
             "schedule_id": schedule_id,
             "claim_token": claim_token,
+            "conversation_id": "conv_sched_bind",
             "scheduled_job_id": scheduled_job_id or schedule_id,
         }
         if root_task_id is not None:
@@ -2985,7 +2986,7 @@ async def test_f1_copy_first_outbox_refusal_closes_custody_and_publishes_edge_fa
 ) -> None:
     """F1: real Protocol1DurableOutbox copy+primary (distinct message_ids) refused by lead closes custody and emits edge task.result."""
     from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
-    from custom_transport.protocol1.durable_receiver import (
+    from protocol1_durable.durable_receiver import (
         _delivery_refused_audience,
         _delivery_refused_body,
     )
@@ -3197,7 +3198,7 @@ async def test_f4_agent_sent_top_level_refusal_notifies_team_services_and_upgrad
 ) -> None:
     """F4: agent-sent top-level task.request refusal notifies team_services; converted deferred request is refused with plain reply."""
     from access_control.ownership import _message_context_id
-    from custom_transport.protocol1.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
+    from protocol1_durable.durable_receiver import DurableConsumerSpec, Protocol1DurableReceiver
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock)
@@ -3432,7 +3433,7 @@ async def test_f5_gateway_autonomous_cron_schedule_run_origin_admitted_and_tampe
 ) -> None:
     """F5: gateway-signed autonomous cron submission (origin='schedule_run') uses task_request_access and is admitted; tampered text is refused."""
     from access_control.authority_verifier import AuthorityTokenVerifier, set_process_verifier
-    from assistant_gateway.domain.sessions import SessionRecord
+    from ua_kernel.gateway_domain.sessions import SessionRecord
 
     clock = _FakeClock()
     trust, gw_id, lead_id, _nc, _gw_live, _lead_live = _build_trust_and_hosts(tmp_path, clock)

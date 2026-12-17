@@ -1,7 +1,7 @@
 """Requests and replies of the broker's team transfer routes (operator caller only).
 
 The operator's command sends the transfer's encryption subkey (derived from
-the passphrase, ``team_transfer.crypto``), never the passphrase itself. The
+the passphrase, ``ua_kernel.transfer.crypto``), never the passphrase itself. The
 broker encrypts the records as a ``SectionDocumentV1`` of the
 ``broker_credentials`` section, so the transfer file stays uniform, and
 decrypts them again on import. Replies carry ciphertext, counts and record
@@ -25,7 +25,7 @@ from secure_tool_broker.credential_transfer import (
     renamed_credential_owners,
     upgrade_v2_to_v3,
 )
-from secure_tool_broker.defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
+from ua_kernel.broker_defaults import CREDENTIAL_TRANSFER_EXPORT_ROUTE, CREDENTIAL_TRANSFER_IMPORT_ROUTE
 from team_transfer.sections import SECTION_UPGRADES
 
 BROKER_CREDENTIALS_SECTION = "broker_credentials"
@@ -56,7 +56,7 @@ class CredentialExportResultV1(_Model):
 
 class CredentialImportRequestV1(_Model):
     team_id: str = Field(min_length=1, max_length=120)
-    # The export's team id when the import gave the team a new one (``team_transfer.team_ids``):
+    # The export's team id when the import gave the team a new one (``ua_kernel.team_ids``):
     # the export's team-owned records are then stored under ``team_id``. None: the export's is ``team_id``.
     source_team_id: str | None = Field(default=None, min_length=1, max_length=240)
     encryption_key_b64: str = Field(min_length=1, max_length=200, repr=False)
@@ -75,14 +75,14 @@ def _key(encoded: str) -> bytes:
 
 
 def encrypt_records(request: CredentialExportRequestV1, records: list[dict[str, Any]]) -> CredentialExportResultV1:
-    from team_transfer.crypto import canonical_json, encrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import canonical_json, encrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
 
     document = SectionDocumentV1(
         section=BROKER_CREDENTIALS_SECTION, schema_version=BROKER_CREDENTIALS_SCHEMA_VERSION, records=records
     )
     ciphertext = encrypt_with_key(canonical_json(document.model_dump(mode="json")), _key(request.encryption_key_b64))
-    from team_transfer.container import MAX_MEMBER_BYTES
+    from ua_kernel.transfer.container import MAX_MEMBER_BYTES
 
     if len(ciphertext) > MAX_MEMBER_BYTES:
         raise ValueError("credential transfer exceeds the archive member limit")
@@ -97,10 +97,10 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
     the team id the import gave the team (``renamed_credential_owners``).
     """
 
-    from team_transfer.crypto import decrypt_with_key
-    from team_transfer.format import SectionDocumentV1
+    from ua_kernel.transfer.crypto import decrypt_with_key
+    from ua_kernel.transfer.format import SectionDocumentV1
     from team_transfer.sections import upgrade_records
-    from team_transfer.team_ids import TeamIds
+    from ua_kernel.team_ids import TeamIds
 
     plaintext = decrypt_with_key(base64.b64decode(request.ciphertext_b64, validate=True), _key(request.encryption_key_b64))
     document = SectionDocumentV1.model_validate_json(plaintext)
@@ -114,7 +114,7 @@ def decrypt_records(request: CredentialImportRequestV1) -> list[dict[str, Any]]:
 
 
 async def _payload(request: web.Request) -> Any:
-    from team_transfer.container import MAX_MEMBER_BYTES
+    from ua_kernel.transfer.container import MAX_MEMBER_BYTES
 
     try:
         # Only these operator routes accept a transfer-sized request. Ordinary

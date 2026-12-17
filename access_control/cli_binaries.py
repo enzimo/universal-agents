@@ -15,7 +15,7 @@ folder agents can write. Two trusted callers use this module:
   and checks the copy's digest, so a program an agent swapped after the
   approval never runs.
 
-Files are always opened with ``access_control.safe_open``: from the workspaces
+Files are always opened with ``ua_kernel.safe_open``: from the workspaces
 root one component at a time, never through a link, one-link regular files
 only.
 """
@@ -38,8 +38,8 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
-from access_control import safe_open
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel import safe_open
+from ua_kernel.instance_layout import InstanceLayout
 
 logger = logging.getLogger(__name__)
 

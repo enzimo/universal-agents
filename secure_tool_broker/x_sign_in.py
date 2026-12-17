@@ -44,7 +44,7 @@ from urllib import request as urllib_request
 
 from pydantic import ValidationError
 
-from access_control.people import is_administrator
+from ua_kernel.person_roles import is_administrator
 from secure_tool_broker.auth_models import AuthStatus
 from secure_tool_broker.auth_pages import (
     SECRET_INPUT_TOGGLE_SCRIPT,
@@ -60,7 +60,12 @@ from secure_tool_broker.credential_state import credential_owner_context
 from secure_tool_broker.credential_state_store import read_credential_state, write_credential_state
 from secure_tool_broker.xurl_executor import OAuthCredentials
 from secure_tool_broker.sign_in_pages import auth_link_html, session_status_payload, sign_in_wait_script
-from secure_tools.auth_methods import SIGN_IN_TOOLS, TEAM_CLIENT_METHOD, X_SIGN_IN_PROVIDER, team_client_command
+from ua_kernel.auth_methods import (
+    SIGN_IN_TOOLS,
+    TEAM_CLIENT_METHOD,
+    X_SIGN_IN_PROVIDER,
+    team_client_command,
+)
 from secure_tools.providers import ToolResult
 
 LOGGER = logging.getLogger(__name__)

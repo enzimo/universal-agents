@@ -6,7 +6,7 @@ for the person (owner's decision 2026-09-28). The agent side
 (``tool_setup.status``, ``procedure:tool_setup`` in the tool catalog) reports
 what only the broker knows, per tool:
 
-- ``sign_in``: for tools a person signs in to (``secure_tools.auth_methods``),
+- ``sign_in``: for tools a person signs in to (``ua_kernel.auth_methods``),
   whether the person signed in: ``signed_in`` (with the account name when
   the broker knows it), ``missing``, or ``unknown`` when the check failed;
 - ``link``: for tools that use a linked credential, whether the person's own
@@ -40,7 +40,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from secure_tool_broker.credential_catalog import linked_credential_state
 from secure_tool_broker.credential_state import credential_owner_context
-from secure_tools.auth_methods import X_SIGN_IN_PROVIDER, ToolSignIn, tool_sign_in
+from ua_kernel.auth_methods import X_SIGN_IN_PROVIDER, ToolSignIn, tool_sign_in
 from secure_tools.providers import ToolContext
 from access_control.tool_setup_states import SOURCE_SETUP_CHECK, ToolSetupStates, safely, verdict_from_status
 

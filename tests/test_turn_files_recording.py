@@ -82,9 +82,9 @@ from custom_messages.enums import (
 from custom_tools.providers.diagnostics import get_recovery_context
 from custom_tools.providers.heartbeat import get_task_history_window
 from custom_transport.protocol1.blob_errors import BlobNotFound
-from custom_transport.protocol1.durable_receiver import DeliveryRefused
+from protocol1_durable.durable_receiver import DeliveryRefused
 from custom_transport.protocol1.work_blobs import encode_protocol1_attachment
-from runtime_settings.instance_layout import InstanceLayout
+from ua_kernel.instance_layout import InstanceLayout
 from tests.broker_access_support import (
     forget_task_context_keys,
     signed_task_token,
@@ -269,7 +269,7 @@ def _restarted(agent, tmp_path: Path) -> tuple[TaskManager, ConversationStore]:
 
     manager = TaskManager(db_path=agent.task_manager._db_path)
     manager.set_owner_identity("lead", "Lead", TEAM, "TeamArchitect")
-    assert manager.restore_runtime_state() is not None
+    assert manager.runtime_snapshot_coordinator.restore_runtime_state() is not None
     store = ConversationStore(agent.task_manager._db_path, artifacts_dir=tmp_path / "conversation_artifacts")
     return manager, store
 
@@ -716,7 +716,7 @@ async def test_history_views_name_kept_files_without_where_their_bytes_are(
     window = await asyncio.to_thread(get_task_history_window._tool_func, task_id=TASK, limit=100)
     await lead.task_manager.operations_runtime.run(lead.task_manager.set_task_plan, TASK, "Read both pages.")
     recovery = await lead.task_manager.operations_runtime.run(
-        lead.task_manager.start_isolated_recovery_task,
+        lead.task_manager.plan_coordinator.start_isolated_recovery_task,
         TASK,
         failure_type="delegated_specialist_timeout",
         failure_summary="A step timed out.",

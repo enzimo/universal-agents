@@ -26,7 +26,7 @@ import pytest
 import yaml
 
 from assistant_gateway.channel_bridge import ChannelBridge
-from assistant_gateway.config import GatewayInstanceConfig
+from runtime_settings.instance_config import GatewayInstanceConfig
 from assistant_gateway.gateway import UserGateway
 from assistant_gateway.store import GatewayStateStore
 from assistant_gateway.translation import ChannelInboundMessage
@@ -38,8 +38,8 @@ from custom_messages.contracts.task_v1 import Task, TaskAnswer
 from custom_messages.enums import MessageMetaType, ScheduleManagementClass
 from storage.config import StorageSettings, resolve_storage_settings
 from storage.gateway_state_repository import create_gateway_state_repository
-from team_transfer.container import TransferReader
-from team_transfer.crypto import new_key_derivation
+from ua_kernel.transfer.container import TransferReader
+from ua_kernel.transfer.crypto import new_key_derivation
 from team_transfer.people import PeopleSection
 from team_transfer.schedules import SchedulesSection
 from team_transfer.service import export_source, export_team, import_team

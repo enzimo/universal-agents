@@ -23,7 +23,7 @@ from runtime_settings.common import (
     TELEGRAM_MANAGER_OFFLINE_POLICY_NOTIFY,
     TELEGRAM_MANAGER_OFFLINE_POLICY_PAUSE_POLLING,
 )
-from runtime_settings.model_request_options import (
+from ua_kernel.model_request_options import (
     LITELLM_API_MODES,
     REASONING_SUMMARY_VALUES,
     normalize_litellm_api_mode,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         GatewayApplicationResponse,
         GatewayDeliveryEvent,
     )
-    from assistant_gateway.config import (
+    from runtime_settings.instance_config import (
         GatewayInstanceConfig,
     )
     from assistant_gateway.onboarding_engine import (
@@ -56,9 +56,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "BrokerMCPConfig": ("secure_tool_broker.mcp_config", "BrokerMCPConfig"),
     "ChannelBridge": ("assistant_gateway.channel_bridge", "ChannelBridge"),
     "ChannelInboundMessage": ("assistant_gateway.translation", "ChannelInboundMessage"),
-    "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("secure_tool_broker.defaults", "DEFAULT_BIND_PORT"),
+    "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("ua_kernel.broker_defaults", "DEFAULT_BIND_PORT"),
     "DEFAULT_SECURE_TOOL_BROKER_INTERNAL_BASE_URL": (
-        "secure_tool_broker.defaults",
+        "ua_kernel.broker_defaults",
         "DEFAULT_INTERNAL_BASE_URL",
     ),
     "DEFAULT_UNEXPECTED_CLOSE_EXIT_GRACE_SECONDS": (
@@ -71,7 +71,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "assistant_gateway.adapter_host.composition",
         "GatewayAdapterHostRuntime",
     ),
-    "GatewayInstanceConfig": ("assistant_gateway.config", "GatewayInstanceConfig"),
+    "GatewayInstanceConfig": ("runtime_settings.instance_config", "GatewayInstanceConfig"),
     "HEARTBEAT_DEFAULTS": ("default_values", "HEARTBEAT_DEFAULTS"),
     "INTERACTIVE_APP_DEFAULTS": ("default_values", "INTERACTIVE_APP_DEFAULTS"),
     "InteractiveAppManager": ("assistant_gateway.interactive_apps", "InteractiveAppManager"),
@@ -82,7 +82,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "NatsGatewayManagerRuntime",
     ),
     "OnboardingReport": ("assistant_gateway.onboarding_reconciliation", "OnboardingReport"),
-    "SECRETS_SOURCE_ENVIRONMENT": ("runtime_settings.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
+    "SECRETS_SOURCE_ENVIRONMENT": ("ua_kernel.secrets_source", "SECRETS_SOURCE_ENVIRONMENT"),
     "UnexpectedCloseSignal": ("custom_transport.unexpected_close", "UnexpectedCloseSignal"),
     "UserGateway": ("assistant_gateway.gateway", "UserGateway"),
     "apply_onboarding_template": ("assistant_gateway.onboarding_engine", "apply_onboarding_template"),
@@ -126,15 +126,15 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "diff_config_paths": ("assistant_gateway.onboarding_reconciliation", "diff_config_paths"),
     "diff_env_keys": ("assistant_gateway.onboarding_reconciliation", "diff_env_keys"),
     "ensure_instance_sealbox_material": (
-        "assistant_gateway.instance_secrets",
+        "secure_tool_broker.sealbox_runtime",
         "ensure_instance_sealbox_material",
     ),
     "ensure_internal_credential_env_file": (
-        "assistant_gateway.instance_secrets",
+        "runtime_settings.instance_secrets",
         "ensure_internal_credential_env_file",
     ),
     "environment_secret_values": (
-        "assistant_gateway.instance_secrets",
+        "runtime_settings.instance_secrets",
         "environment_secret_values",
     ),
     "exec_or_run_telemetry_serve": (
@@ -146,7 +146,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "inject_collector_postgres_dsn",
     ),
     "inspect_instance_config_version": (
-        "assistant_gateway.config",
+        "runtime_settings.instance_config",
         "inspect_instance_config_version",
     ),
     "inspect_memory_graph_embedding_profile": (
@@ -162,12 +162,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "assistant_gateway.onboarding_web.settings_import",
         "looks_like_instance_config",
     ),
-    "manager_durable_scope_id": ("custom_agents.durable_owner_scope", "manager_durable_scope_id"),
+    "manager_durable_scope_id": ("ua_kernel.durable_owner_scope", "manager_durable_scope_id"),
     "materialize_secret_file_envs": ("env_secrets", "materialize_secret_file_envs"),
     "merge_env_file": ("internal_credentials", "merge_env_file"),
-    "migrate_instance_config_file": ("assistant_gateway.config", "migrate_instance_config_file"),
-    "missing_secrets": ("assistant_gateway.instance_secrets", "missing_secrets"),
-    "missing_secrets_text": ("assistant_gateway.instance_secrets", "missing_secrets_text"),
+    "migrate_instance_config_file": ("runtime_settings.instance_config", "migrate_instance_config_file"),
+    "missing_secrets": ("runtime_settings.instance_secrets", "missing_secrets"),
+    "missing_secrets_text": ("runtime_settings.instance_secrets", "missing_secrets_text"),
     "onboarding_report_detail_path": (
         "assistant_gateway.onboarding_reconciliation",
         "onboarding_report_detail_path",
@@ -192,7 +192,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
         "resolve_sealbox_runtime_config",
     ),
     "resolve_secure_tool_broker_internal_base_url": (
-        "secure_tool_broker.defaults",
+        "ua_kernel.broker_defaults",
         "resolve_secure_tool_broker_internal_base_url",
     ),
     "resolve_telemetry_binary": ("activity_collector.binary", "resolve_telemetry_binary"),
@@ -4704,8 +4704,10 @@ def _run_telemetry_cli(
     telemetry_args: list[str] | None = None,
 ) -> int:
     """Invoke the Rust ``ua-telemetry`` operator CLI with config-derived target flags (no CLI secrets)."""
-    from runtime_settings.telemetry import ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV
-    from storage.backends import STORAGE_BACKEND_POSTGRES
+    from ua_kernel.storage_backends import (
+        ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
+        STORAGE_BACKEND_POSTGRES,
+    )
 
     remaining = list(telemetry_args or [])
     if remaining and remaining[0] == "--":
@@ -5698,7 +5700,7 @@ def _approve_existing_command(args: argparse.Namespace, config: Any) -> None:
     from datetime import datetime, timezone
 
     from access_control.operator_commands import person_for
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.access_setup import MembershipRoles
     from mcp_control.registry import MCPConnectionRecordV1
     from runtime_settings.approval_cutover import old_approval_records, reapprove
@@ -5795,7 +5797,7 @@ def _confirming_administrator(args: argparse.Namespace, config: Any) -> str:
     """The person id of ``--by`` (default: the instance's user); refuses anyone but an active administrator."""
 
     from access_control.operator_commands import OperatorCommandError, person_for
-    from access_control.people import is_administrator
+    from ua_kernel.person_roles import is_administrator
     from assistant_gateway.access_setup import MembershipRoles
 
     try:
@@ -6248,7 +6250,7 @@ def _storage_compact(args: argparse.Namespace) -> None:
     """Compact configured SQLite instance databases safely from the operator CLI."""
 
     from runtime_hosting.process_run import ProcessRunBusy, acquire_process_run
-    from storage.backends import STORAGE_BACKEND_SQLITE
+    from ua_kernel.storage_backends import STORAGE_BACKEND_SQLITE
     from storage.sqlite_connection import compact_sqlite_database
 
     config_path = _ensure_instance_config_ready(args.config)
@@ -6368,7 +6370,7 @@ def _read_external_setup_layout_and_partitions(config_arg: str) -> tuple[Any, in
     """Read instance layout and partition count without mutating an unmigrated 0.9 instance_config.yaml (F5-02)."""
 
     from default_values import TRANSPORT_DEFAULTS
-    from runtime_settings.instance_layout import InstanceLayout
+    from ua_kernel.instance_layout import InstanceLayout
 
     config_path = Path(config_arg).expanduser().resolve()
     if not config_path.exists():
@@ -6456,7 +6458,7 @@ def _hosts_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         REMOTE_HOSTS_INACTIVE_MESSAGE,
         remote_hosts_active,
     )
@@ -6495,7 +6497,7 @@ def _federation_cli_command(args: argparse.Namespace) -> None:
     import json as _json
     from datetime import datetime, timezone
 
-    from runtime_settings.protocol_features import (
+    from ua_kernel.protocol_features import (
         FEDERATION_INACTIVE_MESSAGE,
         federation_active,
     )
