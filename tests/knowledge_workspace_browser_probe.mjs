@@ -724,7 +724,33 @@ async function main() {
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-width")), "wide");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-color-mode")), "light");
     assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-sidebar")), "on");
+
+    // Per-heading 'Ask' button stays hidden at rest (opacity 0), reveals on heading hover and keyboard focus.
+    await page.mouse.move(10, 10);
+    const headingAskBtn = page.locator('[data-testid="section-ask-btn-shipping-software"]');
+    await headingAskBtn.waitFor({ state: "attached" });
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) === 0;
+    });
     await saveShot(page, "01-wide-default.png");
+
+    await page.locator('[data-testid="article-body"] h2[data-heading-slug="shipping-software"]').hover();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) >= 0.95;
+    });
+    await page.mouse.move(10, 10);
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && parseFloat(getComputedStyle(btn).opacity) === 0;
+    });
+    await headingAskBtn.focus();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('[data-testid="section-ask-btn-shipping-software"]');
+      return btn && document.activeElement === btn && parseFloat(getComputedStyle(btn).opacity) >= 0.95;
+    });
+    await headingAskBtn.evaluate(el => el.blur());
 
     // Keyboard shortcuts: W cycles Wide -> Full, [ hides sidebar, and typing in an input does NOT trigger shortcuts.
     await page.keyboard.press("w");
@@ -847,7 +873,17 @@ async function main() {
       "Expected Reliability targets section marked in context",
     );
 
-    // Open 'What's sent' preview and verify exact JSON knowledge_view contents.
+    // Open 'What's sent' preview and verify exact JSON knowledge_view contents (and clean demo-style block labels).
+    const blocksChipText = await page.locator('[data-testid="ask-chip-blocks"]').innerText();
+    assert.ok(
+      !blocksChipText.includes("\\le") && !blocksChipText.includes("\\text") && !blocksChipText.includes("_{"),
+      `Expected no raw LaTeX in In view chip, got: ${blocksChipText}`,
+    );
+    assert.ok(
+      blocksChipText.includes("p99 ≤ 120 ms"),
+      `Expected humanized inline math in In view chip, got: ${blocksChipText}`,
+    );
+
     await page.click('[data-testid="ask-whats-sent-btn"]');
     await page.waitForSelector('[data-testid="ask-whats-sent-preview"]');
     const previewJson = JSON.parse(await page.locator('[data-testid="ask-whats-sent-preview"]').innerText());
@@ -856,6 +892,25 @@ async function main() {
     assert.equal(previewJson.section_slug, "reliability-targets");
     assert.equal(previewJson.section_heading, "Reliability targets");
     assert.ok(Array.isArray(previewJson.blocks_in_view) && previewJson.blocks_in_view.length > 0);
+    const sentBlockLabels = previewJson.blocks_in_view.map(b => b.label);
+    for (const lbl of sentBlockLabels) {
+      assert.ok(
+        !lbl.includes("\\le") && !lbl.includes("\\text") && !lbl.includes("_{"),
+        `Expected no raw LaTeX in knowledge_view block label, got: ${lbl}`,
+      );
+    }
+    assert.ok(
+      sentBlockLabels.includes("Equation (1)"),
+      `Expected 'Equation (1)' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
+    assert.ok(
+      sentBlockLabels.includes("Diagram"),
+      `Expected 'Diagram' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
+    assert.ok(
+      sentBlockLabels.includes("Code"),
+      `Expected 'Code' in blocks_in_view, got: ${JSON.stringify(sentBlockLabels)}`,
+    );
     assert.equal(previewJson.selection?.text, "API latency stays within");
     await saveShot(page, "05-ask-window-selection-preview.png");
     await page.click('[data-testid="ask-whats-sent-btn"]');
@@ -921,8 +976,26 @@ async function main() {
     assert.equal(sentAskBodies[0].knowledge_view?.section_slug, "reliability-targets");
     assert.equal(sentAskBodies[0].knowledge_view?.selection?.text, "API latency stays within");
 
-    // Click citation chip in reply -> scrolls to cited passage and flashes it.
-    const citationChip = page.locator('[data-testid="ask-citation-chip"]').first();
+    // Verify reply cites using TeamLead's page-qualified /knowledge?space=...&page=...#slug form (C50)
+    // and clicking the current-page citation chip scrolls to and flashes the cited passage.
+    const replyHrefs = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-testid="ask-msg-assistant"] .kb-ask-msg-html a')).map(a =>
+        a.getAttribute("href") || "",
+      ),
+    );
+    assert.ok(
+      replyHrefs.includes("/knowledge?space=team&page=home#reliability-targets"),
+      `Expected page-qualified current-page citation link in Ask reply, got: ${JSON.stringify(replyHrefs)}`,
+    );
+    assert.ok(
+      replyHrefs.every(href => !href.startsWith("#")),
+      `Ask reply must not use bare '#...' citations when exercising TeamLead format, got: ${JSON.stringify(replyHrefs)}`,
+    );
+    assert.ok(
+      (await page.locator('[data-testid="ask-citation-chip"][data-citation-kind="other_page"]').count()) >= 1,
+      "Expected an other-page citation chip from page-qualified link",
+    );
+    const citationChip = page.locator('[data-testid="ask-citation-chip"][data-citation-kind="current_page"]').first();
     await citationChip.waitFor();
     await page.evaluate(() => window.scrollTo(0, 0));
     await citationChip.click();

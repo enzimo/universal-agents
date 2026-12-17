@@ -950,36 +950,77 @@ def _approval(on: bool) -> dict[str, Any]:
     }
 
 
+_ASK_WIRE_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "knowledge_ask_wire.json"
+_ASK_WIRE_FIXTURE = json.loads(_ASK_WIRE_FIXTURE_PATH.read_text(encoding="utf-8"))
+_ASK_STORED_REPLY_TEMPLATE = str(_ASK_WIRE_FIXTURE["stored_reply_with_citation"]["content"])
+
+
+def _knowledge_citation_href(space: str, slug: str, section_slug: str) -> str:
+    return (
+        f"/knowledge?space={urllib_parse.quote(space, safe='')}"
+        f"&page={urllib_parse.quote(slug, safe='')}"
+        f"#{urllib_parse.quote(section_slug, safe='')}"
+    )
+
+
 def _build_ask_reply_text(
     message: str,
     view: KnowledgeView | None,
     *,
     created_proposal: dict[str, Any] | None,
 ) -> str:
-    """Build a realistic TeamLead Ask reply with current-page citation links."""
+    """Build a realistic TeamLead Ask reply using the shared wire fixture's page-qualified citation format."""
     if view is None:
         return f'Received your question: "{message}". Share your view if you want me to cite a specific section.'
+    space, slug = view.page.split("/", 1)
     sec_label = view.section_heading or "Overview"
     sec_slug = view.section_slug or "overview"
-    parts = [f"Looking at **[{sec_label}](#{sec_slug})** on `{view.page}` (r{view.revision}):"]
+    section_href = _knowledge_citation_href(space, slug, sec_slug)
+    if (space, slug) == ("team", "release-process"):
+        other_label, other_space, other_slug, other_sec = (
+            "On-call handbook",
+            "team",
+            "on-call-handbook",
+            "overview",
+        )
+    else:
+        other_label, other_space, other_slug, other_sec = (
+            "Release process",
+            "team",
+            "release-process",
+            "steps",
+        )
+    other_href = _knowledge_citation_href(other_space, other_slug, other_sec)
+    excerpt = (
+        view.selection.text[:140]
+        if view.selection is not None
+        else (view.blocks_in_view[0].label if view.blocks_in_view else sec_label)
+    )
+    # Reuse the tracked wire fixture's stored_reply_with_citation phrasing so the browser
+    # probe exercises the exact page-qualified link format TeamLead is told to send (C14, C50).
+    base_reply = (
+        _ASK_STORED_REPLY_TEMPLATE.replace(
+            "[Rollback steps](/knowledge?space=team&page=release-process#rollback-steps)",
+            f"[{sec_label}]({section_href})",
+        )
+        .replace("Run the rollback playbook before reopening writes.", excerpt)
+        .replace(
+            "[Escalation](/knowledge?space=team&page=oncall-guide#escalation)",
+            f"[{other_label}]({other_href})",
+        )
+    )
+    parts = [base_reply]
     if view.selection is not None:
-        excerpt = view.selection.text[:140]
-        if view.selection.block_id:
-            parts.append(
-                f'You selected ["{excerpt}"](#{view.selection.block_id}) ({view.selection.char_count} chars).'
-            )
-        else:
-            parts.append(f'You selected "{excerpt}" ({view.selection.char_count} chars).')
+        parts.append(
+            f"Confirmed `{view.page}` (r{view.revision}, {view.selection.char_count} selected chars)."
+        )
     if created_proposal is not None:
         parts.append(
             f"I prepared a pending edit proposal (`{created_proposal['contribution_id']}`) "
-            f"for **[{sec_label}](#{sec_slug})** so you can review and publish it."
+            f"for [{sec_label}]({section_href}) so you can review and publish it."
         )
     else:
-        parts.append(
-            f"The details are covered under [{sec_label}](#{sec_slug}). "
-            "Ask me to suggest an edit if you want a pending proposal."
-        )
+        parts.append("Ask me to suggest an edit if you want a pending proposal.")
     return "\n\n".join(parts)
 
 

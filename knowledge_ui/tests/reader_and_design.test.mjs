@@ -137,6 +137,120 @@ test("reader keeps exact colons in section titles and block labels and caps both
   assert.ok(!/[\ud800-\udfff]/.test(rendered.blockLabels["b-2"].replace(/[\ud800-\udbff][\udc00-\udfff]/g, "")));
 });
 
+test("reader humanizes inline math in block labels and numbers math, figure, table, code, and diagram blocks by page order", () => {
+  // Single code and diagram blocks get 'Code' and 'Diagram'; equation/figure/table are always numbered.
+  const singleMd = [
+    "## Reliability targets",
+    "",
+    "API latency stays within $p_{99} \\le 120\\text{ ms}$, and availability follows:",
+    "",
+    "$$",
+    "\\text{SLO} = \\frac{\\text{good}}{\\text{total}}",
+    "$$",
+    "",
+    "```mermaid",
+    "graph TD",
+    "  A --> B",
+    "```",
+    "",
+    "```python",
+    "print('ok')",
+    "```",
+    "",
+    "| Name | Value |",
+    "| --- | --- |",
+    "| p99 | 120 ms |",
+    "",
+    "```ua-figure",
+    "src: data:image/png;base64,iVBORw0KGgo=",
+    "alt: Latency chart",
+    "caption: Latency over 7 days",
+    "```",
+  ].join("\n");
+
+  const single = renderMarkdownToSafeHtml(singleMd, { dompurify });
+  assert.equal(
+    single.blockLabels["b-1"],
+    "API latency stays within p99 ≤ 120 ms, and availability…",
+  );
+  assert.ok(!single.blockLabels["b-1"].includes("\\le"));
+  assert.ok(!single.blockLabels["b-1"].includes("\\text"));
+  assert.ok(!single.blockLabels["b-1"].includes("_{"));
+  assert.equal(single.blockLabels["b-2"], "Equation (1)");
+  assert.equal(single.blockLabels["b-3"], "Diagram");
+  assert.equal(single.blockLabels["b-4"], "Code");
+  assert.equal(single.blockLabels["b-5"], "Table 1");
+  assert.equal(single.blockLabels["b-6"], "Figure 1");
+
+  // Multiple blocks of each type are numbered by page order across sections.
+  const multiMd = [
+    "## First",
+    "",
+    "$$",
+    "a = 1",
+    "$$",
+    "",
+    "![First chart](data:image/png;base64,iVBORw0KGgo=)",
+    "",
+    "```mermaid",
+    "graph LR",
+    "  A --> B",
+    "```",
+    "",
+    "```bash",
+    "echo one",
+    "```",
+    "",
+    "| A | B |",
+    "| --- | --- |",
+    "| 1 | 2 |",
+    "",
+    "## Second",
+    "",
+    "$$",
+    "b = 2",
+    "$$",
+    "",
+    "```ua-figure",
+    "src: data:image/png;base64,iVBORw0KGgo=",
+    "alt: Second chart",
+    "```",
+    "",
+    "```mermaid",
+    "graph TD",
+    "  C --> D",
+    "```",
+    "",
+    "```python",
+    "print('two')",
+    "```",
+    "",
+    "```ua-comparison",
+    "columns: [Option, Speed]",
+    "rows:",
+    "  - label: Mode",
+    "    values: [Fast, High]",
+    "```",
+  ].join("\n");
+
+  const multi = renderMarkdownToSafeHtml(multiMd, { dompurify });
+  assert.deepEqual(Object.values(multi.blockLabels), [
+    "Equation (1)",
+    "Figure 1",
+    "Diagram 1",
+    "Code 1",
+    "Table 1",
+    "Equation (2)",
+    "Figure 2",
+    "Diagram 2",
+    "Code 2",
+    "Table 2",
+  ]);
+  for (const label of Object.values(multi.blockLabels)) {
+    assert.ok([...label].length <= 80);
+  }
+});
+
 test("reader renders every valid shared component fixture identically through DOMPurify and refuses every invalid/hostile fixture safely (A3, C32)", () => {
   // C32: ALLOW_ARIA_ATTR stays false globally; only aria-hidden="true" on data-vl-part="mark" survives.
   const strippedAria = sanitizeMarkdownHtml(

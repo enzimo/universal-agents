@@ -2937,9 +2937,14 @@ async def test_web_chat_ask_knowledge_view_routes_and_cross_language_fixtures(
         conversation_id = session_info["conversation_id"]
 
         # Route 1: New request using exact cross-language send_ask_request fixture shape.
+        assert set(fixture["send_ask_request"].keys()) == {
+            "session_key",
+            "client_request_id",
+            "message",
+            "knowledge_view",
+        }
         ask_body = dict(fixture["send_ask_request"])
         ask_body["session_key"] = session_key
-        ask_body["conversation_id"] = conversation_id
         resp = await client.post("/api/web-chat/chat", headers=headers, json=ask_body)
         assert resp.status == 200
         body = await resp.json()
@@ -3327,7 +3332,6 @@ async def test_web_chat_ask_fixture_enforces_real_knowledge_service_permissions(
         # 1. Bob CAN read team/release-process at revision 4; server title replaces client title.
         ok_body = dict(fixture["send_ask_request"])
         ok_body["session_key"] = session_key
-        ok_body["conversation_id"] = conversation_id
         resp_ok = await client.post("/api/web-chat/chat", headers=headers, json=ok_body)
         assert resp_ok.status == 200
         ok_json = await resp_ok.json()

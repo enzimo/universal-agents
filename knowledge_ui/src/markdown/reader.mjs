@@ -81,8 +81,110 @@ function componentBlockLabel(kind, data) {
   return formatBlockLabel(base);
 }
 
+const INLINE_MATH_SYMBOLS = Object.freeze({
+  le: "≤",
+  leq: "≤",
+  ge: "≥",
+  geq: "≥",
+  ne: "≠",
+  neq: "≠",
+  approx: "≈",
+  equiv: "≡",
+  sim: "~",
+  times: "×",
+  cdot: "·",
+  pm: "±",
+  mp: "∓",
+  to: "→",
+  rightarrow: "→",
+  leftarrow: "←",
+  Rightarrow: "⇒",
+  Leftarrow: "⇐",
+  infty: "∞",
+  sum: "∑",
+  prod: "∏",
+  alpha: "α",
+  beta: "β",
+  gamma: "γ",
+  delta: "δ",
+  epsilon: "ε",
+  theta: "θ",
+  lambda: "λ",
+  mu: "μ",
+  pi: "π",
+  sigma: "σ",
+  tau: "τ",
+  phi: "φ",
+  omega: "ω",
+  Delta: "Δ",
+  Sigma: "Σ",
+  Omega: "Ω",
+});
+
+function humanizeInlineMathForLabel(rawTex) {
+  let text = String(rawTex ?? "");
+  for (let pass = 0; pass < 2; pass += 1) {
+    text = text.replace(/\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}/g, "$1/$2");
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    text = text.replace(
+      /\\(?:text|textrm|textbf|textit|mathrm|mathbf|mathit|mathsf|mathtt|operatorname)\s*\{([^{}]*)\}/g,
+      "$1",
+    );
+  }
+  text = text.replace(/\\[,;:! ]/g, " ");
+  text = text.replace(/\\([A-Za-z]+)/g, (_full, name) =>
+    Object.prototype.hasOwnProperty.call(INLINE_MATH_SYMBOLS, name)
+      ? ` ${INLINE_MATH_SYMBOLS[name]} `
+      : " ",
+  );
+  text = text.replace(/[_^{}\\]/g, "");
+  text = text.replace(/\s+/g, " ").trim();
+  return text || "formula";
+}
+
+function isStandaloneImageInline(inlineTok) {
+  if (!inlineTok || inlineTok.type !== "inline" || !Array.isArray(inlineTok.children)) {
+    return false;
+  }
+  let imageCount = 0;
+  for (const child of inlineTok.children) {
+    if (child.type === "image") {
+      imageCount += 1;
+    } else if (
+      (child.type === "text" && !child.content.trim()) ||
+      child.type === "softbreak" ||
+      child.type === "hardbreak"
+    ) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return imageCount === 1;
+}
+
+function inlineTokenBlockLabelText(inlineTok) {
+  if (!inlineTok || !Array.isArray(inlineTok.children)) {
+    return String(inlineTok?.content ?? "").trim();
+  }
+  const parts = [];
+  for (const child of inlineTok.children) {
+    if (child.type === "text" || child.type === "code_inline") {
+      parts.push(child.content);
+    } else if (child.type === "wikilink") {
+      parts.push(child.meta?.label || child.meta?.target || child.content);
+    } else if (child.type === "math_inline") {
+      parts.push(humanizeInlineMathForLabel(child.content));
+    } else if (child.type === "softbreak" || child.type === "hardbreak") {
+      parts.push(" ");
+    }
+  }
+  return parts.join("").replace(/\s+/g, " ").trim();
+}
+
 function paragraphBlockLabel(inlineTok) {
-  const text = inlineTok && inlineTok.type === "inline" ? inlineTokenPlainText(inlineTok) : "";
+  const text = inlineTok && inlineTok.type === "inline" ? inlineTokenBlockLabelText(inlineTok) : "";
   if (!text) return "Paragraph";
   return shortenSingleLine(text, PARAGRAPH_LABEL_MAX_CHARS, "Paragraph");
 }
@@ -291,6 +393,11 @@ function renderTokensToHtml(tokens, ctx) {
   ctx.definedFootnotes = collectDefinedFootnoteIds(tokens);
   let currentSection = null;
   let blockSeq = 0;
+  let equationCount = 0;
+  let figureCount = 0;
+  let tableCount = 0;
+  const codeBlockIds = [];
+  const diagramBlockIds = [];
 
   function openSection(slug, title) {
     if (currentSection !== null) {
@@ -310,11 +417,42 @@ function renderTokensToHtml(tokens, ctx) {
     }
   }
 
-  function allocateBlockAttrs(label) {
+  function allocateBlock(label) {
     blockSeq += 1;
     const id = `b-${blockSeq}`;
     ctx.blockLabels[id] = formatBlockLabel(label);
-    return ` data-kb-block-id="${id}"`;
+    return { id, attrs: ` data-kb-block-id="${id}"` };
+  }
+
+  function allocateBlockAttrs(label) {
+    return allocateBlock(label).attrs;
+  }
+
+  function nextEquationAttrs() {
+    equationCount += 1;
+    return allocateBlockAttrs(`Equation (${equationCount})`);
+  }
+
+  function nextFigureAttrs() {
+    figureCount += 1;
+    return allocateBlockAttrs(`Figure ${figureCount}`);
+  }
+
+  function nextTableAttrs() {
+    tableCount += 1;
+    return allocateBlockAttrs(`Table ${tableCount}`);
+  }
+
+  function nextCodeAttrs() {
+    const { id, attrs } = allocateBlock("Code");
+    codeBlockIds.push(id);
+    return attrs;
+  }
+
+  function nextDiagramAttrs() {
+    const { id, attrs } = allocateBlock("Diagram");
+    diagramBlockIds.push(id);
+    return attrs;
   }
 
   let idx = 0;
@@ -343,7 +481,11 @@ function renderTokensToHtml(tokens, ctx) {
         if (!tok.hidden) {
           if (isTopLevel) {
             ensureSectionOpen();
-            parts.push(`<p${allocateBlockAttrs(paragraphBlockLabel(tokens[idx + 1]))}>`);
+            const nextInline = tokens[idx + 1];
+            const blockAttrs = isStandaloneImageInline(nextInline)
+              ? nextFigureAttrs()
+              : allocateBlockAttrs(paragraphBlockLabel(nextInline));
+            parts.push(`<p${blockAttrs}>`);
           } else {
             parts.push("<p>");
           }
@@ -427,7 +569,7 @@ function renderTokensToHtml(tokens, ctx) {
         let blockAttrs = "";
         if (isTopLevel) {
           ensureSectionOpen();
-          blockAttrs = allocateBlockAttrs("Table");
+          blockAttrs = nextTableAttrs();
         }
         parts.push(`<table${blockAttrs}>\n`);
         break;
@@ -482,14 +624,22 @@ function renderTokensToHtml(tokens, ctx) {
             renderSource: tooLarge ? "" : prepareMermaidSource(code),
             tooLarge,
           });
-          const blockAttrs = isTopLevel ? allocateBlockAttrs("Mermaid diagram") : "";
+          const blockAttrs = isTopLevel ? nextDiagramAttrs() : "";
           parts.push(`<div data-mermaid-source="${blockIndex}"${blockAttrs}></div>\n`);
         } else {
           const componentResult = tryRenderVisualComponentFence(lang, code);
           if (componentResult?.ok) {
             ctx.componentsRendered.push(componentResult.kind);
             if (isTopLevel) {
-              parts.push(`<div${allocateBlockAttrs(componentResult.label)}>${componentResult.html}</div>\n`);
+              let blockAttrs;
+              if (componentResult.kind === "figure") {
+                blockAttrs = nextFigureAttrs();
+              } else if (componentResult.kind === "comparison") {
+                blockAttrs = nextTableAttrs();
+              } else {
+                blockAttrs = allocateBlockAttrs(componentResult.label);
+              }
+              parts.push(`<div${blockAttrs}>${componentResult.html}</div>\n`);
             } else {
               parts.push(`${componentResult.html}\n`);
             }
@@ -501,9 +651,7 @@ function renderTokensToHtml(tokens, ctx) {
               notice,
             });
             const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
-            const blockAttrs = isTopLevel
-              ? allocateBlockAttrs(lang ? `Code (${lang})` : "Code block")
-              : "";
+            const blockAttrs = isTopLevel ? nextCodeAttrs() : "";
             parts.push(
               `<div data-vl-component-error="true"${blockAttrs}>` +
                 `<p data-vl-part="notice">${escapeHtml(notice)}</p>` +
@@ -512,9 +660,7 @@ function renderTokensToHtml(tokens, ctx) {
             );
           } else {
             const langAttr = lang ? ` data-code-lang="${escapeHtml(lang)}"` : "";
-            const blockAttrs = isTopLevel
-              ? allocateBlockAttrs(lang ? `Code (${lang})` : "Code block")
-              : "";
+            const blockAttrs = isTopLevel ? nextCodeAttrs() : "";
             parts.push(`<pre${langAttr}${blockAttrs}><code${langAttr}>${escapeHtml(code)}</code></pre>\n`);
           }
         }
@@ -525,7 +671,7 @@ function renderTokensToHtml(tokens, ctx) {
         let blockAttrs = "";
         if (isTopLevel) {
           ensureSectionOpen();
-          blockAttrs = allocateBlockAttrs("Code block");
+          blockAttrs = nextCodeAttrs();
         }
         parts.push(`<pre${blockAttrs}><code>${escapeHtml(code)}</code></pre>\n`);
         break;
@@ -536,7 +682,7 @@ function renderTokensToHtml(tokens, ctx) {
         if (isTopLevel) {
           ensureSectionOpen();
           parts.push(
-            `<div${allocateBlockAttrs("Math block")}><div data-math-mode="block" data-math-tex="${mathIdx}"></div></div>\n`,
+            `<div${nextEquationAttrs()}><div data-math-mode="block" data-math-tex="${mathIdx}"></div></div>\n`,
           );
         } else {
           parts.push(`<div data-math-mode="block" data-math-tex="${mathIdx}"></div>\n`);
@@ -576,6 +722,17 @@ function renderTokensToHtml(tokens, ctx) {
 
   if (currentSection !== null) {
     parts.push("</section>\n");
+  }
+
+  if (codeBlockIds.length > 1) {
+    codeBlockIds.forEach((id, i) => {
+      ctx.blockLabels[id] = formatBlockLabel(`Code ${i + 1}`);
+    });
+  }
+  if (diagramBlockIds.length > 1) {
+    diagramBlockIds.forEach((id, i) => {
+      ctx.blockLabels[id] = formatBlockLabel(`Diagram ${i + 1}`);
+    });
   }
 
   if (footnotes.length > 0) {

@@ -1,7 +1,6 @@
 {
   "send_ask_request": {
     "session_key": "web_chat:ask-session-1",
-    "conversation_id": "conv-ask-1",
     "client_request_id": "ask-req-1",
     "message": "Can you clarify the rollback steps?",
     "knowledge_view": {
