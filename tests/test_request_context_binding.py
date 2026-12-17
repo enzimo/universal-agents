@@ -1027,22 +1027,22 @@ async def test_genuine_oversized_root_request_blob_digest_round_trips_and_admits
         replied_message=replied,
     )
     ctx_id = request_context_id(gateway_task, conversation_id=CONV)
-    preview_instructions, preview_replied, blob_ref = await encode_root_request_text(
+    encoded_root = await encode_root_request_text(
         blobs,
         instructions=long_text,
         replied_message=replied,
         owner=SimpleNamespace(kind="person", id=PERSON_REF_ANN),
     )
-    assert blob_ref is not None
+    assert encoded_root.root_request_blob is not None
     body = build_task_request_body(
         task_id=gateway_task.task_id,
-        instructions=preview_instructions,
+        instructions=encoded_root.instructions,
         delivery_ref=DREF_1,
         reply_edge="web",
         target_agent_id="lead",
         conversation_id=CONV,
-        replied_message=preview_replied,
-        root_request_blob=blob_ref,
+        replied_message=encoded_root.replied_message,
+        root_request_blob=encoded_root.root_request_blob,
     )
     auth = root_task_token(
         gw_id,

@@ -3221,8 +3221,8 @@ async def test_f19_delegated_blob_offloading_respects_utf8_byte_budget_on_reques
     req_frame = [doc for subj, doc in published if ".work.agent." in subj][-1]
     req_blob_ref = req_frame["body"]["work"].get("root_request")
     assert req_blob_ref is not None
-    restored_instr, _ = await decode_root_request_blob(blob_store, req_blob_ref)  # type: ignore[arg-type]
-    assert restored_instr == heavy_utf8_text
+    restored = await decode_root_request_blob(blob_store, req_blob_ref)  # type: ignore[arg-type]
+    assert restored.instructions == heavy_utf8_text
 
     # 2. Delegated task.result (from worker back up to lead) offloads to outcome.answer.text_file blob and round-trips!
     worker_id = env["worker"]

@@ -1004,6 +1004,9 @@ def _verify_knowledge_view_selection_bounds(kv: Mapping[str, Any], kv_at: str) -
         )
 
 
+_KNOWLEDGE_VIEW_STEER_SOURCES = frozenset({"person_as_is", "person_after_timeout"})
+
+
 def _verify_knowledge_view_body_rules(
     kind: str,
     body: Mapping[str, Any],
@@ -1038,10 +1041,10 @@ def _verify_knowledge_view_body_rules(
                 at=kv_at,
             )
         action = body.get("action")
-        if isinstance(action, Mapping) and action.get("source") != "person_as_is":
+        if isinstance(action, Mapping) and action.get("source") not in _KNOWLEDGE_VIEW_STEER_SOURCES:
             raise FrameRefused(
                 "invalid_body",
-                "knowledge_view on task.steer is allowed only for person_as_is guidance",
+                "knowledge_view on task.steer is allowed only for person_as_is or person_after_timeout guidance",
                 at=kv_at,
             )
     _verify_knowledge_view_selection_bounds(kv, kv_at)

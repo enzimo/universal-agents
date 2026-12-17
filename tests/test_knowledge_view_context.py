@@ -114,6 +114,12 @@ def test_protocol_14_knowledge_view_wire_examples_verify_across_all_four_kinds()
     assert v_steer.body is not None
     assert v_steer.body.action.knowledge_view.selection.text == "error rate exceeds 1%"
 
+    timeout_steer = fixtures.example_frame("task.steer", "guidance-timeout-with-knowledge-view")
+    v_timeout = fixtures.verify(json.dumps(timeout_steer).encode(), timeout_steer)
+    assert v_timeout.body is not None
+    assert v_timeout.body.action.source == "person_after_timeout"
+    assert v_timeout.body.action.knowledge_view.selection.text == "error rate exceeds 1%"
+
     t_steer = fixtures.example_frame("tasks.steer", "with-knowledge-view")
     v_t_steer = fixtures.verify(json.dumps(t_steer).encode(), t_steer)
     assert v_t_steer.body is not None
@@ -179,6 +185,14 @@ def test_protocol_14_wire_enforces_knowledge_view_sender_and_origin_rules() -> N
     with pytest.raises(FrameRefused) as err_src:
         fixtures.verify(fixtures.resign(svc_lead_source), svc_lead_source)
     assert (err_src.value.code, err_src.value.at) == ("invalid_body", "/body/action/knowledge_view")
+
+    # C37: person_after_timeout from team_services is allowed (carries the person's message after hold expiry).
+    svc_timeout_source = json.loads(json.dumps(fixtures.example_frame("task.steer", "guidance-with-knowledge-view")))
+    svc_timeout_source["body"]["action"]["source"] = "person_after_timeout"
+    v_timeout_ok = fixtures.verify(fixtures.resign(svc_timeout_source), svc_timeout_source)
+    assert v_timeout_ok.body is not None
+    assert v_timeout_ok.body.action.source == "person_after_timeout"
+    assert decode_knowledge_view(v_timeout_ok.body.action.knowledge_view) is not None
 
 
 def test_parse_encode_and_decode_knowledge_view_round_trip_and_canonicalization() -> None:
@@ -509,3 +523,114 @@ def test_task_query_and_steering_models_carry_optional_knowledge_view() -> None:
         knowledge_view=view,
     )
     assert TaskSteering.model_validate_json(steer.model_dump_json()).knowledge_view == view
+
+
+def test_agent_decoders_decode_knowledge_view_and_enforce_origin_and_sender_guards() -> None:
+    """A4 + CG-4: agent decoders restore knowledge_view on person_request / gateway answer and block leaks."""
+
+    from dataclasses import replace
+
+    from assistant_gateway.protocol1_work import build_task_answer_body, build_task_request_body
+    from custom_agents.protocol1_work import (
+        TaskRequestBindingError,
+        decode_task_answer_envelope,
+        decode_task_request_envelope,
+    )
+
+    # 1. Inline task.request from gateway decodes knowledge_view onto Task.
+    req = fixtures.example_frame("task.request", "for-person-with-knowledge-view")
+    v_req = fixtures.verify(json.dumps(req).encode(), req)
+    decoded_req = decode_task_request_envelope(
+        v_req,
+        receiver_agent_id="lead",
+        person_resolver=lambda _pref: "user_alice",
+    )
+    assert isinstance(decoded_req.envelope.msg_content, Task)
+    assert decoded_req.envelope.msg_content.knowledge_view == decode_knowledge_view(req["body"]["knowledge_view"])
+
+    # 2. knowledge_view_override restores the view from an offloaded work.root_request blob on person_request.
+    req_no_inline = json.loads(json.dumps(req))
+    del req_no_inline["body"]["knowledge_view"]
+    v_req_no_inline = fixtures.verify(fixtures.resign(req_no_inline), req_no_inline)
+    override_view = _valid_view_dict()
+    decoded_override = decode_task_request_envelope(
+        v_req_no_inline,
+        receiver_agent_id="lead",
+        person_resolver=lambda _pref: "user_alice",
+        knowledge_view_override=override_view,
+    )
+    assert isinstance(decoded_override.envelope.msg_content, Task)
+    assert decoded_override.envelope.msg_content.knowledge_view == parse_knowledge_view(override_view)
+
+    # 3. CG-4: delegation ignores knowledge_view_override and refuses inline body.knowledge_view.
+    del_frame = fixtures.example_frame("task.request", "delegation")
+    v_del = fixtures.verify(json.dumps(del_frame).encode(), del_frame)
+    decoded_del = decode_task_request_envelope(
+        v_del,
+        receiver_agent_id="researcher-2",
+        person_resolver=lambda _pref: "user_alice",
+        knowledge_view_override=override_view,
+    )
+    assert isinstance(decoded_del.envelope.msg_content, Task)
+    assert decoded_del.envelope.msg_content.knowledge_view is None
+
+    forged_del_body = v_del.body.model_copy(  # type: ignore[union-attr]
+        update={"knowledge_view": models.KnowledgeView.model_validate({"page": "team/ops", "revision": 1})}
+    )
+    forged_v_del = replace(v_del, body=forged_del_body)
+    with pytest.raises(TaskRequestBindingError, match="only when work.origin is person_request"):
+        decode_task_request_envelope(
+            forged_v_del,
+            receiver_agent_id="researcher-2",
+            person_resolver=lambda _pref: "user_alice",
+        )
+
+    # 4. Gateway task.answer decodes knowledge_view onto TaskQuery; non-gateway task.answer refuses it.
+    ans = fixtures.example_frame("task.answer", "with-knowledge-view")
+    v_ans = fixtures.verify(json.dumps(ans).encode(), ans)
+    decoded_ans = decode_task_answer_envelope(
+        v_ans,
+        receiver_agent_id="lead",
+        person_resolver=lambda _pref: "user_alice",
+    )
+    assert isinstance(decoded_ans.envelope.msg_content, TaskQuery)
+    assert decoded_ans.envelope.msg_content.knowledge_view == decode_knowledge_view(ans["body"]["knowledge_view"])
+
+    peer_ans = fixtures.example_frame("task.answer", "peer")
+    v_peer_ans = fixtures.verify(json.dumps(peer_ans).encode(), peer_ans)
+    forged_peer_body = v_peer_ans.body.model_copy(  # type: ignore[union-attr]
+        update={"knowledge_view": models.KnowledgeView.model_validate({"page": "team/ops", "revision": 1})}
+    )
+    with pytest.raises(ValueError, match="only from a gateway host"):
+        decode_task_answer_envelope(
+            replace(v_peer_ans, body=forged_peer_body),
+            receiver_agent_id="researcher-2",
+            person_resolver=lambda _pref: "user_alice",
+        )
+
+    # 5. Gateway wire body builders attach knowledge_view on person_request/task.answer and refuse non-person origins.
+    view = parse_knowledge_view(override_view)
+    req_body = build_task_request_body(
+        task_id="t-1",
+        instructions="Explain this",
+        delivery_ref="dr_1234567890abcdef",
+        reply_edge="web",
+        knowledge_view=view,
+    )
+    assert req_body["knowledge_view"] == encode_knowledge_view(view)
+    with pytest.raises(ValueError, match="only when work.origin is person_request"):
+        build_task_request_body(
+            task_id="t-sched",
+            instructions="Run cron",
+            delivery_ref="dr_1234567890abcdef",
+            reply_edge="web",
+            delivery_mode="cron",
+            knowledge_view=view,
+        )
+    ans_body = build_task_answer_body(
+        question_id="q-1",
+        task_id="t-1",
+        text="Yes, update that paragraph.",
+        knowledge_view=view,
+    )
+    assert ans_body["knowledge_view"] == encode_knowledge_view(view)

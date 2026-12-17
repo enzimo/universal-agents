@@ -2241,8 +2241,8 @@ Four rules govern `knowledge_view`:
     or peer/outside requests);
   - on `task.answer` and `tasks.steer`, only from a `gateway` host;
   - on `task.steer`, only inside `action` when `action.type` is `guidance`,
-    `action.source` is `person_as_is`, and the issuer's certificate holds the
-    `team_services` role;
+    `action.source` is `person_as_is` or `person_after_timeout`, and the issuer's
+    certificate holds the `team_services` role;
   - whenever `selection` is present on any of those kinds, `selection.char_count` must be
     at least `len(selection.text)`.
 - **Gateway read check.** Before accepting or forwarding a `knowledge_view`, the gateway

@@ -120,6 +120,7 @@ class GatewayTaskRequestDispatch:
     time_zone: Optional[str] = None
     parallel_thread: bool = False
     replied_message: Any = None
+    knowledge_view: Any = None
     attachments: Sequence[Mapping[str, Any]] = ()
     source_attachments: Sequence[Any] = ()
     reply_edge: Optional[str] = None
@@ -145,6 +146,7 @@ class GatewayTaskAnswerDispatch:
     selected_choice_ids: Sequence[str] = ()
     decision: Optional[str] = None
     replied_message: Any = None
+    knowledge_view: Any = None
 
 
 @dataclass(frozen=True)

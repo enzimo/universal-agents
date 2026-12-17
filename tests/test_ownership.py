@@ -493,19 +493,19 @@ async def test_replied_message_roundtrip_preserves_request_context_id_inline_and
             problem_statement=long_text,
             replied_message=replied,
         )
-        _preview, inline_replied, blob_ref = await encode_root_request_text(
+        encoded_root = await encode_root_request_text(
             blobs,  # type: ignore[arg-type]
             owner=BlobOwner(request_id=request_context_id(blob_task), person_ref="pref_1"),
             instructions=long_text,
             replied_message=replied,
         )
-        assert inline_replied is None and blob_ref is not None
-        decoded_text, raw_replied = await decode_root_request_blob(blobs, blob_ref)  # type: ignore[arg-type]
+        assert encoded_root.replied_message is None and encoded_root.root_request_blob is not None
+        decoded_blob_payload = await decode_root_request_blob(blobs, encoded_root.root_request_blob)  # type: ignore[arg-type]
         decoded_blob = Task(
             task_id=blob_task.task_id,
             task_type=MessageMetaType.REQUEST,
-            problem_statement=decoded_text,
-            replied_message=decode_replied_message(raw_replied),
+            problem_statement=decoded_blob_payload.instructions,
+            replied_message=decode_replied_message(decoded_blob_payload.replied_message),
         )
         assert request_context_id(decoded_blob) == request_context_id(blob_task)
 
@@ -846,3 +846,91 @@ def test_knowledge_view_digest_is_additive_and_handback_fields_match_allowed_req
     ans_with_view = ans_base.model_copy(update={"knowledge_view": view})
     ans_other_rev = ans_base.model_copy(update={"knowledge_view": view.model_copy(update={"revision": 8})})
     assert len({answer_context_id(ans_base), answer_context_id(ans_with_view), answer_context_id(ans_other_rev)}) == 3
+
+
+@pytest.mark.asyncio
+async def test_request_context_id_matches_inline_and_root_request_blob_with_knowledge_view() -> None:
+    """A4: inline task.request and work.root_request blob paths with knowledge_view yield identical digests."""
+
+    from assistant_gateway.protocol1_work import build_task_request_body
+    from custom_messages.contracts.knowledge_view_v1 import (
+        KnowledgeView,
+        KnowledgeViewBlock,
+        KnowledgeViewSelection,
+        decode_knowledge_view,
+    )
+    from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
+    from custom_transport.protocol1.work_blobs import decode_root_request_blob, encode_root_request_text
+
+    class _MemBlobs:
+        def __init__(self) -> None:
+            self.items: dict[str, bytes] = {}
+
+        async def put(self, data: bytes, *, media_type: str, owner: BlobOwner, name: str) -> dict[str, object]:
+            digest = sha256_unpadded(data)
+            self.items[digest] = data
+            return {"sha256": digest, "size": len(data), "media_type": media_type, "name": name}
+
+        async def get(self, ref: dict[str, object], *, max_bytes: int) -> bytes:
+            return self.items[str(ref["sha256"])]
+
+    blobs = _MemBlobs()
+    view = KnowledgeView(
+        page="team/release-process",
+        revision=7,
+        title="Release Process",
+        section_heading="Canary rollout",
+        section_slug="canary-rollout",
+        section_pinned=True,
+        blocks_in_view=[KnowledgeViewBlock(id="b-1", label="Start at 5%.")],
+        selection=KnowledgeViewSelection(text="5%", block_id="b-1", char_count=2, shortened=False),
+    )
+
+    inline_task = Task(
+        task_id="task_kv_inline",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Explain the canary rollout",
+        knowledge_view=view,
+    )
+    inline_body = build_task_request_body(
+        task_id=inline_task.task_id,
+        instructions=str(inline_task.problem_statement),
+        delivery_ref="dref_kv_1",
+        reply_edge="gw_1",
+        knowledge_view=view,
+    )
+    decoded_inline = Task(
+        task_id=inline_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=inline_body["instructions"],
+        knowledge_view=decode_knowledge_view(inline_body.get("knowledge_view")),
+    )
+    assert request_context_id(decoded_inline, conversation_id="conv_kv") == request_context_id(
+        inline_task, conversation_id="conv_kv"
+    )
+
+    long_text = "Q" * 40_000
+    blob_task = Task(
+        task_id="task_kv_blob",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=long_text,
+        knowledge_view=view,
+    )
+    encoded_root = await encode_root_request_text(
+        blobs,  # type: ignore[arg-type]
+        owner=BlobOwner(request_id=request_context_id(blob_task, conversation_id="conv_kv"), person_ref="pref_1"),
+        instructions=long_text,
+        knowledge_view=view,
+    )
+    assert encoded_root.knowledge_view is None and encoded_root.root_request_blob is not None
+    decoded_payload = await decode_root_request_blob(blobs, encoded_root.root_request_blob)  # type: ignore[arg-type]
+    decoded_blob = Task(
+        task_id=blob_task.task_id,
+        task_type=MessageMetaType.REQUEST,
+        problem_statement=decoded_payload.instructions,
+        knowledge_view=decode_knowledge_view(decoded_payload.knowledge_view),
+    )
+    assert decoded_blob.knowledge_view == view
+    assert request_context_id(decoded_blob, conversation_id="conv_kv") == request_context_id(
+        blob_task, conversation_id="conv_kv"
+    )
