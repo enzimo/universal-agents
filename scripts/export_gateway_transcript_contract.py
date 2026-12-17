@@ -65,7 +65,14 @@ def stale_transcript_contract_files() -> list[str]:
     ]
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> None:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check",

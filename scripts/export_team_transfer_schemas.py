@@ -165,7 +165,14 @@ def stale_files(output_dir: Path) -> list[str]:
     return sorted([*mismatches, *unexpected])
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
     parser.add_argument("--check", action="store_true")

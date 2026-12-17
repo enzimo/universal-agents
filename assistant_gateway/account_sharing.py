@@ -56,7 +56,7 @@ from custom_messages.contracts.access_v2 import (
 )
 from id_generation import new_id
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import OWN_MODEL_COMMAND, link_command
+from custom_messages.contracts.chat_commands import OWN_MODEL_COMMAND, link_command
 from ua_kernel.chat_commands import (
     ACCOUNTS_COMMAND,
     ACCOUNTS_MODEL_SUBJECT,

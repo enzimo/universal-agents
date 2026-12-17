@@ -44,7 +44,7 @@ from ua_kernel.instance_layout import (
     InstanceLayout,
     person_folder_name,
 )
-from secure_tools.chat_commands import SETUP_COMMAND
+from custom_messages.contracts.chat_commands import SETUP_COMMAND
 from storage.access_repository import AccessRepository
 
 logger = logging.getLogger(__name__)

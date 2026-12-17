@@ -48,12 +48,12 @@ from custom_tools.workspace_scope import (
     workspaces_root,
 )
 from custom_tools.code_sandbox import (
-    CodeSandboxUnavailable,
     prepare_sandboxed_command,
     release_sandboxed_command,
     sandbox_denial_note,
     sandbox_link_refusal_path,
 )
+from runtime_settings.code_sandbox_contract import CodeSandboxUnavailable
 from custom_tools.openshell_sandboxes import OpenShellSandboxError, ensure_sandbox, workspace_mount
 from custom_tools.runtime_context import bound_task_id, get_agent_ref
 from runtime_hosting.process_run import PROCESS_RUN_ENV_PREFIX

@@ -132,7 +132,14 @@ def _print_agent_types(args: argparse.Namespace) -> None:
         print(f"{agent_type}\n{description}\n")
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> None:
+    _prepare_operator_script_process()
     parser = _build_launcher_parser()
     args = parser.parse_args()
 

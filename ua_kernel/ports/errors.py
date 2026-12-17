@@ -20,6 +20,7 @@ class ProcessKind(str, Enum):
     MCP_SERVER = "mcp_server"
     LAUNCHER = "launcher"
     CLI = "cli"
+    OPERATOR_SCRIPT = "operator_script"
 
 
 class UnwiredPortError(RuntimeError):

@@ -38,8 +38,8 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 from custom_agents.model_keys import (
-    MODEL_KEY_COMMAND,
     BrokerNotConfigured,
     BrokerUnreachable,
     ModelKeyError,

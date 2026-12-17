@@ -88,7 +88,7 @@ from secure_tool_broker.sealbox_cli import (
 from secure_tool_broker.sealbox_tenants import tenant_environment_for_mapping
 from secure_tool_broker.tool_setup_recheck import RecheckReport, recheck_due
 from secure_tool_broker.tool_setup_tracking import note_link_missing
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from secure_tools.providers import ToolResult
 
 LOGGER = logging.getLogger(__name__)

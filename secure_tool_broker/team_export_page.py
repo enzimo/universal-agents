@@ -78,7 +78,7 @@ from ua_kernel.broker_defaults import (
 )
 from secure_tool_broker.model_key_page import NOT_ACTIVE_MESSAGE, current_person
 from secure_tool_broker.sign_in_pages import SESSION_RESTORED_AFTER_RESTART
-from secure_tools.chat_commands import UPGRADE_COMMAND
+from custom_messages.contracts.chat_commands import UPGRADE_COMMAND
 from ua_kernel.size_presentation import size_words
 from ua_kernel.transfer.export_requests import (
     EXPORT_PAGE_CLOSED,
@@ -565,13 +565,14 @@ def _close_form() -> str:
 
 
 def _section_items() -> str:
-    """What the file holds, from the sections the export writes (``team_transfer.registry``)."""
+    """What the file holds, from the sections the export writes (via ``TEAM_TRANSFER_BROKER_PORT``)."""
 
-    from team_transfer.registry import TRANSFER_SECTIONS
+    from secure_tool_broker._ports import TEAM_TRANSFER_BROKER_PORT
 
+    sections = TEAM_TRANSFER_BROKER_PORT.require().transfer_sections()
     return "".join(
         f"<li>{_e(section_title(section.name))}{' (encrypted)' if section.encrypted else ''}</li>"
-        for section in TRANSFER_SECTIONS
+        for section in sections
     )
 
 

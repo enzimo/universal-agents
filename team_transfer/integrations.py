@@ -97,7 +97,11 @@ class McpSection:
     def export(self, source: ExportSource, files: SectionFiles) -> SectionExport:
         from mcp_control.hosting import MCPHostedServerStore, resolve_mcp_hosting_paths
         from mcp_control.operation_levels import operation_levels_dir
-        from mcp_control.registry import MCPConnectionLifecycle, MCPConnectionStore, resolve_mcp_connection_paths
+        from mcp_control.registry import (
+            MCPConnectionStore,
+            resolve_mcp_connection_paths,
+        )
+        from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
         records: list[dict[str, Any]] = []
         paths = resolve_mcp_connection_paths(source.layout.root)
@@ -205,7 +209,7 @@ def accepted_mcp_tool_definitions(context: ImportContext) -> dict[str, Any]:
     """Operations of the accepted active connections, exactly as runtime builds them."""
 
     from access_catalog.catalog import mcp_tool_definition
-    from mcp_control.registry import MCPConnectionLifecycle
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     accepted = context.accepted("mcp")
     definitions = {}

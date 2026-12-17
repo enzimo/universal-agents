@@ -377,7 +377,8 @@ def _prepare_agreement_proposal(
 def _prepare_agreement_mcp_servers(store: Any, proposal: AccessProposalV1) -> list[Any]:
     """Validate every proposed MCP server record before activating any of them."""
 
-    from mcp_control.registry import MCPConnectionLifecycle, validate_mcp_descriptor_endpoint
+    from mcp_control.registry import validate_mcp_descriptor_endpoint
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     records: list[Any] = []
     seen: set[str] = set()
@@ -411,7 +412,7 @@ def _install_by_agreement(
 ) -> list[Any]:
     """Activate the proposed MCP servers with the person's agreement, recording each original before activating."""
 
-    from mcp_control.registry import MCPConnectionLifecycle
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     if not proposal.mcp_servers:
         return []

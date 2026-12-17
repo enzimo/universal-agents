@@ -46,18 +46,18 @@ from custom_messages.contracts.access_v2 import (
     LinkOwnerKind,
 )
 from custom_messages.contracts.cli_tool_v1 import binary_parts
-from custom_tools.code_sandbox import (
-    ENV_CODE_SANDBOX_MODE,
+from runtime_settings.code_sandbox_contract import (
     CODE_SANDBOX_REQUIRED,
     CodeSandboxUnavailable,
-    prepare_sandboxed_command,
+    ENV_CODE_SANDBOX_MODE,
 )
+from secure_tool_broker._ports import CODE_SANDBOX_PORT
 from secure_tool_broker.cli_passthrough import CommandRefused, check_installed_command_line
 from secure_tool_broker.credential_catalog import resolve_secret_field
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_diagnostics import CREDENTIAL_EXPIRED
 from ua_kernel.redaction import redact_text
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
 
 logger = logging.getLogger(__name__)
@@ -207,7 +207,7 @@ def _prepare(tool: Any, checked: Any, run_dir: Path, credential_env: dict[str, s
     program = run_dir / ".program" / parts[-1]
     program.parent.mkdir(mode=0o700)
     checked_copy(workspaces_root(_instance_root()), parts, cli.sha256, program)
-    return prepare_sandboxed_command(
+    return CODE_SANDBOX_PORT.require().prepare_sandboxed_command(
         (str(program), *checked.argv),
         task_roots=(),
         env=_child_env(credential_env),

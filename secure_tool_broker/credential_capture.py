@@ -73,7 +73,7 @@ from ua_kernel.broker_defaults import (
 )
 from secure_tool_broker.sealbox_cli import safe_key_component
 from secure_tool_broker.task_files import LocatedTaskFile, TaskFileRejected, locate_task_file
-from secure_tools.chat_commands import LINK_COMMAND, link_command
+from custom_messages.contracts.chat_commands import LINK_COMMAND, link_command
 from ua_kernel.chat_commands import ACCOUNTS_COMMAND
 from secure_tools.providers import ToolContext, ToolResult
 

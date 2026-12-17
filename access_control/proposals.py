@@ -151,21 +151,17 @@ from custom_messages.contracts.access_v2 import (
     contract_digest,
     summary_line,
 )
+from access_control._ports import MCP_REGISTRY_PORT
 from id_generation import new_id
-from mcp_control.registry import (
-    MCPConnectionLifecycle,
-    MCPConnectionRecordV1,
-    MCPConnectionStore,
-    MCPConnectionTransport,
-    validate_mcp_descriptor_endpoint,
-)
 from storage.access_repository import AccessStoreConflict, DecisionClaim, DecisionRecovery
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
+from ua_kernel.ports.mcp_registry import McpConnectionStoreProtocol
 
 logger = logging.getLogger(__name__)
 
 ACCESS_PROPOSAL_KIND = ACCESS_PROPOSAL_CHANGE
 GRANTABLE_TARGETS = frozenset({TargetKind.TOOL, TargetKind.OPERATION, TargetKind.TOOL_SET, TargetKind.FOLDER})
-MCPRecordLookup = Callable[[str], MCPConnectionRecordV1 | None]
+MCPRecordLookup = Callable[[str], Any | None]
 
 
 def proposal_digest(proposal: AccessProposalV1) -> str:
@@ -336,7 +332,7 @@ def find_waiting_proposal_request(
     return None
 
 
-def _no_mcp_records(_connection_id: str) -> MCPConnectionRecordV1 | None:
+def _no_mcp_records(_connection_id: str) -> Any | None:
     return None
 
 
@@ -372,7 +368,7 @@ def with_mcp_defaults(proposal: AccessProposalV1, record_for: MCPRecordLookup, *
     )
 
 
-def _mcp_server_words(record: MCPConnectionRecordV1) -> str:
+def _mcp_server_words(record: Any) -> str:
     descriptor = record.descriptor
     if descriptor.transport is MCPConnectionTransport.STDIO:
         where = f"a local command the broker runs: {' '.join((descriptor.command or '', *descriptor.args))}"
@@ -392,7 +388,7 @@ def _mcp_server_words(record: MCPConnectionRecordV1) -> str:
     )[:1000]
 
 
-def _mcp_server_flags(record: MCPConnectionRecordV1) -> tuple[str, ...]:
+def _mcp_server_flags(record: Any) -> tuple[str, ...]:
     descriptor = record.descriptor
     flags = ["new_host"]
     if descriptor.transport is MCPConnectionTransport.STDIO:
@@ -970,10 +966,10 @@ class ProposalCompiler:
             rows += item_rows
         return rows
 
-    def _servers(self, proposal: AccessProposalV1) -> list[MCPConnectionRecordV1]:
+    def _servers(self, proposal: AccessProposalV1) -> list[Any]:
         """The pending MCP connections the proposal installs, each checked against its record."""
 
-        servers: list[MCPConnectionRecordV1] = []
+        servers: list[Any] = []
         for item in proposal.mcp_servers:
             record = self.mcp_records(item.connection_id)
             if record is None:
@@ -988,7 +984,7 @@ class ProposalCompiler:
             if record.descriptor.team_id != self.team_id:
                 raise ProposalRefused(f"The MCP server {name} belongs to another team.")
             try:
-                validate_mcp_descriptor_endpoint(record.descriptor)
+                MCP_REGISTRY_PORT.require().validate_descriptor_endpoint(record.descriptor)
             except ValueError as exc:
                 raise ProposalRefused(f"The MCP server {name} has an invalid endpoint: {exc}") from exc
             if any(existing.connection_id == record.connection_id for existing in servers):
@@ -1246,7 +1242,7 @@ class ProposalApplier:
     protected: tuple[Path, ...]
     person: Callable[[str], PersonPrincipal | None]
     # The MCP registry, for proposals that install MCP servers (none: refused).
-    mcp_store: Callable[[], MCPConnectionStore] | None = None
+    mcp_store: Callable[[], McpConnectionStoreProtocol] | None = None
     # Account links to open for the approver after the decision, by request id.
     account_links: dict[str, list[ProposedAccountLinkV1]] = field(default_factory=dict)
     # How a proposed CLI's program is downloaded (https only; tests stand in).
@@ -1448,7 +1444,7 @@ class ProposalApplier:
             with requests.service.store.decision_effect_transaction(claim):
                 commit()
 
-        def prepare_server(record: MCPConnectionRecordV1) -> None:
+        def prepare_server(record: Any) -> None:
             recovery.effects["servers"].append(record.model_dump(mode="json"))
             requests.service.store.save_decision_recovery(recovery)
 
@@ -1591,7 +1587,10 @@ class ProposalApplier:
         replaced = [ReplacedFile.model_validate(record) for record in effects["replaced_tool_files"]]
         removed = [RemovedFile.model_validate(record) for record in effects.get("removed_tool_files", ())]
         programs = [OwnedFile.model_validate(record) for record in effects["programs"]]
-        installed = [MCPConnectionRecordV1.model_validate(record) for record in effects["servers"]]
+        installed = [
+            MCP_REGISTRY_PORT.require().validate_connection_record(record)
+            for record in effects["servers"]
+        ]
         if current is not None and (
             current.status is AccessRequestStatus.GRANTED
             or (current.status is AccessRequestStatus.WAITING and claimed_elsewhere)
@@ -1622,7 +1621,7 @@ class ProposalApplier:
         replaced: list[ReplacedFile],
         removed: list[RemovedFile],
         programs: list[OwnedFile],
-        installed: list[MCPConnectionRecordV1],
+        installed: list[Any],
     ) -> None:
         """Take back the files, replacements, removals, programs and servers a failed approval applied (each step logged on failure)."""
 
@@ -1671,7 +1670,7 @@ class ProposalApplier:
         proposal: AccessProposalV1,
         request: AccessRequestV1,
         reviewer: PersonPrincipal,
-        before_install: Callable[[MCPConnectionRecordV1], None],
+        before_install: Callable[[Any], None],
         claim: DecisionClaim,
         *,
         now: datetime,
@@ -1695,7 +1694,7 @@ class ProposalApplier:
                     "TeamLead must propose it again."
                 )
             try:
-                validate_mcp_descriptor_endpoint(record.descriptor)
+                MCP_REGISTRY_PORT.require().validate_descriptor_endpoint(record.descriptor)
             except ValueError as exc:
                 raise HandDownRefused(
                     f"The MCP server {record.descriptor.connection_name} has an invalid endpoint: {exc}"
@@ -1711,7 +1710,7 @@ class ProposalApplier:
                 reviewer.person_id,
             )
 
-    def _restore_servers(self, installed: list[MCPConnectionRecordV1], *, request_id: str) -> None:
+    def _restore_servers(self, installed: list[Any], *, request_id: str) -> None:
         """Put back the pending records of servers installed by a proposal that then failed."""
 
         if not installed or self.mcp_store is None:

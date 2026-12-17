@@ -4229,7 +4229,7 @@ membership, so slow identity or account storage cannot stop the other chats
 that share the gateway's event loop. The `/accounts` command and its
 share/private wording are named once in `ua_kernel.chat_commands`, while
 `/link`, `/setup`, `/auth model me`, and `/upgrade` are named in
-`secure_tools.chat_commands` (which uses account-link enums from
+`custom_messages.contracts.chat_commands` (which uses account-link enums from
 `custom_messages`); the gateway, the broker, and the agents' runtime build
 their hints from these two modules. Everything that
 picks or reports an account asks the same `TeamAccountSharing`: the broker's
@@ -8690,7 +8690,7 @@ They serve the team's addresses (`svc.team` and `svc.scheduler`) and answer:
   `.undo` (`team_services.memory`), which the gateway sent the team lead's process as a
   durable `ManagerMemoryCommand` until phase 2. They run the same memory service on the
   same database, with the team lead's memory settings (its agent type's overrides
-  included, `runtime_settings.runtime_config.lead_memory_config`), in a worker thread so
+  included, `config_loader.lead_memory_config`), in a worker thread so
   the lock and upkeep keep running. Memory commands run side by side (at most 16 at once,
   `LiveHost.serve`): the store's write lock and the stored outcomes order them, and a slow
   database must not hold up the session renewals queued behind them. The person comes

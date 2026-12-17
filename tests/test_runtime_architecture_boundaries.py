@@ -450,14 +450,8 @@ def test_old_permission_system_paths_stay_deleted() -> None:
     assert [path for path in OLD_PERMISSION_SYSTEM_PATHS if (REPO_ROOT / path).exists()] == []
 
 
-# Remaining team_transfer modules still loaded via secure_tool_broker.credential_transfer_api
-# (SECTION_UPGRADES mutable registry). Pure transfer codecs live in ua_kernel.transfer.
-_FROZEN_BROKER_TEAM_TRANSFER_MODULES = frozenset(
-    {
-        "team_transfer",
-        "team_transfer.sections",
-    }
-)
+# All broker -> team_transfer imports are now eliminated via TeamTransferBrokerPort (CP1c).
+_FROZEN_BROKER_TEAM_TRANSFER_MODULES: frozenset[str] = frozenset()
 
 
 def test_secure_broker_import_does_not_load_runtime_host_packages() -> None:
@@ -571,14 +565,8 @@ def test_standalone_capability_canaries_load_catalog_composition_root() -> None:
     assert violations == []
 
 
-# Remaining broker imports of team_transfer (mutable SECTION_UPGRADES and section registry).
-# Pure transfer codecs and export request models live in ua_kernel.transfer.
-_FROZEN_BROKER_TEAM_TRANSFER_IMPORTS = frozenset(
-    {
-        ("secure_tool_broker/credential_transfer_api.py", "team_transfer.sections"),
-        ("secure_tool_broker/team_export_page.py", "team_transfer.registry"),
-    }
-)
+# All broker -> team_transfer imports are now eliminated via TeamTransferBrokerPort (CP1c).
+_FROZEN_BROKER_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 _FROZEN_GATEWAY_TEAM_TRANSFER_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 
@@ -1334,10 +1322,10 @@ def test_phase02_deleted_orphan_modules_stay_deleted() -> None:
 
 
 # Ratchet 2: Package-level SCC and 2-cycle caps (shrink-only, including nested */contracts/).
-MAX_TOP_LEVEL_PKG_SCC = 8
-MAX_TOP_LEVEL_PKG_TWO_CYCLES = 5
-MAX_ALL_IMPORT_PKG_SCC = 15
-MAX_ALL_IMPORT_PKG_TWO_CYCLES = 12
+MAX_TOP_LEVEL_PKG_SCC = 6
+MAX_TOP_LEVEL_PKG_TWO_CYCLES = 3
+MAX_ALL_IMPORT_PKG_SCC = 9
+MAX_ALL_IMPORT_PKG_TWO_CYCLES = 8
 
 
 def _package_cycle_metrics(module_graph: dict[str, set[str]]) -> tuple[int, int]:
@@ -2124,6 +2112,18 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "ACCOUNTS_PRIVATE": "ua_kernel.chat_commands",
     "ACCOUNTS_SHARE": "ua_kernel.chat_commands",
     "accounts_command": "ua_kernel.chat_commands",
+    "LINK_COMMAND": "custom_messages.contracts.chat_commands",
+    "SETUP_COMMAND": "custom_messages.contracts.chat_commands",
+    "MODEL_KEY_COMMAND": "custom_messages.contracts.chat_commands",
+    "OWN_MODEL_COMMAND": "custom_messages.contracts.chat_commands",
+    "UPGRADE_COMMAND": "custom_messages.contracts.chat_commands",
+    "link_command": "custom_messages.contracts.chat_commands",
+    "MCPConnectionLifecycle": "ua_kernel.mcp_contracts",
+    "MCPConnectionTransport": "ua_kernel.mcp_contracts",
+    "CodeSandboxUnavailable": "runtime_settings.code_sandbox_contract",
+    "REASON_CODE_SANDBOX_UNAVAILABLE": "runtime_settings.code_sandbox_contract",
+    "wait_readable": "ua_kernel.fd_wait",
+    "BrokerMCPConfig": "mcp_control.broker_config",
     "atomic_write_bytes": "ua_kernel.atomic_io",
     "sha256_bytes": "ua_kernel.atomic_io",
     "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
@@ -4067,6 +4067,20 @@ def test_removed_agent_context_private_names_are_not_referenced() -> None:
 # ---------------------------------------------------------------------------
 
 _MAX_UA_KERNEL_PORT_PROTOCOL_MEMBERS = 10
+_WIRED_OPERATOR_SCRIPTS: tuple[str, ...] = (
+    "scripts.check_skill_tool_names",
+    "scripts.export_gateway_transcript_contract",
+    "scripts.export_team_transfer_schemas",
+    "scripts.launch_agent_type",
+    "scripts.measure_tool_context",
+    "scripts.measure_turn_decision_schemas",
+    "scripts.migrate_legacy_single_user_owner",
+    "scripts.reset_agent_storage",
+    "scripts.retire_runtime_snapshots",
+    "scripts.upgrade_local_schedules",
+    "scripts.validate_agent_catalog",
+    "scripts.verify_runtime_install",
+)
 _ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
     {
         "assistant_cli",
@@ -4074,6 +4088,7 @@ _ALLOWED_RUNTIME_WIRING_IMPORTERS: frozenset[str] = frozenset(
         "docker.run_bundle",
         "mcp.skills_mcp",
         "strands_main",
+        *_WIRED_OPERATOR_SCRIPTS,
     }
 )
 _FROZEN_LIBRARY_DYNAMIC_IMPORT_SITES: frozenset[tuple[str, str]] = frozenset(
@@ -4123,6 +4138,10 @@ _REQUIRED_ENTRY_POINT_WIRING: tuple[tuple[str, str, str, str, str], ...] = (
     ("docker.launch_headless", "main", "_prepare_launcher_process", "wire_launcher_ports", "LAUNCHER"),
     ("docker.run_bundle", "main", "_prepare_bundle_launcher_process", "wire_launcher_ports", "LAUNCHER"),
     ("mcp.skills_mcp", "main", "_prepare_skills_mcp_process", "wire_mcp_server_ports", "MCP_SERVER"),
+    *(
+        (script_mod, "main", "_prepare_operator_script_process", "wire_operator_script_ports", "OPERATOR_SCRIPT")
+        for script_mod in _WIRED_OPERATOR_SCRIPTS
+    ),
 )
 # Entry module closure seeds per ProcessKind reflecting every module the real process loads (C09, C14, C15).
 _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
@@ -4151,6 +4170,38 @@ _PROCESS_KIND_REACHABILITY_SEEDS: dict[str, tuple[str, ...]] = {
     "MCP_SERVER": ("mcp.skills_mcp",),
     "LAUNCHER": ("docker.launch_headless", "docker.run_bundle", "docker.message_hosts"),
     "CLI": ("assistant_cli",),
+    "OPERATOR_SCRIPT": _WIRED_OPERATOR_SCRIPTS,
+}
+# Standalone scripts/*.py with __main__ verified to reach ZERO PortSlot-declaring modules (C16).
+_STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
+    "scripts.build_user_docs": "Static docs builder; reaches no PortSlot.",
+    "scripts.capture_postgres_schema": "Schema snapshot helper; reaches no PortSlot.",
+    "scripts.check_mcp_sdk_compat": "MCP SDK compatibility check; reaches no PortSlot.",
+    "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
+    "scripts.check_vendored_rust": "Rust vendor checksum check; stdlib only.",
+    "scripts.export_access_record_schemas": "JSON schema exporter for contract models; reaches no PortSlot.",
+    "scripts.export_adapter_host_contract": "Contract exporter; reaches no PortSlot.",
+    "scripts.export_mcp_schemas": "MCP contract schema exporter; reaches no PortSlot.",
+    "scripts.export_message_contract": "Message contract exporter; stdlib/yaml only.",
+    "scripts.export_runtime_contract_schemas": "Runtime contract schema exporter; reaches no PortSlot.",
+    "scripts.export_runtime_manifest_schemas": "Runtime manifest schema exporter; reaches no PortSlot.",
+    "scripts.export_secret_env_docs": "Secret env doc generator; reaches no PortSlot.",
+    "scripts.export_xurl_credential": "Local xurl credential converter; reaches no PortSlot.",
+    "scripts.generate_gog_command_table": "CLI command table generator; stdlib only.",
+    "scripts.generate_internal_credentials": "Internal credential generator; reaches no PortSlot.",
+    "scripts.nightly_release": "Release automation script; stdlib only.",
+    "scripts.propose_desktop_compatibility": "Release compatibility script; stdlib only.",
+    "scripts.release_versions": "Release version helper; stdlib only.",
+    "scripts.report_cognitive_complexity": "Complexity reporter; stdlib only.",
+    "scripts.retire_memory_plugins": "Standalone SQLite/YAML migration helper; stdlib/yaml only.",
+    "scripts.summarize_local_schedule_upgrade": "Upgrade log summarizer; stdlib only.",
+    "scripts.summarize_tool_presentation_report": "Benchmark report summarizer; stdlib only.",
+    "scripts.sync_hub_cli_skills": "Skill sync helper; stdlib only.",
+    "scripts.sync_setup_guide_renderer": "Setup-guide renderer sync; stdlib only.",
+    "scripts.sync_work_report_renderer": "Work-report renderer sync; stdlib only.",
+    "scripts.upgrade_schema_fixture": "SQLite schema fixture upgrader; reaches no PortSlot.",
+    "scripts.validate_release_tag": "Release tag validator; stdlib only.",
+    "scripts.write_nats_mapping_config": "NATS mapping YAML writer; reaches no PortSlot.",
 }
 # Standalone __main__ / python -m library children verified to reach ZERO PortSlot-declaring modules (C14).
 _STANDALONE_MAIN_MODULE_ALLOWLIST: dict[str, str] = {
@@ -4606,13 +4657,21 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     stale = sorted(registered_names - set(declared_slots))
     assert not stale, f"Stale PortSlot(s) in runtime_wiring.bootstrap.ALL_PORT_SLOTS: {stale}"
 
-    # Reachability check (C09): any process kind whose transitive import closure reaches a
+    # Reachability check (C09, C16): any process kind whose transitive import closure reaches a
     # slot-declaring module must appear in that slot's required_for (or explicit allowlist).
+    modules = _production_module_map()
+    script_modules = _script_module_map()
     graph = _runtime_module_graph()
+    graph_with_scripts = dict(graph)
+    for smod, spath in script_modules.items():
+        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        graph_with_scripts[smod] = {
+            target for imp in imps if (target := _resolve_known_module(imp, modules))
+        }
     reachability_gaps: list[str] = []
     used_allowlist: set[tuple[str, str]] = set()
     for kind_name, seeds in sorted(_PROCESS_KIND_REACHABILITY_SEEDS.items()):
-        closure = _transitive_closure(graph, seeds)
+        closure = _transitive_closure(graph_with_scripts, seeds)
         for slot_name, (slot_mod, declared_kinds) in sorted(declared_slots.items()):
             if slot_mod not in closure or kind_name in declared_kinds:
                 continue
@@ -4628,9 +4687,19 @@ def test_every_port_slot_is_registered_in_runtime_wiring() -> None:
     assert not stale_allowlist, f"Stale _PORT_SLOT_UNREACHABLE_ALLOWLIST entries — remove: {stale_allowlist}"
 
 
+def _script_module_map() -> dict[str, Path]:
+    """Return ``scripts.<stem> -> Path`` for tracked/unignored top-level Python scripts."""
+    scripts_dir = REPO_ROOT / "scripts"
+    return {
+        f"scripts.{path.stem}": path
+        for path in _project_python_files()
+        if path.parent == scripts_dir and path.name != "__init__.py"
+    }
+
+
 def test_process_entry_points_wire_ports_before_serving() -> None:
-    """Every real process entry point must call its _prepare_* -> wire_<kind>_ports() before serving (C08)."""
-    modules = _production_module_map()
+    """Every real process entry point (including wired operator scripts) must wire ports before serving (C08, C16)."""
+    modules = {**_production_module_map(), **_script_module_map()}
     for mod_name, entry_fn_name, prepare_fn_name, expected_wire_fn, _kind_name in _REQUIRED_ENTRY_POINT_WIRING:
         assert mod_name in modules, f"Entry-point module {mod_name!r} missing"
         tree = _parsed_ast(modules[mod_name])
@@ -4709,10 +4778,14 @@ def _has_main_block(tree: ast.Module) -> bool:
 
 
 def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
-    """Every __main__ production module is either DPc-wired or proven to reach zero PortSlots (C14)."""
+    """Every __main__ production module and operator script is either DPc-wired or proven to reach zero PortSlots (C14, C16)."""
     modules = _production_module_map()
+    script_modules = _script_module_map()
     wired_modules = {entry[0] for entry in _REQUIRED_ENTRY_POINT_WIRING}
     main_modules = {mod for mod, path in modules.items() if _has_main_block(_parsed_ast(path))}
+    script_main_modules = {
+        mod for mod, path in script_modules.items() if _has_main_block(_parsed_ast(path))
+    }
 
     # Collect modules declaring at least one PortSlot.
     slot_modules: set[str] = set()
@@ -4736,14 +4809,31 @@ def test_all_main_and_spawned_children_are_wired_or_allowlisted() -> None:
     stale = sorted(set(_STANDALONE_MAIN_MODULE_ALLOWLIST) - main_modules)
     assert not stale, f"Stale _STANDALONE_MAIN_MODULE_ALLOWLIST entries — remove: {stale}"
 
+    unaccounted_scripts = sorted(
+        script_main_modules - wired_modules - set(_STANDALONE_SCRIPT_MAIN_ALLOWLIST)
+    )
+    assert not unaccounted_scripts, (
+        "Operator script __main__ module(s) neither wired in _REQUIRED_ENTRY_POINT_WIRING nor in "
+        f"_STANDALONE_SCRIPT_MAIN_ALLOWLIST: {unaccounted_scripts}"
+    )
+    stale_scripts = sorted(set(_STANDALONE_SCRIPT_MAIN_ALLOWLIST) - script_main_modules)
+    assert not stale_scripts, f"Stale _STANDALONE_SCRIPT_MAIN_ALLOWLIST entries — remove: {stale_scripts}"
+
     graph = _runtime_module_graph()
+    graph_with_scripts = dict(graph)
+    for smod, spath in script_modules.items():
+        imps = _collect_imports_from_tree(_parsed_ast(spath), pkg="scripts", include_lazy=True)
+        graph_with_scripts[smod] = {
+            target for imp in imps if (target := _resolve_known_module(imp, modules))
+        }
+
     slot_leaks: list[str] = []
-    for mod in sorted(_STANDALONE_MAIN_MODULE_ALLOWLIST):
-        closure = _transitive_closure(graph, (mod,))
+    for mod in sorted((*_STANDALONE_MAIN_MODULE_ALLOWLIST, *_STANDALONE_SCRIPT_MAIN_ALLOWLIST)):
+        closure = _transitive_closure(graph_with_scripts, (mod,))
         reached = sorted(closure & slot_modules)
         if reached:
             slot_leaks.append(f"{mod} transitively reaches PortSlot module(s): {reached}")
     assert not slot_leaks, (
-        "Allowlisted standalone __main__ / -m child reaches PortSlot module(s) without wiring:\n"
+        "Allowlisted standalone __main__ / operator script reaches PortSlot module(s) without wiring:\n"
         + "\n".join(slot_leaks)
     )

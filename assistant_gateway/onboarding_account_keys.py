@@ -71,7 +71,7 @@ from id_generation import new_id
 from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import PROVIDER_ENDPOINT_KINDS, WELL_KNOWN_PROVIDERS
 from ua_kernel.instance_layout import InstanceLayout
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 
 LOGGER = logging.getLogger(__name__)
 

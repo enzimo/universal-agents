@@ -61,7 +61,7 @@ from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
 from secure_tool_broker.credential_expiry import format_expiry_label, is_expired
 from ua_kernel.redaction import redact_text
 from ua_kernel.auth_methods import sign_in_instead_text, tool_sign_in
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from storage.access_repository import AccessRepository
 
 if TYPE_CHECKING:

@@ -264,7 +264,14 @@ def check(roots: Iterable[Path]) -> list[Finding]:
     return [finding for folder in skill_folders(roots) for finding in check_skill(folder, catalog, known)]
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main(argv: list[str]) -> int:
+    _prepare_operator_script_process()
     logging.basicConfig(level=logging.WARNING)
     roots = [Path(arg) for arg in argv]
     if not roots or any(not root.exists() for root in roots):

@@ -40,11 +40,11 @@ def _transfer(tmp_path: Path, config_path: Path, sections: tuple[Any, ...], impo
 def test_active_mcp_servers_arrive_and_the_new_instance_does_not_ask_again(tmp_path: Path) -> None:
     from runtime_settings.instance_config import GatewayInstanceConfig
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionStore,
         reconcile_instance_mcp_connections,
         resolve_mcp_connection_paths,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     path, config = new_instance(tmp_path, "alpha", "team_a")
     config.mcp.static_reconciliation.upgrade_mode = "grandfather_current"

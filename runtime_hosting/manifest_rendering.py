@@ -13,7 +13,7 @@ from runtime_settings.instance_config import (
     GatewayInstanceConfig,
     resolve_activity_collector_runtime_base_url,
 )
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from ua_kernel.storage_backends import (
     ACTIVITY_COLLECTOR_POSTGRES_DSN_ENV,
     STORAGE_BACKEND_POSTGRES,

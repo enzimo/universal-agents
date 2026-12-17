@@ -64,7 +64,7 @@ from custom_tools.call_arg_rules import (
 from custom_tools.runtime_context import get_agent_ref
 from id_generation import new_id
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from storage.access_repository import AccessRepository
 
 logger = logging.getLogger(__name__)

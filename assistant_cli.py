@@ -53,7 +53,7 @@ if TYPE_CHECKING:
 # `assistant_cli.py --help` and lightweight subcommands stay fast and light (Phase 1.4 / C11).
 _LAZY_IMPORTS: dict[str, tuple[str, Optional[str]]] = {
     "BROKER_APPEARANCE_ENV": ("secure_tool_broker.auth_pages", "BROKER_APPEARANCE_ENV"),
-    "BrokerMCPConfig": ("secure_tool_broker.mcp_config", "BrokerMCPConfig"),
+    "BrokerMCPConfig": ("mcp_control.broker_config", "BrokerMCPConfig"),
     "ChannelBridge": ("assistant_gateway.channel_bridge", "ChannelBridge"),
     "ChannelInboundMessage": ("assistant_gateway.translation", "ChannelInboundMessage"),
     "DEFAULT_SECURE_TOOL_BROKER_BIND_PORT": ("ua_kernel.broker_defaults", "DEFAULT_BIND_PORT"),
@@ -5814,10 +5814,10 @@ def _mcp_operation_levels(args: argparse.Namespace) -> None:
 
     from mcp_control.operation_levels import confirm_operation_levels
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionStore,
         resolve_mcp_connection_paths,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     config = _lazy("GatewayInstanceConfig").load(args.config)
     store = MCPConnectionStore(resolve_mcp_connection_paths(config.instance_root_path))

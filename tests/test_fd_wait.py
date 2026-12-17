@@ -18,7 +18,7 @@ import pytest
 
 from runtime_hosting.ssh_credentials import _drain_fd_with_timeout, _read_line_with_deadline
 from secure_tool_broker.bitwarden_cli import _run_bw_with_pty
-from secure_tool_broker.fd_wait import wait_readable
+from ua_kernel.fd_wait import wait_readable
 
 SELECT_LIMIT = 1024
 HIGH_FD = 1500

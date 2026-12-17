@@ -94,7 +94,7 @@ from secure_tool_broker.model_keys import (
     model_keys_status,
 )
 from secure_tool_broker.sign_in_pages import session_status_payload
-from secure_tools.chat_commands import MODEL_KEY_COMMAND
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 
 LOGGER = logging.getLogger(__name__)
 

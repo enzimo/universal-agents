@@ -183,7 +183,14 @@ def measure(roles: tuple[str, ...] = ROLES) -> list[Measurement]:
     return rows
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     logging.disable(logging.CRITICAL)
     prompts = measure_prompts()
     prompt_by_role = {row.role: row for row in prompts}

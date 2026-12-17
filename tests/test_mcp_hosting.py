@@ -65,17 +65,16 @@ from mcp_control.hosting import (
     resolve_mcp_hosting_paths,
 )
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionSource,
     MCPConnectionStore,
-    MCPConnectionTransport,
     _new_record,
     descriptor_from_server_config,
     resolve_mcp_connection_paths,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 from secure_tool_broker.access_gate import REASON_IDENTITY_REJECTED
 from secure_tool_broker.mcp_client import BrokerMCPClient
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker import mcp_hosting_runtime as hosting_runtime
 from secure_tool_broker.mcp_hosting_runtime import HostedMCPPortInUse, MCPHostedProcessSupervisor
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime

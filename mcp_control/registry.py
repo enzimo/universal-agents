@@ -45,6 +45,8 @@ from runtime_settings.security import REMOVED_TOOL_CREDENTIAL_ENV_VARS
 from runtime_settings.services import REMOVED_LINKED_KEY_ENV_VARS
 from ua_kernel.mcp_contracts import (
     MCP_CONNECTION_RECORD_SCHEMA_VERSION,
+    MCPConnectionLifecycle,
+    MCPConnectionTransport,
     OPERATOR_CONFIGURATION_APPROVER,
     normalize_mcp_private_hosts,
 )
@@ -56,13 +58,6 @@ MCP_STATIC_BASELINE_SCHEMA_VERSION = 1
 _SAFE_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,119}\Z")
 _ENV_REFERENCE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
 _OPERATION_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,127}\Z")
-
-
-class MCPConnectionTransport(StrEnum):
-    STREAMABLE_HTTP = "streamable_http"
-    LEGACY_SSE = "legacy_sse"
-    WEBSOCKET = "websocket"
-    STDIO = "stdio"
 
 
 class MCPConnectionSource(StrEnum):
@@ -81,15 +76,6 @@ OPERATOR_CONFIGURED_MCP_SOURCES = frozenset(
     }
 )
 _FORBIDDEN_SERVER_URL_ENV_PREFIXES = ("SECURE_TOOL_BROKER_", "SEALBOX_")
-
-
-class MCPConnectionLifecycle(StrEnum):
-    PENDING = "pending"
-    ACTIVE = "active"
-    REJECTED = "rejected"
-    DISABLED = "disabled"
-    DRIFTED = "drifted"
-    REMOVED = "removed"
 
 
 def _canonical_json(value: Any) -> str:
@@ -1296,12 +1282,10 @@ __all__ = [
     "OPERATOR_CONFIGURATION_APPROVER",
     "OPERATOR_CONFIGURED_MCP_SOURCES",
     "MCPConnectionDescriptorV1",
-    "MCPConnectionLifecycle",
     "MCPConnectionPaths",
     "MCPConnectionRecordV1",
     "MCPConnectionSource",
     "MCPConnectionStore",
-    "MCPConnectionTransport",
     "MCPCredentialInjectionV1",
     "MCPOperationDefinitionV1",
     "MCPStaticBaselineV1",

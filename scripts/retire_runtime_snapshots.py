@@ -34,7 +34,14 @@ from storage.runtime_snapshot_maintenance import (
 LOGGER = logging.getLogger("retire_runtime_snapshots")
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> int:
+    _prepare_operator_script_process()
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument(

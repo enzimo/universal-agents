@@ -19,6 +19,7 @@ AUTHORITY_VERIFIER_PORT: PortSlot[AuthorityVerifierPort] = PortSlot(
             ProcessKind.GATEWAY,
             ProcessKind.LAUNCHER,
             ProcessKind.MCP_SERVER,
+            ProcessKind.OPERATOR_SCRIPT,
             ProcessKind.TEAM_SERVICES,
             ProcessKind.TEAM_TRANSFER,
             ProcessKind.UPGRADE_CHILD,

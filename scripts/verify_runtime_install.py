@@ -16,7 +16,14 @@ sys.path.insert(0, str(ROOT))
 logger = logging.getLogger(__name__)
 
 
+def _prepare_operator_script_process() -> None:
+    from runtime_wiring import wire_operator_script_ports
+
+    wire_operator_script_ports()
+
+
 def main() -> None:
+    _prepare_operator_script_process()
     installed = {dist.metadata["Name"].lower() for dist in importlib.metadata.distributions()}
     development_tools = {
         "coverage", "complexipy", "mkdocs", "mkdocs-material", "mypy",

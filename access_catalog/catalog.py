@@ -622,22 +622,9 @@ class ToolCatalog:
     def load_mcp_connections(self, instance_root: Path) -> None:
         """Active MCP connections, each one team tool in the ``mcp_servers`` set (``mcp_tool_definition``)."""
 
-        from mcp_control.operation_levels import load_operation_levels
-        from mcp_control.registry import (
-            MCPConnectionLifecycle,
-            MCPConnectionRecordV1,
-            resolve_mcp_connection_paths,
-        )
+        from access_catalog._ports import MCP_REGISTRY_PORT
 
-        paths = resolve_mcp_connection_paths(instance_root)
-        records_dir = paths.records
-        if not records_dir.is_dir():
-            return
-        for record_path in sorted(records_dir.glob("mcp_conn_*.json")):
-            record = MCPConnectionRecordV1.model_validate_json(record_path.read_text(encoding="utf-8"))
-            if record.lifecycle is not MCPConnectionLifecycle.ACTIVE:
-                continue
-            levels = load_operation_levels(paths, record.connection_id).operations
+        for record, levels in MCP_REGISTRY_PORT.require().iter_active_connections(instance_root):
             self.add_mcp_tool(record, levels)
 
     def add_mcp_tool(self, record: Any, levels: Mapping[str, Any] | None = None) -> ToolDefinitionV1:
@@ -1042,12 +1029,15 @@ def builtin_tool_ids() -> frozenset[str]:
 def _instance_paths(instance_root: Path) -> tuple[Path, ...]:
     """Folders whose files change the catalog: team-added tools, MCP records and levels."""
 
-    from mcp_control.operation_levels import operation_levels_dir
-    from mcp_control.registry import resolve_mcp_connection_paths
+    from access_catalog._ports import MCP_REGISTRY_PORT
 
     layout = InstanceLayout.at(instance_root)
-    registry = resolve_mcp_connection_paths(layout.root)
-    return (layout.instance_tools_dir, registry.records, operation_levels_dir(registry))
+    mcp_registry = MCP_REGISTRY_PORT.require()
+    return (
+        layout.instance_tools_dir,
+        mcp_registry.records_dir(layout.root),
+        mcp_registry.operation_levels_dir(layout.root),
+    )
 
 
 class CatalogSource:

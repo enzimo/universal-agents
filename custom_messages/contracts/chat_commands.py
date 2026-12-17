@@ -33,7 +33,11 @@ def link_command(
 
     if purpose is LinkPurpose.GATE:
         return f"{LINK_COMMAND} {tool_id} {LinkPurpose.GATE.value}"
-    return f"{LINK_COMMAND} {tool_id} {LinkOwnerKind.TEAM.value}" if owner is LinkOwnerKind.TEAM else f"{LINK_COMMAND} {tool_id}"
+    return (
+        f"{LINK_COMMAND} {tool_id} {LinkOwnerKind.TEAM.value}"
+        if owner is LinkOwnerKind.TEAM
+        else f"{LINK_COMMAND} {tool_id}"
+    )
 
 
 __all__ = [

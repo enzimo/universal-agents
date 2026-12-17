@@ -11,7 +11,7 @@ Every Protocol in this package obeys invariants enforced by
 
 from __future__ import annotations
 
-from ua_kernel.ports.catalog import AccessCatalogPort
+from ua_kernel.ports.catalog import AccessCatalogPort, InstanceAgentCatalogPort
 from ua_kernel.ports.config_providers import (
     ChannelSecretEntry,
     InteractiveAppsCatalogPort,
@@ -19,6 +19,7 @@ from ua_kernel.ports.config_providers import (
     StartupAgentsSnapshot,
     TeamCompositionPort,
 )
+from ua_kernel.ports.credentials import BrokerCredentialResolutionPort
 from ua_kernel.ports.errors import ProcessKind, UnwiredPortError
 from ua_kernel.ports.identity import (
     REFUSAL_BAD_AUTHORITY,
@@ -26,22 +27,36 @@ from ua_kernel.ports.identity import (
     AuthorityVerifierPort,
     IdentityRejected,
 )
-from ua_kernel.ports.mcp_registry import McpRegistryPort
-from ua_kernel.ports.team_transfer import TeamImportGuardPort
+from ua_kernel.ports.installed_cli import InstalledCliRunnerPort
+from ua_kernel.ports.mcp_registry import McpConnectionStoreProtocol, McpRegistryPort
+from ua_kernel.ports.sandbox import CodeSandboxPort, SandboxedCommandProtocol
+from ua_kernel.ports.team_transfer import (
+    TeamImportGuardPort,
+    TeamTransferBrokerPort,
+    TransferSectionSummary,
+)
 
 __all__ = [
     "AccessCatalogPort",
     "AuthorityTokenVerifierProtocol",
     "AuthorityVerifierPort",
+    "BrokerCredentialResolutionPort",
     "ChannelSecretEntry",
+    "CodeSandboxPort",
     "IdentityRejected",
+    "InstalledCliRunnerPort",
+    "InstanceAgentCatalogPort",
     "InteractiveAppsCatalogPort",
+    "McpConnectionStoreProtocol",
     "McpRegistryPort",
     "ProcessKind",
     "REFUSAL_BAD_AUTHORITY",
+    "SandboxedCommandProtocol",
     "StartupAgentEntry",
     "StartupAgentsSnapshot",
     "TeamCompositionPort",
     "TeamImportGuardPort",
+    "TeamTransferBrokerPort",
+    "TransferSectionSummary",
     "UnwiredPortError",
 ]

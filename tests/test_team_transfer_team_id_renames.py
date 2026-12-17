@@ -424,13 +424,13 @@ def _hosted(team_id: str, server_name: str = "echo", lifecycle: str = "stopped")
 def _connection(team_id: str, name: str, *, source: Any = None, locator: str | None = None) -> Any:
     from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprovalRecordV1
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionRecordV1,
         MCPConnectionSource,
         MCPOperationDefinitionV1,
         _new_record,
         descriptor_from_server_config,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     descriptor = descriptor_from_server_config(
         {"name": name, "transport": "streamable_http", "server_url": f"https://{name}.example.test/mcp"},
@@ -705,11 +705,11 @@ def test_mcp_servers_and_procedures_imported_under_a_new_id_are_the_new_teams(tm
     from custom_agents.providers.mcp_hosting import MCPHostingAdministration
     from mcp_control.hosting import MCPHostedServerStore, hosted_source_locator, resolve_mcp_hosting_paths
     from mcp_control.registry import (
-        MCPConnectionLifecycle,
         MCPConnectionStore,
         reconcile_instance_mcp_connections,
         resolve_mcp_connection_paths,
     )
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
     from ua_kernel.instance_layout import InstanceLayout
     from team_transfer.integrations import McpSection, ProceduresSection
     from team_transfer.settings import SettingsSection

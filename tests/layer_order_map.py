@@ -139,6 +139,7 @@ SINGLE_DP_PACKAGE_MAP: dict[str, str] = {
 # plus every process entry-point override. No prefix fallback is allowed.
 EXPLICIT_MODULE_DP: dict[str, str] = {
     'access_control': 'DP5',
+    'access_control._ports': 'DP5',
     'access_control.account_sharing': 'DP5',
     'access_control.action_binding': 'DP5',
     'access_control.authority_verifier': 'DP11',
@@ -161,7 +162,7 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
     'access_control.operator_commands': 'DP5',
     'access_control.ownership': 'DP5',
     'access_control.people': 'DP5',
-    'access_control.people_directory': 'DP5',
+    'access_control.people_directory': 'DP11',
     'access_control.person_settings': 'DP5',
     'access_control.proposal_clis': 'DP5',
     'access_control.proposal_errors': 'DP5',
@@ -648,13 +649,6 @@ EXPLICIT_MODULE_DP: dict[str, str] = {
 
 # Shrink-only exact baseline of upward cross-DP runtime edges (target: empty).
 FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('access_catalog.catalog', 'mcp_control.operation_levels'),
-    ('access_catalog.catalog', 'mcp_control.registry'),
-    ('access_control.account_sharing', 'secure_tools.chat_commands'),
-    ('access_control.authority_verifier', 'access_control.people_directory'),
-    ('access_control.proposals', 'mcp_control.registry'),
-    ('access_control.task_identity', 'access_control.people_directory'),
-    ('access_control.tool_change_diffs', 'secure_tools.chat_commands'),
     ('assistant_gateway.onboarding_web.server', 'custom_agents.external_skills'),
     ('custom_agents.access_request_runtime', 'custom_agents.pending_work_runtime'),
     ('custom_agents.access_request_runtime', 'custom_agents.protocol1_control_work'),
@@ -798,7 +792,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.model_failover_runtime', 'custom_agents.endpoint_refresh'),
     ('custom_agents.model_failover_runtime', 'custom_tools.runtime_context'),
     ('custom_agents.model_keys', 'custom_tools.secure_cli_tool'),
-    ('custom_agents.model_keys', 'secure_tools.chat_commands'),
     ('custom_agents.model_tool_limit', 'custom_agents.runtime_settings_llm'),
     ('custom_agents.orphaned_subtasks', 'custom_agents.pending_work_runtime'),
     ('custom_agents.orphaned_subtasks', 'custom_agents.runtime_snapshot_codec'),
@@ -993,14 +986,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_tools.python_env_tool', 'custom_tools.runtime_context'),
     ('custom_tools.python_env_tool', 'custom_tools.tool_stop'),
     ('custom_tools.workspace_scope', 'custom_tools.runtime_context'),
-    ('runtime_hosting.manifest_rendering', 'secure_tool_broker.mcp_config'),
-    ('runtime_hosting.manifests', 'secure_tool_broker.mcp_config'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.credential_catalog'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.credential_catalog_store'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.fd_wait'),
-    ('runtime_hosting.ssh_credentials', 'secure_tools.providers'),
-    ('secure_tool_broker.credential_transfer_api', 'team_transfer.sections'),
-    ('secure_tool_broker.team_export_page', 'team_transfer.registry'),
     ('team_services.access_decisions', 'protocol1_durable.durable_outbox'),
     ('team_services.access_decisions', 'protocol1_durable.durable_receiver'),
     ('team_services.access_decisions', 'team_services.ledger_facts'),
@@ -1037,11 +1022,6 @@ FROZEN_UPWARD_DP_EDGES: frozenset[tuple[str, str]] = frozenset({
 
 # Shrink-only exact baseline of upward cross-package runtime edges (target: empty).
 FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset({
-    ('access_catalog.catalog', 'mcp_control.operation_levels'),
-    ('access_catalog.catalog', 'mcp_control.registry'),
-    ('access_control.account_sharing', 'secure_tools.chat_commands'),
-    ('access_control.proposals', 'mcp_control.registry'),
-    ('access_control.tool_change_diffs', 'secure_tools.chat_commands'),
     ('assistant_gateway.storage_capacity', 'docker.nats_service'),
     ('assistant_gateway.team_view_tasks', 'team_services.team_view'),
     ('custom_agents.access_runtime', 'custom_tools.runtime_context'),
@@ -1136,23 +1116,12 @@ FROZEN_UPWARD_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('custom_agents.work_ledger', 'team_services.team_view'),
     ('custom_agents.worker_steering_hold', 'custom_tools.call_arg_rules'),
     ('custom_agents.worker_steering_hold', 'custom_tools.runtime_context'),
-    ('installation_authority.process', 'custom_agents.agent_catalog'),
     ('instance_upgrades.gateway_work', 'docker.nats_service'),
     ('instance_upgrades.nats_auth_cleanup', 'docker.nats_service'),
-    ('runtime_hosting.manifest_rendering', 'secure_tool_broker.mcp_config'),
-    ('runtime_hosting.manifests', 'secure_tool_broker.mcp_config'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.credential_catalog'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.credential_catalog_store'),
-    ('runtime_hosting.ssh_credentials', 'secure_tool_broker.fd_wait'),
-    ('runtime_hosting.ssh_credentials', 'secure_tools.providers'),
-    ('secure_tool_broker.credential_transfer_api', 'team_transfer.sections'),
-    ('secure_tool_broker.installed_clis', 'custom_tools.code_sandbox'),
-    ('secure_tool_broker.team_export_page', 'team_transfer.registry'),
-    ('secure_tools.installed_clis', 'secure_tool_broker.installed_clis'),
     ('team_transfer.operator_secrets', 'docker.nats_service'),
 })
 
-# Shrink-only exact baseline of upward TYPE_CHECKING edges outside ua_kernel (ua_kernel is always 0).
+# Shrink-only exact baseline of upward TYPE_CHECKING edges outside ua_kernel (target: empty).
 FROZEN_UPWARD_TYPE_CHECKING_EDGES: frozenset[tuple[str, str]] = frozenset({
     ('assistant_gateway.storage_capacity', 'docker.nats_service'),
     ('custom_agents.access_request_runtime', 'custom_agents.protocol1_control_work'),

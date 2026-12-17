@@ -62,7 +62,6 @@ from custom_tools.providers.capabilities import mcp_connections
 from tests.task_work_support import install_test_tool_sync, set_agent_ref
 from mcp_control.hosting import HostedMCPLifecycle, HostedMCPStartError, MCPHostedServerDefinitionV1
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionRecordV1,
     MCPConnectionSource,
     MCPConnectionStore,
@@ -70,6 +69,7 @@ from mcp_control.registry import (
     descriptor_from_server_config,
     resolve_mcp_connection_paths,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 from secure_tool_broker import mcp_hosting_runtime
 from storage.access_repository import AccessRepository
 from tests.broker_access_support import caller_token

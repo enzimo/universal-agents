@@ -1,4 +1,4 @@
-"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, repeat-call idempotency, and CP1b ports (C01, C07, C08, C10, C13-C15)."""
+"""Tests for fail-closed PortSlot mechanics, startup wiring completeness, repeat-call idempotency, and CP1b/CP1c ports (C01, C07, C08, C10, C13-C17)."""
 
 from __future__ import annotations
 
@@ -150,6 +150,26 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
     with pytest.raises(UnwiredPortError, match="runtime_settings.team_composition"):
         resolve_team_composition_startup_agents(dummy_cfg)
 
+    # CP1c consumer slots also fail closed when cleared.
+    from access_catalog._ports import MCP_REGISTRY_PORT as CATALOG_MCP_PORT
+    from access_control._ports import MCP_REGISTRY_PORT as CONTROL_MCP_PORT
+    from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
+    from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
+    from secure_tool_broker._ports import CODE_SANDBOX_PORT, TEAM_TRANSFER_BROKER_PORT
+    from secure_tools._ports import INSTALLED_CLI_RUNNER_PORT
+
+    for slot, expected_name in (
+        (CATALOG_MCP_PORT, "access_catalog.mcp_registry"),
+        (CONTROL_MCP_PORT, "access_control.mcp_registry"),
+        (INSTANCE_AGENT_CATALOG_PORT, "installation_authority.instance_agent_catalog"),
+        (BROKER_CREDENTIAL_RESOLUTION_PORT, "runtime_hosting.broker_credential_resolution"),
+        (INSTALLED_CLI_RUNNER_PORT, "secure_tools.installed_cli_runner"),
+        (CODE_SANDBOX_PORT, "secure_tool_broker.code_sandbox"),
+        (TEAM_TRANSFER_BROKER_PORT, "secure_tool_broker.team_transfer_broker"),
+    ):
+        with pytest.raises(UnwiredPortError, match=expected_name):
+            slot.require()
+
     # Re-wiring satisfies every ProcessKind cleanly.
     for kind in ProcessKind:
         wire_ports(kind)
@@ -173,6 +193,9 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
         ("docker.launch_headless", "_prepare_launcher_process", ProcessKind.LAUNCHER),
         ("docker.run_bundle", "_prepare_bundle_launcher_process", ProcessKind.LAUNCHER),
         ("mcp.skills_mcp", "_prepare_skills_mcp_process", ProcessKind.MCP_SERVER),
+        ("scripts.validate_agent_catalog", "_prepare_operator_script_process", ProcessKind.OPERATOR_SCRIPT),
+        ("scripts.upgrade_local_schedules", "_prepare_operator_script_process", ProcessKind.OPERATOR_SCRIPT),
+        ("scripts.retire_runtime_snapshots", "_prepare_operator_script_process", ProcessKind.OPERATOR_SCRIPT),
     ),
 )
 def test_real_entry_point_prepare_wires_ports_in_fresh_interpreter_without_conftest(
@@ -250,3 +273,98 @@ assert_ports_wired(ProcessKind({second_kind.value!r}))
         check=False,
     )
     assert completed.returncode == 0, completed.stderr or completed.stdout
+
+
+def test_operator_scripts_run_on_instance_config_in_fresh_interpreter_without_conftest(
+    tmp_path: Path,
+) -> None:
+    """Documented operator scripts load instance_config.yaml without UnwiredPortError in a fresh interpreter (C16)."""
+    from runtime_settings.instance_config import GatewayInstanceConfig
+
+    instance_root = tmp_path / "instance"
+    instance_root.mkdir()
+    config = GatewayInstanceConfig.create(
+        instance_name="test-instance",
+        instance_root=str(instance_root),
+        team_id="test_team",
+        timezone="UTC",
+    )
+    config_path = instance_root / "instance_config.yaml"
+    config.save(config_path)
+
+    # 1. validate_agent_catalog succeeds end-to-end on a fresh instance_config.yaml.
+    validate_res = subprocess.run(
+        [sys.executable, "scripts/validate_agent_catalog.py", "--config", str(config_path)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "UnwiredPortError" not in (validate_res.stderr + validate_res.stdout)
+    assert validate_res.returncode == 0, validate_res.stderr or validate_res.stdout
+
+    # 2. upgrade_local_schedules --dry-run loads instance_config.yaml without UnwiredPortError
+    #    (it stops later on missing task_history.db, which proves config loading + port wiring ran).
+    upgrade_res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.upgrade_local_schedules",
+            "--config",
+            str(config_path),
+            "--team-id",
+            "test_team",
+            "--dry-run",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined_upgrade = upgrade_res.stderr + upgrade_res.stdout
+    assert "UnwiredPortError" not in combined_upgrade, combined_upgrade
+
+    # 3. retire_runtime_snapshots --dry-run loads instance_config.yaml without UnwiredPortError.
+    retire_res = subprocess.run(
+        [
+            sys.executable,
+            "scripts/retire_runtime_snapshots.py",
+            "--config",
+            str(config_path),
+            "--team-id",
+            "test_team",
+            "--dry-run",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined_retire = retire_res.stderr + retire_res.stdout
+    assert "UnwiredPortError" not in combined_retire, combined_retire
+
+
+def test_default_values_reuse_ua_kernel_storage_and_schedule_constants() -> None:
+    """STORAGE_DEFAULTS and AGENT_DEFAULTS stay identical to ua_kernel single-source constants (C17)."""
+    from default_values import AGENT_DEFAULTS, STORAGE_DEFAULTS
+    from ua_kernel.schedule_worker_defaults import (
+        DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR,
+        DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM,
+        DEFAULT_MAX_WORKERS_PER_TYPE,
+        DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS,
+    )
+    from ua_kernel.storage_backends import (
+        DEFAULT_SQLITE_STORAGE_PATH,
+        DEFAULT_SQLITE_VECTOR_ENABLED,
+        DEFAULT_SQLITE_VECTOR_PROVIDER,
+        DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION,
+    )
+
+    assert STORAGE_DEFAULTS.task_history_db_path.value == DEFAULT_SQLITE_STORAGE_PATH
+    assert STORAGE_DEFAULTS.sqlite_vector_enabled.value is DEFAULT_SQLITE_VECTOR_ENABLED
+    assert STORAGE_DEFAULTS.sqlite_vector_provider.value == DEFAULT_SQLITE_VECTOR_PROVIDER
+    assert STORAGE_DEFAULTS.sqlite_vector_require_extension.value is DEFAULT_SQLITE_VECTOR_REQUIRE_EXTENSION
+    assert AGENT_DEFAULTS.schedule_workers.value["lease_seconds"] == DEFAULT_SCHEDULE_WORKER_LEASE_SECONDS
+    assert AGENT_DEFAULTS.worker_pools.value["default_max_workers_per_type"] == DEFAULT_MAX_WORKERS_PER_TYPE
+    assert AGENT_DEFAULTS.worker_pools.value["max_total_workers_per_team"] == DEFAULT_MAX_TOTAL_WORKERS_PER_TEAM
+    assert AGENT_DEFAULTS.worker_pools.value["max_launches_per_type_per_hour"] == DEFAULT_MAX_LAUNCHES_PER_TYPE_PER_HOUR

@@ -82,7 +82,7 @@ from assistant_gateway.application.access_map_ports import (
 from assistant_gateway.file_sharing import GatewayFileSharing, share_view
 from custom_agents.history_cleanup import HISTORY_CLEANUP_TOOL_ID
 from ua_kernel.auth_methods import tool_sign_in
-from secure_tools.chat_commands import link_command
+from custom_messages.contracts.chat_commands import link_command
 from custom_messages.contracts.access_v2 import (
     AccessLevel,
     AccountLinkV1,

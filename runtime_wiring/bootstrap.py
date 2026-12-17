@@ -131,6 +131,12 @@ def wire_cli_ports() -> None:
     assert_ports_wired(ProcessKind.CLI)
 
 
+def wire_operator_script_ports() -> None:
+    """Wire all runtime ports for ``scripts/*.py`` operator entry points (C16)."""
+    _wire_common_ports()
+    assert_ports_wired(ProcessKind.OPERATOR_SCRIPT)
+
+
 _WIRERS_BY_KIND: dict[ProcessKind, Callable[[], None]] = {
     ProcessKind.AGENT: wire_agent_ports,
     ProcessKind.GATEWAY: wire_gateway_ports,
@@ -144,6 +150,7 @@ _WIRERS_BY_KIND: dict[ProcessKind, Callable[[], None]] = {
     ProcessKind.MCP_SERVER: wire_mcp_server_ports,
     ProcessKind.LAUNCHER: wire_launcher_ports,
     ProcessKind.CLI: wire_cli_ports,
+    ProcessKind.OPERATOR_SCRIPT: wire_operator_script_ports,
 }
 
 

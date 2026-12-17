@@ -294,7 +294,7 @@ class MCPServerTools:
         return any(failure.due(now) for tool_id, failure in self._failures.items() if tool_id in self._shown)
 
     def _active_records(self) -> dict[str, Any]:
-        from mcp_control.registry import MCPConnectionLifecycle
+        from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
         return {
             record.descriptor.capability_id: record

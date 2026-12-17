@@ -68,7 +68,7 @@ from custom_messages.contracts.model_keys_v1 import (
     StoredKeyState,
 )
 from env_secrets import get_env_with_file_fallback
-from secure_tools.chat_commands import MODEL_KEY_COMMAND, OWN_MODEL_COMMAND, SETUP_COMMAND
+from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND, OWN_MODEL_COMMAND, SETUP_COMMAND
 from model_providers.endpoints import ModelEndpoint, embedding_endpoint
 from runtime_hosting.turn_context import turn_scoped
 

@@ -81,7 +81,11 @@ from custom_tools.providers import tool_loading
 from custom_tools.providers.capabilities import mcp_connections
 from custom_tools.registry import ALL_PROVIDER_TOOLS
 from tests.task_work_support import bind_task, install_test_tool_sync, set_agent_ref
-from mcp_control.registry import MCPConnectionLifecycle, MCPConnectionStore, resolve_mcp_connection_paths
+from mcp_control.registry import (
+    MCPConnectionStore,
+    resolve_mcp_connection_paths,
+)
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 from secure_tool_broker.access_gate import BrokerAccessGate
 from secure_tool_broker.credential_catalog import (
     CatalogCredential,
@@ -91,7 +95,7 @@ from secure_tool_broker.credential_catalog import (
     save_catalog,
 )
 from secure_tool_broker.credential_catalog_store import CredentialOwnerScope
-from secure_tool_broker.mcp_config import BrokerMCPConfig
+from mcp_control.broker_config import BrokerMCPConfig
 from secure_tool_broker.mcp_runtime import BrokerMCPRuntime
 from secure_tool_broker.service import SecureToolBrokerService
 from storage.access_repository import AccessRepository

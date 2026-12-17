@@ -107,7 +107,7 @@ def _record_connection(agent: Any, fields: Dict[str, Any]) -> Any:
 
     from runtime_settings.instance_config import GatewayInstanceConfig
     from custom_agents.providers.mcp_connections import MCPConnectionAdministration
-    from mcp_control.registry import MCPConnectionLifecycle
+    from ua_kernel.mcp_contracts import MCPConnectionLifecycle
 
     config = GatewayInstanceConfig.load_for_process(str(agent.instance_config_path))
     targets = fields.pop("target_agent_types") or [str(agent.named_agent_type)]

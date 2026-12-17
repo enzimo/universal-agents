@@ -29,12 +29,10 @@ from custom_messages.contracts.access_v2 import ChangeApprovalMode, ChangeApprov
 from custom_messages.contracts.common_v1 import utc_now
 from id_generation import new_id_suffix
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionPaths,
     MCPConnectionRecordV1,
     MCPConnectionSource,
     MCPConnectionStore,
-    MCPConnectionTransport,
     _new_record,
     _record_for_config,
     descriptor_from_server_config,
@@ -43,6 +41,7 @@ from mcp_control.registry import (
     resolve_mcp_connection_paths,
     validate_mcp_descriptor_endpoint,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 
 # Records that may still become active or are active; a new proposal with the
 # same name is refused unless it is the same configuration.

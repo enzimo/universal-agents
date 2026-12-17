@@ -3,10 +3,27 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from enum import StrEnum
 from typing import Final, Literal
 
 MCP_CONNECTION_RECORD_SCHEMA_VERSION: Literal[2] = 2
 OPERATOR_CONFIGURATION_APPROVER: Final[str] = "instance_config"
+
+
+class MCPConnectionTransport(StrEnum):
+    STREAMABLE_HTTP = "streamable_http"
+    LEGACY_SSE = "legacy_sse"
+    WEBSOCKET = "websocket"
+    STDIO = "stdio"
+
+
+class MCPConnectionLifecycle(StrEnum):
+    PENDING = "pending"
+    ACTIVE = "active"
+    REJECTED = "rejected"
+    DISABLED = "disabled"
+    DRIFTED = "drifted"
+    REMOVED = "removed"
 
 
 def normalize_mcp_private_hosts(values: Iterable[str]) -> tuple[str, ...]:

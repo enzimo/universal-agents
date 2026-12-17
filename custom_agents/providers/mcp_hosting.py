@@ -32,14 +32,13 @@ from mcp_control.hosting import (
     start_failure_sentence,
 )
 from mcp_control.registry import (
-    MCPConnectionLifecycle,
     MCPConnectionSource,
     MCPConnectionStore,
-    MCPConnectionTransport,
     _new_record,
     descriptor_from_server_config,
     resolve_mcp_connection_paths,
 )
+from ua_kernel.mcp_contracts import MCPConnectionLifecycle, MCPConnectionTransport
 
 LOGGER = logging.getLogger(__name__)
 HOSTED_LIFECYCLE_OPERATIONS = ("start", "stop")
