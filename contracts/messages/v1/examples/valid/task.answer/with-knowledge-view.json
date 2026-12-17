@@ -1,0 +1,50 @@
+{
+  "protocol": "1.4",
+  "kind": "task.answer",
+  "message_id": "01928f3a-7b2c-7141-8000-000000000141",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "gateway-1",
+    "membership_epoch": 1,
+    "revocation_epoch": 1,
+    "key_id": "test-gateway-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "agent",
+    "id": "lead"
+  },
+  "subject": "ua.v1.team_example.gateway-1.work.agent.lead",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-23T04:30:00.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "question_id": "q_kb_1",
+    "task_id": "task_root_kb_1",
+    "text": "Yes, update this section with the 0.5% threshold.",
+    "decision": "resume",
+    "knowledge_view": {
+      "page": "team/release-process",
+      "revision": 7,
+      "title": "Release Process",
+      "section_heading": "Canary rollout",
+      "section_slug": "canary-rollout",
+      "section_pinned": false,
+      "blocks_in_view": [
+        {
+          "id": "b-canary-2",
+          "label": "Callout: Roll back automatically if error rate exceeds 1%."
+        }
+      ]
+    },
+    "passed_on": {
+      "from": "person",
+      "original_message_id": "01928f3a-7b2c-7fe1-8000-00000000ffe1"
+    }
+  },
+  "idempotency_key": "task.answer:vej4EfouPohokZy-HFMh2VmJ2CyyCDIHoAYQhsDVxio",
+  "body_digest": "JjIfjMVX3N7U2Q7kbMc3mjSKKFRDj19Coi-lrYm4C6Q",
+  "signature": "QY9V36MDUYCrUTDLa70RNb73T07hB419gg_v0qbOuWw61HfOiqGoe6L04lkPScEFvpQbvVAu8XxZqo_NltvXCg"
+}

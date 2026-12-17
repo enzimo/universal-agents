@@ -1,0 +1,51 @@
+{
+  "protocol": "1.4",
+  "kind": "task.steer",
+  "message_id": "01928f3a-7b2c-7142-8000-000000000142",
+  "issuer": {
+    "installation": "install_example",
+    "team": "team_example",
+    "runtime": "lead-host-1",
+    "agent": "lead",
+    "session": "s-lead-1",
+    "membership_epoch": 3,
+    "revocation_epoch": 1,
+    "key_id": "test-lead-key-1"
+  },
+  "audience": {
+    "installation": "install_example",
+    "team": "team_example",
+    "target": "agent",
+    "id": "researcher-2"
+  },
+  "subject": "ua.v1.team_example.lead-host-1.work.control.researcher-2",
+  "issued_at": "2026-10-22T04:30:00.000Z",
+  "expires_at": "2026-10-23T04:30:00.000Z",
+  "algorithm": "ed25519",
+  "body": {
+    "task_id": "task_sub_1",
+    "steer_id": "steer_kb_1",
+    "person_steering_id": "psteer_kb_1",
+    "action": {
+      "type": "guidance",
+      "source": "person_as_is",
+      "text": "Check the highlighted canary threshold too.",
+      "knowledge_view": {
+        "page": "team/release-process",
+        "revision": 7,
+        "title": "Release Process",
+        "section_heading": "Canary rollout",
+        "section_slug": "canary-rollout",
+        "selection": {
+          "text": "error rate exceeds 1%",
+          "block_id": "b-canary-2",
+          "char_count": 21,
+          "shortened": false
+        }
+      }
+    }
+  },
+  "idempotency_key": "task.steer:LLYSI2VP16cxX6tJYXkq9fRXmJSiJ-c5OO5A7hJFV_M",
+  "body_digest": "eGFSQsA5kPtmQHbELq8TZtlPw9hPBT-e7ffzlTtMZh8",
+  "signature": "CYedt9ZdFHkDg8FB3p7_XUqLJ5wFAT_GHiNiJMC6OP_hAWGZ-YkcPjUFBLi61sjxgfsOH3jfwXGMDXoujWK9AQ"
+}

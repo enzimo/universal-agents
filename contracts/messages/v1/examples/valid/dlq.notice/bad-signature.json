@@ -1,5 +1,5 @@
 {
-  "protocol": "1.3",
+  "protocol": "1.4",
   "kind": "dlq.notice",
   "message_id": "01928f3a-7b2c-7707-8000-000000000707",
   "idempotency_key": "dlq.notice:BPTZmfB7d_HUt6wEirkoFjjXQDTprqXkn6Edrt7VYE8",
@@ -46,5 +46,5 @@
     "release": "0.9.8"
   },
   "body_digest": "m2yQwAIUU5Ww4S--5EHq44VFk87l1xNkTacXNcsoMkE",
-  "signature": "qYJZH3TqX9VkHgMAEBr6M1SJnp5WT09vGnI0L1eR16sIXdR_0MvsRfUhc_4bXzdoc_XRJ200iBbwmlpX-Hr5CQ"
+  "signature": "OylrGc3hsyNnRJvbEVEFsO7gtJoLFAGRkrwucluO6E9Z7szcEn5ka3xFXqhF8kXVWdweGaa2ukv4IL1U9uTzDA"
 }

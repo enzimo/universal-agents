@@ -9,7 +9,7 @@ These files describe every message that Universal Agents processes exchange over
 They are the source of truth. The Python code follows them, and a remote host, another
 installation or an outside agent can implement them without reading UA's Python code.
 
-The protocol is released as `1.2` (additive over `1.0` and `1.1`). Hosts accept peers on protocol `1.x` according to the
+The protocol is released as `1.4` (additive over `1.0`, `1.1`, `1.2`, and `1.3`). Hosts accept peers on protocol `1.x` according to the
 minor-version rules in "Versions" (strict on the same or an older minor, ignoring unknown
 optional fields from a newer minor), refuse pre-release labels (`1.0-pre`) and other majors,
 and treat the contract digest as informational while the label has no `-pre` suffix. While
@@ -2225,6 +2225,14 @@ A deterministic per-receiver copy id does not cover cases where a different runt
     stops with a message saying so if they do not fit.
 
 ## Versions
+
+| Version | Additive changes |
+| --- | --- |
+| `1.0` | Initial Protocol 1 release. |
+| `1.1` | Remote host pairing and join fields. |
+| `1.2` | Cross-installation federation, external adapter peer fields, and team links. |
+| `1.3` | Active team topologies (`delegation_limits`, `nested_chain`, `peer_edge`). |
+| `1.4` | Optional `knowledge_view` context on `task.request`, `task.answer`, `tasks.steer`, and `task.steer` (guidance). |
 
 Within one protocol label:
 - a sender at the same or an older minor is read strictly: an unknown field is a defect;

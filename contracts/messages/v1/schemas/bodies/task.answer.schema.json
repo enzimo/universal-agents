@@ -48,6 +48,9 @@
     "replied_message": {
       "$ref": "../common.schema.json#/$defs/replied_message"
     },
+    "knowledge_view": {
+      "$ref": "../common.schema.json#/$defs/knowledge_view"
+    },
     "passed_on": {
       "type": "object",
       "properties": {
