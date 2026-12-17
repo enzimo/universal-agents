@@ -3078,11 +3078,9 @@ def main() -> int:
     # Run EARLY_PREFLIGHT upgrade steps in exact registry order:
     # 1. nats_auth_inspect: classify bundled vs external NATS before any disk mutation.
     # 2. protocol1_ids: check persisted IDs before config upgrade or team.env cleanup.
-    # 3. nats_auth_cleanup: clean bundled team.env -> upgrade config -> strip ambient vars.
-    from instance_upgrades.registry import (
-        default_upgrade_registry,
-        self_heal_completed_authority_signing_keys,
-    )
+    # 3. nats_auth_env_file_cleanup: clean bundled team.env right before config upgrade.
+    # 4. nats_auth_ambient_strip: strip retired ambient NATS auth vars in memory.
+    from instance_upgrades.registry import default_upgrade_registry
     from ua_kernel.ports.upgrades import UpgradePhase, UpgradeStepContext
 
     upgrade_registry = default_upgrade_registry()
@@ -3106,22 +3104,29 @@ def main() -> int:
                 LOGGER.error("Headless launch refused. %s", exc)
                 return 2
         elif upgrade_step.step_id == "protocol1_ids":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'protocol1_ids' requires 'nats_auth_inspect' to run first."
+                )
             # First, before the configuration file's upgrade or anything else changes.
             refusal = check_protocol1_ids(
                 config_path,
                 args.env,
-                allow_bundled_nats_auth_cleanup=bool(early is not None and early.bundled_local_nats),
+                allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
             )
             if refusal:
                 LOGGER.error("Headless launch refused. %s", refusal)
                 return 2
-        elif upgrade_step.step_id == "nats_auth_cleanup":
-            bundled_cleanup = bool(early is not None and early.bundled_local_nats)
+        elif upgrade_step.step_id == "nats_auth_env_file_cleanup":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'nats_auth_env_file_cleanup' requires 'nats_auth_inspect' to run first."
+                )
+            bundled_cleanup = bool(early.bundled_local_nats)
             try:
                 upgrade_step.run(
                     UpgradeStepContext(
-                        env_path=early.env_file_path if early is not None else None,
-                        inherited_env=None,
+                        env_path=early.env_file_path,
                         allow_bundled_nats_auth_cleanup=bundled_cleanup,
                         logger=LOGGER,
                     )
@@ -3130,17 +3135,27 @@ def main() -> int:
                     config_path,
                     allow_bundled_nats_auth_cleanup=bundled_cleanup,
                 )
+            except ValueError as exc:
+                LOGGER.error("Headless launch refused. %s", exc)
+                return 2
+        elif upgrade_step.step_id == "nats_auth_ambient_strip":
+            if early is None:
+                raise RuntimeError(
+                    "EARLY_PREFLIGHT step 'nats_auth_ambient_strip' requires 'nats_auth_inspect' to run first."
+                )
+            try:
                 upgrade_step.run(
                     UpgradeStepContext(
-                        env_path=None,
                         inherited_env=os.environ,
-                        allow_bundled_nats_auth_cleanup=bundled_cleanup,
+                        allow_bundled_nats_auth_cleanup=bool(early.bundled_local_nats),
                         logger=LOGGER,
                     )
                 )
             except ValueError as exc:
                 LOGGER.error("Headless launch refused. %s", exc)
                 return 2
+        else:
+            raise RuntimeError(f"Unhandled EARLY_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
     # The saved file plus this deployment's details (for the Docker bundle, its
     # own NATS and PostgreSQL), applied in memory and never saved.
     # A half-imported team must never run (team_transfer.service). Checked
@@ -3195,12 +3210,19 @@ def main() -> int:
 
     post_authority_hooks: list[Callable[[], None]] = []
     try:
-        authority_upgrade_complete = self_heal_completed_authority_signing_keys(
-            config,
-            env_path,
-            os.environ,
+        authority_upgrade_complete = False
+        pre_env_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            env_path=env_path,
+            inherited_env=os.environ,
             logger=LOGGER,
         )
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.PRE_ENV_PREFLIGHT):
+            if upgrade_step.step_id == "authority_signing_key_self_heal":
+                authority_upgrade_complete = bool(upgrade_step.run(pre_env_context).data)
+            else:
+                raise RuntimeError(f"Unhandled PRE_ENV_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
         inherited_env = build_process_env(
             config,
             env_path=env_path,

@@ -1,4 +1,4 @@
-"""Phase-keyed registry executing all one-time ``instance_upgrades`` steps (P30, C04, C25).
+"""Phase-keyed registry executing all one-time ``instance_upgrades`` steps (P30, C04, C25, C28-C30).
 
 Every launcher (``docker/launch_headless.py`` and ``docker/run_bundle.py``) drives its
 upgrade phases exclusively through this registry — there is no second parallel path.
@@ -14,22 +14,37 @@ Exact phase order and execution boundaries:
    - ``protocol1_ids`` (``instance_upgrades.protocol1_ids``): verifies every persisted ID fits
      Protocol 1 caps using ``allow_bundled_nats_auth_cleanup`` from ``nats_auth_inspect`` before
      anything on disk changes.
-   - ``nats_auth_cleanup`` (``instance_upgrades.nats_auth_cleanup``): runs only after
-     ``protocol1_ids`` passes and only for bundled NATS, cleaning ``team.env`` and stripping
-     ambient legacy NATS auth vars.
-2. ``POST_ENV_PREFLIGHT`` (after ``build_process_env``, before services start):
+   - ``nats_auth_env_file_cleanup`` (``instance_upgrades.nats_auth_cleanup``): runs only after
+     ``protocol1_ids`` passes and only for bundled NATS, removing retired NATS auth lines from
+     ``team.env`` in place right before the configuration file upgrade.
+   - ``nats_auth_ambient_strip`` (``instance_upgrades.nats_auth_cleanup``): mutates only the
+     in-memory environment mapping to strip retired ambient NATS auth vars for bundled NATS
+     (runs after config upgrade in ``docker/launch_headless.py`` and earlier on ``ambient_env``
+     in ``docker/run_bundle.py`` before ``build_process_env``).
+2. ``PRE_ENV_PREFLIGHT`` (after config load, before ``build_process_env``):
+   - ``authority_signing_key_self_heal`` (``instance_upgrades.authority_tokens``): when the
+     0.10 authority-tokens upgrade marker is already complete with no pending report, removes
+     retired 0.9 signing-key lines from ``team.env`` and strips ambient signing-key vars before
+     ``build_process_env`` runs; returns completion boolean in ``result.data``.
+3. ``POST_ENV_PREFLIGHT`` (after ``build_process_env``, before services start):
    - ``telemetry_credentials`` (``instance_upgrades.telemetry_credentials``).
-3. ``POST_AUTHORITY`` (prepared after ``build_process_env``; hooks run after
-   ``installation-authority`` is ready and before ``team-services``/agents/gateway start):
+4. ``POST_AUTHORITY`` (prepared after ``build_process_env``; hooks run after
+   ``installation-authority`` is ready and before ``team-services``/agents/gateway start;
+   returns only ``hook`` and leaves ``child_command``/``child_env`` as ``None`` so retired
+   signing secrets never travel outside the one-shot hook closure):
    - ``authority_tokens`` (``instance_upgrades.authority_tokens``): rejects removed signing
      keys when already complete, converts in-process when no legacy 0.9.x rows exist, or
      isolates removed signing keys from ``inherited_env`` into a one-shot
      ``assistant_cli upgrade authority-tokens`` child hook and cleans ``team.env`` on completion.
    - ``gateway_work`` (``instance_upgrades.gateway_work``): marks fresh installs in-process
      without NATS, or returns a one-shot ``assistant_cli upgrade gateway-work`` child hook.
-4. ``PRE_TEAM_START`` (after broker is ready, before gateway/adapter-host/agents):
+5. ``PRE_TEAM_START`` (after broker is ready, before gateway/adapter-host/agents):
    - ``adapter_host_files`` (``instance_upgrades.adapter_host_files`` -> one-shot
      ``assistant_cli upgrade adapter-host-files`` child task).
+
+Named read-only pre-config-load helpers (pinned by ``tests/test_instance_upgrade_registry.py``):
+- ``precheck_bundle_early_nats_auth``: raw YAML/env policy precheck before bundle config load.
+- ``load_saved_config_for_protocol1_check``: in-memory config load without on-disk upgrade.
 """
 
 from __future__ import annotations
@@ -109,6 +124,15 @@ def _strip_removed_signing_keys(env: MutableMapping[str, str]) -> dict[str, str]
     return extracted
 
 
+def _format_unreadable_settings_refusal(config_path: Path, exc: BaseException) -> str:
+    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT
+
+    return (
+        f"The check that every id fits protocol 1 could not read the settings in {config_path}, "
+        f"so nothing was changed (event={CHECK_FAILED_EVENT}): {exc}"
+    )
+
+
 def _format_protocol1_id_refusal(
     config: Any,
     find_store: Callable[[], Any],
@@ -133,14 +157,6 @@ def _format_protocol1_id_refusal(
             "The check that every id fits protocol 1 could not finish, so nothing was changed "
             f"(event={CHECK_FAILED_EVENT}): {exc}"
         )
-
-
-def protocol1_id_check_failed_event() -> str:
-    """Return the structured log event token for Protocol 1 ID check failures."""
-
-    from instance_upgrades.protocol1_ids import CHECK_FAILED_EVENT
-
-    return CHECK_FAILED_EVENT
 
 
 def precheck_bundle_early_nats_auth(
@@ -173,39 +189,6 @@ def load_saved_config_for_protocol1_check(
         config_path,
         allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
     )
-
-
-def self_heal_completed_authority_signing_keys(
-    config: Any,
-    env_path: Path | None,
-    ambient_env: MutableMapping[str, str],
-    *,
-    logger: logging.Logger | None = None,
-) -> bool:
-    """Return whether authority-token upgrade is complete and, if so, clean retired signing keys.
-
-    0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire): when the
-    authority-tokens upgrade marker is already present and no conversion report is pending,
-    remove retired signing-key lines from ``team.env`` and strip ambient container /
-    Docker-secret signing-key vars with a warning before ``build_process_env`` runs.
-    """
-
-    from instance_upgrades.authority_tokens import (
-        authority_tokens_upgrade_done,
-        cleanup_removed_signing_key_env_file,
-        has_pending_authority_token_report,
-        strip_ambient_removed_signing_key_env,
-    )
-
-    log = logger or LOGGER
-    complete = bool(
-        authority_tokens_upgrade_done(config)
-        and not has_pending_authority_token_report(config)
-    )
-    if complete:
-        cleanup_removed_signing_key_env_file(env_path, logger=log)
-        strip_ambient_removed_signing_key_env(ambient_env, logger=log)
-    return complete
 
 
 class NatsAuthInspectUpgradeStep:
@@ -265,8 +248,7 @@ class Protocol1IdsUpgradeStep:
 
     def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
         allow_cleanup = context.allow_bundled_nats_auth_cleanup
-        # Path A: caller already loaded the saved config and supplied find_store
-        # (protocol1_id_check_refusal and run_bundle.check_ids_then_upgrade_config).
+        # Pre-loaded config + find_store (protocol1_id_check_refusal): run full check directly.
         if context.config is not None and context.find_store is not None:
             refusal = _format_protocol1_id_refusal(
                 context.config,
@@ -280,16 +262,35 @@ class Protocol1IdsUpgradeStep:
                 refusal=refusal,
             )
 
-        # Path B: launcher preflight from config_path before config upgrade
-        # (launch_headless.check_protocol1_ids / main).
+        # Pre-loaded config without find_store (run_bundle check_due gate): check whether due
+        # and format any unreadable-settings refusal in one place.
+        if context.config is not None:
+            from instance_upgrades.protocol1_ids import check_due
+
+            try:
+                due = check_due(
+                    context.config,
+                    allow_bundled_nats_auth_cleanup=allow_cleanup,
+                )
+            except ValueError as exc:
+                return UpgradeStepResult(
+                    step_id=self.step_id,
+                    phase=self.phase,
+                    status="refused",
+                    refusal=_format_unreadable_settings_refusal(Path(context.config.config_path), exc),
+                )
+            return UpgradeStepResult(
+                step_id=self.step_id,
+                phase=self.phase,
+                status="pending" if due else "done",
+            )
+
+        # Config-path preflight (launch_headless): load saved config without upgrading on disk,
+        # require finished import, check_due, then resolve store and run check_ids_before_upgrade.
         if context.config_path is None:
             return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
 
-        from instance_upgrades.protocol1_ids import (
-            CHECK_FAILED_EVENT,
-            check_due,
-            load_saved_for_check,
-        )
+        from instance_upgrades.protocol1_ids import check_due, load_saved_for_check
         from team_transfer.id_caps import Protocol1IdCheckFailed
         from team_transfer.runtime_guard import IMPORT_UNFINISHED_EVENT, require_finished_import
         from ua_kernel.transfer.errors import TransferError
@@ -319,10 +320,7 @@ class Protocol1IdsUpgradeStep:
                 step_id=self.step_id,
                 phase=self.phase,
                 status="refused",
-                refusal=(
-                    f"The check that every id fits protocol 1 could not read the settings in {config_path}, "
-                    f"so nothing was changed (event={CHECK_FAILED_EVENT}): {exc}"
-                ),
+                refusal=_format_unreadable_settings_refusal(config_path, exc),
             )
 
         env_resolver = context.env_resolver if context.env_resolver is not None else _default_env_resolver
@@ -360,32 +358,87 @@ class Protocol1IdsUpgradeStep:
         )
 
 
-class NatsAuthCleanupUpgradeStep:
-    """EARLY_PREFLIGHT step cleaning bundled retired NATS auth vars after ``protocol1_ids`` passes."""
+class NatsAuthEnvFileCleanupUpgradeStep:
+    """EARLY_PREFLIGHT step removing retired NATS auth lines from ``team.env`` after ``protocol1_ids`` passes."""
 
-    step_id: Final[str] = "nats_auth_cleanup"
+    step_id: Final[str] = "nats_auth_env_file_cleanup"
     phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
 
     def is_pending(self, context: UpgradeStepContext) -> bool:
+        return bool(context.allow_bundled_nats_auth_cleanup and context.env_path is not None)
+
+    def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
+        if not context.allow_bundled_nats_auth_cleanup or context.env_path is None:
+            return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
+        from instance_upgrades.nats_auth_cleanup import cleanup_bundled_nats_auth_env_file
+
+        cleanup_bundled_nats_auth_env_file(context.env_path, logger=context.logger or LOGGER)
+        return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="applied")
+
+
+class NatsAuthAmbientStripUpgradeStep:
+    """EARLY_PREFLIGHT step stripping retired ambient NATS auth vars from the in-memory environment."""
+
+    step_id: Final[str] = "nats_auth_ambient_strip"
+    phase: Final[UpgradePhase] = UpgradePhase.EARLY_PREFLIGHT
+
+    def is_pending(self, context: UpgradeStepContext) -> bool:
+        return bool(context.allow_bundled_nats_auth_cleanup and context.inherited_env is not None)
+
+    def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
+        if not context.allow_bundled_nats_auth_cleanup or context.inherited_env is None:
+            return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
+        from instance_upgrades.nats_auth_cleanup import strip_bundled_ambient_nats_auth_env
+
+        strip_bundled_ambient_nats_auth_env(context.inherited_env, logger=context.logger or LOGGER)
+        return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="applied")
+
+
+class AuthoritySigningKeySelfHealUpgradeStep:
+    """PRE_ENV_PREFLIGHT step self-healing retired 0.9 signing keys once authority-tokens upgrade is complete.
+
+    0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire): when the
+    authority-tokens upgrade marker is already present and no conversion report is pending,
+    remove retired signing-key lines from ``team.env`` and strip ambient container /
+    Docker-secret signing-key vars with a warning before ``build_process_env`` runs.
+    """
+
+    step_id: Final[str] = "authority_signing_key_self_heal"
+    phase: Final[UpgradePhase] = UpgradePhase.PRE_ENV_PREFLIGHT
+
+    def is_pending(self, context: UpgradeStepContext) -> bool:
+        if context.config is None:
+            return False
+        from instance_upgrades.authority_tokens import (
+            authority_tokens_upgrade_done,
+            has_pending_authority_token_report,
+        )
+
         return bool(
-            context.allow_bundled_nats_auth_cleanup
-            and (context.env_path is not None or context.inherited_env is not None)
+            authority_tokens_upgrade_done(context.config)
+            and not has_pending_authority_token_report(context.config)
         )
 
     def run(self, context: UpgradeStepContext) -> UpgradeStepResult:
-        if not context.allow_bundled_nats_auth_cleanup:
-            return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped")
-        from instance_upgrades.nats_auth_cleanup import (
-            cleanup_bundled_nats_auth_env_file,
-            strip_bundled_ambient_nats_auth_env,
+        if context.config is None:
+            return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="skipped", data=False)
+        from instance_upgrades.authority_tokens import (
+            cleanup_removed_signing_key_env_file,
+            strip_ambient_removed_signing_key_env,
         )
 
-        log = context.logger or LOGGER
-        if context.env_path is not None:
-            cleanup_bundled_nats_auth_env_file(context.env_path, logger=log)
-        if context.inherited_env is not None:
-            strip_bundled_ambient_nats_auth_env(context.inherited_env, logger=log)
-        return UpgradeStepResult(step_id=self.step_id, phase=self.phase, status="applied")
+        complete = self.is_pending(context)
+        if complete:
+            log = context.logger or LOGGER
+            cleanup_removed_signing_key_env_file(context.env_path, logger=log)
+            if context.inherited_env is not None:
+                strip_ambient_removed_signing_key_env(context.inherited_env, logger=log)
+        return UpgradeStepResult(
+            step_id=self.step_id,
+            phase=self.phase,
+            status="applied" if complete else "skipped",
+            data=complete,
+        )
 
 
 class TelemetryCredentialsUpgradeStep:
@@ -501,13 +554,13 @@ class AuthorityTokensUpgradeStep:
             if authority_tokens_upgrade_done(config) and not has_pending_authority_token_report(config):
                 cleanup_removed_signing_key_env_file(env_path, logger=log)
 
+        # Keep child_command and child_env unset on POST_AUTHORITY results so retired signing
+        # keys stay strictly inside the one-shot hook closure (C30).
         return UpgradeStepResult(
             step_id=self.step_id,
             phase=self.phase,
             status="child_process",
             child_label="upgrade step for authority tokens",
-            child_command=command,
-            child_env={**dict(inherited_env), **legacy_keys},
             hook=_run_authority_token_upgrade,
         )
 
@@ -581,13 +634,13 @@ class GatewayWorkUpgradeStep:
                     "see the error above."
                 )
 
+        # Keep child_command and child_env unset on POST_AUTHORITY results; the launcher runs
+        # only the returned hook after installation-authority is ready (C30).
         return UpgradeStepResult(
             step_id=self.step_id,
             phase=self.phase,
             status="child_process",
             child_label="upgrade step for gateway work",
-            child_command=command,
-            child_env=dict(inherited_env),
             hook=_run_gateway_work_upgrade,
         )
 
@@ -626,7 +679,9 @@ class AdapterHostFilesUpgradeStep:
 _ORDERED_STEPS: tuple[UpgradeStep, ...] = (
     NatsAuthInspectUpgradeStep(),
     Protocol1IdsUpgradeStep(),
-    NatsAuthCleanupUpgradeStep(),
+    NatsAuthEnvFileCleanupUpgradeStep(),
+    NatsAuthAmbientStripUpgradeStep(),
+    AuthoritySigningKeySelfHealUpgradeStep(),
     TelemetryCredentialsUpgradeStep(),
     AuthorityTokensUpgradeStep(),
     GatewayWorkUpgradeStep(),
@@ -667,16 +722,16 @@ def default_upgrade_registry() -> UpgradeRegistryPort:
 
 __all__ = [
     "AdapterHostFilesUpgradeStep",
+    "AuthoritySigningKeySelfHealUpgradeStep",
     "AuthorityTokensUpgradeStep",
     "GatewayWorkUpgradeStep",
     "InstanceUpgradeRegistry",
-    "NatsAuthCleanupUpgradeStep",
+    "NatsAuthAmbientStripUpgradeStep",
+    "NatsAuthEnvFileCleanupUpgradeStep",
     "NatsAuthInspectUpgradeStep",
     "Protocol1IdsUpgradeStep",
     "TelemetryCredentialsUpgradeStep",
     "default_upgrade_registry",
     "load_saved_config_for_protocol1_check",
     "precheck_bundle_early_nats_auth",
-    "protocol1_id_check_failed_event",
-    "self_heal_completed_authority_signing_keys",
 ]

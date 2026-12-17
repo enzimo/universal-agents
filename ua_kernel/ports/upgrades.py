@@ -11,9 +11,10 @@ from typing import Any, Protocol
 
 
 class UpgradePhase(StrEnum):
-    """Exact ordered startup phases in which one-time instance upgrade steps execute (C04)."""
+    """Exact ordered startup phases in which one-time instance upgrade steps execute (C04, C29)."""
 
     EARLY_PREFLIGHT = "early_preflight"
+    PRE_ENV_PREFLIGHT = "pre_env_preflight"
     POST_ENV_PREFLIGHT = "post_env_preflight"
     POST_AUTHORITY = "post_authority"
     PRE_TEAM_START = "pre_team_start"
@@ -21,6 +22,7 @@ class UpgradePhase(StrEnum):
 
 UPGRADE_PHASE_ORDER: tuple[UpgradePhase, ...] = (
     UpgradePhase.EARLY_PREFLIGHT,
+    UpgradePhase.PRE_ENV_PREFLIGHT,
     UpgradePhase.POST_ENV_PREFLIGHT,
     UpgradePhase.POST_AUTHORITY,
     UpgradePhase.PRE_TEAM_START,

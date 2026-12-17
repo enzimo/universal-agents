@@ -51,8 +51,6 @@ from instance_upgrades.registry import (
     default_upgrade_registry,
     load_saved_config_for_protocol1_check,
     precheck_bundle_early_nats_auth,
-    protocol1_id_check_failed_event,
-    self_heal_completed_authority_signing_keys,
 )
 from runtime_settings.transport import (
     reject_plaintext_remote_nats_env_vars,
@@ -577,21 +575,20 @@ def check_ids_then_upgrade_config(
 
     upgrade_registry = default_upgrade_registry()
     for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.EARLY_PREFLIGHT):
-        if upgrade_step.step_id == "protocol1_ids":
-            try:
-                due = upgrade_step.is_pending(
-                    UpgradeStepContext(
-                        config=config,
-                        allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
-                        logger=LOGGER,
-                    )
+        if upgrade_step.step_id == "nats_auth_inspect":
+            # Already executed in main() before starting bundled PostgreSQL.
+            continue
+        elif upgrade_step.step_id == "protocol1_ids":
+            due_result = upgrade_step.run(
+                UpgradeStepContext(
+                    config=config,
+                    allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
+                    logger=LOGGER,
                 )
-            except ValueError as exc:
-                return (
-                    f"The check that every id fits protocol 1 could not read the settings in {config.config_path}, so "
-                    f"nothing was changed (event={protocol1_id_check_failed_event()}): {exc}"
-                )
-            if due:
+            )
+            if due_result.refusal:
+                return due_result.refusal
+            if due_result.status == "pending":
 
                 def find_store() -> StorageSettings | None:
                     try:
@@ -613,12 +610,11 @@ def check_ids_then_upgrade_config(
                     close_postgres_pools()
                 if refusal:
                     return refusal
-        elif upgrade_step.step_id == "nats_auth_cleanup":
+        elif upgrade_step.step_id == "nats_auth_env_file_cleanup":
             try:
                 upgrade_step.run(
                     UpgradeStepContext(
                         env_path=env_path,
-                        inherited_env=None,
                         allow_bundled_nats_auth_cleanup=allow_bundled_nats_auth_cleanup,
                         logger=LOGGER,
                     )
@@ -629,6 +625,11 @@ def check_ids_then_upgrade_config(
                 )
             except (InstanceConfigFileError, ValueError) as exc:
                 return str(exc)
+        elif upgrade_step.step_id == "nats_auth_ambient_strip":
+            # Already executed in main() on ambient_env before build_process_env().
+            continue
+        else:
+            raise RuntimeError(f"Unhandled EARLY_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
     return None
 
 
@@ -947,26 +948,29 @@ def main() -> int:
         gateway_args = gateway_args[1:]
 
     ambient_env = dict(os.environ)
-    upgrade_registry.step_by_id("nats_auth_cleanup").run(
+    upgrade_registry.step_by_id("nats_auth_ambient_strip").run(
         UpgradeStepContext(
-            env_path=None,
             inherited_env=ambient_env,
             allow_bundled_nats_auth_cleanup=early.bundled_local_nats,
             logger=LOGGER,
         )
     )
     try:
-        # 0.9 -> 0.10 upgrade self-heal (removable once pre-0.10 upgrade steps retire):
-        # runs before protocol1_ids/Postgres only after a recorded 0.10 authority-tokens
-        # upgrade (which runs only after an earlier 0.10 launch passed the id check),
-        # removes only retired signing-key lines 0.10 never reads, and strips ambient
-        # container / Docker-secret signing-key vars with a warning before child handoff.
-        authority_upgrade_complete = self_heal_completed_authority_signing_keys(
-            config,
-            env_path,
-            ambient_env,
+        # Run PRE_ENV_PREFLIGHT steps (0.9 -> 0.10 signing-key self-heal once authority-tokens
+        # upgrade is complete, before build_process_env runs).
+        authority_upgrade_complete = False
+        pre_env_context = UpgradeStepContext(
+            config=config,
+            config_path=config_path,
+            env_path=env_path,
+            inherited_env=ambient_env,
             logger=LOGGER,
         )
+        for upgrade_step in upgrade_registry.steps_for_phase(UpgradePhase.PRE_ENV_PREFLIGHT):
+            if upgrade_step.step_id == "authority_signing_key_self_heal":
+                authority_upgrade_complete = bool(upgrade_step.run(pre_env_context).data)
+            else:
+                raise RuntimeError(f"Unhandled PRE_ENV_PREFLIGHT upgrade step {upgrade_step.step_id!r}")
         effective_env = build_process_env(
             config,
             env_path=env_path,
