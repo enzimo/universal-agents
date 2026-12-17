@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+import hashlib
+import importlib
 import json
 import logging
+import threading
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import pytest
 
@@ -391,6 +396,147 @@ def _verify_published(
     )
 
 
+def _verify_to_agent(
+    h: dict[str, Any], pub: _CapturedPublish, *, scope: str | None = None
+) -> DurableDelivery:
+    return _verify_published(
+        pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
+        scope=scope or f"agent:{TEAM}:{LEAD_ID}",
+        now=h["clock"](),
+    )
+
+
+def _verify_to_edge(h: dict[str, Any], pub: _CapturedPublish) -> DurableDelivery:
+    return _verify_published(
+        pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
+        scope=f"gw:{TEAM}",
+        now=h["clock"](),
+    )
+
+
+def _verify_to_team_services(h: dict[str, Any], pub: _CapturedPublish) -> DurableDelivery:
+    return _verify_published(
+        pub,
+        trust=h["trust_store"],
+        receiver=Receiver(h["installation"], TEAM, "team_services", TEAM, "team-services-1"),
+        scope=f"team_services:{TEAM}",
+        now=h["clock"](),
+    )
+
+
+def _store_and_register_upload(
+    h: dict[str, Any],
+    data: bytes,
+    filename: str,
+    content_type: str = "text/plain",
+    *,
+    conversation_id: str = "conv_blob",
+    caption: str | None = None,
+) -> tuple[Any, UserTaskAttachment]:
+    stored = store_inbound_attachment_bytes(
+        data=data,
+        filename=filename,
+        content_type=content_type,
+        config=h["config"],
+        session_key=h["session_key"],
+        conversation_id=conversation_id,
+        origin="web_chat",
+        caption=caption,
+    )
+    return stored, h["register_upload"](stored)
+
+
+def _alice_workspace_file(h: dict[str, Any], filename: str, data: bytes) -> Path:
+    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
+    alice_dir.mkdir(parents=True, exist_ok=True)
+    path = alice_dir / filename
+    path.write_bytes(data)
+    return path
+
+
+def _alice_root_token(h: dict[str, Any], root_task_id: str, request_id: str) -> dict[str, Any]:
+    return root_task_token(
+        h["gw_id"],
+        team=TEAM,
+        person_ref=ALICE_REF,
+        root_task_id=root_task_id,
+        request_id=request_id,
+        issued=h["clock"](),
+    )
+
+
+async def _send_alice_request(
+    h: dict[str, Any],
+    task_id: str,
+    instructions: str,
+    *,
+    request_id: str,
+    correlation_id: str,
+    conversation_id: str | None = "conv_blob",
+    source_attachments: tuple[UserTaskAttachment, ...] = (),
+    replied_message: RepliedMessage | None = None,
+    delivery_mode: str = "interactive",
+    origin: str = "person_request",
+) -> Any:
+    return await h["gw_bridge"].send_task_request(
+        GatewayTaskRequestDispatch(
+            task_id=task_id,
+            manager_id=LEAD_ID,
+            instructions=instructions,
+            delivery_ref=h["alice_delivery_ref"],
+            delivery_mode=delivery_mode,
+            origin=origin,
+            person_ref=ALICE_REF,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            conversation_id=conversation_id,
+            source_attachments=source_attachments,
+            replied_message=replied_message,
+        )
+    )
+
+
+async def _depart_alice(h: dict[str, Any]) -> Any:
+    h["access_repo"].record_person(
+        TeamPersonV1(
+            person_ref=ALICE_REF,
+            team_id=TEAM,
+            person_id=ALICE_ID,
+            roles=(),
+            standing=PersonStanding.DISABLED,
+            changed_at_utc=h["clock"](),
+        )
+    )
+    return await h["blob_service"].delete_person(ALICE_REF)
+
+
+@contextmanager
+def _process_verifier(h: dict[str, Any]) -> Iterator[None]:
+    from access_control.authority_verifier import (
+        AuthorityTokenVerifier,
+        get_process_verifier,
+        set_process_verifier,
+    )
+
+    prev = get_process_verifier()
+    set_process_verifier(
+        AuthorityTokenVerifier(
+            lambda: h["trust_store"],
+            people=lambda: h["access_repo"],
+            installation=h["installation"],
+            clock=h["clock"],
+        )
+    )
+    try:
+        yield
+    finally:
+        set_process_verifier(prev)
+
+
 @pytest.mark.asyncio
 async def test_request_with_attachments_uploads_to_ua1_blobs_with_owner_headers_and_matching_vouch(
     tmp_path: Path,
@@ -398,33 +544,25 @@ async def test_request_with_attachments_uploads_to_ua1_blobs_with_owner_headers_
     """A5: inbound attachment goes to UA1_BLOBS with owner headers & index row; lead decodes with matching request_context_id."""
     h = _make_harness(tmp_path)
     payload_bytes = b"\x89PNG\r\n\x1a\nfake-png-content-for-a5-test"
-    stored = store_inbound_attachment_bytes(
-        data=payload_bytes,
-        filename="diagram.png",
-        content_type="image/png",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_blob",
-        origin="web_chat",
-        caption="Architecture sketch",
+    stored, source_att = _store_and_register_upload(
+        h, payload_bytes, "diagram.png", "image/png", caption="Architecture sketch"
     )
-    source_att = h["register_upload"](stored)
     blob_att = source_att.to_blob_attachment()
-    task_for_id = Task(task_id="task_att_1", task_type=MessageMetaType.REQUEST, problem_statement="Check diagram", attachments=[blob_att])
+    task_for_id = Task(
+        task_id="task_att_1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Check diagram",
+        attachments=[blob_att],
+    )
     req_id = request_context_id(task_for_id)
 
-    await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_att_1",
-            manager_id=LEAD_ID,
-            instructions="Check diagram",
-            delivery_ref=h["alice_delivery_ref"],
-            person_ref=ALICE_REF,
-            request_id=req_id,
-            correlation_id="corr_att_1",
-            conversation_id="conv_blob",
-            source_attachments=(source_att,),
-        )
+    await _send_alice_request(
+        h,
+        "task_att_1",
+        "Check diagram",
+        request_id=req_id,
+        correlation_id="corr_att_1",
+        source_attachments=(source_att,),
     )
 
     # Verify blob metadata headers and index row in UA1_BLOBS.
@@ -461,13 +599,7 @@ async def test_request_with_attachments_uploads_to_ua1_blobs_with_owner_headers_
     ]
 
     # Lead verifies and decodes task.request -> request_context_id matches vouched authority request_id!
-    delivery = _verify_published(
-        primary_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-        scope=f"agent:{TEAM}:{LEAD_ID}",
-        now=h["clock"](),
-    )
+    delivery = _verify_to_agent(h, primary_pub)
     status = await h["agent_bridge"].handle_inbox_delivery(delivery)
     assert status is ReplayStatus.NEW
     decoded = h["admitted_requests"][0]
@@ -493,31 +625,20 @@ async def test_oversized_root_request_and_answer_round_trip_and_refuse_corrupted
     long_instructions = "A" * (INLINE_TEXT_MAX_CHARS + 500) + "-END-MARKER"
     long_replied = RepliedMessage(author="requester", text="R" * 1000 + "-REPLIED")
 
-    await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_big_1",
-            manager_id=LEAD_ID,
-            instructions=long_instructions,
-            delivery_ref=h["alice_delivery_ref"],
-            person_ref=ALICE_REF,
-            request_id="req_big_1",
-            correlation_id="corr_big_1",
-            conversation_id="conv_blob",
-            replied_message=long_replied,
-        )
+    await _send_alice_request(
+        h,
+        "task_big_1",
+        long_instructions,
+        request_id="req_big_1",
+        correlation_id="corr_big_1",
+        replied_message=long_replied,
     )
     req_pub = h["gw_outbox_js"].published[-1]
     req_wire = json.loads(req_pub.payload.decode("utf-8"))
     assert len(req_wire["body"]["instructions"]) <= INLINE_TEXT_MAX_CHARS
     assert "root_request" in req_wire["body"]["work"]
 
-    req_delivery = _verify_published(
-        req_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-        scope=f"agent:{TEAM}:{LEAD_ID}",
-        now=h["clock"](),
-    )
+    req_delivery = _verify_to_agent(h, req_pub)
     assert await h["agent_bridge"].handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
     decoded_req = h["admitted_requests"][0].envelope.msg_content
     assert isinstance(decoded_req, Task)
@@ -533,16 +654,7 @@ async def test_oversized_root_request_and_answer_round_trip_and_refuse_corrupted
 
     # Oversized task.answer (> 32,768 chars) + answer attachment.
     ans_bytes = b"PDF-or-doc-bytes-for-answer"
-    stored_ans = store_inbound_attachment_bytes(
-        data=ans_bytes,
-        filename="notes.txt",
-        content_type="text/plain",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_blob",
-        origin="web_chat",
-    )
-    h["register_upload"](stored_ans)
+    stored_ans, _ = _store_and_register_upload(h, ans_bytes, "notes.txt")
     long_answer = "B" * (INLINE_TEXT_MAX_CHARS + 750) + "-ANSWER-END"
     ans_for_id = TaskQuery(
         task_query_id="q_big_1",
@@ -575,13 +687,7 @@ async def test_oversized_root_request_and_answer_round_trip_and_refuse_corrupted
     assert ans_wire["body"]["text_file"]["media_type"] == "text/plain"
     assert len(ans_wire["body"]["attachments"]) == 1
 
-    ans_delivery = _verify_published(
-        ans_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-        scope=f"agent:{TEAM}:{LEAD_ID}",
-        now=h["clock"](),
-    )
+    ans_delivery = _verify_to_agent(h, ans_pub)
     assert await h["agent_bridge"].handle_inbox_delivery(ans_delivery) is ReplayStatus.NEW
     decoded_ans = h["admitted_answers"][0].envelope.msg_content
     assert isinstance(decoded_ans, TaskQuery)
@@ -612,20 +718,9 @@ async def test_oversized_result_artifacts_and_notify_attachments_round_trip_and_
     )
 
     # Create a workspace file belonging to Alice so agent can attach it safely.
-    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
-    alice_dir.mkdir(parents=True, exist_ok=True)
-    chart_file = alice_dir / "report.png"
     chart_bytes = b"\x89PNG\r\n\x1a\nresult-chart-bytes"
-    chart_file.write_bytes(chart_bytes)
-
-    authority = root_task_token(
-        h["gw_id"],
-        team=TEAM,
-        person_ref=ALICE_REF,
-        root_task_id="task_res_1",
-        request_id="req_res_1",
-        issued=h["clock"](),
-    )
+    chart_file = _alice_workspace_file(h, "report.png", chart_bytes)
+    authority = _alice_root_token(h, "task_res_1", "req_res_1")
 
     long_result = "Z" * (INLINE_TEXT_MAX_CHARS + 1200) + "-RESULT-END"
     result_task = Task(
@@ -661,13 +756,7 @@ async def test_oversized_result_artifacts_and_notify_attachments_round_trip_and_
     assert res_wire["body"]["outcome"]["answer"]["form"] == "file"
     assert len(res_wire["body"]["outcome"]["artifacts"]) == 1
 
-    res_delivery = _verify_published(
-        res_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
-        scope=f"gw:{TEAM}",
-        now=h["clock"](),
-    )
+    res_delivery = _verify_to_edge(h, res_pub)
     assert await h["gw_bridge"].handle_edge_delivery(res_delivery) is ReplayStatus.NEW
     delivered_res = h["received_gateway_envelopes"][-1].msg_content
     assert isinstance(delivered_res, Task)
@@ -715,13 +804,7 @@ async def test_oversized_result_artifacts_and_notify_attachments_round_trip_and_
     assert len(notify_wire["body"]["attachments"]) == 1
     assert notify_wire["body"]["attachments"][0]["blob"]["sha256"] == sha256_unpadded(chart_bytes)
 
-    notify_delivery = _verify_published(
-        notify_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
-        scope=f"gw:{TEAM}",
-        now=h["clock"](),
-    )
+    notify_delivery = _verify_to_edge(h, notify_pub)
     assert await h["gw_bridge"].handle_edge_delivery(notify_delivery) is ReplayStatus.NEW
     delivered_notice = h["received_gateway_envelopes"][-1].msg_content
     assert isinstance(delivered_notice, UserNotification)
@@ -745,13 +828,7 @@ async def test_oversized_result_artifacts_and_notify_attachments_round_trip_and_
         person_id=ALICE_ID,
     )
     tampered_pub = h["agent_outbox_js"].published[-1]
-    tampered_delivery = _verify_published(
-        tampered_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
-        scope=f"gw:{TEAM}",
-        now=h["clock"](),
-    )
+    tampered_delivery = _verify_to_edge(h, tampered_pub)
     h["gw_bridge"]._blob_store = _TamperedBlobStore(h["blob_store"])
     with pytest.raises(DeliveryRefused):
         await h["gw_bridge"].handle_edge_delivery(tampered_delivery)
@@ -766,42 +843,22 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
 
     # 1. Retention after request ends via work.team task.request + task.result copies.
     data1 = b"retention-test-attachment-bytes"
-    att1 = h["register_upload"](
-        store_inbound_attachment_bytes(
-            data=data1,
-            filename="ret.txt",
-            content_type="text/plain",
-            config=h["config"],
-            session_key=h["session_key"],
-            conversation_id="conv_blob",
-            origin="web_chat",
-        )
-    )
+    _, att1 = _store_and_register_upload(h, data1, "ret.txt")
     req1_id = request_context_id(
         Task(task_id="task_ret_1", task_type=MessageMetaType.REQUEST, problem_statement="Ret", attachments=[att1.to_blob_attachment()])
     )
-    await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_ret_1",
-            manager_id=LEAD_ID,
-            instructions="Ret",
-            delivery_ref=h["alice_delivery_ref"],
-            person_ref=ALICE_REF,
-            request_id=req1_id,
-            correlation_id="corr_ret_1",
-            source_attachments=(att1,),
-        )
+    await _send_alice_request(
+        h,
+        "task_ret_1",
+        "Ret",
+        request_id=req1_id,
+        correlation_id="corr_ret_1",
+        conversation_id=None,
+        source_attachments=(att1,),
     )
     sha1 = sha256_unpadded(data1)
     # Copy-first: published[0] is the work.team copy of task.request.
-    team_req_pub = h["gw_outbox_js"].published[0]
-    team_req_delivery = _verify_published(
-        team_req_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "team_services", TEAM, "team-services-1"),
-        scope=f"team_services:{TEAM}",
-        now=h["clock"](),
-    )
+    team_req_delivery = _verify_to_team_services(h, h["gw_outbox_js"].published[0])
     assert await h["team_inbox"].handle_delivery(team_req_delivery) is ReplayStatus.NEW
 
     # Advance 1 hour, then lead finishes task_ret_1 (shifting expiry from t0+7d to t0+1h+7d).
@@ -818,14 +875,7 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
         reply_edge=EDGE_ID,
         delivery_ref=h["alice_delivery_ref"],
     )
-    team_res_pub = h["agent_outbox_js"].published[0]
-    team_res_delivery = _verify_published(
-        team_res_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "team_services", TEAM, "team-services-1"),
-        scope=f"team_services:{TEAM}",
-        now=h["clock"](),
-    )
+    team_res_delivery = _verify_to_team_services(h, h["agent_outbox_js"].published[0])
     assert await h["team_inbox"].handle_delivery(team_res_delivery) is ReplayStatus.NEW
 
     # At t0 + 7d + 30m (past initial upload expiry t0 + 7d, but before ended_at + 7d): STILL present!
@@ -846,48 +896,25 @@ async def test_blob_retention_after_request_ends_and_immediate_deletion_on_perso
     # Reset clock within test cert window for fresh signing.
     h["clock"].now = START
     data2 = b"departure-immediate-delete-bytes"
-    att2 = h["register_upload"](
-        store_inbound_attachment_bytes(
-            data=data2,
-            filename="dep.txt",
-            content_type="text/plain",
-            config=h["config"],
-            session_key=h["session_key"],
-            conversation_id="conv_blob",
-            origin="web_chat",
-        )
-    )
+    _, att2 = _store_and_register_upload(h, data2, "dep.txt")
     req2_id = request_context_id(
         Task(task_id="task_dep_2", task_type=MessageMetaType.REQUEST, problem_statement="Dep", attachments=[att2.to_blob_attachment()])
     )
-    await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_dep_2",
-            manager_id=LEAD_ID,
-            instructions="Dep",
-            delivery_ref=h["alice_delivery_ref"],
-            person_ref=ALICE_REF,
-            request_id=req2_id,
-            correlation_id="corr_dep_2",
-            source_attachments=(att2,),
-        )
+    await _send_alice_request(
+        h,
+        "task_dep_2",
+        "Dep",
+        request_id=req2_id,
+        correlation_id="corr_dep_2",
+        conversation_id=None,
+        source_attachments=(att2,),
     )
     sha2 = sha256_unpadded(data2)
     meta_before = await stat_blob(h["blob_js"], TEAM, sha2)
     assert meta_before is not None and not meta_before.deleted
 
     # Mark Alice disabled and run BlobService.delete_person -> deleted immediately!
-    h["access_repo"].record_person(
-        TeamPersonV1(
-            person_ref=ALICE_REF,
-            team_id=TEAM,
-            person_id=ALICE_ID,
-            roles=(),
-            standing=PersonStanding.DISABLED,
-            changed_at_utc=h["clock"](),
-        )
-    )
-    dep_result = await h["blob_service"].delete_person(ALICE_REF)
+    dep_result = await _depart_alice(h)
     assert dep_result.outcome == "ok"
     assert dep_result.blobs_deleted == 1
     meta_after = await stat_blob(h["blob_js"], TEAM, sha2)
@@ -904,18 +931,13 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
     from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
     from custom_transport.protocol1.authority_tokens import schedule_permit_token
+    from tests.test_protocol1_durable_receiver import example_identity
 
     h = _make_harness(tmp_path)
-    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
-    alice_dir.mkdir(parents=True, exist_ok=True)
-    result_file = alice_dir / "sched_report.png"
     result_bytes = b"\x89PNG\r\n\x1a\nscheduled-result-artifact"
-    result_file.write_bytes(result_bytes)
-    notify_file = alice_dir / "sched_alert.png"
+    result_file = _alice_workspace_file(h, "sched_report.png", result_bytes)
     notify_bytes = b"\x89PNG\r\n\x1a\nscheduled-notify-attachment"
-    notify_file.write_bytes(notify_bytes)
-
-    from tests.test_protocol1_durable_receiver import example_identity
+    notify_file = _alice_workspace_file(h, "sched_alert.png", notify_bytes)
 
     scheduler_id = example_identity("scheduler-1", "test-scheduler-key-1", 1)
     permit_dict = schedule_permit_token(
@@ -1015,17 +1037,7 @@ async def test_c57_scheduled_run_blobs_carry_person_and_request_headers_and_dele
         assert owners[0].owner_id == run_id
 
     # Mark Alice departed and verify all 3 scheduled-run blobs are deleted immediately.
-    h["access_repo"].record_person(
-        TeamPersonV1(
-            person_ref=ALICE_REF,
-            team_id=TEAM,
-            person_id=ALICE_ID,
-            roles=(),
-            standing=PersonStanding.DISABLED,
-            changed_at_utc=h["clock"](),
-        )
-    )
-    dep = await h["blob_service"].delete_person(ALICE_REF)
+    dep = await _depart_alice(h)
     assert dep.outcome == "ok"
     assert dep.blobs_deleted == 3
     for digest in expected_shas:
@@ -1039,9 +1051,6 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """C58: build_agent_protocol1_work_bridge wires blob_store from host and marshals JS/blob calls onto host.loop."""
-    import asyncio
-    import threading
-
     from custom_agents import agent_requests
     from custom_agents.protocol1_work import build_agent_protocol1_work_bridge
     from custom_transport.protocol1.blobs import BlobOwner
@@ -1138,10 +1147,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
             return await self._on_host_loop(_do())
 
     try:
-        alice_dir = h["config"].workspace_path / "users" / ALICE_ID
-        alice_dir.mkdir(parents=True, exist_ok=True)
-        chart_file = alice_dir / "two_loop.png"
-        chart_file.write_bytes(b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
+        chart_file = _alice_workspace_file(h, "two_loop.png", b"\x89PNG\r\n\x1a\ntwo-loop-bytes")
 
         agent_stub = SimpleNamespace(
             id=LEAD_ID,
@@ -1178,14 +1184,7 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
         # Outbound task.result (oversized + artifact) called from agent_loop != host_loop.
         assert asyncio.get_running_loop() is agent_loop
         assert agent_loop is not host_loop
-        authority = root_task_token(
-            h["gw_id"],
-            team=TEAM,
-            person_ref=ALICE_REF,
-            root_task_id="task_2loop_1",
-            request_id="req_2loop_1",
-            issued=h["clock"](),
-        )
+        authority = _alice_root_token(h, "task_2loop_1", "req_2loop_1")
         long_ans = "L" * (INLINE_TEXT_MAX_CHARS + 300) + "-2LOOP"
         await bridge.send_task_result(
             task=Task(
@@ -1239,26 +1238,15 @@ async def test_c58_build_agent_bridge_uses_host_blob_store_and_marshals_across_t
 
         # Inbound oversized task.request decoded on agent_loop -> blob get marshaled onto host_loop.
         long_prompt = "P" * (INLINE_TEXT_MAX_CHARS + 250) + "-PROMPT-2LOOP"
-        await h["gw_bridge"].send_task_request(
-            GatewayTaskRequestDispatch(
-                task_id="task_2loop_in",
-                manager_id=LEAD_ID,
-                instructions=long_prompt,
-                delivery_ref=h["alice_delivery_ref"],
-                person_ref=ALICE_REF,
-                request_id="req_2loop_in",
-                correlation_id="corr_2loop_in",
-                conversation_id="conv_2loop",
-            )
+        await _send_alice_request(
+            h,
+            "task_2loop_in",
+            long_prompt,
+            request_id="req_2loop_in",
+            correlation_id="corr_2loop_in",
+            conversation_id="conv_2loop",
         )
-        req_pub = h["gw_outbox_js"].published[-1]
-        req_delivery = _verify_published(
-            req_pub,
-            trust=h["trust_store"],
-            receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-            scope=f"agent:{TEAM}:{LEAD_ID}",
-            now=h["clock"](),
-        )
+        req_delivery = _verify_to_agent(h, h["gw_outbox_js"].published[-1])
         assert await bridge.handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
         assert len(admitted_two_loop) == 1
         assert admitted_two_loop[0].envelope.msg_content.problem_statement == long_prompt
@@ -1280,19 +1268,8 @@ async def test_c59_missing_stager_raises_and_sensitive_blob_filenames_stage_safe
     from access_control.sensitive_paths import sensitive_reason
 
     h = _make_harness(tmp_path)
-    alice_dir = h["config"].workspace_path / "users" / ALICE_ID
-    alice_dir.mkdir(parents=True, exist_ok=True)
-    chart_file = alice_dir / "chart.png"
-    chart_file.write_bytes(b"\x89PNG\r\n\x1a\nc59-chart")
-
-    authority = root_task_token(
-        h["gw_id"],
-        team=TEAM,
-        person_ref=ALICE_REF,
-        root_task_id="task_c59_1",
-        request_id="req_c59_1",
-        issued=h["clock"](),
-    )
+    chart_file = _alice_workspace_file(h, "chart.png", b"\x89PNG\r\n\x1a\nc59-chart")
+    authority = _alice_root_token(h, "task_c59_1", "req_c59_1")
     await h["agent_bridge"].send_person_notify(
         notification=UserNotification(
             notification_id="notice_c59_1",
@@ -1315,14 +1292,7 @@ async def test_c59_missing_stager_raises_and_sensitive_blob_filenames_stage_safe
         authority=authority,
         person_id=ALICE_ID,
     )
-    notify_pub = h["agent_outbox_js"].published[-1]
-    notify_delivery = _verify_published(
-        notify_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
-        scope=f"gw:{TEAM}",
-        now=h["clock"](),
-    )
+    notify_delivery = _verify_to_edge(h, h["agent_outbox_js"].published[-1])
 
     # 1. Missing stager must raise RuntimeError rather than silently delivering without files.
     h["gw_bridge"]._outbound_attachment_stager = None
@@ -1374,14 +1344,7 @@ async def test_c60_partial_file_result_preserves_missing_note_and_needs_root_req
         followup_to_task_id=None,
         active_task_id="task_c60_1",
     )
-    authority = root_task_token(
-        h["gw_id"],
-        team=TEAM,
-        person_ref=ALICE_REF,
-        root_task_id="task_c60_1",
-        request_id="req_c60_1",
-        issued=h["clock"](),
-    )
+    authority = _alice_root_token(h, "task_c60_1", "req_c60_1")
     long_partial = "P" * (INLINE_TEXT_MAX_CHARS + 500) + "-PARTIAL-BODY"
     partial_task = Task(
         task_id="task_c60_1",
@@ -1404,13 +1367,7 @@ async def test_c60_partial_file_result_preserves_missing_note_and_needs_root_req
     assert res_wire["body"]["outcome"]["state"] == "partial"
     assert res_wire["body"]["outcome"]["answer"]["form"] == "file"
 
-    res_delivery = _verify_published(
-        res_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "edge", EDGE_ID, h["gw_id"].runtime),
-        scope=f"gw:{TEAM}",
-        now=h["clock"](),
-    )
+    res_delivery = _verify_to_edge(h, res_pub)
     assert await h["gw_bridge"].handle_edge_delivery(res_delivery) is ReplayStatus.NEW
     delivered = h["received_gateway_envelopes"][-1].msg_content
     assert isinstance(delivered, Task)
@@ -1429,8 +1386,6 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
     tmp_path: Path,
 ) -> None:
     """Unit 9 Part 2: ua_attachments & local_path are gone; agent tools read UA1_BLOBS and refuse corrupted digests."""
-    import importlib
-
     from pydantic import ValidationError
 
     from custom_messages.contracts.attachments_v1 import AttachmentStorageRef
@@ -1456,62 +1411,26 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
     # 2. Agent attachment tools read a protocol 1 UA1_BLOBS upload and refuse a corrupted digest.
     h = _make_harness(tmp_path)
     text_bytes = b"Protocol 1 blob line 1\nProtocol 1 blob line 2\n"
-    stored = store_inbound_attachment_bytes(
-        data=text_bytes,
-        filename="notes.txt",
-        content_type="text/plain",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_blob",
-        origin="web_chat",
-    )
-    source_att = h["register_upload"](stored)
+    _, source_att = _store_and_register_upload(h, text_bytes, "notes.txt")
     blob_att = source_att.to_blob_attachment()
     req_id = request_context_id(
         Task(task_id="task_u9_1", task_type=MessageMetaType.REQUEST, problem_statement="Read notes", attachments=[blob_att])
     )
-    await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_u9_1",
-            manager_id=LEAD_ID,
-            instructions="Read notes",
-            delivery_ref=h["alice_delivery_ref"],
-            person_ref=ALICE_REF,
-            request_id=req_id,
-            correlation_id="corr_u9_1",
-            conversation_id="conv_blob",
-            source_attachments=(source_att,),
-        )
+    await _send_alice_request(
+        h,
+        "task_u9_1",
+        "Read notes",
+        request_id=req_id,
+        correlation_id="corr_u9_1",
+        source_attachments=(source_att,),
     )
-    req_pub = h["gw_outbox_js"].published[-1]
-    req_delivery = _verify_published(
-        req_pub,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-        scope=f"agent:{TEAM}:{LEAD_ID}",
-        now=h["clock"](),
-    )
+    req_delivery = _verify_to_agent(h, h["gw_outbox_js"].published[-1])
     assert await h["agent_bridge"].handle_inbox_delivery(req_delivery) is ReplayStatus.NEW
     admitted_task = h["admitted_requests"][-1].envelope.msg_content
     assert isinstance(admitted_task, Task)
 
     # Wire a lead agent holding that task with h["blob_store"] (real UA1_BLOBS FakeJetStream).
-    from access_control.authority_verifier import (
-        AuthorityTokenVerifier,
-        get_process_verifier,
-        set_process_verifier,
-    )
-
-    prev_verifier = get_process_verifier()
-    set_process_verifier(
-        AuthorityTokenVerifier(
-            lambda: h["trust_store"],
-            people=lambda: h["access_repo"],
-            installation=h["installation"],
-            clock=h["clock"],
-        )
-    )
-    try:
+    with _process_verifier(h):
         lead = _lead(tmp_path / "lead_u9", h["config"].layout)
         lead.team_id = TEAM
         lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
@@ -1537,21 +1456,11 @@ async def test_unit9_part2_local_path_and_ua_attachments_gone_and_agent_tools_re
         bad_payload = json.loads(bad_res["content"][0]["text"])
         assert bad_payload["result"] == "refused"
         assert bad_payload["reason"] == "corrupted"
-    finally:
-        set_process_verifier(prev_verifier)
 
 
 @pytest.mark.asyncio
 async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(tmp_path: Path) -> None:
     """C61: GatewayThreadGuidance uploads steering attachments to UA1_BLOBS (holding on failure) so agents read from UA1_BLOBS."""
-    import asyncio
-    from contextlib import asynccontextmanager
-
-    from access_control.authority_verifier import (
-        AuthorityTokenVerifier,
-        get_process_verifier,
-        set_process_verifier,
-    )
     from assistant_gateway.application.local_responses import (
         GatewayLocalResponseFactory,
         GatewayLocalResponseSettings,
@@ -1561,23 +1470,24 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         GatewayRequestContextService,
         GatewayRequestContextSettings,
     )
+    from assistant_gateway.application.team_commands import GatewayTeamCommandService
     from assistant_gateway.application.thread_guidance import (
         UNCONFIRMED_TEXT,
         GatewayThreadGuidance,
         GatewayThreadGuidanceSettings,
     )
     from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
-    from assistant_gateway.inbound_attachments import store_inbound_attachment_bytes
     from custom_agents import task_steering_runtime
+    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
     from custom_messages.contracts.envelope_v1 import MessageEnvelope
-    from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
+    from custom_messages.contracts.routing_v1 import (
+        PERSON_GUIDANCE_SOURCE,
+        GatewayContext,
+        MessageHeader,
+        MessageMeta,
+    )
     from custom_messages.wire.authority_bindings import AuthorityTokenRecord
     from custom_tools.user_attachment_tools import inspect_user_attachment
-    from custom_transport.protocol1.authority_tokens import root_task_token
-    from custom_transport.protocol1.blobs import HEADER_PERSON, HEADER_REQUEST, stat_blob
-    from custom_transport.protocol1.work_blobs import sha256_unpadded
     from tests.task_work_support import use_agent
     from tests.conversation_attachment_support import _lead
 
@@ -1598,16 +1508,9 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     assert running is not None
 
     guidance_bytes = b"Follow-up guidance specification line 1\nLine 2\n"
-    stored = store_inbound_attachment_bytes(
-        data=guidance_bytes,
-        filename="followup.txt",
-        content_type="text/plain",
-        config=h["config"],
-        session_key=h["session_key"],
-        conversation_id="conv_c61",
-        origin="web_chat",
+    stored, guidance_att = _store_and_register_upload(
+        h, guidance_bytes, "followup.txt", conversation_id="conv_c61"
     )
-    guidance_att = h["register_upload"](stored)
     expected_digest = sha256_unpadded(guidance_bytes)
 
     class _TokenSigner:
@@ -1664,11 +1567,6 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
                 yield q
             finally:
                 reply_queues.pop(correlation_id, None)
-
-    from datetime import timezone
-    from assistant_gateway.application.team_commands import GatewayTeamCommandService
-    from custom_agents.protocol1_control_work import DecodedTaskSteer, apply_protocol1_task_steer
-    from custom_messages.contracts.routing_v1 import PERSON_GUIDANCE_SOURCE
 
     sent_commands: list[tuple[str, dict[str, Any], str, str]] = []
 
@@ -1772,30 +1670,14 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
     assert owners[0].owner_id == expected_req_id
 
     # Agent receives protocol 1 task.steer and reads the attachment purely from FakeJetStream UA1_BLOBS (no disk scanning).
-    prev_verifier = get_process_verifier()
-    set_process_verifier(
-        AuthorityTokenVerifier(
-            lambda: h["trust_store"],
-            people=lambda: h["access_repo"],
-            installation=h["installation"],
-            clock=h["clock"],
-        )
-    )
-    try:
+    with _process_verifier(h):
         lead = _lead(tmp_path / "lead_c61", h["config"].layout)
         lead.team_id = TEAM
         lead.task_manager.set_owner_identity(LEAD_ID, "Lead", TEAM, "TeamArchitect")
         # Strictly FakeJetStream UA1_BLOBS store — never _TestUploadDirBlobStore!
         lead._blob_store = h["blob_store"]
         root_token = AuthorityTokenRecord.model_validate(
-            root_task_token(
-                h["gw_id"],
-                team=TEAM,
-                person_ref=ALICE_REF,
-                root_task_id="task_root_c61",
-                request_id="req_root_c61",
-                issued=h["clock"](),
-            )
+            _alice_root_token(h, "task_root_c61", "req_root_c61")
         )
         lead.task_manager.add_task(
             Task(task_id="task_root_c61", task_type=MessageMetaType.REQUEST, problem_statement="Start working"),
@@ -1839,29 +1721,22 @@ async def test_c61_guidance_attachments_upload_to_ua1_blobs_and_hold_on_failure(
         assert res["status"] == "success"
         payload = json.loads(res["content"][0]["text"])
         assert "Follow-up guidance specification line 1" in json.dumps(payload["inspection"])
-    finally:
-        set_process_verifier(prev_verifier)
 
 
 @pytest.mark.asyncio
 async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashing(tmp_path: Path) -> None:
     """C63: Transient NATS/JetStream/host/timeout errors wrap in BlobError so tools and direct image input fail gracefully."""
-    import asyncio
-    import hashlib
-
     import nats.errors
     import nats.js.errors
 
+    from custom_agents.agent_requests import AgentUnreachable
     from custom_agents.conversation_attachments import (
         LocatedUpload,
         UPLOAD_UNREADABLE,
         _run_blob_coro_sync,
     )
     from custom_agents.sdk.strands.turn import _direct_image_input
-    from custom_messages.contracts.attachments_v1 import UserTaskAttachment
     from custom_messages.contracts.routing_v1 import MessageHeader, MessageMeta
-    from custom_messages.contracts.task_v1 import Task
-    from custom_messages.enums import MessageMetaType
     from custom_tools.local_media_context_tool import load_local_media_for_model_context
     from custom_tools.task_uploads import RESULT_UPLOAD_UNAVAILABLE
     from custom_tools.user_attachment_tools import inspect_user_attachment
@@ -1872,8 +1747,6 @@ async def test_c63_transient_blob_read_errors_wrap_as_blob_error_without_crashin
         BlobNotFound,
         BlobTooLarge,
     )
-    from custom_agents.agent_requests import AgentUnreachable
-    from custom_transport.protocol1.work_blobs import sha256_unpadded
     from tests.task_work_support import use_agent
     from tests.conversation_attachment_support import _lead
 
@@ -2006,20 +1879,14 @@ async def test_f27_multibyte_utf8_request_and_answer_offload_within_max_frame_by
     )
     assert needs_root_request_blob(emoji_instructions, emoji_replied) is True
 
-    req_result = await h["gw_bridge"].send_task_request(
-        GatewayTaskRequestDispatch(
-            task_id="task_f27_utf8",
-            correlation_id="corr_f27_utf8",
-            manager_id=LEAD_ID,
-            instructions=emoji_instructions,
-            delivery_ref=h["alice_delivery_ref"],
-            delivery_mode="interactive",
-            origin="person_request",
-            person_ref=ALICE_REF,
-            request_id="req_f27_utf8",
-            conversation_id="conv_f27",
-            replied_message=emoji_replied,
-        )
+    req_result = await _send_alice_request(
+        h,
+        "task_f27_utf8",
+        emoji_instructions,
+        request_id="req_f27_utf8",
+        correlation_id="corr_f27_utf8",
+        conversation_id="conv_f27",
+        replied_message=emoji_replied,
     )
     assert req_result.published is True
     published = h["gw_outbox_js"].published[-1]
@@ -2030,13 +1897,7 @@ async def test_f27_multibyte_utf8_request_and_answer_offload_within_max_frame_by
     assert len(wire_frame["body"]["instructions"].encode("utf-8")) <= OFFLOADED_PREVIEW_MAX_UTF8_BYTES + 128
 
     # Agent decodes the offloaded request back to exact full instructions and full replied_message.
-    delivery = _verify_published(
-        published,
-        trust=h["trust_store"],
-        receiver=Receiver(h["installation"], TEAM, "agent", LEAD_ID, h["lead_id"].runtime),
-        scope=f"lead:{TEAM}",
-        now=h["clock"](),
-    )
+    delivery = _verify_to_agent(h, published, scope=f"lead:{TEAM}")
     assert await h["agent_bridge"].handle_inbox_delivery(delivery) is ReplayStatus.NEW
     admitted = h["admitted_requests"][-1].envelope
     assert isinstance(admitted.msg_content, Task)
@@ -2154,17 +2015,7 @@ async def test_template_variant_blob_round_trip_owner_headers_departure_and_refu
         await encode_template_variant_blob(h["blob_store"], ["not", "a", "dict"], owner=owner)  # type: ignore[arg-type]
 
     # Person departure deletes the template_variant blob immediately.
-    h["access_repo"].record_person(
-        TeamPersonV1(
-            person_ref=ALICE_REF,
-            team_id=TEAM,
-            person_id=ALICE_ID,
-            roles=(),
-            standing=PersonStanding.DISABLED,
-            changed_at_utc=h["clock"](),
-        )
-    )
-    dep_result = await h["blob_service"].delete_person(ALICE_REF)
+    dep_result = await _depart_alice(h)
     assert dep_result.outcome == "ok"
     assert dep_result.blobs_deleted == 3  # template_variant + bad_json + list_json
     meta_after = await stat_blob(h["blob_js"], TEAM, blob_ref["sha256"])
@@ -2176,7 +2027,6 @@ async def test_template_variant_blob_round_trip_owner_headers_departure_and_refu
 async def test_template_variant_blob_rejects_secrets_nan_and_deep_nesting(tmp_path: Path) -> None:
     """F11 / SEC-4: template_variant codec rejects secret field values, NaN/Infinity, and deeply nested JSON."""
 
-    import json
     from custom_transport.protocol1.blobs import BlobCorrupted, BlobOwner
     from custom_transport.protocol1.work_blobs import (
         APPLICATION_JSON_MEDIA_TYPE,

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Real Chromium Playwright browser probe for the standalone Quiet/Notion-style
- * Knowledge workspace (`/knowledge`) served by `scripts/run_onboarding_aesthetic_preview.py`.
+ * Knowledge workspace (`/knowledge`) served by the test-only fixture
+ * `tests/knowledge_browser_fixture.py`.
  *
  * Covers Acceptance Criterion A4 plus the TipTap visual editor runtime checks
  * (C78–C98):
@@ -23,12 +24,16 @@
  * - Export ZIP downloads (Markdown vault and offline static HTML) validated with zipfile
  * - Classic `/webchat?view=knowledge` parity and cross-link to `/knowledge`
  *
- * Usage:
- *   node tests/knowledge_workspace_browser_probe.mjs [--bundle-dir /path/to/dist]
+ * Run it through pytest, which starts the fixture on a free port, runs this probe
+ * against it and fails on any route the fixture does not serve:
+ *   RUN_CHROMIUM_TESTS=1 .venv/bin/pytest tests/test_knowledge_workspace_browser.py
+ *
+ * Usage when a fixture is already running:
+ *   node tests/knowledge_workspace_browser_probe.mjs <base-url> [<screenshots-dir>]
  */
 
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -39,124 +44,10 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_BUNDLE_DIR = path.join(
-  REPO_ROOT,
-  "assistant_gateway",
-  "onboarding_web",
-  "assets",
-  "knowledge_app",
-);
 
 function resolvePythonBin() {
   const venvPy = path.join(REPO_ROOT, ".venv", "bin", "python");
   return fs.existsSync(venvPy) ? venvPy : "python3";
-}
-
-function parseArgs(argv) {
-  let bundleDir = null;
-  for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--bundle-dir" && argv[i + 1]) {
-      bundleDir = path.resolve(argv[i + 1]);
-      i += 1;
-    }
-  }
-  return { bundleDir };
-}
-
-function resolveBundleDir(requestedDir) {
-  if (requestedDir) {
-    return { dir: requestedDir, cleanup: () => {} };
-  }
-  if (fs.existsSync(path.join(DEFAULT_BUNDLE_DIR, "index.html"))) {
-    return { dir: DEFAULT_BUNDLE_DIR, cleanup: () => {} };
-  }
-  const viteBin = path.join(REPO_ROOT, "knowledge_ui", "node_modules", "vite", "bin", "vite.js");
-  if (!fs.existsSync(viteBin)) {
-    throw new Error(
-      "Compiled /knowledge bundle is missing and knowledge_ui/node_modules is not installed. Run `npm ci` in knowledge_ui/ first.",
-    );
-  }
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ua-kb-workspace-probe-"));
-  execFileSync(process.execPath, [viteBin, "build", "--outDir", tmpDir], {
-    cwd: path.join(REPO_ROOT, "knowledge_ui"),
-    stdio: "pipe",
-  });
-  return {
-    dir: tmpDir,
-    cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
-  };
-}
-
-function startPreviewServer(bundleDir) {
-  const py = resolvePythonBin();
-  const child = spawn(
-    py,
-    [
-      path.join(REPO_ROOT, "scripts", "run_onboarding_aesthetic_preview.py"),
-      "--host",
-      "127.0.0.1",
-      "--port",
-      "0",
-      "--knowledge-bundle-dir",
-      bundleDir,
-    ],
-    {
-      cwd: REPO_ROOT,
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
-      stdio: ["ignore", "pipe", "pipe"],
-    },
-  );
-
-  return new Promise((resolve, reject) => {
-    let stdoutBuf = "";
-    let stderrBuf = "";
-    let settled = false;
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        child.kill("SIGTERM");
-        reject(new Error(`Preview server did not start within 15s.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`));
-      }
-    }, 15000);
-
-    child.stdout.on("data", chunk => {
-      stdoutBuf += chunk.toString("utf8");
-      const match = /Onboarding aesthetic preview listening on (http:\/\/127\.0\.0\.1:\d+)\/?/.exec(stdoutBuf);
-      if (match && !settled) {
-        settled = true;
-        clearTimeout(timer);
-        resolve({
-          baseUrl: match[1],
-          stop: () =>
-            new Promise(done => {
-              if (child.exitCode !== null) {
-                done();
-                return;
-              }
-              child.once("exit", () => done());
-              child.kill("SIGTERM");
-              setTimeout(() => {
-                if (child.exitCode === null) child.kill("SIGKILL");
-                done();
-              }, 3000);
-            }),
-        });
-      }
-    });
-
-    child.stderr.on("data", chunk => {
-      stderrBuf += chunk.toString("utf8");
-    });
-
-    child.once("exit", code => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error(`Preview server exited early with code ${code}.\nstdout: ${stdoutBuf}\nstderr: ${stderrBuf}`));
-      }
-    });
-  });
 }
 
 function inspectZipBytes(zipBuffer) {
@@ -266,9 +157,11 @@ async function getSubstringRectInEditor(page, needle, subNeedle) {
 }
 
 async function main() {
-  const { bundleDir: requestedDir } = parseArgs(process.argv.slice(2));
-  const { dir: bundleDir, cleanup } = resolveBundleDir(requestedDir);
-  const preview = await startPreviewServer(bundleDir);
+  const baseUrl = process.argv[2];
+  if (!baseUrl) {
+    throw new Error("Usage: node tests/knowledge_workspace_browser_probe.mjs <base-url> [<screenshots-dir>]");
+  }
+  const preview = { baseUrl: baseUrl.replace(/\/+$/, "") };
   const browser = await chromium.launch({ headless: true });
 
   const consoleErrors = [];
@@ -1059,11 +952,10 @@ async function main() {
     assert.deepEqual(pageErrors, [], `Page errors: ${pageErrors.join("; ")}`);
     assert.deepEqual(cspViolations, [], `CSP violations: ${cspViolations.join("; ")}`);
 
-    console.log(JSON.stringify({ ok: true, checks }, null, 2));
+    // One compact line: tests/browser_probe.py reads the last stdout line as JSON.
+    console.log(JSON.stringify({ ok: true, checks }));
   } finally {
     await browser.close();
-    await preview.stop();
-    cleanup();
   }
 }
 

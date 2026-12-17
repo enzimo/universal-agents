@@ -83,13 +83,8 @@ from tests.test_phase4_late_work_and_custody_decide import (
     _sign_agent_primary,
     _sign_team_work_copy,
 )
-from tests.test_step7b_team_services_withdrawal_and_custody_decide import (
-    INSTALLATION,
-    NOW,
-    TEAM,
-    _FakeClock,
-    _make_full_trust_env,
-)
+from tests.protocol1_custody_support import NOW, make_agent as _make_agent, make_full_trust_env as _make_full_trust_env
+from tests.test_protocol1_durable_receiver import INSTALLATION, TEAM, _FakeClock
 from custom_messages.wire.kinds import PROTOCOL
 
 
@@ -1686,8 +1681,6 @@ def test_c39_real_bridge_host_reconnect_wiring_applies_signed_stop_before_model_
         await env["place_and_open_session"](
             "worker_1", host_identity=env["w1_id"], agent_type="Researcher", agent_role="worker", sess_id="s-w1"
         )
-
-        from tests.test_step7b_protocol1_stops_and_steering import _make_agent
 
         # Build worker using the standard Step 7b agent test harness + real Strands HookRegistry.
         rt_repo = create_runtime_state_repository(storage_settings)

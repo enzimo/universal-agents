@@ -318,3 +318,56 @@ async def test_managed_skill_mutation_eagerly_reloads_the_agents_skills(
     }
     # The agent's own state is refreshed; the gateway reads the skills with agent.status.
     assert refreshed_state == [True]
+
+
+def test_mcp_dockerfile_copy_layout_imports_skills_mcp(tmp_path) -> None:
+    """Replaying mcp/Dockerfile COPY instructions allows importing and querying skills_mcp."""
+    import shutil
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    dockerfile = (repo_root / "mcp" / "Dockerfile").read_text(encoding="utf-8")
+    app = tmp_path / "app"
+    app.mkdir()
+
+    for raw_line in dockerfile.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("COPY "):
+            continue
+        parts = line.split()[1:]
+        dest_raw = parts[-1]
+        srcs = parts[:-1]
+        dest = app / dest_raw.lstrip("/") if dest_raw.startswith("/app/") else app / dest_raw
+        if dest_raw.startswith("/app/"):
+            dest = app / dest_raw.removeprefix("/app/")
+        for src_rel in srcs:
+            src = repo_root / src_rel
+            assert src.exists(), f"mcp/Dockerfile COPY source missing: {src_rel}"
+            if src.is_dir():
+                shutil.copytree(src, dest, dirs_exist_ok=True)
+            elif dest_raw.endswith("/") or dest_raw in (".", "./"):
+                target_dir = app if dest_raw in (".", "./") else dest
+                target_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, target_dir / src.name)
+            else:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+
+    skills_dir = str(app / ".skills")
+    probe = (
+        f"import sys; sys.path.insert(0, {str(app)!r}); "
+        f"import skills_mcp; "
+        f"meta = skills_mcp.list_skill_metadata(skills_dir={skills_dir!r}); "
+        f"assert meta, 'no bundled skills found'; "
+        f"detail = skills_mcp.describe_skill(meta[0]['name'], skills_dir={skills_dir!r}); "
+        f"assert detail and detail.get('skill_name') == meta[0]['name']"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", probe],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"skills_mcp import replay failed:\n{proc.stderr}"

@@ -65,6 +65,7 @@ from storage.protocol1_replay_ledger import (
 )
 from storage.runtime_custody import RuntimeCustodyLost
 from storage.runtime_state_repository import create_runtime_state_repository
+from tests.gateway_test_support import make_edge_receiver, seed_gateway_session
 from tests.runtime_snapshot_fixtures import snapshot_json
 from tests.test_gateway_protocol1_work import _setup_gateway_stack
 from tests.test_protocol1_durable_receiver import (
@@ -78,6 +79,140 @@ from tests.test_protocol1_durable_receiver import (
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 PERSON_REF_UNKNOWN = "p-ZzYyXxWwVvUuTtSsRrQqPp"
+
+
+async def _wait_until(predicate: Any, *, attempts: int = 100, delay: float = 0.01) -> None:
+    for _ in range(attempts):
+        if predicate():
+            return
+        await asyncio.sleep(delay)
+
+
+def _build_lead_bridge_for_gw(
+    tmp_path: Path,
+    env: dict[str, Any],
+    clock: _FakeClock,
+    *,
+    db_name: str,
+    on_answer: Any = None,
+    person_resolver: Any = None,
+) -> tuple[AgentProtocol1WorkBridge, _BindOnlyFakeJetStream, Any]:
+    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / db_name)))
+    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
+    agent_js = _BindOnlyFakeJetStream()
+    agent_outbox = Protocol1DurableOutbox(
+        Protocol1DurableOutboxRepository(agent_settings),
+        agent_js,
+        owner_scope=f"agent:{TEAM}:lead",
+        identity_provider=lambda: env["lead_id"],
+        clock=clock,
+        partitions=8,
+    )
+
+    async def _noop_req(_decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
+        return agent_replay.record_standalone(admission)
+
+    kwargs: dict[str, Any] = {
+        "team_id": TEAM,
+        "agent_id": "lead",
+        "agent_role": "lead",
+        "outbox": agent_outbox,
+        "replay_ledger": agent_replay,
+        "identity_provider": lambda: env["lead_id"],
+        "on_task_request": _noop_req,
+        "clock": clock,
+    }
+    if on_answer is not None:
+        kwargs["on_task_answer"] = on_answer
+    if person_resolver is not None:
+        kwargs["person_resolver"] = person_resolver
+    return AgentProtocol1WorkBridge(**kwargs), agent_js, make_edge_receiver(env)
+
+
+def _build_gone_drain_world(
+    tmp_path: Path,
+    *,
+    db_name: str,
+    agent_id: str,
+    gone_agent_ids: tuple[str, ...] = (),
+    js: Any = None,
+    consumer_ids: tuple[str, ...] = (),
+    on_task: Any = None,
+    owned_partitions: frozenset[int] = frozenset(),
+    credential_partitions: frozenset[int] = frozenset(),
+    tracker_ready: bool = True,
+    credentials_issued: bool = True,
+    logger_name: str | None = None,
+    trust_bundle: tuple[Any, ...] | None = None,
+    clock: _FakeClock | None = None,
+    **bridge_kwargs: Any,
+) -> dict[str, Any]:
+    import logging
+    from unittest.mock import AsyncMock
+
+    clk = clock or _FakeClock()
+    trust, gw_id, lead_id, _nc, gw_live, lead_live = trust_bundle or _build_trust_and_hosts(
+        tmp_path, clk, partition_count=8
+    )
+    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / db_name)))
+    outbox_repo = Protocol1DurableOutboxRepository(settings)
+    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    if js is None:
+        batches: dict[str, list[Any]] = {}
+        for cid in consumer_ids or (agent_id, *gone_agent_ids):
+            batches[f"control~{cid}"] = []
+            batches[f"agent~{cid}"] = []
+        js = _OrderedBindJetStream(batches_by_consumer=batches)
+    outbox = Protocol1DurableOutbox(
+        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clk
+    )
+    kwargs: dict[str, Any] = {
+        "team_id": TEAM,
+        "agent_id": agent_id,
+        "outbox": outbox,
+        "replay_ledger": replay_ledger,
+        "identity_provider": lambda: lead_id,
+        "on_task_request": on_task or AsyncMock(),
+        "gone_agent_ids": gone_agent_ids,
+        "drain_poll_interval": 0.01,
+        "drain_quiescence_seconds": 0.0,
+        "owns_outbox_drainer": False,
+        "clock": clk,
+    }
+    if logger_name is not None:
+        kwargs["logger"] = logging.getLogger(logger_name)
+    kwargs.update(bridge_kwargs)
+    bridge = AgentProtocol1WorkBridge(**kwargs)
+    ready_ev = asyncio.Event()
+    if tracker_ready:
+        ready_ev.set()
+    tracker = SimpleNamespace(
+        ready=ready_ev,
+        owned_by_host=owned_partitions,
+        released_by_host={},
+        rejected_partitions=frozenset(),
+    )
+    fake_host = SimpleNamespace(
+        live=lead_live,
+        identity=lead_id,
+        nc=SimpleNamespace(jetstream=lambda: js),
+        credentials_issued=credentials_issued,
+        credential_partitions=credential_partitions,
+    )
+    return {
+        "clock": clk,
+        "trust": trust,
+        "gw_id": gw_id,
+        "lead_id": lead_id,
+        "gw_live": gw_live,
+        "lead_live": lead_live,
+        "js": js,
+        "outbox": outbox,
+        "replay_ledger": replay_ledger,
+        "bridge": bridge,
+        "tracker": tracker,
+        "fake_host": fake_host,
+    }
 
 
 def _sign_gateway_task_request(
@@ -603,38 +738,16 @@ def test_runtime_state_repository_postgres_atomic_protocol1_admission_and_rollba
 def test_control_before_inbox_and_inbox_ready_gating_decision_54(tmp_path: Path) -> None:
     """Decision 54: control~<agent> starts before agent~<agent> and stays ready when inbox_ready() is False."""
 
-    clock = _FakeClock()
-    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "d54.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"agent:{TEAM}:lead")
-    js = _OrderedBindJetStream()
-    outbox = Protocol1DurableOutbox(
-        outbox_repo,
-        js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: lead_id,
-        clock=clock,
-        partitions=8,
-    )
-
     ready_flag = {"ready": False}
-
-    async def noop_admit(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
-        _ = (decoded, admission)
-        return ReplayStatus.NEW
-
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="d54.db",
         agent_id="lead",
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=noop_admit,
+        js=_OrderedBindJetStream(),
         inbox_ready=lambda: ready_flag["ready"],
         partition_count_provider=lambda: 8,
-        clock=clock,
     )
+    lead_id, lead_live, js, bridge = w["lead_id"], w["lead_live"], w["js"], w["bridge"]
     control_rx, inbox_rx = bridge.build_receivers(
         js=js,
         live=lead_live,
@@ -659,10 +772,7 @@ def test_control_before_inbox_and_inbox_ready_gating_decision_54(tmp_path: Path)
     async def run_briefly() -> None:
         stop = asyncio.Event()
         task = asyncio.create_task(bridge.run(fake_host, stop))
-        for _ in range(50):
-            if len(js.bind_order) >= 2:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: len(js.bind_order) >= 2, attempts=50)
         stop.set()
         await task
 
@@ -838,18 +948,15 @@ def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Pa
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
-    state_repo = env["state_repo"]
-    delivery_refs: DeliveryRefs = env["delivery_refs"]
     gw_js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
+    dref = seed_gateway_session(
+        env,
         session_key="web:alice:rt",
         channel_name="web",
         user_id="alice",
         chat_id="web-rt",
         conversation_id="conv_rt",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
     env["request_service"].record(
@@ -863,36 +970,7 @@ def test_send_task_result_copy_before_primary_and_gateway_roundtrip(tmp_path: Pa
         run_state="running",
         original_message_id="orig_rt_1",
     )
-    dref = delivery_refs.ref("web:alice:rt")
-
-    agent_db = str(tmp_path / "agent_rt.db")
-    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=agent_db))
-    agent_outbox_repo = Protocol1DurableOutboxRepository(agent_settings)
-    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
-    agent_js = _BindOnlyFakeJetStream()
-    agent_outbox = Protocol1DurableOutbox(
-        agent_outbox_repo,
-        agent_js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: env["lead_id"],
-        clock=clock,
-        partitions=8,
-    )
-
-    async def noop(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
-        _ = (decoded, admission)
-        return ReplayStatus.NEW
-
-    agent_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=agent_outbox,
-        replay_ledger=agent_replay,
-        identity_provider=lambda: env["lead_id"],
-        on_task_request=noop,
-        clock=clock,
-    )
+    agent_bridge, agent_js, _ = _build_lead_bridge_for_gw(tmp_path, env, clock, db_name="agent_rt.db")
 
     completed_task = Task(
         task_id="task_rt_1",
@@ -1515,18 +1593,15 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
-    state_repo = env["state_repo"]
-    delivery_refs: DeliveryRefs = env["delivery_refs"]
     gw_js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
+    dref = seed_gateway_session(
+        env,
         session_key="web:alice:q1",
         channel_name="web",
         user_id="alice",
         chat_id="web-q1",
         conversation_id="conv_q1",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
     env["request_service"].record(
@@ -1539,48 +1614,21 @@ def test_task_question_and_task_answer_roundtrip_and_ended_worker_refusal(tmp_pa
         active_task_id="task_q1",
         run_state="running",
     )
-    dref = delivery_refs.ref("web:alice:q1")
 
-    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_q.db")))
-    agent_outbox_repo = Protocol1DurableOutboxRepository(agent_settings)
-    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
-    agent_js = _BindOnlyFakeJetStream()
-    agent_outbox = Protocol1DurableOutbox(
-        agent_outbox_repo,
-        agent_js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: env["lead_id"],
-        clock=clock,
-        partitions=8,
-    )
     received_answers: list[DecodedProtocol1TaskAnswer] = []
-
-    async def noop_req(_decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
-        return agent_replay.record_standalone(admission)
 
     async def on_answer(decoded: DecodedProtocol1TaskAnswer, admission: ReplayAdmission) -> ReplayStatus:
         received_answers.append(decoded)
-        return agent_replay.record_standalone(admission)
+        return agent_bridge._replay_ledger.record_standalone(admission)
 
-    agent_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=agent_outbox,
-        replay_ledger=agent_replay,
-        identity_provider=lambda: env["lead_id"],
-        on_task_request=noop_req,
-        on_task_answer=on_answer,
+    agent_bridge, agent_js, edge_receiver = _build_lead_bridge_for_gw(
+        tmp_path,
+        env,
+        clock,
+        db_name="agent_q.db",
+        on_answer=on_answer,
         person_resolver={PERSON_REF_ALICE: "alice"}.get,
-        clock=clock,
     )
-    edge_receiver = env["bridge"].build_edge_receivers(
-        js=gw_js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
 
     # 1. Free-text clarification question (no choices, allow_free_text=True).
     free_q = TaskQuery(
@@ -1749,32 +1797,27 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
 
     clock = _FakeClock()
     env = _setup_gateway_stack(tmp_path, clock, edge_ids=("web",))
-    state_repo = env["state_repo"]
     delivery_refs: DeliveryRefs = env["delivery_refs"]
     gw_js: _BindOnlyFakeJetStream = env["js"]
 
-    state_repo.upsert_session(
+    dref_admin = seed_gateway_session(
+        env,
         session_key="web:admin:main",
         channel_name="web",
         user_id="admin",
         chat_id="web-admin",
         conversation_id="conv_admin",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="admin",
     )
-    state_repo.upsert_session(
+    dref_alice = seed_gateway_session(
+        env,
         session_key="web:alice:notify",
         channel_name="web",
         user_id="alice",
         chat_id="web-alice-notify",
         conversation_id="conv_alice_notify",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id="alice",
     )
-    dref_alice = delivery_refs.ref("web:alice:notify")
-    dref_admin = delivery_refs.ref("web:admin:main")
     env["bridge"]._admin_targets_resolver = lambda: (
         env["projection"].resolve_protocol1_delivery(
             delivery_ref=dref_admin,
@@ -1784,39 +1827,7 @@ def test_person_notify_roundtrip_person_and_administrators(tmp_path: Path) -> No
         ),
     )
 
-    agent_settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "agent_n.db")))
-    agent_outbox_repo = Protocol1DurableOutboxRepository(agent_settings)
-    agent_replay = Protocol1ReplayLedger(agent_settings, receiver_scope=f"agent:{TEAM}:lead")
-    agent_js = _BindOnlyFakeJetStream()
-    agent_outbox = Protocol1DurableOutbox(
-        agent_outbox_repo,
-        agent_js,
-        owner_scope=f"agent:{TEAM}:lead",
-        identity_provider=lambda: env["lead_id"],
-        clock=clock,
-        partitions=8,
-    )
-
-    async def noop_req(_decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
-        return agent_replay.record_standalone(admission)
-
-    agent_bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id="lead",
-        agent_role="lead",
-        outbox=agent_outbox,
-        replay_ledger=agent_replay,
-        identity_provider=lambda: env["lead_id"],
-        on_task_request=noop_req,
-        clock=clock,
-    )
-    edge_receiver = env["bridge"].build_edge_receivers(
-        js=gw_js,
-        live=env["gw_live"],
-        dead_letter_setter=DeadLetterSetter(env["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id="gateway-1",
-    )[0]
+    agent_bridge, agent_js, edge_receiver = _build_lead_bridge_for_gw(tmp_path, env, clock, db_name="agent_n.db")
 
     # 1. Person notice with agent note reason.
     n1 = UserNotification(
@@ -2925,61 +2936,52 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         on_admitted=lambda: admitted_count.__setitem__("n", admitted_count["n"] + 1),
     )
 
-    async def _lead_delivery(signed: Any) -> DurableDelivery:
+    def _agent_delivery(signed: Any, target_agent: str, target_runtime: str, target_role: str) -> DurableDelivery:
         verified = verify_frame(
             signed.frame_bytes,
             trust=trust,
-            receiver=Receiver(INSTALLATION, TEAM, "agent", "lead", lead_id.runtime, agent_role="lead"),
+            receiver=Receiver(INSTALLATION, TEAM, "agent", target_agent, target_runtime, agent_role=target_role),
             arrived_on=signed.subject,
             now=clock.now,
             replay=lambda _k: None,
         )
         return DurableDelivery(
             verified=verified,
-            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:lead", verified, now=clock.now),
+            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:{target_agent}", verified, now=clock.now),
             message=None,
             stored_at=clock.now,
             arrived_on=signed.subject,
         )
 
+    def _sign_answer(sender: Any, target_agent: str, body: dict[str, Any], **kw: Any) -> Any:
+        return sign_durable_frame(
+            identity=sender,
+            kind="task.answer",
+            team=TEAM,
+            body=body,
+            audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": target_agent},
+            issued_at=clock.now,
+            **kw,
+        )
+
     # 1. Forged worker_host task.answer (authority=None) to lead's person task is refused with edge_not_allowed (Step 2 Layer 3).
-    forged_worker_ans = sign_durable_frame(
-        identity=worker_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
+    forged_worker_ans = _sign_answer(
+        worker_id,
+        "lead",
+        {
             "question_id": "q_owner_pause_1",
             "task_id": "task_owner_root_1",
             "text": "Yes, run destructive command",
             "decision": "resume",
         },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
-        issued_at=clock.now,
         agent="researcher-2",
     )
     with pytest.raises(DeliveryRefused) as exc_w:
-        await bridge.handle_inbox_delivery(await _lead_delivery(forged_worker_ans))
+        await bridge.handle_inbox_delivery(_agent_delivery(forged_worker_ans, "lead", lead_id.runtime, "lead"))
     assert exc_w.value.reason == "edge_not_allowed"
     assert len(deferred_inbox.messages) == 0
 
-    # 2. Gateway task.answer with authority=None is refused with not_holder.
-    gw_no_auth = sign_durable_frame(
-        identity=gw_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_owner_pause_1",
-            "task_id": "task_owner_root_1",
-            "text": "Resume",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
-        issued_at=clock.now,
-    )
-    with pytest.raises(DeliveryRefused) as exc_g1:
-        await bridge.handle_inbox_delivery(await _lead_delivery(gw_no_auth))
-    assert exc_g1.value.reason == "not_holder"
-
-    # 3. Gateway task.answer carrying Alice's authority token for Owner's task is refused with not_holder.
+    # 2-4. Gateway task.answer with missing, wrong-owner, or wrong-root authority is refused with not_holder.
     alice_token = root_task_token(
         gw_id,
         team=TEAM,
@@ -2988,24 +2990,6 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         request_id="req_alice_wrong_owner",
         issued=clock.now,
     )
-    gw_wrong_owner = sign_durable_frame(
-        identity=gw_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_owner_pause_1",
-            "task_id": "task_owner_root_1",
-            "text": "Resume",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
-        authority=alice_token,
-        issued_at=clock.now,
-    )
-    with pytest.raises(DeliveryRefused) as exc_g2:
-        await bridge.handle_inbox_delivery(await _lead_delivery(gw_wrong_owner))
-    assert exc_g2.value.reason == "not_holder"
-
-    # 4. Gateway task.answer carrying Owner's authority token for a DIFFERENT root_task_id is refused.
     other_root_token = root_task_token(
         gw_id,
         team=TEAM,
@@ -3014,39 +2998,26 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         request_id="req_owner_other_2",
         issued=clock.now,
     )
-    gw_wrong_root = sign_durable_frame(
-        identity=gw_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_owner_pause_1",
-            "task_id": "task_owner_root_1",
-            "text": "Resume",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
-        authority=other_root_token,
-        issued_at=clock.now,
-    )
-    with pytest.raises(DeliveryRefused) as exc_g3:
-        await bridge.handle_inbox_delivery(await _lead_delivery(gw_wrong_root))
-    assert exc_g3.value.reason == "not_holder"
+    for bad_auth in (None, alice_token, other_root_token):
+        kw = {"authority": bad_auth} if bad_auth is not None else {}
+        bad_gw = _sign_answer(
+            gw_id, "lead", {"question_id": "q_owner_pause_1", "task_id": "task_owner_root_1", "text": "Resume"}, **kw
+        )
+        with pytest.raises(DeliveryRefused) as exc_g:
+            await bridge.handle_inbox_delivery(_agent_delivery(bad_gw, "lead", lead_id.runtime, "lead"))
+        assert exc_g.value.reason == "not_holder"
 
     # 5. Valid gateway task.answer matching Owner + root_task_id succeeds.
-    gw_valid = sign_durable_frame(
-        identity=gw_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_owner_pause_1",
-            "task_id": "task_owner_root_1",
-            "text": "Resume",
-            "decision": "resume",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "lead"},
+    gw_valid = _sign_answer(
+        gw_id,
+        "lead",
+        {"question_id": "q_owner_pause_1", "task_id": "task_owner_root_1", "text": "Resume", "decision": "resume"},
         authority=owner_token,
-        issued_at=clock.now,
     )
-    assert await bridge.handle_inbox_delivery(await _lead_delivery(gw_valid)) is ReplayStatus.NEW
+    assert (
+        await bridge.handle_inbox_delivery(_agent_delivery(gw_valid, "lead", lead_id.runtime, "lead"))
+        is ReplayStatus.NEW
+    )
     assert admitted_count["n"] == 1
     gw_admitted = next(m for m in deferred_inbox.messages if m.msg_header.message_id == gw_valid.message_id)
     assert gw_admitted.msg_meta.requester_type == RequesterType.USER_REQUESTER
@@ -3074,54 +3045,30 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         on_admitted=lambda: admitted_count.__setitem__("n", admitted_count["n"] + 1),
     )
 
-    async def _worker_delivery(signed: Any) -> DurableDelivery:
-        verified = verify_frame(
-            signed.frame_bytes,
-            trust=trust,
-            receiver=Receiver(INSTALLATION, TEAM, "agent", "researcher-2", worker_id.runtime, agent_role="worker"),
-            arrived_on=signed.subject,
-            now=clock.now,
-            replay=lambda _k: None,
-        )
-        return DurableDelivery(
-            verified=verified,
-            admission=ReplayAdmission.from_verified(f"agent:{TEAM}:researcher-2", verified, now=clock.now),
-            message=None,
-            stored_at=clock.now,
-            arrived_on=signed.subject,
-        )
-
-    wrong_q_ans = sign_durable_frame(
-        identity=lead_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_unknown_999",
-            "task_id": "task_sub_1",
-            "text": "Wrong q",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
-        issued_at=clock.now,
+    wrong_q_ans = _sign_answer(
+        lead_id,
+        "researcher-2",
+        {"question_id": "q_unknown_999", "task_id": "task_sub_1", "text": "Wrong q"},
         agent="lead",
     )
     with pytest.raises(DeliveryRefused) as exc_a1:
-        await worker_bridge.handle_inbox_delivery(await _worker_delivery(wrong_q_ans))
+        await worker_bridge.handle_inbox_delivery(
+            _agent_delivery(wrong_q_ans, "researcher-2", worker_id.runtime, "worker")
+        )
     assert exc_a1.value.reason == "not_holder"
 
-    valid_agent_ans = sign_durable_frame(
-        identity=lead_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_sub_open_1",
-            "task_id": "task_sub_1",
-            "text": "Use dataset B",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
-        issued_at=clock.now,
+    valid_agent_ans = _sign_answer(
+        lead_id,
+        "researcher-2",
+        {"question_id": "q_sub_open_1", "task_id": "task_sub_1", "text": "Use dataset B"},
         agent="lead",
     )
-    assert await worker_bridge.handle_inbox_delivery(await _worker_delivery(valid_agent_ans)) is ReplayStatus.NEW
+    assert (
+        await worker_bridge.handle_inbox_delivery(
+            _agent_delivery(valid_agent_ans, "researcher-2", worker_id.runtime, "worker")
+        )
+        is ReplayStatus.NEW
+    )
     assert admitted_count["n"] == 2
     agent_admitted = next(
         m for m in deferred_inbox.messages if m.msg_header.message_id == valid_agent_ans.message_id
@@ -3130,22 +3077,17 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
 
     # 6b (C73): agent-sent task.answer (lead -> worker) carrying a delegated root_task authority token is still
     #           decoded as AGENT_REQUESTER (never USER_REQUESTER), even with verified.authority present.
-    valid_agent_ans_with_delegated_auth = sign_durable_frame(
-        identity=lead_id,
-        kind="task.answer",
-        team=TEAM,
-        body={
-            "question_id": "q_sub_open_1",
-            "task_id": "task_sub_1",
-            "text": "Use dataset C",
-        },
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "agent", "id": "researcher-2"},
+    valid_agent_ans_with_delegated_auth = _sign_answer(
+        lead_id,
+        "researcher-2",
+        {"question_id": "q_sub_open_1", "task_id": "task_sub_1", "text": "Use dataset C"},
         authority=owner_token,
-        issued_at=clock.now,
         agent="lead",
     )
     assert (
-        await worker_bridge.handle_inbox_delivery(await _worker_delivery(valid_agent_ans_with_delegated_auth))
+        await worker_bridge.handle_inbox_delivery(
+            _agent_delivery(valid_agent_ans_with_delegated_auth, "researcher-2", worker_id.runtime, "worker")
+        )
         is ReplayStatus.NEW
     )
     assert admitted_count["n"] == 3
@@ -3168,7 +3110,7 @@ async def test_f3_worker_host_cannot_forge_task_answer_and_agent_answers_require
         on_task_answer=AsyncMock(),
     )
     with pytest.raises(DeliveryRefused) as exc_st:
-        await standalone.handle_inbox_delivery(await _lead_delivery(forged_worker_ans))
+        await standalone.handle_inbox_delivery(_agent_delivery(forged_worker_ans, "lead", lead_id.runtime, "lead"))
     assert exc_st.value.reason == "edge_not_allowed"
 
     # 8. Defense-in-depth: _handle_task_query_for_parent discards AGENT_REQUESTER response on a USER_REQUESTER task.
@@ -3476,33 +3418,32 @@ async def test_f16_gone_lead_drain_quiescence_catches_late_retry_and_protects_st
     from custom_messages.wire.partitions import agent_partition
     from tests.test_turn_action_outbox import _make_agent
 
-    clock = _FakeClock()
-    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f16.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
-    js = _OrderedBindJetStream(batches_by_consumer={"control~lead_old": [], "agent~lead_old": []})
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
-    )
     admitted: list[str] = []
+    replay_box: list[Protocol1ReplayLedger] = []
 
     async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
         admitted.append(decoded.task_id)
-        return replay_ledger.record_standalone(admission)
+        return replay_box[0].record_standalone(admission)
 
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="f16.db",
         agent_id="lead",
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=on_task,
-        person_resolver={PERSON_REF_ALICE: "alice"}.get,
         gone_agent_ids=("lead_old",),
+        consumer_ids=("lead_old",),
+        on_task=on_task,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
         drain_poll_interval=0.02,
         drain_quiescence_seconds=0.15,
-        clock=clock,
+    )
+    replay_box.append(w["replay_ledger"])
+    clock, gw_id, lead_id, lead_live, js, bridge = (
+        w["clock"],
+        w["gw_id"],
+        w["lead_id"],
+        w["lead_live"],
+        w["js"],
+        w["bridge"],
     )
 
     # Status-row prune protection while lead_old drain is pending/active.
@@ -4091,10 +4032,8 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
     from tests.test_turn_action_outbox import _make_agent
 
     clock = _FakeClock()
-    _trust, gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "gate.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
+    trust_bundle = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
+    gw_id = trust_bundle[1]
 
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
     old_owned = draw_agent_id(TEAM, [1], 8, prefix="oldown", exclude_ids={lead_cur})
@@ -4138,57 +4077,39 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
             return await super().consumer_info(stream, consumer)
 
     js = _TrackingJetStream()
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
-    )
     admitted: list[str] = []
+    replay_box: list[Protocol1ReplayLedger] = []
 
     async def on_task(decoded: DecodedProtocol1TaskRequest, admission: ReplayAdmission) -> ReplayStatus:
         admitted.append(decoded.task_id)
-        return replay_ledger.record_standalone(admission)
+        return replay_box[0].record_standalone(admission)
 
     logger_name = "test.gone_drain.unowned"
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="gate.db",
         agent_id=lead_cur,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=on_task,
-        person_resolver={PERSON_REF_ALICE: "alice"}.get,
         gone_agent_ids=(old_owned, old_unowned),
-        drain_poll_interval=0.01,
-        drain_quiescence_seconds=0.0,
-        owns_outbox_drainer=False,
-        clock=clock,
-        logger=logging.getLogger(logger_name),
-    )
-
-    ready_ev = asyncio.Event()
-    ready_ev.set()
-    tracker = SimpleNamespace(
-        ready=ready_ev,
-        owned_by_host=frozenset({1}),
-        released_by_host={},
-        rejected_partitions=frozenset(),
-    )
-    fake_host = SimpleNamespace(
-        live=lead_live,
-        identity=lead_id,
-        nc=SimpleNamespace(jetstream=lambda: js),
-        credentials_issued=True,
+        js=js,
+        on_task=on_task,
+        owned_partitions=frozenset({1}),
         credential_partitions=frozenset({1}),
+        logger_name=logger_name,
+        trust_bundle=trust_bundle,
+        clock=clock,
+        person_resolver={PERSON_REF_ALICE: "alice"}.get,
     )
+    replay_box.append(w["replay_ledger"])
+    bridge, tracker, fake_host = w["bridge"], w["tracker"], w["fake_host"]
 
     stop1 = asyncio.Event()
     with caplog.at_level(logging.WARNING, logger=logger_name):
         run_task1 = asyncio.create_task(
             bridge.run(fake_host, stop1, partition_tracker_provider=lambda: tracker)
         )
-        for _ in range(100):
-            if old_owned in bridge._completed_gone_drains and old_unowned in bridge._deferred_unowned_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(
+            lambda: old_owned in bridge._completed_gone_drains and old_unowned in bridge._deferred_unowned_gone_drains
+        )
 
         assert old_owned in bridge._completed_gone_drains
         assert old_unowned in bridge._deferred_unowned_gone_drains
@@ -4260,10 +4181,7 @@ async def test_gone_lead_drain_partition_gating_unowned_skip_prune_restart_and_r
         tracker.owned_by_host = frozenset({1, 5})
         fake_host.credential_partitions = frozenset({1, 5})
         bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-        for _ in range(100):
-            if old_unowned in bridge._completed_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_unowned in bridge._completed_gone_drains)
 
         assert old_unowned in bridge._completed_gone_drains
         assert old_unowned not in bridge._deferred_unowned_gone_drains
@@ -4287,12 +4205,6 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
     from custom_messages.wire.partitions import agent_partition
     from custom_transport.protocol1.host_partitions import draw_agent_id
 
-    clock = _FakeClock()
-    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "pending.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
-
     lead_cur = draw_agent_id(TEAM, [2], 8, prefix="lead")
     old_pending = draw_agent_id(TEAM, [2], 8, prefix="oldp", exclude_ids={lead_cur})
     old_rejoin = draw_agent_id(TEAM, [3], 8, prefix="oldr", exclude_ids={lead_cur, old_pending})
@@ -4301,51 +4213,21 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
     assert agent_partition(TEAM, old_rejoin, 8) == 3
     assert agent_partition(TEAM, old_race, 8) == 4
 
-    js = _OrderedBindJetStream(
-        batches_by_consumer={
-            f"control~{lead_cur}": [],
-            f"agent~{lead_cur}": [],
-            f"control~{old_pending}": [],
-            f"agent~{old_pending}": [],
-            f"control~{old_rejoin}": [],
-            f"agent~{old_rejoin}": [],
-            f"control~{old_race}": [],
-            f"agent~{old_race}": [],
-        }
-    )
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
-    )
     logger_name = "test.gone_drain.pending"
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="pending.db",
         agent_id=lead_cur,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=AsyncMock(),
         gone_agent_ids=(old_pending,),
-        drain_poll_interval=0.01,
-        drain_quiescence_seconds=0.0,
-        owns_outbox_drainer=False,
-        clock=clock,
-        logger=logging.getLogger(logger_name),
+        consumer_ids=(lead_cur, old_pending, old_rejoin, old_race),
+        tracker_ready=False,
+        logger_name=logger_name,
     )
+    clock, lead_id, lead_live = w["clock"], w["lead_id"], w["lead_live"]
+    js, outbox, replay_ledger = w["js"], w["outbox"], w["replay_ledger"]
+    bridge, tracker, fake_host = w["bridge"], w["tracker"], w["fake_host"]
 
     # 1. Tracker not ready yet -> old_pending waits cleanly without touching JetStream.
-    tracker = SimpleNamespace(
-        ready=asyncio.Event(),
-        owned_by_host=frozenset(),
-        released_by_host={},
-        rejected_partitions=frozenset(),
-    )
-    fake_host = SimpleNamespace(
-        live=lead_live,
-        identity=lead_id,
-        nc=SimpleNamespace(jetstream=lambda: js),
-        credentials_issued=True,
-        credential_partitions=frozenset(),
-    )
     stop = asyncio.Event()
     with caplog.at_level(logging.WARNING, logger=logger_name):
         run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
@@ -4364,10 +4246,7 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
         # Credential grants partition 2 -> drains immediately!
         fake_host.credential_partitions = frozenset({2})
         bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-        for _ in range(100):
-            if old_pending in bridge._completed_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_pending in bridge._completed_gone_drains)
         assert old_pending in bridge._completed_gone_drains
         assert any(old_pending in name for name in js.bind_order)
 
@@ -4414,20 +4293,14 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
         # Re-grant partition 3 -> resumes and finishes cleanly!
         fake_host.credential_partitions = frozenset({2, 3})
         bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-        for _ in range(100):
-            if old_rejoin in bridge._completed_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_rejoin in bridge._completed_gone_drains)
         assert old_rejoin in bridge._completed_gone_drains
         assert rejoin_calls == 2
 
         # 3. C06(iv): Drain completing cleanly at the same moment as a stop ends up completed, NOT deferred!
         fake_host.credential_partitions = frozenset({2, 3, 4})
         bridge.request_gone_agent_drains((old_race,))
-        for _ in range(100):
-            if old_race in bridge._completed_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_race in bridge._completed_gone_drains)
         assert old_race in bridge._completed_gone_drains
         assert old_race not in bridge._deferred_unowned_gone_drains
         assert await bridge.stop_gone_agent_drains_for_partitions({4}) == ()
@@ -4470,10 +4343,7 @@ async def test_gone_lead_drain_pending_rejoin_completion_race_shared_host_and_cr
     shared_task = asyncio.create_task(
         shared_bridge.run(shared_host, shared_stop, partition_tracker_provider=lambda: tracker)
     )
-    for _ in range(100):
-        if shared_old in shared_bridge._completed_gone_drains:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: shared_old in shared_bridge._completed_gone_drains)
     assert shared_old in shared_bridge._completed_gone_drains
     assert any(shared_old in name for name in shared_js.bind_order)
     shared_stop.set()
@@ -4487,15 +4357,8 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     """C08 & C09: a timed-out stop shields unsubscribe, defers the gone lead for pruning/resumption,
     and retry backoff is not bypassed by unrelated partition-change notifications."""
 
-    from unittest.mock import AsyncMock
     from custom_messages.wire.partitions import agent_partition
     from custom_transport.protocol1.host_partitions import draw_agent_id
-
-    clock = _FakeClock()
-    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "c08_c09.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
 
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
     old_slow_stop = draw_agent_id(TEAM, [2], 8, prefix="oldslow", exclude_ids={lead_cur})
@@ -4507,51 +4370,16 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     assert agent_partition(TEAM, old_backoff, 8) == 3
     assert agent_partition(TEAM, old_backoff_lost, 8) == 4
 
-    js = _OrderedBindJetStream(
-        batches_by_consumer={
-            f"control~{lead_cur}": [],
-            f"agent~{lead_cur}": [],
-            f"control~{old_slow_stop}": [],
-            f"agent~{old_slow_stop}": [],
-            f"control~{old_backoff}": [],
-            f"agent~{old_backoff}": [],
-            f"control~{old_backoff_lost}": [],
-            f"agent~{old_backoff_lost}": [],
-        }
-    )
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
-    )
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="c08_c09.db",
         agent_id=lead_cur,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=AsyncMock(),
-        gone_agent_ids=(),
-        drain_poll_interval=0.01,
-        drain_quiescence_seconds=0.0,
-        drain_retry_backoff_seconds=(0.25, 0.25),
-        owns_outbox_drainer=False,
-        clock=clock,
-    )
-
-    ready_ev = asyncio.Event()
-    ready_ev.set()
-    tracker = SimpleNamespace(
-        ready=ready_ev,
-        owned_by_host=frozenset({1, 2, 3, 4}),
-        released_by_host={},
-        rejected_partitions=frozenset(),
-    )
-    fake_host = SimpleNamespace(
-        live=lead_live,
-        identity=lead_id,
-        nc=SimpleNamespace(jetstream=lambda: js),
-        credentials_issued=True,
+        consumer_ids=(lead_cur, old_slow_stop, old_backoff, old_backoff_lost),
+        owned_partitions=frozenset({1, 2, 3, 4}),
         credential_partitions=frozenset({1, 2, 3, 4}),
+        drain_retry_backoff_seconds=(0.25, 0.25),
     )
+    bridge, tracker, fake_host = w["bridge"], w["tracker"], w["fake_host"]
 
     # C08 & C11: slow unsubscribe outlives wait_for timeout -> shielded drain finishes winding down cleanly,
     # defers old_slow_stop, and if re-granted DURING unsubscribe (C11), resumes immediately on unwind!
@@ -4599,10 +4427,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
 
     stop = asyncio.Event()
     run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
-    for _ in range(50):
-        if bridge._active_drain_ctx is not None:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: bridge._active_drain_ctx is not None, attempts=50)
 
     bridge.request_gone_agent_drains((old_slow_stop,))
     await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
@@ -4641,10 +4466,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
 
     await asyncio.wait_for(slow_unsub_done.wait(), timeout=2.0)
-    for _ in range(100):
-        if old_slow_stop in bridge._completed_gone_drains:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: old_slow_stop in bridge._completed_gone_drains)
     assert old_slow_stop in bridge._completed_gone_drains
     assert old_slow_stop not in bridge._deferred_unowned_gone_drains
     assert slow_calls == 3
@@ -4657,10 +4479,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
         await asyncio.sleep(0.015)
     assert backoff_calls == 1, "Unrelated partition notifications must not bypass retry backoff"
 
-    for _ in range(100):
-        if old_backoff in bridge._completed_gone_drains:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: old_backoff in bridge._completed_gone_drains)
     assert old_backoff in bridge._completed_gone_drains
     assert backoff_calls == 2
 
@@ -4672,10 +4491,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     tracker.owned_by_host = frozenset({1, 2, 3})
     fake_host.credential_partitions = frozenset({1, 2, 3})
     bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-    for _ in range(15):
-        if old_backoff_lost in bridge._deferred_unowned_gone_drains:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: old_backoff_lost in bridge._deferred_unowned_gone_drains, attempts=15)
     assert old_backoff_lost in bridge._deferred_unowned_gone_drains
     assert old_backoff_lost not in bridge.active_gone_agent_drains()
     assert backoff_lost_calls == 1
@@ -4683,10 +4499,7 @@ async def test_gone_lead_drain_stop_timeout_still_defers_and_backoff_ignores_unr
     tracker.owned_by_host = frozenset({1, 2, 3, 4})
     fake_host.credential_partitions = frozenset({1, 2, 3, 4})
     bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-    for _ in range(100):
-        if old_backoff_lost in bridge._completed_gone_drains:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: old_backoff_lost in bridge._completed_gone_drains)
     assert old_backoff_lost in bridge._completed_gone_drains
     assert backoff_lost_calls == 2
 
@@ -4701,14 +4514,7 @@ async def test_f1_drain_gone_agent_consumers_partial_bind_failure_unsubscribes_s
     """F1: If one consumer in drain_gone_agent_consumers fails to bind, the already-bound sibling
     receiver is stopped and unsubscribed cleanly before drain_gone_agent_consumers raises."""
 
-    from unittest.mock import AsyncMock
     from custom_transport.protocol1.host_partitions import draw_agent_id
-
-    clock = _FakeClock()
-    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f1.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
 
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
     old_partial = draw_agent_id(TEAM, [1], 8, prefix="oldf1", exclude_ids={lead_cur})
@@ -4738,21 +4544,10 @@ async def test_f1_drain_gone_agent_consumers_partial_bind_failure_unsubscribes_s
             f"agent~{old_partial}": [],
         }
     )
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
+    w = _build_gone_drain_world(
+        tmp_path, db_name="f1.db", agent_id=lead_cur, js=js, drain_quiescence_seconds=30.0
     )
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
-        agent_id=lead_cur,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=AsyncMock(),
-        drain_poll_interval=0.01,
-        drain_quiescence_seconds=30.0,
-        owns_outbox_drainer=False,
-        clock=clock,
-    )
+    bridge, lead_id, lead_live = w["bridge"], w["lead_id"], w["lead_live"]
 
     with pytest.raises(RuntimeError, match="transient inbox bind failure"):
         await asyncio.wait_for(
@@ -4782,59 +4577,23 @@ async def test_f2_run_gone_agent_drain_unexpected_false_retries_with_backoff_and
     and retries through bounded backoff (and still defers promptly on partition loss) instead of exiting silently."""
 
     import logging
-    from unittest.mock import AsyncMock
     from custom_transport.protocol1.host_partitions import draw_agent_id
-
-    clock = _FakeClock()
-    _trust, _gw_id, lead_id, _nc, _gw_live, lead_live = _build_trust_and_hosts(tmp_path, clock, partition_count=8)
-    settings = StorageSettings(backend="sqlite", sqlite=SqliteStorageSettings(path=str(tmp_path / "f2.db")))
-    outbox_repo = Protocol1DurableOutboxRepository(settings)
-    replay_ledger = Protocol1ReplayLedger(settings, receiver_scope=f"lead:{TEAM}")
 
     lead_cur = draw_agent_id(TEAM, [1], 8, prefix="lead")
     old_retry = draw_agent_id(TEAM, [1], 8, prefix="oldf2a", exclude_ids={lead_cur})
     old_defer = draw_agent_id(TEAM, [2], 8, prefix="oldf2b", exclude_ids={lead_cur, old_retry})
-
-    js = _OrderedBindJetStream(
-        batches_by_consumer={
-            f"control~{lead_cur}": [],
-            f"agent~{lead_cur}": [],
-        }
-    )
-    outbox = Protocol1DurableOutbox(
-        outbox_repo, js, owner_scope=f"host:{TEAM}:lead", identity_provider=lambda: lead_id, clock=clock
-    )
     logger_name = "test.gone_drain.f2"
-    bridge = AgentProtocol1WorkBridge(
-        team_id=TEAM,
+    w = _build_gone_drain_world(
+        tmp_path,
+        db_name="f2.db",
         agent_id=lead_cur,
-        outbox=outbox,
-        replay_ledger=replay_ledger,
-        identity_provider=lambda: lead_id,
-        on_task_request=AsyncMock(),
-        drain_poll_interval=0.01,
-        drain_quiescence_seconds=0.0,
-        drain_retry_backoff_seconds=(0.03, 0.25),
-        owns_outbox_drainer=False,
-        clock=clock,
-        logger=logging.getLogger(logger_name),
-    )
-
-    ready_ev = asyncio.Event()
-    ready_ev.set()
-    tracker = SimpleNamespace(
-        ready=ready_ev,
-        owned_by_host=frozenset({1, 2}),
-        released_by_host={},
-        rejected_partitions=frozenset(),
-    )
-    fake_host = SimpleNamespace(
-        live=lead_live,
-        identity=lead_id,
-        nc=SimpleNamespace(jetstream=lambda: js),
-        credentials_issued=True,
+        consumer_ids=(lead_cur,),
+        owned_partitions=frozenset({1, 2}),
         credential_partitions=frozenset({1, 2}),
+        logger_name=logger_name,
+        drain_retry_backoff_seconds=(0.03, 0.25),
     )
+    bridge, tracker, fake_host = w["bridge"], w["tracker"], w["fake_host"]
 
     calls: dict[str, int] = {old_retry: 0, old_defer: 0}
     defer_first_returned = asyncio.Event()
@@ -4855,17 +4614,11 @@ async def test_f2_run_gone_agent_drain_unexpected_false_retries_with_backoff_and
     stop = asyncio.Event()
     with caplog.at_level(logging.WARNING, logger=logger_name):
         run_task = asyncio.create_task(bridge.run(fake_host, stop, partition_tracker_provider=lambda: tracker))
-        for _ in range(50):
-            if bridge._active_drain_ctx is not None:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: bridge._active_drain_ctx is not None, attempts=50)
 
         # 1. Unexpected False on attempt 1 logs WARNING and retries with backoff until attempt 2 completes.
         bridge.request_gone_agent_drains((old_retry,))
-        for _ in range(100):
-            if old_retry in bridge._completed_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_retry in bridge._completed_gone_drains)
         assert old_retry in bridge._completed_gone_drains
         assert old_retry not in bridge.active_gone_agent_drains()
         assert calls[old_retry] == 2
@@ -4884,10 +4637,7 @@ async def test_f2_run_gone_agent_drain_unexpected_false_retries_with_backoff_and
         tracker.owned_by_host = frozenset({1})
         fake_host.credential_partitions = frozenset({1})
         bridge.notify_credential_partitions_changed(fake_host.credential_partitions)
-        for _ in range(50):
-            if old_defer in bridge._deferred_unowned_gone_drains:
-                break
-            await asyncio.sleep(0.01)
+        await _wait_until(lambda: old_defer in bridge._deferred_unowned_gone_drains, attempts=50)
         assert old_defer in bridge._deferred_unowned_gone_drains
         assert old_defer not in bridge.active_gone_agent_drains()
         assert calls[old_defer] == 1

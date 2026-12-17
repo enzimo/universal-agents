@@ -35,50 +35,27 @@ from custom_messages.contracts.credentials_v1 import (
 )
 from custom_messages.wire.frame import HEADER_ID, HEADER_KIND, HEADER_MSG_ID, Receiver, verify_frame
 from custom_transport.protocol1.authority_tokens import root_task_token
-from custom_transport.protocol1.blobs import BlobOwner, sha256_unpadded
-from custom_transport.protocol1.dead_letters import DeadLetterSetter
-from protocol1_durable.durable_outbox import sign_durable_frame
-from protocol1_durable.durable_receiver import DeliveryRefused
+from custom_transport.protocol1.blobs import BlobOwner
 from custom_transport.protocol1.work_blobs import encode_template_variant_blob
 import protocol1_durable.durable_outbox as durable_outbox_mod
+from protocol1_durable.durable_outbox import sign_durable_frame
+from protocol1_durable.durable_receiver import DeliveryRefused
+from tests.gateway_test_support import (
+    InMemoryBlobStore as _InMemoryBlobStore,
+    deliver_edge_frame,
+    make_edge_receiver as _make_edge_receiver,
+    make_js_msg,
+    seed_gateway_session,
+    seed_gateway_session_and_request,
+    sign_edge_frame,
+)
 from tests.test_gateway_protocol1_work import _setup_gateway_stack
 from tests.test_protocol1_durable_receiver import (
     INSTALLATION,
     TEAM,
     _FakeClock,
-    _FakeJetStreamMsg,
 )
 from tests.test_protocol1_trust_kernel import example_identity
-
-
-class _InMemoryBlobStore:
-    def __init__(self) -> None:
-        self._entries: dict[str, tuple[bytes, dict[str, str]]] = {}
-
-    async def put(
-        self,
-        data: bytes,
-        *,
-        media_type: str,
-        owner: BlobOwner,
-        name: str | None = None,
-    ) -> dict[str, Any]:
-        digest = sha256_unpadded(data)
-        headers: dict[str, str] = {}
-        if owner.request_id:
-            headers["UA-Blob-Request"] = owner.request_id
-        if owner.person_ref:
-            headers["UA-Blob-Person"] = owner.person_ref
-        self._entries[digest] = (bytes(data), headers)
-        ref: dict[str, Any] = {"sha256": digest, "size": len(data), "media_type": media_type}
-        if name:
-            ref["name"] = name
-        return ref
-
-    async def get(self, ref: Any, *, max_bytes: int | None = None) -> bytes:
-        _ = max_bytes
-        digest = str(ref["sha256"]) if isinstance(ref, dict) else str(ref.sha256)
-        return self._entries[digest][0]
 
 PERSON_REF_ALICE = "p-AbCdEfGhIjKlMnOpQrStUv"
 PERSON_REF_BOB = "p-BbCdEfGhIjKlMnOpQrStUv"
@@ -96,33 +73,25 @@ def _add_session_and_request(
     correlation_id: str = "corr_root_1",
     request_status: str = "running",
     request_conversation_id: str | None = "conv_alice",
+    request_kind: str = "interactive",
+    request_text: str = "Help me connect a service",
+    status: str = "pending",
+    run_state: str | None = "running",
 ) -> str:
-    state_repo = stack["state_repo"]
-    state_repo.upsert_session(
+    return seed_gateway_session_and_request(
+        stack,
         session_key=session_key,
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
+        owner=owner,
         conversation_id=conversation_id,
-        last_task_id=task_id,
-        manager_agent_id="lead",
-        owner_canonical_user_id=owner,
-    )
-    stack["request_service"].record(
+        task_id=task_id,
         correlation_id=correlation_id,
-        session_key=session_key,
-        request_kind="interactive",
-        request_text="Help me connect a service",
-        conversation_id=request_conversation_id,
-        followup_to_task_id=None,
-        status="pending",
-        owner_canonical_user_id=owner,
-        active_task_id=task_id,
-        run_state="running",
+        request_kind=request_kind,
+        request_text=request_text,
+        request_status=request_status,
+        request_conversation_id=request_conversation_id,
+        status=status,
+        run_state=run_state,
     )
-    if request_status != "running":
-        stack["request_service"].update_status(correlation_id, request_status)
-    return stack["delivery_refs"].ref(session_key)
 
 
 def _configure_bridge_resolvers(stack: dict[str, Any], *, blob_store: Any = None) -> None:
@@ -133,14 +102,50 @@ def _configure_bridge_resolvers(stack: dict[str, Any], *, blob_store: Any = None
         stack["bridge"]._blob_store = blob_store
 
 
-def _make_edge_receiver(stack: dict[str, Any]) -> Any:
-    return stack["bridge"].build_edge_receivers(
-        js=stack["js"],
-        live=stack["gw_live"],
-        dead_letter_setter=DeadLetterSetter(stack["gw_live"]),
-        installation=INSTALLATION,
-        runtime_id=stack["gw_id"].runtime,
-    )[0]
+def _alice_authority(
+    stack: dict[str, Any],
+    clock: _FakeClock,
+    *,
+    root_task_id: str = "task_root_1",
+    request_id: str = "req_root_1",
+) -> dict[str, Any]:
+    return root_task_token(
+        stack["gw_id"],
+        team=TEAM,
+        person_ref=PERSON_REF_ALICE,
+        root_task_id=root_task_id,
+        request_id=request_id,
+        issued=clock.now,
+    )
+
+
+def _published_refusal_bodies(stack: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        json.loads(payload)["body"]
+        for _subj, payload, _hdrs in stack["js"].published
+        if json.loads(payload).get("kind") == "delivery.refused"
+    ]
+
+
+def _make_result_publisher(stack: dict[str, Any]) -> Any:
+    from assistant_gateway.application.secure_results import (
+        GatewayCredentialWorkflowSettings,
+        SecureResultPublisher,
+    )
+
+    return SecureResultPublisher(
+        settings=GatewayCredentialWorkflowSettings(
+            gateway_instance_name="gateway-1",
+            user_display_name="Gateway",
+            assistant_display_name="Assistant",
+            team_id=TEAM,
+            response_route="gateway",
+            request_timezone="UTC",
+        ),
+        manager_client=stack["manager_client"],
+        request_service=stack["request_service"],
+        protocol1_work=stack["bridge"],
+    )
 
 
 def test_build_credential_form_result_body_maps_metadata_and_blocks_leaked_secrets() -> None:
@@ -459,14 +464,7 @@ async def test_gateway_receives_credential_form_requests_with_template_variant_a
     _configure_bridge_resolvers(stack, blob_store=blob_store)
     delivery_ref = _add_session_and_request(stack, request_conversation_id=None)
     receiver = _make_edge_receiver(stack)
-    authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_1",
-        request_id="req_root_1",
-        issued=clock.now,
-    )
+    authority = _alice_authority(stack, clock)
     owner = BlobOwner(request_id="req_root_1", person_ref=PERSON_REF_ALICE)
     template_data = {"fields": [{"name": "api_key", "kind": "api_key"}], "service": "Analytics"}
     blob_ref = await encode_template_variant_blob(blob_store, template_data, owner=owner)
@@ -513,18 +511,9 @@ async def test_gateway_receives_credential_form_requests_with_template_variant_a
         delivery_ref=delivery_ref,
         template_variant_blob=blob_ref,
     )
-    collect_frame = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="credential.form.request",
-        team=TEAM,
-        body=collect_body,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
-        authority=authority,
-        issued_at=clock.now,
+    _, msg = await deliver_edge_frame(
+        receiver, stack["lead_id"], "credential.form.request", collect_body, clock, agent="lead", authority=authority
     )
-    msg = _FakeJetStreamMsg(subject=collect_frame.subject, data=collect_frame.frame_bytes, headers=collect_frame.headers)
-    await receiver._handle_message(msg)
     assert msg.ack_calls == 1
     assert len(stack["unsolicited"]) == 1
     env = stack["unsolicited"][0]
@@ -564,18 +553,9 @@ async def test_gateway_receives_credential_form_requests_with_template_variant_a
         root_task_id="task_root_1",
         delivery_ref=delivery_ref,
     )
-    signup_frame = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="credential.form.request",
-        team=TEAM,
-        body=signup_body,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
-        authority=authority,
-        issued_at=clock.now,
+    _, msg_signup = await deliver_edge_frame(
+        receiver, stack["lead_id"], "credential.form.request", signup_body, clock, agent="lead", authority=authority
     )
-    msg_signup = _FakeJetStreamMsg(subject=signup_frame.subject, data=signup_frame.frame_bytes, headers=signup_frame.headers)
-    await receiver._handle_message(msg_signup)
     assert msg_signup.ack_calls == 1
     decoded_signup = stack["unsolicited"][-1].msg_content
     assert isinstance(decoded_signup, SecureCredentialCollectionRequest)
@@ -595,18 +575,9 @@ async def test_gateway_receives_credential_form_requests_with_template_variant_a
         delivery_ref=delivery_ref,
         template_variant_blob=blob_ref,
     )
-    bad_frame = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="credential.form.request",
-        team=TEAM,
-        body=bad_body,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
-        authority=authority,
-        issued_at=clock.now,
+    bad_frame, msg_bad = await deliver_edge_frame(
+        receiver, stack["lead_id"], "credential.form.request", bad_body, clock, agent="lead", authority=authority
     )
-    msg_bad = _FakeJetStreamMsg(subject=bad_frame.subject, data=bad_frame.frame_bytes, headers=bad_frame.headers)
-    await receiver._handle_message(msg_bad)
     assert msg_bad.ack_calls == 1
     assert len(stack["unsolicited"]) == 2
     refusals = [
@@ -628,26 +599,15 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     _configure_bridge_resolvers(stack)
     # 1. Without a root RequestRecord, delegated tool.setup.request falls back to p1_setup:<task_id>
     #    with conversation_id from the session so ToolSetupHandoffs._admit_delegated_request admits it.
-    stack["state_repo"].upsert_session(
+    standalone_ref = seed_gateway_session(
+        stack,
         session_key="web:alice:standalone",
-        channel_name="website",
         user_id=USER_ALICE,
-        chat_id="web-chat",
         conversation_id="conv_standalone",
-        last_task_id=None,
-        manager_agent_id="lead",
         owner_canonical_user_id=USER_ALICE,
     )
-    standalone_ref = stack["delivery_refs"].ref("web:alice:standalone")
     receiver = _make_edge_receiver(stack)
-    standalone_authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_no_row_root",
-        request_id="req_no_row_root",
-        issued=clock.now,
-    )
+    standalone_authority = _alice_authority(stack, clock, root_task_id="task_no_row_root", request_id="req_no_row_root")
     req_standalone = ToolSetupRequestV1(
         setup_request_id="setup_del_0",
         parent_task_id="task_worker_standalone",
@@ -657,22 +617,17 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
         reason="Create a Gitea token for the standalone delegated worker.",
         step_id="create_token",
     )
-    frame0 = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=build_tool_setup_request_body(
-            request=req_standalone,
-            root_task_id="task_no_row_root",
-            delivery_ref=standalone_ref,
+    _, msg0 = await deliver_edge_frame(
+        receiver,
+        stack["lead_id"],
+        "tool.setup.request",
+        build_tool_setup_request_body(
+            request=req_standalone, root_task_id="task_no_row_root", delivery_ref=standalone_ref
         ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+        clock,
         agent="lead",
         authority=standalone_authority,
-        issued_at=clock.now,
     )
-    msg0 = _FakeJetStreamMsg(subject=frame0.subject, data=frame0.frame_bytes, headers=frame0.headers)
-    await receiver._handle_message(msg0)
     assert msg0.ack_calls == 1
     env0 = stack["unsolicited"][-1]
     assert isinstance(env0.msg_content, ToolSetupRequestV1)
@@ -683,14 +638,7 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     # 2. With an active root RequestRecord and NO open reply wait for (corr_root_1, task_worker_9),
     #    delegated tool.setup.request gets p1_setup:task_worker_9 so ToolSetupHandoffs admits it (F2 / GEN-1).
     delivery_ref = _add_session_and_request(stack, request_conversation_id=None, request_status="running")
-    authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_1",
-        request_id="req_root_1",
-        issued=clock.now,
-    )
+    authority = _alice_authority(stack, clock)
 
     req_delegated = ToolSetupRequestV1(
         setup_request_id="setup_del_1",
@@ -701,23 +649,15 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
         reason="Create a Gitea token for the delegated worker.",
         step_id="create_token",
     )
-    body1 = build_tool_setup_request_body(
-        request=req_delegated,
-        root_task_id="task_root_1",
-        delivery_ref=delivery_ref,
-    )
-    frame1 = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=body1,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+    _, msg1 = await deliver_edge_frame(
+        receiver,
+        stack["lead_id"],
+        "tool.setup.request",
+        build_tool_setup_request_body(request=req_delegated, root_task_id="task_root_1", delivery_ref=delivery_ref),
+        clock,
         agent="lead",
         authority=authority,
-        issued_at=clock.now,
     )
-    msg1 = _FakeJetStreamMsg(subject=frame1.subject, data=frame1.frame_bytes, headers=frame1.headers)
-    await receiver._handle_message(msg1)
     assert msg1.ack_calls == 1
     env1 = stack["unsolicited"][-1]
     assert isinstance(env1.msg_content, ToolSetupRequestV1)
@@ -731,27 +671,16 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     req_clarif = req_delegated.model_copy(
         update={"setup_request_id": "setup_del_clarif", "parent_task_id": "task_worker_clarif"}
     )
-    frame_clarif = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=build_tool_setup_request_body(
-            request=req_clarif,
-            root_task_id="task_root_1",
-            delivery_ref=delivery_ref,
-        ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="lead",
-        authority=authority,
-        issued_at=clock.now,
-    )
     async with stack["manager_client"].response_channel("corr_root_1", task_id="task_worker_clarif") as q:
-        msg_clarif = _FakeJetStreamMsg(
-            subject=frame_clarif.subject,
-            data=frame_clarif.frame_bytes,
-            headers=frame_clarif.headers,
+        _, msg_clarif = await deliver_edge_frame(
+            receiver,
+            stack["lead_id"],
+            "tool.setup.request",
+            build_tool_setup_request_body(request=req_clarif, root_task_id="task_root_1", delivery_ref=delivery_ref),
+            clock,
+            agent="lead",
+            authority=authority,
         )
-        await receiver._handle_message(msg_clarif)
         assert msg_clarif.ack_calls == 1
         import asyncio
 
@@ -786,26 +715,15 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     req_clarif_late = req_delegated.model_copy(
         update={"setup_request_id": "setup_del_clarif_late", "parent_task_id": "task_worker_clarif"}
     )
-    frame_clarif_late = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=build_tool_setup_request_body(
-            request=req_clarif_late,
-            root_task_id="task_root_1",
-            delivery_ref=delivery_ref,
-        ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+    _, msg_clarif_late = await deliver_edge_frame(
+        receiver,
+        stack["lead_id"],
+        "tool.setup.request",
+        build_tool_setup_request_body(request=req_clarif_late, root_task_id="task_root_1", delivery_ref=delivery_ref),
+        clock,
         agent="lead",
         authority=authority,
-        issued_at=clock.now,
     )
-    msg_clarif_late = _FakeJetStreamMsg(
-        subject=frame_clarif_late.subject,
-        data=frame_clarif_late.frame_bytes,
-        headers=frame_clarif_late.headers,
-    )
-    await receiver._handle_message(msg_clarif_late)
     assert msg_clarif_late.ack_calls == 1
     env_clarif_late = stack["unsolicited"][-1]
     assert isinstance(env_clarif_late.msg_content, ToolSetupRequestV1)
@@ -824,25 +742,15 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     req_clarif_err = req_delegated.model_copy(
         update={"setup_request_id": "setup_del_clarif_err", "parent_task_id": "task_worker_clarif"}
     )
-    frame_clarif_err = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=build_tool_setup_request_body(
-            request=req_clarif_err,
-            root_task_id="task_root_1",
-            delivery_ref=delivery_ref,
-        ),
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+    frame_clarif_err = sign_edge_frame(
+        stack["lead_id"],
+        "tool.setup.request",
+        build_tool_setup_request_body(request=req_clarif_err, root_task_id="task_root_1", delivery_ref=delivery_ref),
+        clock.now,
         agent="lead",
         authority=authority,
-        issued_at=clock.now,
     )
-    msg_clarif_err = _FakeJetStreamMsg(
-        subject=frame_clarif_err.subject,
-        data=frame_clarif_err.frame_bytes,
-        headers=frame_clarif_err.headers,
-    )
+    msg_clarif_err = make_js_msg(frame_clarif_err)
     stack["state_repo"].list_tool_setups = _boom_list_tool_setups  # type: ignore[method-assign]
     try:
         with pytest.raises(RuntimeError, match="sqlite busy"):
@@ -865,33 +773,20 @@ async def test_gateway_tool_setup_request_delegated_correlation_and_ended_root_g
     assert stack["request_service"].finish("corr_root_1") is True
     unsolicited_before = len(stack["unsolicited"])
     req_after_end = req_delegated.model_copy(update={"setup_request_id": "setup_del_2"})
-    body2 = build_tool_setup_request_body(
-        request=req_after_end,
-        root_task_id="task_root_1",
-        delivery_ref=delivery_ref,
-    )
-    frame2 = sign_durable_frame(
-        identity=stack["lead_id"],
-        kind="tool.setup.request",
-        team=TEAM,
-        body=body2,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+    _, msg2 = await deliver_edge_frame(
+        receiver,
+        stack["lead_id"],
+        "tool.setup.request",
+        build_tool_setup_request_body(request=req_after_end, root_task_id="task_root_1", delivery_ref=delivery_ref),
+        clock,
         agent="lead",
         authority=authority,
-        issued_at=clock.now,
     )
-    msg2 = _FakeJetStreamMsg(subject=frame2.subject, data=frame2.frame_bytes, headers=frame2.headers)
-    await receiver._handle_message(msg2)
     assert msg2.ack_calls == 1
     assert len(stack["unsolicited"]) == unsolicited_before
-    refusals = [
-        json.loads(payload)
-        for _subj, payload, _hdrs in stack["js"].published
-        if json.loads(payload).get("kind") == "delivery.refused"
-    ]
     assert any(
-        ref["body"]["refused_kind"] == "tool.setup.request" and ref["body"]["reason"] == "task_closed"
-        for ref in refusals
+        ref["refused_kind"] == "tool.setup.request" and ref["reason"] == "task_closed"
+        for ref in _published_refusal_bodies(stack)
     )
 
 
@@ -905,14 +800,7 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     delivery_ref = _add_session_and_request(stack)
     worker_id = example_identity("worker-host-1", "test-worker-key-1", 3, {"researcher-2": "s-researcher-2-1"})
     receiver = _make_edge_receiver(stack)
-    authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_1",
-        request_id="req_root_1",
-        issued=clock.now,
-    )
+    authority = _alice_authority(stack, clock)
 
     form_body = build_credential_form_request_body(
         request=SecureCredentialCollectionRequest(
@@ -940,18 +828,9 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     )
 
     for kind, body in (("credential.form.request", form_body), ("tool.setup.request", setup_body)):
-        frame = sign_durable_frame(
-            identity=worker_id,
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="researcher-2",
-            authority=authority,
-            issued_at=clock.now,
+        _, msg = await deliver_edge_frame(
+            receiver, worker_id, kind, body, clock, agent="researcher-2", authority=authority
         )
-        msg = _FakeJetStreamMsg(subject=frame.subject, data=frame.frame_bytes, headers=frame.headers)
-        await receiver._handle_message(msg)
         assert msg.ack_calls == 0
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
@@ -959,27 +838,13 @@ async def test_gateway_refuses_worker_host_forged_form_and_setup_requests(tmp_pa
     from protocol1_durable.durable_receiver import DurableDelivery
     from storage.protocol1_replay_ledger import ReplayAdmission
 
-    worker_frame = sign_durable_frame(
-        identity=worker_id,
-        kind="tool.setup.request",
-        team=TEAM,
-        body=setup_body,
-        audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-        agent="researcher-2",
-        authority=authority,
-        issued_at=clock.now,
+    worker_frame = sign_edge_frame(
+        worker_id, "tool.setup.request", setup_body, clock.now, agent="researcher-2", authority=authority
     )
     # Build a synthetic verified frame (bypassing verify_frame's own host_role check) to test handler defense-in-depth.
     fake_verified = verify_frame(
-        sign_durable_frame(
-            identity=stack["lead_id"],
-            kind="tool.setup.request",
-            team=TEAM,
-            body=setup_body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="lead",
-            authority=authority,
-            issued_at=clock.now,
+        sign_edge_frame(
+            stack["lead_id"], "tool.setup.request", setup_body, clock.now, agent="lead", authority=authority
         ).frame_bytes,
         arrived_on=worker_frame.subject.replace("worker-host-1", "lead-host-1"),
         receiver=Receiver(INSTALLATION, TEAM, "edge", "web", stack["gw_id"].runtime),
@@ -1151,14 +1016,7 @@ def test_builtin_credential_templates_all_roundtrip_on_protocol1(
     clock = _FakeClock()
     stack = _setup_gateway_stack(tmp_path, clock)
     delivery_ref = _add_session_and_request(stack)
-    authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_1",
-        request_id="req_root_1",
-        issued=clock.now,
-    )
+    authority = _alice_authority(stack, clock)
 
     for idx, template_id in enumerate(sorted(templates)):
         rendered = render_credential_template_request(
@@ -1182,15 +1040,8 @@ def test_builtin_credential_templates_all_roundtrip_on_protocol1(
             root_task_id="task_root_1",
             delivery_ref=delivery_ref,
         )
-        signed = sign_durable_frame(
-            identity=stack["lead_id"],
-            kind="credential.form.request",
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="lead",
-            authority=authority,
-            issued_at=clock.now,
+        signed = sign_edge_frame(
+            stack["lead_id"], "credential.form.request", body, clock.now, agent="lead", authority=authority
         )
         verified = verify_frame(
             signed.frame_bytes,
@@ -1324,14 +1175,7 @@ async def test_gateway_sibling_root_task_hijacking_refused(tmp_path: Path) -> No
         request_status="running",
     )
     receiver = _make_edge_receiver(stack)
-    tab1_authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_tab1",
-        request_id="req_tab1",
-        issued=clock.now,
-    )
+    tab1_authority = _alice_authority(stack, clock, root_task_id="task_root_tab1", request_id="req_tab1")
 
     form_body = build_credential_form_request_body(
         request=SecureCredentialCollectionRequest(
@@ -1359,27 +1203,14 @@ async def test_gateway_sibling_root_task_hijacking_refused(tmp_path: Path) -> No
     )
 
     for kind, body in (("credential.form.request", form_body), ("tool.setup.request", setup_body)):
-        frame = sign_durable_frame(
-            identity=stack["lead_id"],
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="lead",
-            authority=tab1_authority,
-            issued_at=clock.now,
+        _, msg = await deliver_edge_frame(
+            receiver, stack["lead_id"], kind, body, clock, agent="lead", authority=tab1_authority
         )
-        msg = _FakeJetStreamMsg(subject=frame.subject, data=frame.frame_bytes, headers=frame.headers)
-        await receiver._handle_message(msg)
         assert msg.ack_calls == 1
 
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
-    refusals = [
-        json.loads(payload)["body"]
-        for _subj, payload, _hdrs in stack["js"].published
-        if json.loads(payload).get("kind") == "delivery.refused"
-    ]
+    refusals = _published_refusal_bodies(stack)
     assert len(refusals) == 2
     assert all(ref["reason"] == "not_holder" for ref in refusals)
 
@@ -1388,53 +1219,31 @@ async def test_gateway_sibling_root_task_hijacking_refused(tmp_path: Path) -> No
 async def test_gateway_ended_run_state_none_root_task_cannot_be_revived(tmp_path: Path) -> None:
     """F4 / SEC-2: ended run_state=None root tasks are refused with task_closed and SecureResultPublisher never revives them."""
 
-    from assistant_gateway.application.secure_results import (
-        GatewayCredentialWorkflowSettings,
-        SecureResultPublisher,
-        SendOutcome,
-    )
     from assistant_gateway.application.request_service import request_task_ended
+    from assistant_gateway.application.secure_results import SendOutcome
 
     clock = _FakeClock()
     stack = _setup_gateway_stack(tmp_path, clock)
     _configure_bridge_resolvers(stack)
     # Create an ended run_state=None request (e.g., automated_submission or pre-run-state row).
-    stack["state_repo"].upsert_session(
+    auto_ref = _add_session_and_request(
+        stack,
         session_key="web:alice:auto",
-        channel_name="website",
-        user_id=USER_ALICE,
-        chat_id="web-chat",
         conversation_id="conv_auto",
-        last_task_id="task_auto_ended",
-        manager_agent_id="lead",
-        owner_canonical_user_id=USER_ALICE,
-    )
-    stack["request_service"].record(
+        request_conversation_id="conv_auto",
+        task_id="task_auto_ended",
         correlation_id="corr_auto_ended",
-        session_key="web:alice:auto",
         request_kind="automated",
         request_text="Scheduled check",
-        conversation_id="conv_auto",
-        followup_to_task_id=None,
         status="completed",
-        owner_canonical_user_id=USER_ALICE,
-        active_task_id="task_auto_ended",
         run_state=None,
     )
     ended_before = stack["request_service"].get("corr_auto_ended")
     assert ended_before is not None and request_task_ended(ended_before) is True
 
     # 1. Gateway edge receiver refuses both tool.setup.request and credential.form.request with task_closed.
-    auto_ref = stack["delivery_refs"].ref("web:alice:auto")
     receiver = _make_edge_receiver(stack)
-    auto_authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_auto_ended",
-        request_id="req_auto_ended",
-        issued=clock.now,
-    )
+    auto_authority = _alice_authority(stack, clock, root_task_id="task_auto_ended", request_id="req_auto_ended")
     for kind, body in (
         (
             "tool.setup.request",
@@ -1467,44 +1276,19 @@ async def test_gateway_ended_run_state_none_root_task_cannot_be_revived(tmp_path
             ),
         ),
     ):
-        frame = sign_durable_frame(
-            identity=stack["lead_id"],
-            kind=kind,
-            team=TEAM,
-            body=body,
-            audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
-            agent="lead",
-            authority=auto_authority,
-            issued_at=clock.now,
+        _, msg = await deliver_edge_frame(
+            receiver, stack["lead_id"], kind, body, clock, agent="lead", authority=auto_authority
         )
-        msg = _FakeJetStreamMsg(subject=frame.subject, data=frame.frame_bytes, headers=frame.headers)
-        await receiver._handle_message(msg)
         assert msg.ack_calls == 1
     await receiver.stop(drain_holds=False)
     assert stack["unsolicited"] == []
-    closed_refusals = [
-        json.loads(payload)["body"]
-        for _subj, payload, _hdrs in stack["js"].published
-        if json.loads(payload).get("kind") == "delivery.refused"
-    ]
+    closed_refusals = _published_refusal_bodies(stack)
     assert len(closed_refusals) == 2
     assert all(ref["reason"] == "task_closed" for ref in closed_refusals)
 
     # 2. Defense in depth: SecureResultPublisher.publish never overwrites an ended RequestRecord status.
     await stack["manager_client"].set_lead("lead", source="test")
-    publisher = SecureResultPublisher(
-        settings=GatewayCredentialWorkflowSettings(
-            gateway_instance_name="gateway-1",
-            user_display_name="Gateway",
-            assistant_display_name="Assistant",
-            team_id=TEAM,
-            response_route="gateway",
-            request_timezone="UTC",
-        ),
-        manager_client=stack["manager_client"],
-        request_service=stack["request_service"],
-        protocol1_work=stack["bridge"],
-    )
+    publisher = _make_result_publisher(stack)
     session = stack["state_repo"].get_session("web:alice:auto")
     assert session is not None
     outcome = await publisher.publish(
@@ -1610,14 +1394,7 @@ async def test_gateway_escalated_tool_setup_admitted_by_real_handoffs_and_siblin
 
     stack["manager_client"]._on_unsolicited = _on_unsolicited
     receiver = _make_edge_receiver(stack)
-    authority = root_task_token(
-        stack["gw_id"],
-        team=TEAM,
-        person_ref=PERSON_REF_ALICE,
-        root_task_id="task_root_active",
-        request_id="req_root_active",
-        issued=clock.now,
-    )
+    authority = _alice_authority(stack, clock, root_task_id="task_root_active", request_id="req_root_active")
 
     # Active root chat wait is open on (corr_root_active, task_root_active).
     async with stack["manager_client"].response_channel("corr_root_active", task_id="task_root_active"):
@@ -1631,22 +1408,15 @@ async def test_gateway_escalated_tool_setup_admitted_by_real_handoffs_and_siblin
                 reason=f"Setup {tool_id} for escalated subtask.",
                 step_id=None if tool_id == "cli:github" else "create_token",
             )
-            frame = sign_durable_frame(
-                identity=stack["lead_id"],
-                kind="tool.setup.request",
-                team=TEAM,
-                body=build_tool_setup_request_body(
-                    request=req,
-                    root_task_id="task_root_active",
-                    delivery_ref=delivery_ref,
-                ),
-                audience={"installation": INSTALLATION, "team": TEAM, "target": "edge", "id": "web"},
+            _, msg = await deliver_edge_frame(
+                receiver,
+                stack["lead_id"],
+                "tool.setup.request",
+                build_tool_setup_request_body(request=req, root_task_id="task_root_active", delivery_ref=delivery_ref),
+                clock,
                 agent="lead",
                 authority=authority,
-                issued_at=clock.now,
             )
-            msg = _FakeJetStreamMsg(subject=frame.subject, data=frame.frame_bytes, headers=frame.headers)
-            await receiver._handle_message(msg)
             assert msg.ack_calls == 1
 
     assert handoff_results == [True, True]
@@ -1660,11 +1430,7 @@ async def test_gateway_escalated_tool_setup_admitted_by_real_handoffs_and_siblin
 async def test_gateway_result_frames_populate_delivery_ref_for_f9_deletion(tmp_path: Path) -> None:
     """F12 / SEC-5: credential.form.result and tool.setup.result carry optional delivery_ref for F9 DLQ cleanup."""
 
-    from assistant_gateway.application.secure_results import (
-        GatewayCredentialWorkflowSettings,
-        SecureResultPublisher,
-        SendOutcome,
-    )
+    from assistant_gateway.application.secure_results import SendOutcome
     from custom_agents.protocol1_work import (
         decode_credential_form_result_envelope,
         decode_tool_setup_result_envelope,
@@ -1678,19 +1444,7 @@ async def test_gateway_result_frames_populate_delivery_ref_for_f9_deletion(tmp_p
     bob_ref = stack["delivery_refs"].ref("web:bob:other")
     await stack["manager_client"].set_lead("lead", source="test")
 
-    publisher = SecureResultPublisher(
-        settings=GatewayCredentialWorkflowSettings(
-            gateway_instance_name="gateway-1",
-            user_display_name="Gateway",
-            assistant_display_name="Assistant",
-            team_id=TEAM,
-            response_route="gateway",
-            request_timezone="UTC",
-        ),
-        manager_client=stack["manager_client"],
-        request_service=stack["request_service"],
-        protocol1_work=stack["bridge"],
-    )
+    publisher = _make_result_publisher(stack)
     session = stack["state_repo"].get_session("web:alice:dlq")
     assert session is not None
 

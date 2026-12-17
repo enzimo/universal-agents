@@ -585,6 +585,54 @@ def _enable_web_chat(config: GatewayInstanceConfig, monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
 
 
+def _create_web_session(
+    store: GatewayStateStore,
+    session_key: str,
+    conversation_id: str,
+    owner: str,
+    *,
+    channel_name: str = "website",
+    user_id: str | None = None,
+    chat_id: str = "web-chat",
+) -> None:
+    store.create_session(
+        session_key=session_key,
+        conversation_id=conversation_id,
+        manager_agent_id="manager_1",
+        channel_name=channel_name,
+        user_id=user_id if user_id is not None else owner,
+        chat_id=chat_id,
+        owner_canonical_user_id=owner,
+    )
+
+
+def _csrf_headers(
+    client: TestClient,
+    auth_payload: dict,
+    cookie_headers: dict[str, str] | None = None,
+) -> dict[str, str]:
+    headers = {
+        "Origin": str(client.make_url("/")).rstrip("/"),
+        "Sec-Fetch-Site": "same-origin",
+        "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
+    }
+    if cookie_headers:
+        return {**cookie_headers, **headers}
+    return headers
+
+
+async def _sign_in_full(
+    client: TestClient, token: str = "uaweb_test_token"
+) -> tuple[object, dict, dict[str, str], dict[str, str]]:
+    response = await client.post("/api/web-chat/auth", json={"token": token})
+    assert response.status == 200
+    payload = await response.json()
+    cookie_headers = {
+        "Cookie": f"ua_web_chat_session={response.cookies['ua_web_chat_session'].value}"
+    }
+    return response, payload, cookie_headers, _csrf_headers(client, payload, cookie_headers)
+
+
 async def _signed_in(client: TestClient, token: str = "uaweb_test_token") -> dict[str, str]:
     """Cookie header of a Web Chat session (the bootstrap token signs in as config.user)."""
 
@@ -599,46 +647,23 @@ async def test_web_chat_transcript_and_reply_survive_restart_and_second_browser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    owner = config.user.canonical_user_id
-    store.create_session(
-        session_key="website:web-chat:durable",
-        conversation_id="conv_durable",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
-        owner_canonical_user_id=owner,
-    )
+    _create_web_session(store, "website:web-chat:durable", "conv_durable", config.user.canonical_user_id)
     gateway = _StatefulFakeGateway(store)
-    first_app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    first_app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(first_app.build_app())) as first_browser:
-        auth_response = await first_browser.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        cookie = auth_response.cookies["ua_web_chat_session"].value
+        headers = await _signed_in(first_browser)
         request_payload = {
             "message": "Persist this on device A",
             "session_key": "website:web-chat:durable",
             "conversation_id": "conv_durable",
             "client_request_id": "device_a_request_1",
         }
-        sent_response = await first_browser.post(
-            "/api/web-chat/chat",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
-            json=request_payload,
-        )
+        sent_response = await first_browser.post("/api/web-chat/chat", headers=headers, json=request_payload)
         sent_payload = await sent_response.json()
-        retry_response = await first_browser.post(
-            "/api/web-chat/chat",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
-            json=request_payload,
-        )
+        retry_response = await first_browser.post("/api/web-chat/chat", headers=headers, json=request_payload)
         retry_payload = await retry_response.json()
 
     restarted_store = GatewayStateStore(str(tmp_path / "gateway.db"))
@@ -647,28 +672,18 @@ async def test_web_chat_transcript_and_reply_survive_restart_and_second_browser(
         config, gateway=restarted_gateway, bridge=SimpleNamespace()
     )
     async with TestClient(TestServer(replacement_app.build_app())) as second_browser:
-        auth_response = await second_browser.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        cookie = auth_response.cookies["ua_web_chat_session"].value
-        sessions_response = await second_browser.get(
-            "/api/web-chat/sessions",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
-        )
+        headers = await _signed_in(second_browser)
+        sessions_response = await second_browser.get("/api/web-chat/sessions", headers=headers)
         sessions_payload = await sessions_response.json()
         history_response = await second_browser.get(
-            "/api/web-chat/sessions/website:web-chat:durable/messages?limit=50",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
+            "/api/web-chat/sessions/website:web-chat:durable/messages?limit=50", headers=headers
         )
         history_payload = await history_response.json()
-        events_response = await second_browser.get(
-            "/api/web-chat/events",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
-        )
+        events_response = await second_browser.get("/api/web-chat/events", headers=headers)
         events_payload = await events_response.json()
         continued_response = await second_browser.post(
             "/api/web-chat/chat",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
+            headers=headers,
             json={
                 "message": "Continue the saved discussion",
                 "session_key": sessions_payload["sessions"][0]["session_key"],
@@ -761,23 +776,11 @@ async def test_web_chat_secure_form_url_is_only_in_initial_no_store_response(
             )
 
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    owner = config.user.canonical_user_id
-    store.create_session(
-        session_key="website:web-chat:secure-form",
-        conversation_id="conv_secure_form",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
-        owner_canonical_user_id=owner,
-    )
+    _create_web_session(store, "website:web-chat:secure-form", "conv_secure_form", config.user.canonical_user_id)
     gateway = CredentialGateway(store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
     request_payload = {
         "message": "Store this credential",
         "session_key": "website:web-chat:secure-form",
@@ -786,18 +789,10 @@ async def test_web_chat_secure_form_url_is_only_in_initial_no_store_response(
     }
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={cookie}"}
-        initial_response = await client.post(
-            "/api/web-chat/chat", headers=headers, json=request_payload
-        )
+        headers = await _signed_in(client)
+        initial_response = await client.post("/api/web-chat/chat", headers=headers, json=request_payload)
         initial_payload = await initial_response.json()
-        retry_response = await client.post(
-            "/api/web-chat/chat", headers=headers, json=request_payload
-        )
+        retry_response = await client.post("/api/web-chat/chat", headers=headers, json=request_payload)
         retry_payload = await retry_response.json()
         history_response = await client.get(
             "/api/web-chat/sessions/website:web-chat:secure-form/messages?limit=50",
@@ -842,72 +837,39 @@ async def test_website_app_user_bound_durable_events_filter_by_owner(
     config = _config(tmp_path)
     config.interactive_apps.internal_website.web_chat_enabled = True
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    gateway = _StatefulFakeGateway(store)
-    gateway.identity_service.resolve_web_token = lambda raw_token: (
-        SimpleNamespace(
-            user=SimpleNamespace(canonical_user_id="user_alpha", display_name="Alice")
+    gateway = _UserTokenStatefulFakeGateway(store)
+    _create_web_session(store, "website:web-chat:owned", "conv_owned", "user_alpha")
+    _create_web_session(store, "website:web-chat:other", "conv_other", "user_beta")
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+    for text, session_key, user_id, conv_id, sched_id, corr_id in (
+        ("Owned scheduled reply", "website:web-chat:owned", "user_alpha", "conv_owned", "sched_owned", "corr_owned"),
+        (
+            "Other user's scheduled reply",
+            "website:web-chat:other",
+            "user_beta",
+            "conv_other",
+            "sched_other",
+            "corr_other",
+        ),
+    ):
+        await app.application.operations.emit_delivery_event(
+            GatewayDeliveryEvent(
+                text=text,
+                session_key=session_key,
+                channel_name="website",
+                user_id=user_id,
+                chat_id="web-chat",
+                thread_id=None,
+                conversation_id=conv_id,
+                scheduled_job_id=sched_id,
+                correlation_id=corr_id,
+                original_message_id=None,
+            )
         )
-        if raw_token == "ua_user_token"
-        else None
-    )
-    store.create_session(
-        session_key="website:web-chat:owned",
-        conversation_id="conv_owned",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
-    store.create_session(
-        session_key="website:web-chat:other",
-        conversation_id="conv_other",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_beta",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_beta",
-    )
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
-    await app.application.operations.emit_delivery_event(
-        GatewayDeliveryEvent(
-            text="Owned scheduled reply",
-            session_key="website:web-chat:owned",
-            channel_name="website",
-            user_id="user_alpha",
-            chat_id="web-chat",
-            thread_id=None,
-            conversation_id="conv_owned",
-            scheduled_job_id="sched_owned",
-            correlation_id="corr_owned",
-            original_message_id=None,
-        )
-    )
-    await app.application.operations.emit_delivery_event(
-        GatewayDeliveryEvent(
-            text="Other user's scheduled reply",
-            session_key="website:web-chat:other",
-            channel_name="website",
-            user_id="user_beta",
-            chat_id="web-chat",
-            thread_id=None,
-            conversation_id="conv_other",
-            scheduled_job_id="sched_other",
-            correlation_id="corr_other",
-            original_message_id=None,
-        )
-    )
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
         events_response = await client.get(
-            "/api/web-chat/events",
-            headers={"Cookie": f"ua_web_chat_session={session_cookie}"},
+            "/api/web-chat/events", headers=await _signed_in(client, "ua_user_token")
         )
         payload = await events_response.json()
 
@@ -977,112 +939,57 @@ async def test_workspace_browser_shows_members_their_own_folder_and_renders_safe
 
     async with TestClient(TestServer(app.build_app())) as client:
         unauthorized = await client.get("/api/web-chat/workspace")
-        bootstrap_auth = await client.post(
-            "/api/web-chat/auth",
-            json={"token": "uaweb_test_token"},
-        )
-        bootstrap_cookie = bootstrap_auth.cookies["ua_web_chat_session"].value
-        bootstrap_headers = {
-            "Cookie": f"ua_web_chat_session={bootstrap_cookie}",
-        }
-        listing = await client.get(
-            "/api/web-chat/workspace",
-            headers=bootstrap_headers,
-        )
+        bootstrap_headers = await _signed_in(client)
+        listing = await client.get("/api/web-chat/workspace", headers=bootstrap_headers)
         listing_payload = await listing.json()
-        markdown = await client.get(
-            "/api/web-chat/workspace/file?path=README.md",
-            headers=bootstrap_headers,
-        )
+        markdown = await client.get("/api/web-chat/workspace/file?path=README.md", headers=bootstrap_headers)
         markdown_payload = await markdown.json()
-        json_preview = await client.get(
-            "/api/web-chat/workspace/file?path=settings.json",
-            headers=bootstrap_headers,
-        )
+        json_preview = await client.get("/api/web-chat/workspace/file?path=settings.json", headers=bootstrap_headers)
         json_payload = await json_preview.json()
-        html_metadata = await client.get(
-            "/api/web-chat/workspace/file?path=page.html",
-            headers=bootstrap_headers,
-        )
+        html_metadata = await client.get("/api/web-chat/workspace/file?path=page.html", headers=bootstrap_headers)
         html_metadata_payload = await html_metadata.json()
-        html_response = await client.get(
-            "/api/web-chat/workspace/content?path=page.html",
-            headers=bootstrap_headers,
-        )
+        html_response = await client.get("/api/web-chat/workspace/content?path=page.html", headers=bootstrap_headers)
         html_response_text = await html_response.text()
-        traversal = await client.get(
-            "/api/web-chat/workspace/file?path=..%2Foutside.txt",
-            headers=bootstrap_headers,
-        )
-        secret = await client.get(
-            "/api/web-chat/workspace/file?path=debug.env",
-            headers=bootstrap_headers,
-        )
-        symlink = await client.get(
-            "/api/web-chat/workspace/file?path=outside-link.txt",
-            headers=bootstrap_headers,
-        )
+        traversal = await client.get("/api/web-chat/workspace/file?path=..%2Foutside.txt", headers=bootstrap_headers)
+        secret = await client.get("/api/web-chat/workspace/file?path=debug.env", headers=bootstrap_headers)
+        symlink = await client.get("/api/web-chat/workspace/file?path=outside-link.txt", headers=bootstrap_headers)
         hard_link = await client.get(
-            "/api/web-chat/workspace/file?path=outside-hard-link.txt",
-            headers=bootstrap_headers,
+            "/api/web-chat/workspace/file?path=outside-hard-link.txt", headers=bootstrap_headers
         )
         unsupported_content = await client.get(
-            "/api/web-chat/workspace/content?path=archive.bin",
-            headers=bootstrap_headers,
+            "/api/web-chat/workspace/content?path=archive.bin", headers=bootstrap_headers
         )
-        admin_users = await client.get(
-            "/api/web-chat/workspace?path=users",
-            headers=bootstrap_headers,
-        )
+        admin_users = await client.get("/api/web-chat/workspace?path=users", headers=bootstrap_headers)
         admin_users_payload = await admin_users.json()
         admin_other_folder = await client.get(
             f"/api/web-chat/workspace?path=users%2F{person_folder_name('user_alpha')}",
             headers=bootstrap_headers,
         )
-        user_auth = await client.post(
-            "/api/web-chat/auth",
-            json={"token": "ua_user_token"},
-        )
-        user_cookie = user_auth.cookies["ua_web_chat_session"].value
-        member_headers = {"Cookie": f"ua_web_chat_session={user_cookie}"}
+        member_headers = await _signed_in(client, "ua_user_token")
         member_root = await client.get("/api/web-chat/workspace", headers=member_headers)
         member_root_payload = await member_root.json()
-        member_users = await client.get(
-            "/api/web-chat/workspace?path=users", headers=member_headers
-        )
+        member_users = await client.get("/api/web-chat/workspace?path=users", headers=member_headers)
         member_users_payload = await member_users.json()
         member_own_file = await client.get(
             f"/api/web-chat/workspace/file?path=users%2F{person_folder_name('user_alpha')}%2Fnotes.md",
             headers=member_headers,
         )
         member_own_file_payload = await member_own_file.json()
-        member_team_dir = await client.get(
-            "/api/web-chat/workspace?path=team",
-            headers=member_headers,
-        )
+        member_team_dir = await client.get("/api/web-chat/workspace?path=team", headers=member_headers)
         member_team_dir_payload = await member_team_dir.json()
-        member_team_file = await client.get(
-            "/api/web-chat/workspace/file?path=team%2Fguide.md",
-            headers=member_headers,
-        )
+        member_team_file = await client.get("/api/web-chat/workspace/file?path=team%2Fguide.md", headers=member_headers)
         member_team_file_payload = await member_team_file.json()
         member_team_html = await client.get(
-            "/api/web-chat/workspace/content?path=team%2Freport.html",
-            headers=member_headers,
+            "/api/web-chat/workspace/content?path=team%2Freport.html", headers=member_headers
         )
         member_team_html_text = await member_team_html.text()
-        member_shared_file = await client.get(
-            "/api/web-chat/workspace/file?path=README.md",
-            headers=member_headers,
-        )
+        member_shared_file = await client.get("/api/web-chat/workspace/file?path=README.md", headers=member_headers)
         member_other_folder = await client.get(
             f"/api/web-chat/workspace?path=users%2F{person_folder_name(admin_id)}",
             headers=member_headers,
         )
         team_roles.pop("user_alpha")
-        former_member = await client.get(
-            "/api/web-chat/workspace", headers=member_headers
-        )
+        former_member = await client.get("/api/web-chat/workspace", headers=member_headers)
 
     assert unauthorized.status == 401
     assert listing.status == 200
@@ -1154,28 +1061,14 @@ async def test_web_chat_team_api_requires_auth_and_returns_redacted_presence(
     config.interactive_apps.internal_website.web_chat_enabled = True
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = _UserTokenStatefulFakeGateway(store)
-    store.create_session(
-        session_key="website:web-chat:team",
-        conversation_id="conv_team",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    _create_web_session(store, "website:web-chat:team", "conv_team", "user_alpha")
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
         unauthorized = await client.get("/api/web-chat/team")
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
         response = await client.get(
             "/api/web-chat/team?session_key=website%3Aweb-chat%3Ateam",
-            headers={"Cookie": f"ua_web_chat_session={session_cookie}"},
+            headers=await _signed_in(client, "ua_user_token"),
         )
         payload = await response.json()
 
@@ -1213,30 +1106,14 @@ async def test_web_chat_memory_api_is_scoped_csrf_protected_and_digest_bound(
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = _UserTokenStatefulFakeGateway(store)
     session_key = "website:web-chat:memories"
-    store.create_session(
-        session_key=session_key,
-        conversation_id="conv_memories",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
-    app = InternalWebsiteInteractiveApp(
-        config,
-        gateway=gateway,
-        bridge=SimpleNamespace(),
-    )
+    _create_web_session(store, session_key, "conv_memories", "user_alpha")
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
         unauthorized = await client.get(
             f"/api/web-chat/memories?session_key={session_key}&scope=personal"
         )
-        auth_response = await client.post(
-            "/api/web-chat/auth",
-            json={"token": "ua_user_token"},
-        )
-        auth_payload = await auth_response.json()
+        auth_response, auth_payload, _, _ = await _sign_in_full(client, "ua_user_token")
         list_response = await client.get(
             f"/api/web-chat/memories?session_key={session_key}&scope=personal&limit=999&offset=20"
         )
@@ -1248,24 +1125,15 @@ async def test_web_chat_memory_api_is_scoped_csrf_protected_and_digest_bound(
             "tags": ["writing", "release"],
             "invalid_after_utc": "2026-12-31T23:59:00Z",
         }
-        missing_csrf = await client.patch(
-            "/api/web-chat/memories/personal/7",
-            json=edit_body,
-        )
-        headers = {
-            "Origin": str(client.make_url("/")).rstrip("/"),
-            "Sec-Fetch-Site": "same-origin",
-            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
-        }
+        missing_csrf = await client.patch("/api/web-chat/memories/personal/7", json=edit_body)
+        headers = _csrf_headers(client, auth_payload)
         malformed_tags = await client.patch(
             "/api/web-chat/memories/personal/7",
             headers=headers,
             json={**edit_body, "tags": "writing"},
         )
         edit_response = await client.patch(
-            "/api/web-chat/memories/personal/7",
-            headers=headers,
-            json=edit_body,
+            "/api/web-chat/memories/personal/7", headers=headers, json=edit_body
         )
         edit_payload = await edit_response.json()
 
@@ -1276,9 +1144,7 @@ async def test_web_chat_memory_api_is_scoped_csrf_protected_and_digest_bound(
 
         gateway.mutate_web_chat_memory = reject_stale_edit
         stale_response = await client.patch(
-            "/api/web-chat/memories/personal/7",
-            headers=headers,
-            json=edit_body,
+            "/api/web-chat/memories/personal/7", headers=headers, json=edit_body
         )
 
     assert unauthorized.status == 401
@@ -1324,46 +1190,26 @@ async def test_web_chat_mcp_decision_is_csrf_protected_and_digest_bound(
     config.interactive_apps.internal_website.web_chat_enabled = True
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = _MCPFakeGateway(store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
     session_key = "website:web-chat:mcp-decision"
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        auth_payload = await auth_response.json()
-        cookie = auth_response.cookies["ua_web_chat_session"].value
-        origin = str(client.make_url("/")).rstrip("/")
-        headers = {
-            "Cookie": f"ua_web_chat_session={cookie}",
-            "Origin": origin,
-            "Sec-Fetch-Site": "same-origin",
-            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
+        _, _, cookie_headers, headers = await _sign_in_full(client, "ua_user_token")
+        await client.post("/api/web-chat/session-context", headers=headers, json={"session_key": session_key})
+        body = {
+            "session_key": session_key,
+            "decision": "approve",
+            "expected_record_digest": "b" * 64,
         }
-        await client.post(
-            "/api/web-chat/session-context",
-            headers=headers,
-            json={"session_key": session_key},
-        )
         denied = await client.post(
             "/api/web-chat/mcp-connections/mcp_conn_exact/decision",
-            headers={"Cookie": f"ua_web_chat_session={cookie}"},
-            json={
-                "session_key": session_key,
-                "decision": "approve",
-                "expected_record_digest": "b" * 64,
-            },
+            headers=cookie_headers,
+            json=body,
         )
         response = await client.post(
             "/api/web-chat/mcp-connections/mcp_conn_exact/decision",
             headers=headers,
-            json={
-                "session_key": session_key,
-                "decision": "approve",
-                "expected_record_digest": "b" * 64,
-            },
+            json=body,
         )
         payload = await response.json()
 
@@ -1409,15 +1255,7 @@ async def test_web_chat_shows_why_a_hosted_server_did_not_start(tmp_path: Path) 
     session_key = "website:web-chat:hosted-start"
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post("/api/web-chat/auth", json={"token": "ua_user_token"})
-        auth_payload = await auth_response.json()
-        cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {
-            "Cookie": f"ua_web_chat_session={cookie}",
-            "Origin": str(client.make_url("/")).rstrip("/"),
-            "Sec-Fetch-Site": "same-origin",
-            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
-        }
+        _, _, _, headers = await _sign_in_full(client, "ua_user_token")
         await client.post("/api/web-chat/session-context", headers=headers, json={"session_key": session_key})
         response = await client.post(
             "/api/web-chat/mcp/hosted_server/mcp_host_echo/control",
@@ -1543,15 +1381,7 @@ async def test_file_retention_is_shown_to_members_and_saved_only_by_those_who_ma
     }
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post("/api/web-chat/auth", json={"token": "ua_user_token"})
-        auth_payload = await auth_response.json()
-        read_headers = {"Cookie": f"ua_web_chat_session={auth_response.cookies['ua_web_chat_session'].value}"}
-        write_headers = {
-            **read_headers,
-            "Origin": str(client.make_url("/")).rstrip("/"),
-            "Sec-Fetch-Site": "same-origin",
-            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
-        }
+        _, _, read_headers, write_headers = await _sign_in_full(client, "ua_user_token")
         member_view = await (await client.get("/api/web-chat/file-retention", headers=read_headers)).json()
         before = saved_settings.read_bytes()
         refused = await client.put(
@@ -1652,23 +1482,13 @@ async def test_generated_site_chat_runs_only_for_the_signed_in_page_owner(
     _write_site(config, site_id="owner-guide")
     _write_site(config, site_id="maintenance-page", owner=None)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    store.create_session(
-        session_key="session_owner",
-        conversation_id="conv_owner",
-        manager_agent_id="manager_1",
-        channel_name="telegram",
-        user_id="user_1",
-        chat_id="chat_1",
-        owner_canonical_user_id=config.user.canonical_user_id,
+    _create_web_session(
+        store, "session_owner", "conv_owner", config.user.canonical_user_id,
+        channel_name="telegram", user_id="user_1", chat_id="chat_1",
     )
-    store.create_session(
-        session_key="session_other_person",
-        conversation_id="conv_other",
-        manager_agent_id="manager_1",
-        channel_name="telegram",
-        user_id="user_2",
-        chat_id="chat_2",
-        owner_canonical_user_id="user_alpha",
+    _create_web_session(
+        store, "session_other_person", "conv_other", "user_alpha",
+        channel_name="telegram", user_id="user_2", chat_id="chat_2",
     )
     gateway = _UserTokenStatefulFakeGateway(store)
     app = InternalWebsiteInteractiveApp(
@@ -1765,28 +1585,13 @@ async def test_internal_website_stop_passes_authenticated_canonical_user_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     gateway = _FakeGateway()
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        auth_payload = await auth_response.json()
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        session_response = await client.post(
-            "/api/web-chat/sessions",
-            headers=headers,
-        )
-        session_payload = await session_response.json()
+        _, auth_payload, headers, _ = await _sign_in_full(client)
+        session_payload = await (await client.post("/api/web-chat/sessions", headers=headers)).json()
         response = await client.post(
             "/api/web-chat/chat",
             headers=headers,
@@ -1812,13 +1617,9 @@ async def test_authenticated_web_chat_commands_preserve_identity_with_real_gatew
     config = _config(tmp_path)
     config.manager.manager_agent_id = None
     config.gateway.users.enabled = True
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
+    _enable_web_chat(config, monkeypatch)
     config.security_layer.mode = "broker"
     config.security_layer.broker_internal_base_url = "http://127.0.0.1:8766"
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
     monkeypatch.setenv("SECURE_TOOL_BROKER_TOKEN", "test-broker-token")
 
     broker_requests: list[dict] = []
@@ -1842,85 +1643,38 @@ async def test_authenticated_web_chat_commands_preserve_identity_with_real_gatew
 
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = UserGateway(config, output_sink=None, state_store=store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        auth_payload = await auth_response.json()
+        auth_response, auth_payload, headers, _ = await _sign_in_full(client)
         canonical_user_id = auth_payload["canonical_user_id"]
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        session_response = await client.post(
-            "/api/web-chat/sessions",
-            headers=headers,
-        )
-        session_payload = await session_response.json()
-        command_session_key = session_payload["session"]["session_key"]
+        command_session_key = (
+            await (await client.post("/api/web-chat/sessions", headers=headers)).json()
+        )["session"]["session_key"]
 
-        status_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/user status",
-                "session_key": command_session_key,
-                "client_request_id": "command_status_1",
-            },
+        async def _send(
+            message: str,
+            req_id: str,
+            *,
+            session_key: str = command_session_key,
+            req_headers: dict[str, str] = headers,
+        ):
+            resp = await client.post(
+                "/api/web-chat/chat",
+                headers=req_headers,
+                json={"message": message, "session_key": session_key, "client_request_id": req_id},
+            )
+            return resp, await resp.json()
+
+        status_response, status_payload = await _send("/user status", "command_status_1")
+        newuser_help_response, newuser_help_payload = await _send("/user help", "command_user_help_1")
+        invite_cmd = '/user invite --new "Alice" --label "Browser Onboarding"'
+        invite_response, invite_payload = await _send(invite_cmd, "command_invite_1")
+        invite_retry_response, invite_retry_payload = await _send(invite_cmd, "command_invite_1")
+        direct_binding_response, direct_binding_payload = await _send(
+            '/user 123456789 "Wrong surface"', "command_direct_binding_1"
         )
-        status_payload = await status_response.json()
-        newuser_help_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/user help",
-                "session_key": command_session_key,
-                "client_request_id": "command_user_help_1",
-            },
-        )
-        newuser_help_payload = await newuser_help_response.json()
-        invite_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": ('/user invite --new "Alice" --label "Browser Onboarding"'),
-                "session_key": command_session_key,
-                "client_request_id": "command_invite_1",
-            },
-        )
-        invite_payload = await invite_response.json()
-        invite_retry_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": ('/user invite --new "Alice" --label "Browser Onboarding"'),
-                "session_key": command_session_key,
-                "client_request_id": "command_invite_1",
-            },
-        )
-        invite_retry_payload = await invite_retry_response.json()
-        direct_binding_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": '/user 123456789 "Wrong surface"',
-                "session_key": command_session_key,
-                "client_request_id": "command_direct_binding_1",
-            },
-        )
-        direct_binding_payload = await direct_binding_response.json()
-        link_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/user link AbCdEf1234",
-                "session_key": command_session_key,
-                "client_request_id": "command_link_1",
-            },
-        )
-        link_payload = await link_response.json()
+        link_response, link_payload = await _send("/user link AbCdEf1234", "command_link_1")
         alice = next(
             user
             for user in store.list_gateway_users(limit=100)
@@ -1944,66 +1698,24 @@ async def test_authenticated_web_chat_commands_preserve_identity_with_real_gatew
         )
         assert activated_alice_token is not None
         alice_token = issued_alice_token.raw_token
-        tour_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/tour",
-                "session_key": command_session_key,
-                "client_request_id": "command_tour_1",
-            },
+        tour_response, tour_payload = await _send("/tour", "command_tour_1")
+        new_response, new_payload = await _send("/new", "command_new_1")
+        auth_status_response, auth_status_payload = await _send(
+            "/auth status", "command_auth_status_1", session_key=new_payload["session_key"]
         )
-        tour_payload = await tour_response.json()
-        new_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/new",
-                "session_key": command_session_key,
-                "client_request_id": "command_new_1",
-            },
+        stop_response, stop_payload = await _send(
+            "/stop", "command_stop_1", session_key=new_payload["session_key"]
         )
-        new_payload = await new_response.json()
-        auth_status_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/auth status",
-                "session_key": new_payload["session_key"],
-                "client_request_id": "command_auth_status_1",
-            },
+        alice_auth_response, _, alice_headers, _ = await _sign_in_full(client, alice_token)
+        alice_session_key = (
+            await (await client.post("/api/web-chat/sessions", headers=alice_headers)).json()
+        )["session"]["session_key"]
+        alice_invite_response, alice_invite_payload = await _send(
+            '/user invite --new "Bob"',
+            "alice_command_invite_1",
+            session_key=alice_session_key,
+            req_headers=alice_headers,
         )
-        auth_status_payload = await auth_status_response.json()
-        stop_response = await client.post(
-            "/api/web-chat/chat",
-            headers=headers,
-            json={
-                "message": "/stop",
-                "session_key": new_payload["session_key"],
-                "client_request_id": "command_stop_1",
-            },
-        )
-        stop_payload = await stop_response.json()
-        alice_auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": alice_token}
-        )
-        alice_cookie = alice_auth_response.cookies["ua_web_chat_session"].value
-        alice_headers = {"Cookie": f"ua_web_chat_session={alice_cookie}"}
-        alice_session_response = await client.post(
-            "/api/web-chat/sessions",
-            headers=alice_headers,
-        )
-        alice_session_payload = await alice_session_response.json()
-        alice_invite_response = await client.post(
-            "/api/web-chat/chat",
-            headers=alice_headers,
-            json={
-                "message": '/user invite --new "Bob"',
-                "session_key": alice_session_payload["session"]["session_key"],
-                "client_request_id": "alice_command_invite_1",
-            },
-        )
-        alice_invite_payload = await alice_invite_response.json()
 
     assert auth_response.status == 200
     assert auth_payload["user_bound"] is True
@@ -2151,17 +1863,8 @@ async def test_internal_website_user_token_auth_binds_web_chat_to_canonical_user
     )
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        auth_payload = await auth_response.json()
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        session_headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        session_response = await client.post(
-            "/api/web-chat/sessions",
-            headers=session_headers,
-        )
-        session_payload = await session_response.json()
+        auth_response, auth_payload, session_headers, _ = await _sign_in_full(client, "ua_user_token")
+        session_payload = await (await client.post("/api/web-chat/sessions", headers=session_headers)).json()
         chat_response = await client.post(
             "/api/web-chat/chat",
             headers=session_headers,
@@ -2171,9 +1874,7 @@ async def test_internal_website_user_token_auth_binds_web_chat_to_canonical_user
                 "client_request_id": "msg_user_token_1",
             },
         )
-        config_response = await client.get(
-            "/api/config-editor/config", headers=session_headers
-        )
+        config_response = await client.get("/api/config-editor/config", headers=session_headers)
         chat_payload = await chat_response.json()
 
     assert auth_response.status == 200
@@ -2219,81 +1920,41 @@ async def test_internal_website_invite_enrolls_permanent_token_and_disabled_user
     )
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": raw_invite}
-        )
-        auth_payload = await auth_response.json()
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
+        auth_response, auth_payload, headers, _ = await _sign_in_full(client, raw_invite)
         enrollment_session = await client.get("/api/web-chat/session", headers=headers)
         enrollment_session_payload = await enrollment_session.json()
-        sessions_before_enrollment = await client.get(
-            "/api/web-chat/sessions", headers=headers
-        )
-        first_token_response = await client.post(
-            "/api/web-chat/enrollment-token", headers=headers
-        )
+        sessions_before_enrollment = await client.get("/api/web-chat/sessions", headers=headers)
+        first_token_response = await client.post("/api/web-chat/enrollment-token", headers=headers)
         first_token_payload = await first_token_response.json()
-        session_after_generation = await client.get(
-            "/api/web-chat/session", headers=headers
-        )
+        session_after_generation = await client.get("/api/web-chat/session", headers=headers)
         session_after_generation_payload = await session_after_generation.json()
-        sessions_after_generation = await client.get(
-            "/api/web-chat/sessions", headers=headers
-        )
-        replacement_token_response = await client.post(
-            "/api/web-chat/enrollment-token", headers=headers
-        )
+        sessions_after_generation = await client.get("/api/web-chat/sessions", headers=headers)
+        replacement_token_response = await client.post("/api/web-chat/enrollment-token", headers=headers)
         replacement_token_payload = await replacement_token_response.json()
         permanent_token = replacement_token_payload["token"]
-        completion_response = await client.post(
-            "/api/web-chat/enrollment-complete", headers=headers
-        )
+        completion_response = await client.post("/api/web-chat/enrollment-complete", headers=headers)
         completion_payload = await completion_response.json()
-        sessions_after_enrollment = await client.get(
-            "/api/web-chat/sessions", headers=headers
-        )
-        second_auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": raw_invite}
-        )
+        sessions_after_enrollment = await client.get("/api/web-chat/sessions", headers=headers)
+        second_auth_response = await client.post("/api/web-chat/auth", json={"token": raw_invite})
         logout_response = await client.post("/api/web-chat/logout", headers=headers)
-        permanent_auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": permanent_token}
+        permanent_auth_response, permanent_auth_payload, permanent_headers, _ = await _sign_in_full(
+            client, permanent_token
         )
-        permanent_auth_payload = await permanent_auth_response.json()
-        permanent_cookie = permanent_auth_response.cookies["ua_web_chat_session"].value
-        permanent_headers = {"Cookie": f"ua_web_chat_session={permanent_cookie}"}
-        permanent_sessions = await client.get(
-            "/api/web-chat/sessions", headers=permanent_headers
-        )
+        permanent_sessions = await client.get("/api/web-chat/sessions", headers=permanent_headers)
         resolved_permanent_before_disable = (
             gateway.application.identity.authenticate_web_chat_token(permanent_token)
         )
 
     restarted_store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    restarted_gateway = UserGateway(
-        config, output_sink=None, state_store=restarted_store
-    )
-    restarted_app = InternalWebsiteInteractiveApp(
-        config, gateway=restarted_gateway, bridge=SimpleNamespace()
-    )
+    restarted_gateway = UserGateway(config, output_sink=None, state_store=restarted_store)
+    restarted_app = InternalWebsiteInteractiveApp(config, gateway=restarted_gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(restarted_app.build_app())) as restarted_client:
-        restarted_auth_response = await restarted_client.post(
-            "/api/web-chat/auth",
-            json={"token": permanent_token},
+        restarted_auth_response, restarted_auth_payload, restarted_headers, _ = await _sign_in_full(
+            restarted_client, permanent_token
         )
-        restarted_auth_payload = await restarted_auth_response.json()
-        restarted_cookie = restarted_auth_response.cookies["ua_web_chat_session"].value
-        restarted_headers = {"Cookie": f"ua_web_chat_session={restarted_cookie}"}
-        restarted_sessions = await restarted_client.get(
-            "/api/web-chat/sessions",
-            headers=restarted_headers,
-        )
+        restarted_sessions = await restarted_client.get("/api/web-chat/sessions", headers=restarted_headers)
         restarted_store.set_gateway_user_status(user.canonical_user_id, "disabled")
-        sessions_after_disable = await restarted_client.get(
-            "/api/web-chat/sessions",
-            headers=restarted_headers,
-        )
+        sessions_after_disable = await restarted_client.get("/api/web-chat/sessions", headers=restarted_headers)
 
     assert auth_response.status == 200
     assert auth_payload["canonical_user_id"] == user.canonical_user_id
@@ -2354,28 +2015,14 @@ async def test_internal_website_web_chat_logout_and_https_cookie_security(
 ) -> None:
     config = _config(tmp_path)
     config.network.public_origin = "https://agents.example.test"
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=_FakeGateway(), bridge=SimpleNamespace()
-    )
+    _enable_web_chat(config, monkeypatch)
+    app = InternalWebsiteInteractiveApp(config, gateway=_FakeGateway(), bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        sessions_before_logout = await client.get(
-            "/api/web-chat/sessions", headers=headers
-        )
+        auth_response, _, headers, _ = await _sign_in_full(client)
+        sessions_before_logout = await client.get("/api/web-chat/sessions", headers=headers)
         logout_response = await client.post("/api/web-chat/logout", headers=headers)
-        sessions_after_logout = await client.get(
-            "/api/web-chat/sessions", headers=headers
-        )
+        sessions_after_logout = await client.get("/api/web-chat/sessions", headers=headers)
 
     auth_set_cookie = auth_response.headers.getall("Set-Cookie")
     logout_set_cookie = logout_response.headers.getall("Set-Cookie")
@@ -2396,51 +2043,28 @@ async def test_internal_website_web_chat_multipart_upload_sends_task_attachments
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    store.create_session(
+    _create_web_session(store, "website:web-chat:thread_upload", "conversation_upload", config.user.canonical_user_id)
+    gateway = _StatefulFakeGateway(store)
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
+
+    form = _upload_form(
         session_key="website:web-chat:thread_upload",
         conversation_id="conversation_upload",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id=config.user.canonical_user_id,
-        chat_id="web-chat",
-        owner_canonical_user_id=config.user.canonical_user_id,
-    )
-    gateway = _StatefulFakeGateway(store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
-
-    form = FormData()
-    form.add_field("message", "Please inspect this file.")
-    form.add_field("session_key", "website:web-chat:thread_upload")
-    form.add_field("conversation_id", "conversation_upload")
-    form.add_field("client_request_id", "attachment_request_1")
-    form.add_field(
-        "attachments[]",
-        BytesIO(b"hello attachment"),
-        filename="notes.txt",
-        content_type="text/plain",
+        client_request_id="attachment_request_1",
+        message="Please inspect this file.",
+        files=(("notes.txt", b"hello attachment", "text/plain"),),
     )
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
+        headers = await _signed_in(client)
         response = await client.post("/api/web-chat/chat", data=form, headers=headers)
         payload = await response.json()
 
         sent_attachment = gateway.sent_user_messages[0]["attachments"][0]
         attachment_response = await client.get(
-            f"/api/web-chat/attachments/{sent_attachment.attachment_id}",
-            headers=headers,
+            f"/api/web-chat/attachments/{sent_attachment.attachment_id}", headers=headers
         )
         client.session.cookie_jar.clear()
         unauthenticated_response = await client.get(
@@ -2527,26 +2151,9 @@ async def test_web_chat_upload_to_a_conversation_the_sender_does_not_own_saves_n
     config.interactive_apps.internal_website.web_chat_enabled = True
     database = tmp_path / "gateway.db"
     store = GatewayStateStore(str(database))
-    gateway = _StatefulFakeGateway(store)
-    gateway.identity_service.resolve_web_token = lambda raw_token: (
-        SimpleNamespace(
-            user=SimpleNamespace(canonical_user_id="user_alpha", display_name="Alice")
-        )
-        if raw_token == "ua_user_token"
-        else None
-    )
-    store.create_session(
-        session_key="website:web-chat:beta_thread",
-        conversation_id="conv_beta",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_beta",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_beta",
-    )
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    gateway = _UserTokenStatefulFakeGateway(store)
+    _create_web_session(store, "website:web-chat:beta_thread", "conv_beta", "user_beta")
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
         response = await client.post(
@@ -2604,22 +2211,10 @@ async def test_internal_website_config_editor_auth_save_restore_download_and_res
         action_feedback_response = await client.get("/action_feedback.js")
         script_response = await client.get("/config-editor.js")
         unauth_config_response = await client.get("/api/config-editor/config")
-        user_auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        user_session_cookie = user_auth_response.cookies["ua_web_chat_session"].value
-        user_session_headers = {"Cookie": f"ua_web_chat_session={user_session_cookie}"}
-        user_config_response = await client.get(
-            "/api/config-editor/config", headers=user_session_headers
-        )
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        session_headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        config_response = await client.get(
-            "/api/config-editor/config", headers=session_headers
-        )
+        user_auth_response, _, user_session_headers, _ = await _sign_in_full(client, "ua_user_token")
+        user_config_response = await client.get("/api/config-editor/config", headers=user_session_headers)
+        auth_response, _, session_headers, _ = await _sign_in_full(client)
+        config_response = await client.get("/api/config-editor/config", headers=session_headers)
         config_payload = await config_response.json()
         invalid_save_response = await client.put(
             "/api/config-editor/config",
@@ -2730,15 +2325,7 @@ async def test_web_chat_objectives_require_user_session_and_use_manager_authorit
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = _UserTokenStatefulFakeGateway(store)
     session_key = "website:web-chat:runtime-controls"
-    store.create_session(
-        session_key=session_key,
-        conversation_id="conv_runtime_controls",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
+    _create_web_session(store, session_key, "conv_runtime_controls", "user_alpha")
     observed_contexts: list[dict] = []
 
     async def list_objectives(**context):
@@ -2820,57 +2407,25 @@ async def test_runtime_controls_require_csrf_and_forward_exact_resource_versions
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     gateway = _UserTokenStatefulFakeGateway(store)
     session_key = "website:web-chat:runtime-mutations"
-    store.create_session(
-        session_key=session_key,
-        conversation_id="conv_runtime_mutations",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
-    website = InternalWebsiteInteractiveApp(
-        config,
-        gateway=gateway,
-        bridge=SimpleNamespace(),
-    )
+    _create_web_session(store, session_key, "conv_runtime_mutations", "user_alpha")
+    website = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
     async with TestClient(TestServer(website.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth",
-            json={"token": "ua_user_token"},
-        )
-        auth_payload = await auth_response.json()
+        _, auth_payload, _, _ = await _sign_in_full(client, "ua_user_token")
         common_payload = {"session_key": session_key}
         rejected = await client.post(
             "/api/web-chat/objectives/objective_exact/control",
-            json={
-                **common_payload,
-                "action": "pause",
-                "expected_record_digest": "a" * 64,
-            },
+            json={**common_payload, "action": "pause", "expected_record_digest": "a" * 64},
         )
-        trusted_headers = {
-            "Origin": str(client.make_url("/")).rstrip("/"),
-            "Sec-Fetch-Site": "same-origin",
-            "X-UA-Permission-CSRF": auth_payload["permission_csrf_token"],
-        }
+        trusted_headers = _csrf_headers(client, auth_payload)
         objective_response = await client.post(
             "/api/web-chat/objectives/objective_exact/control",
             headers=trusted_headers,
-            json={
-                **common_payload,
-                "action": "pause",
-                "expected_record_digest": "a" * 64,
-            },
+            json={**common_payload, "action": "pause", "expected_record_digest": "a" * 64},
         )
         schedule_response = await client.post(
             "/api/web-chat/schedules/schedule_exact/control",
             headers=trusted_headers,
-            json={
-                **common_payload,
-                "action": "disable",
-                "expected_record_digest": "b" * 64,
-            },
+            json={**common_payload, "action": "disable", "expected_record_digest": "b" * 64},
         )
         mcp_response = await client.post(
             "/api/web-chat/mcp/connection/connection_exact/control",
@@ -2903,75 +2458,39 @@ async def test_internal_website_web_chat_user_sessions_are_owner_scoped(
     config = _config(tmp_path)
     config.interactive_apps.internal_website.web_chat_enabled = True
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
-    store.create_session(
-        session_key="website:web-chat:alpha",
-        conversation_id="conv_alpha",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_alpha",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_alpha",
-    )
-    store.record_request(
-        correlation_id="corr_alpha",
-        session_key="website:web-chat:alpha",
-        request_kind="interactive",
-        request_text="Alpha request",
-        conversation_id="conv_alpha",
-        followup_to_task_id=None,
-    )
-    store.create_session(
-        session_key="website:web-chat:beta",
-        conversation_id="conv_beta",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id="user_beta",
-        chat_id="web-chat",
-        owner_canonical_user_id="user_beta",
-    )
-    store.record_request(
-        correlation_id="corr_beta",
-        session_key="website:web-chat:beta",
-        request_kind="interactive",
-        request_text="Beta request",
-        conversation_id="conv_beta",
-        followup_to_task_id=None,
-    )
-    store.create_session(
-        session_key="telegram:alpha",
-        conversation_id="conv_telegram_alpha",
-        manager_agent_id="manager_1",
-        channel_name="telegram",
-        user_id="user_alpha",
-        chat_id="chat_alpha",
-        owner_canonical_user_id="user_alpha",
+    for key, conv, owner, corr, text in (
+        ("website:web-chat:alpha", "conv_alpha", "user_alpha", "corr_alpha", "Alpha request"),
+        ("website:web-chat:beta", "conv_beta", "user_beta", "corr_beta", "Beta request"),
+    ):
+        _create_web_session(store, key, conv, owner)
+        store.record_request(
+            correlation_id=corr,
+            session_key=key,
+            request_kind="interactive",
+            request_text=text,
+            conversation_id=conv,
+            followup_to_task_id=None,
+        )
+    _create_web_session(
+        store, "telegram:alpha", "conv_telegram_alpha", "user_alpha",
+        channel_name="telegram", chat_id="chat_alpha",
     )
     gateway = _UserTokenStatefulFakeGateway(store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "ua_user_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        session_headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-        sessions_response = await client.get(
-            "/api/web-chat/sessions", headers=session_headers
-        )
+        auth_response, _, session_headers, _ = await _sign_in_full(client, "ua_user_token")
+        sessions_response = await client.get("/api/web-chat/sessions", headers=session_headers)
         rename_other_response = await client.patch(
             "/api/web-chat/sessions/website:web-chat:beta",
             headers=session_headers,
             json={"session_alias": "Should Not Work"},
         )
         archive_other_response = await client.post(
-            "/api/web-chat/sessions/website:web-chat:beta/archive",
-            headers=session_headers,
+            "/api/web-chat/sessions/website:web-chat:beta/archive", headers=session_headers
         )
         archive_other_channel_response = await client.post(
-            "/api/web-chat/sessions/telegram:alpha/archive",
-            headers=session_headers,
+            "/api/web-chat/sessions/telegram:alpha/archive", headers=session_headers
         )
         post_other_response = await client.post(
             "/api/web-chat/chat",
@@ -3085,27 +2604,13 @@ async def test_web_chat_attachment_route_sandboxes_and_enforces_inline_allowlist
     from tests.staged_attachment_helpers import staged_attachment
 
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     store = GatewayStateStore(str(tmp_path / "gateway.db"))
     session_key = "website:web-chat:att_security"
     owner = config.user.canonical_user_id
-    store.create_session(
-        session_key=session_key,
-        conversation_id="conv_att_security",
-        manager_agent_id="manager_1",
-        channel_name="website",
-        user_id=owner,
-        chat_id="web-chat",
-        owner_canonical_user_id=owner,
-    )
+    _create_web_session(store, session_key, "conv_att_security", owner)
     gateway = _StatefulFakeGateway(store)
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     def _store_record(
         *,
@@ -3250,17 +2755,10 @@ async def test_web_chat_attachment_route_sandboxes_and_enforces_inline_allowlist
         )
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
+        headers = await _signed_in(client)
 
         for att_id, _filename, expected_body, _stored_ct, _stored_kind, expected_disp, expected_ct in cases:
-            resp = await client.get(
-                f"/api/web-chat/attachments/{att_id}",
-                headers=headers,
-            )
+            resp = await client.get(f"/api/web-chat/attachments/{att_id}", headers=headers)
             body = await resp.read()
             assert resp.status == 200, att_id
             assert body == expected_body, att_id
@@ -3292,11 +2790,7 @@ async def test_web_chat_workspace_content_sandboxes_image_preview_but_keeps_pdf_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     config = _config(tmp_path)
-    config.interactive_apps.internal_website.web_chat_enabled = True
-    config.interactive_apps.internal_website.web_chat_token_env_var = (
-        "WEB_CHAT_AUTH_TOKEN"
-    )
-    monkeypatch.setenv("WEB_CHAT_AUTH_TOKEN", "uaweb_test_token")
+    _enable_web_chat(config, monkeypatch)
     workspace = config.workspace_path
     workspace.mkdir(parents=True, exist_ok=True)
     team_dir = workspace / "team"
@@ -3313,26 +2807,16 @@ async def test_web_chat_workspace_content_sandboxes_image_preview_but_keeps_pdf_
             SimpleNamespace(roles=("owner",)) if person_id == admin_id else None
         )
     )
-    app = InternalWebsiteInteractiveApp(
-        config, gateway=gateway, bridge=SimpleNamespace()
-    )
+    app = InternalWebsiteInteractiveApp(config, gateway=gateway, bridge=SimpleNamespace())
 
     async with TestClient(TestServer(app.build_app())) as client:
-        auth_response = await client.post(
-            "/api/web-chat/auth", json={"token": "uaweb_test_token"}
-        )
-        session_cookie = auth_response.cookies["ua_web_chat_session"].value
-        headers = {"Cookie": f"ua_web_chat_session={session_cookie}"}
-
+        headers = await _signed_in(client)
         image_resp = await client.get(
-            "/api/web-chat/workspace/content?path=team%2Fdiagram.png",
-            headers=headers,
+            "/api/web-chat/workspace/content?path=team%2Fdiagram.png", headers=headers
         )
         image_body = await image_resp.read()
-
         pdf_resp = await client.get(
-            "/api/web-chat/workspace/content?path=team%2Fmanual.pdf",
-            headers=headers,
+            "/api/web-chat/workspace/content?path=team%2Fmanual.pdf", headers=headers
         )
         pdf_body = await pdf_resp.read()
 

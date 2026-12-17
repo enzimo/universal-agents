@@ -85,6 +85,7 @@ from ua_kernel.gateway_domain.protocol1_ports import (
 )
 from ua_kernel.gateway_domain.request_state import REQUEST_KIND_INTERACTIVE, RUN_STATE_RUNNING
 from assistant_gateway.protocol1_work import GatewayProtocol1WorkBridge
+from tests.gateway_test_support import SimpleIdGen
 from assistant_gateway.team_view_tasks import GatewayTeamViewTasks
 from custom_agents.conversation_store import ConversationStore
 from custom_agents.delegated_work_runtime import register_expired_delegation_hook
@@ -182,29 +183,6 @@ LEAD_SESSION_ID = "s-lead-7a"
 LEAD2_SESSION_ID = "s-lead2-7a"
 WORKER1_SESSION_ID = "s-worker1-7a"
 WORKER2_SESSION_ID = "s-worker2-7a"
-
-
-class _SimpleIdGen:
-    def __init__(self) -> None:
-        self._n = 0
-
-    def new_correlation_id(self) -> str:
-        self._n += 1
-        return f"corr_7a_{self._n}"
-
-    def new_session_key(self) -> str:
-        self._n += 1
-        return f"sess_7a_{self._n}"
-
-    def new_conversation_id(self) -> str:
-        self._n += 1
-        return f"conv_7a_{self._n}"
-
-
-class _EmptyAttachments:
-    def resolve(self, _content: object, *, person_id: str | None) -> tuple[Any, ...]:
-        _ = person_id
-        return ()
 
 
 class _ImmediatePolicyProvider:
@@ -1345,7 +1323,7 @@ async def test_live_operator_team_view_and_gateway_refuses_non_holder_with_deliv
                 leftover_attempts=2,
                 leftover_retry_seconds=0.01,
             ),
-            id_generator=_SimpleIdGen(),
+            id_generator=SimpleIdGen("7a"),
             logger=logging.getLogger("test.live.7a.gw"),
             on_unsolicited=_dispatch_unsolicited,
         )

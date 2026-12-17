@@ -70,11 +70,10 @@ on candidates that are published.
 
 The real-browser probes (`tests/test_*_browser.py`, such as
 `tests/test_broker_card_browser.py` for the broker cards in Web Chat, and
-`node tests/knowledge_workspace_browser_probe.mjs` for `/knowledge`) are
+`tests/test_knowledge_workspace_browser.py` for `/knowledge`) are
 opt-in and run in no workflow, because they need Node Playwright with Chromium
-on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` (and
-`node tests/knowledge_workspace_browser_probe.mjs`) before tagging a release
-that touches Web Chat, the broker's pages, or the standalone Knowledge
+on the machine. Run them by hand with `RUN_CHROMIUM_TESTS=1` before tagging a
+release that touches Web Chat, the broker's pages, or the standalone Knowledge
 workspace. When editing `knowledge_ui/` or the shared classic-view modules it
 compiles (`assistant_gateway/onboarding_web/assets/settings_support.mjs`,
 `knowledge_page.mjs`, `knowledge_render.mjs`, `knowledge_navigation.mjs`),

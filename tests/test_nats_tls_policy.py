@@ -1091,3 +1091,25 @@ def test_nats_transport_config_from_settings_rejects_malformed_objects() -> None
     )
     with pytest.raises(TypeError, match="expects TransportSettings or NatsTlsOptions"):
         nats_transport_config_from_settings(malformed_tls)  # type: ignore[arg-type]
+
+
+def test_prepare_nats_tls_options_warns_when_check_hostname_disabled_without_ca(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Disabling hostname verification without a custom CA emits a structured warning."""
+    import logging
+    from custom_transport.tls_policy import prepare_nats_tls_options
+
+    with caplog.at_level(logging.WARNING, logger="custom_transport.tls_policy"):
+        endpoints, ctx = prepare_nats_tls_options(
+            ["tls://nats.example.test:4222"],
+            ca_cert_path=None,
+            check_hostname=False,
+        )
+    assert endpoints == ("tls://nats.example.test:4222",)
+    assert ctx is not None
+    assert ctx.check_hostname is False
+    assert any(
+        "event=nats_tls_hostname_check_disabled_without_ca" in rec.getMessage()
+        for rec in caplog.records
+    )

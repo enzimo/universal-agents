@@ -17,7 +17,8 @@ RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt
 
 COPY config_loader.py default_values.py id_generation.py ./
 COPY custom_agents/ custom_agents/
-COPY ua_kernel/__init__.py ua_kernel/storage_backends.py ua_kernel/
+COPY custom_messages/ custom_messages/
+COPY ua_kernel/ ua_kernel/
 COPY storage/__init__.py storage/
 COPY mcp_control/__init__.py mcp_control/sdk_compat.py mcp_control/
 COPY mcp/skills_mcp.py .

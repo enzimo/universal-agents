@@ -21,7 +21,6 @@ Covers:
 from __future__ import annotations
 
 import json
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -56,7 +55,6 @@ from ua_kernel.gateway_domain.protocol1_ports import GatewayAccessResolvedDispat
 from ua_kernel.gateway_domain.request_state import RUN_STATE_RUNNING
 from custom_messages.contracts.task_v1 import TaskSteering
 from custom_messages.enums import ChangeRecordKind, TaskSteeringType
-from custom_messages.wire.encoding import format_timestamp
 from protocol1_durable.durable_outbox import Protocol1DurableOutbox
 from protocol1_durable.durable_receiver import DurableDelivery
 from storage.access_repository import AccessRepository
@@ -80,11 +78,21 @@ from storage.config import resolve_storage_settings
 from storage.sql_dialect import SQLITE
 from storage.sqlite_connection import connect_sqlite
 from storage.protocol1_durable_repository import Protocol1DurableOutboxRepository
-from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayAdmission, ReplayStatus
-from storage.team_custody_repository import NewTaskCustodyRequest, TeamCustodyRepository
+from storage.protocol1_replay_ledger import Protocol1ReplayLedger, ReplayStatus
+from storage.team_custody_repository import TeamCustodyRepository
 from team_services.access_decisions import TeamAccessDecisionService
 from team_services.access_requests import TeamAccessRequestService
 from team_services.change_reviews import TeamChangeReviewService
+from tests.shared_work_support import (
+    FakePeopleDirectory,
+    StubBlobService as _StubBlobService,
+    StubJetStream as _StubJetStream,
+    StubStopper as _StubStopper,
+    make_custody_request,
+    make_durable_delivery,
+    seed_custody_task,
+    uuid7_like as _uuid7_like,
+)
 from tests.test_protocol1_trust_kernel import example_identity
 
 TEAM = "team_example"
@@ -92,59 +100,9 @@ INSTALLATION = "install_example"
 DELIVERY_REF = "dr_0123456789abcdef"
 
 
-def _uuid7_like() -> str:
-    return str(uuid.uuid7())
-
-
-class _StubPeopleDirectory:
+class _StubPeopleDirectory(FakePeopleDirectory):
     def __init__(self, people: dict[str, Any]) -> None:
-        self._by_ref = people
-
-    def person_by_ref(self, ref: str) -> Any | None:
-        return self._by_ref.get(ref)
-
-
-class _StubJetStream:
-    def __init__(self) -> None:
-        self.published: list[tuple[str, bytes]] = []
-
-    async def publish(self, subject: str, payload: bytes, **_kwargs: object) -> SimpleNamespace:
-        self.published.append((subject, payload))
-        return SimpleNamespace(stream="TEST", seq=len(self.published))
-
-    def decoded_frames(self) -> list[dict[str, Any]]:
-        return [json.loads(raw.decode("utf-8")) for _subj, raw in self.published]
-
-
-class _StubBlobService:
-    def __init__(self) -> None:
-        self.stored: list[tuple[bytes, Any, str, str]] = []
-
-    async def put_and_register(
-        self,
-        data: bytes,
-        owner: Any,
-        *,
-        media_type: str = "application/octet-stream",
-        name: str = "",
-    ) -> dict[str, Any]:
-        from custom_transport.protocol1.blobs import sha256_unpadded
-
-        self.stored.append((data, owner, media_type, name))
-        return {
-            "sha256": sha256_unpadded(data),
-            "size": len(data),
-            "media_type": media_type,
-            "name": name or "blob.json",
-        }
-
-
-class _StubStopper:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    async def stop_root_tree(self, **kwargs: Any) -> None:
-        self.calls.append(kwargs)
+        super().__init__(TEAM, people)
 
 
 def _make_delivery(
@@ -159,52 +117,124 @@ def _make_delivery(
     authority: Any = None,
     receiver_scope: str = "team_services:work.team",
 ) -> DurableDelivery:
-    msg_id = _uuid7_like()
-    frame = SimpleNamespace(
-        message_id=msg_id,
+    delivery = make_durable_delivery(
+        installation=INSTALLATION,
+        team_id=TEAM,
         kind=kind,
-        issuer=SimpleNamespace(
-            installation=INSTALLATION,
-            team=TEAM,
-            runtime=issuer_runtime,
-            agent=issuer_agent,
-            session="sess_1" if issuer_agent else None,
-        ),
-        audience=SimpleNamespace(installation=INSTALLATION, team=TEAM, target="team", id=TEAM),
-        causation_id=None,
-        idempotency_key=f"{kind}:{msg_id}",
-        issued_at=format_timestamp(now),
-        expires_at=format_timestamp(now + timedelta(hours=1)),
-    )
-    from tests.team_services_support import make_test_verified_frame
-
-    verified = make_test_verified_frame(
-        kind,
-        body,
-        frame=frame,
-        raw={"body": body, "kind": kind, "message_id": msg_id},
-        certificate=SimpleNamespace(installation=INSTALLATION, runtime=issuer_runtime, roles=cert_roles),
+        body=body,
+        now=now,
+        issuer_runtime=issuer_runtime,
+        cert_roles=cert_roles,
+        issuer_agent=issuer_agent,
         session=session,
         authority=authority,
-    )
-    admission = ReplayAdmission(
         receiver_scope=receiver_scope,
-        installation=INSTALLATION,
-        runtime=issuer_runtime,
-        membership_epoch=1,
-        message_id=msg_id,
-        kind=kind,
-        frame_digest="0" * 64,
-        idempotency_key=f"{kind}:{msg_id}",
-        admitted_at_utc=now,
-        keep_until_utc=now + timedelta(hours=1),
     )
-    return DurableDelivery(
-        verified=verified,  # type: ignore[arg-type]
-        admission=admission,
-        message=None,
-        stored_at=now,
-        arrived_on=f"work.team.{TEAM}",
+    delivery.verified.certificate.installation = INSTALLATION
+    delivery.verified.certificate.runtime = issuer_runtime
+    return delivery
+
+
+def _lead_request_delivery(
+    body: dict[str, Any],
+    *,
+    now: datetime,
+    authority: Any = None,
+    session: Any = None,
+    issuer_runtime: str = "rt_lead",
+    issuer_agent: str = "lead-1",
+) -> DurableDelivery:
+    return _make_delivery(
+        kind="access.request",
+        body=body,
+        now=now,
+        issuer_runtime=issuer_runtime,
+        issuer_agent=issuer_agent,
+        cert_roles=("lead_host",),
+        session=SimpleNamespace(role="lead", agent_type="TeamLead") if session is None else session,
+        authority=(
+            _make_agent_authority(root_task_id="root-1", person_ref="pref_alice") if authority is None else authority
+        ),
+    )
+
+
+def _gw_resolved_delivery(
+    body: dict[str, Any],
+    *,
+    now: datetime,
+    request_id: str | None = None,
+    person_ref: str = "pref_alice",
+    authority: Any = None,
+    issuer_runtime: str = "edge_main",
+) -> DurableDelivery:
+    req_id = request_id if request_id is not None else str(body["request_id"])
+    return _make_delivery(
+        kind="access.resolved",
+        body=body,
+        now=now,
+        issuer_runtime=issuer_runtime,
+        cert_roles=("gateway",),
+        authority=_make_gateway_authority(request_id=req_id, person_ref=person_ref) if authority is None else authority,
+    )
+
+
+def _make_inbox(
+    tmp_path: Path,
+    storage: Any,
+    *,
+    instance_name: str = "inst-r2",
+    session_repository: Any = None,
+    emit_delivery_event: Any = None,
+    protocol1_work: Any = None,
+) -> GatewayAccessInbox:
+    return GatewayAccessInbox(
+        settings=GatewayAccessInboxSettings(
+            team_id=TEAM,
+            instance_name=instance_name,
+            lead_agent_type="TeamLead",
+            inbox_url="http://localhost:8080/webchat",
+            instance_root=tmp_path,
+            storage_settings=storage,
+            cedar_binary=None,
+            authorization_enabled=False,
+        ),
+        memberships=MembershipRoles(_StubIdentity()),
+        session_repository=(
+            SimpleNamespace(get_session_by_conversation_id=lambda _c: None)
+            if session_repository is None
+            else session_repository
+        ),
+        proactive_session=lambda: None,
+        emit_delivery_event=AsyncMock() if emit_delivery_event is None else emit_delivery_event,
+        protocol1_work=protocol1_work,
+        person_ref_resolver=lambda pid: f"pref_{pid}",
+    )
+
+
+def _open_case_review(
+    cases: ChangeCaseStore,
+    case_id: str,
+    review_request_id: str,
+    *,
+    question: str,
+    task_id: str = "root-1",
+    requester_agent_id: str = "lead-1",
+    requester_agent_type: str = "TeamLead",
+    now: datetime,
+    expires_at: datetime | None = None,
+    **extra: Any,
+) -> Any:
+    return cases.open_review(
+        team_id=TEAM,
+        case_id=case_id,
+        review_request_id=review_request_id,
+        question=question,
+        expires_at=now + timedelta(days=2) if expires_at is None else expires_at,
+        task_id=task_id,
+        requester_agent_id=requester_agent_id,
+        requester_agent_type=requester_agent_type,
+        now=now,
+        **extra,
     )
 
 
@@ -339,23 +369,17 @@ def _build_team_services_stack(
 
     # Seed root task (lead-1) and delegated subtask (worker-1) for Alice
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="root-1",
             root_task_id="root-1",
-            parent_task_id=None,
             request_id="work-req-1",
-            task_number=1,
             origin="person_request",
             requester_id="edge_main",
             requester_target="edge",
-            target_kind="agent",
             target_id="lead-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref=DELIVERY_REF,
             conversation_id="conv-alice-1",
             copy_expires_at=moment + timedelta(days=7),
@@ -457,9 +481,8 @@ async def test_r2_team_services_change_review_open_works_in_both_auth_modes_and_
     lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
 
     # 1. Own case opens cleanly even with authorization_enabled=False (and without calling Cedar)
-    open_delivery = _make_delivery(
-        kind="access.request",
-        body={
+    open_delivery = _lead_request_delivery(
+        {
             "request_id": "cr_open_1",
             "task_id": "root-1",
             "what": {
@@ -469,9 +492,6 @@ async def test_r2_team_services_change_review_open_works_in_both_auth_modes_and_
             },
         },
         now=now,
-        issuer_runtime="rt_lead",
-        issuer_agent="lead-1",
-        cert_roles=("lead_host",),
         session=lead_session,
         authority=lead_auth,
     )
@@ -516,9 +536,8 @@ async def test_r2_team_services_change_review_open_works_in_both_auth_modes_and_
 
     # 2. Foreign case refused with not_own_case, leaving foreign case untouched
     env["js"].published.clear()
-    foreign_delivery = _make_delivery(
-        kind="access.request",
-        body={
+    foreign_delivery = _lead_request_delivery(
+        {
             "request_id": "cr_foreign_1",
             "task_id": "root-1",
             "what": {
@@ -528,9 +547,6 @@ async def test_r2_team_services_change_review_open_works_in_both_auth_modes_and_
             },
         },
         now=now,
-        issuer_runtime="rt_lead",
-        issuer_agent="lead-1",
-        cert_roles=("lead_host",),
         session=lead_session,
         authority=lead_auth,
     )
@@ -554,31 +570,22 @@ async def test_r2_team_services_access_resolved_strict_person_decider_and_choice
     )
 
     # Open the review first
-    open_delivery = _make_delivery(
-        kind="access.request",
-        body={
+    open_delivery = _lead_request_delivery(
+        {
             "request_id": "cr_decide_1",
             "task_id": "root-1",
             "what": {"type": "change_review", "case_id": case.case_id, "question": "Use the updated report?"},
         },
         now=now,
-        issuer_runtime="rt_lead",
-        issuer_agent="lead-1",
-        cert_roles=("lead_host",),
-        session=SimpleNamespace(role="lead", agent_type="TeamLead"),
-        authority=_make_agent_authority(root_task_id="root-1", person_ref="pref_alice"),
     )
     await env["access_requests"].handle_access_request(open_delivery)
     env["js"].published.clear()
 
     # 1. Administrator (NOT case.person_id!) tries to decide -> refused with not_the_decider
-    admin_delivery = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_decide_1", "decision_id": "dec_admin_1", "choice": "use_change"},
+    admin_delivery = _gw_resolved_delivery(
+        {"request_id": "cr_decide_1", "decision_id": "dec_admin_1", "choice": "use_change"},
         now=now + timedelta(seconds=20),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_decide_1", person_ref="pref_admin"),
+        person_ref="pref_admin",
     )
     await env["access_decisions"].handle_access_resolved(admin_delivery)
     admin_frames = env["js"].decoded_frames()
@@ -590,13 +597,8 @@ async def test_r2_team_services_access_resolved_strict_person_decider_and_choice
 
     # 2. Alice sends an access choice ('approve') -> refused with choice_not_offered
     env["js"].published.clear()
-    bad_choice_delivery = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_decide_1", "decision_id": "dec_bad_1", "choice": "approve"},
-        now=now + timedelta(seconds=25),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_decide_1", person_ref="pref_alice"),
+    bad_choice_delivery = _gw_resolved_delivery(
+        {"request_id": "cr_decide_1", "decision_id": "dec_bad_1", "choice": "approve"}, now=now + timedelta(seconds=25)
     )
     await env["access_decisions"].handle_access_resolved(bad_choice_delivery)
     bad_frames = env["js"].decoded_frames()
@@ -607,18 +609,14 @@ async def test_r2_team_services_access_resolved_strict_person_decider_and_choice
 
     # 3. Alice chooses use_change with note -> transitions to USED, emits seen_version + note + review(decided)
     env["js"].published.clear()
-    use_delivery = _make_delivery(
-        kind="access.resolved",
-        body={
+    use_delivery = _gw_resolved_delivery(
+        {
             "request_id": "cr_decide_1",
             "decision_id": "dec_alice_1",
             "choice": "use_change",
             "note": "Keep the new Q4 total",
         },
         now=now + timedelta(seconds=30),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_decide_1", person_ref="pref_alice"),
     )
     await env["access_decisions"].handle_access_resolved(use_delivery)
     decided_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
@@ -639,13 +637,9 @@ async def test_r2_team_services_access_resolved_strict_person_decider_and_choice
 
     # 4. Single-winner: second decision gets request_closed
     env["js"].published.clear()
-    late_delivery = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_decide_1", "decision_id": "dec_alice_2", "choice": "keep_current"},
+    late_delivery = _gw_resolved_delivery(
+        {"request_id": "cr_decide_1", "decision_id": "dec_alice_2", "choice": "keep_current"},
         now=now + timedelta(seconds=35),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_decide_1", person_ref="pref_alice"),
     )
     await env["access_decisions"].handle_access_resolved(late_delivery)
     late_frames = env["js"].decoded_frames()
@@ -671,17 +665,13 @@ async def test_r2_team_services_keep_current_stop_request_and_withdrawn_by_messa
             record_label=key.rsplit("/", 1)[-1],
             now=now,
         )
-        d = _make_delivery(
-            kind="access.request",
-            body={
+        d = _lead_request_delivery(
+            {
                 "request_id": req_id,
                 "task_id": "root-1",
                 "what": {"type": "change_review", "case_id": c.case_id, "question": f"Handle {key}?"},
             },
             now=now,
-            issuer_runtime="rt_lead",
-            issuer_agent="lead-1",
-            cert_roles=("lead_host",),
             session=lead_session,
             authority=lead_auth,
         )
@@ -692,13 +682,9 @@ async def test_r2_team_services_keep_current_stop_request_and_withdrawn_by_messa
     # 1. keep_current
     c_keep = await _open_case("cr_keep", "users/alice/a.md")
     await env["access_decisions"].handle_access_resolved(
-        _make_delivery(
-            kind="access.resolved",
-            body={"request_id": "cr_keep", "decision_id": "dec_keep", "choice": "keep_current"},
+        _gw_resolved_delivery(
+            {"request_id": "cr_keep", "decision_id": "dec_keep", "choice": "keep_current"},
             now=now + timedelta(seconds=40),
-            issuer_runtime="edge_main",
-            cert_roles=("gateway",),
-            authority=_make_gateway_authority(request_id="cr_keep", person_ref="pref_alice"),
         )
     )
     keep_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
@@ -709,13 +695,9 @@ async def test_r2_team_services_keep_current_stop_request_and_withdrawn_by_messa
     # 2. withdrawn_by_message
     c_msg = await _open_case("cr_msg", "users/alice/b.md")
     await env["access_decisions"].handle_access_resolved(
-        _make_delivery(
-            kind="access.resolved",
-            body={"request_id": "cr_msg", "decision_id": "dec_msg", "choice": "withdrawn_by_message"},
+        _gw_resolved_delivery(
+            {"request_id": "cr_msg", "decision_id": "dec_msg", "choice": "withdrawn_by_message"},
             now=now + timedelta(seconds=45),
-            issuer_runtime="edge_main",
-            cert_roles=("gateway",),
-            authority=_make_gateway_authority(request_id="cr_msg", person_ref="pref_alice"),
         )
     )
     msg_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
@@ -730,18 +712,14 @@ async def test_r2_team_services_keep_current_stop_request_and_withdrawn_by_messa
     # 3. stop_request -> triggers TeamTaskStopper.stop_root_tree!
     c_stop = await _open_case("cr_stop", "users/alice/c.md")
     await env["access_decisions"].handle_access_resolved(
-        _make_delivery(
-            kind="access.resolved",
-            body={
+        _gw_resolved_delivery(
+            {
                 "request_id": "cr_stop",
                 "decision_id": "dec_stop",
                 "choice": "stop_request",
                 "note": "Abort this run",
             },
             now=now + timedelta(seconds=50),
-            issuer_runtime="edge_main",
-            cert_roles=("gateway",),
-            authority=_make_gateway_authority(request_id="cr_stop", person_ref="pref_alice"),
         )
     )
     stop_frames = {f["kind"]: f for f in env["js"].decoded_frames()}
@@ -778,17 +756,13 @@ async def test_r2_c24_withdraw_expiry_and_terminal_task_sweeps(tmp_path: Path) -
             now=now,
         )
         await env["access_requests"].handle_access_request(
-            _make_delivery(
-                kind="access.request",
-                body={
+            _lead_request_delivery(
+                {
                     "request_id": req_id,
                     "task_id": "root-1",
                     "what": {"type": "change_review", "case_id": c.case_id, "question": f"Handle {key}?"},
                 },
                 now=now,
-                issuer_runtime="rt_lead",
-                issuer_agent="lead-1",
-                cert_roles=("lead_host",),
                 session=lead_session,
                 authority=lead_auth,
             )
@@ -903,19 +877,16 @@ async def test_r2_gateway_inbox_strict_visibility_buttons_and_c08_dedup_with_aut
         storage, request_id="work-req-gw", root_task_id="root-gw", person_id="user-alice", now=now
     )
     case_store = ChangeCaseStore(storage)
-    opened, ok = case_store.open_review(
-        team_id=TEAM,
-        case_id=case.case_id,
-        review_request_id="cr_gw_1",
+    opened, ok = _open_case_review(
+        case_store,
+        case.case_id,
+        "cr_gw_1",
         question="report.md changed outside this request. How should we proceed?",
-        expires_at=now + timedelta(days=2),
+        now=now,
         task_id="root-gw",
-        requester_agent_id="lead-1",
-        requester_agent_type="TeamLead",
         schedule_id="",
         conversation_id="conv-alice-gw",
         delivery_ref=DELIVERY_REF,
-        now=now,
     )
     assert ok and opened is not None
 
@@ -938,23 +909,8 @@ async def test_r2_gateway_inbox_strict_visibility_buttons_and_c08_dedup_with_aut
         emitted.append(ev)
 
     p1_work = _StubProtocol1Work()
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="inst-r2",
-            lead_agent_type="TeamLead",
-            inbox_url="http://localhost:8080/webchat",
-            instance_root=tmp_path,
-            storage_settings=storage,
-            cedar_binary=None,
-            authorization_enabled=False,
-        ),
-        memberships=MembershipRoles(_StubIdentity()),
-        session_repository=sessions,
-        proactive_session=lambda: None,
-        emit_delivery_event=_emit,
-        protocol1_work=p1_work,  # type: ignore[arg-type]
-        person_ref_resolver=lambda pid: f"pref_{pid}",
+    inbox = _make_inbox(
+        tmp_path, storage, session_repository=sessions, emit_delivery_event=_emit, protocol1_work=p1_work
     )
 
     # 1. Strict person-only visibility: Alice sees it; admin/owner & Bob see NOTHING!
@@ -1079,19 +1035,16 @@ async def test_r2_gateway_thread_guidance_withdraw_before_steer_and_race_guard(t
             record_key=key,
             now=now,
         )
-        opened, ok = case_store.open_review(
-            team_id=TEAM,
-            case_id=c.case_id,
-            review_request_id=req_id,
+        opened, ok = _open_case_review(
+            case_store,
+            c.case_id,
+            req_id,
             question="Changed!",
-            expires_at=now + timedelta(days=2),
+            now=now,
             task_id=f"root-{req_id}",
-            requester_agent_id="lead-1",
-            requester_agent_type="TeamLead",
             schedule_id="",
             conversation_id=conv_id,
             delivery_ref=DELIVERY_REF,
-            now=now,
         )
         assert ok and opened is not None
         return opened
@@ -1100,24 +1053,7 @@ async def test_r2_gateway_thread_guidance_withdraw_before_steer_and_race_guard(t
     _open_for_conv("cr_steer_2", "conv-2", "users/alice/s2.md")
 
     p1_work = _StubProtocol1Work()
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="inst-r2",
-            lead_agent_type="TeamLead",
-            inbox_url="http://localhost:8080/webchat",
-            instance_root=tmp_path,
-            storage_settings=storage,
-            cedar_binary=None,
-            authorization_enabled=False,
-        ),
-        memberships=MembershipRoles(_StubIdentity()),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
-        proactive_session=lambda: None,
-        emit_delivery_event=AsyncMock(),
-        protocol1_work=p1_work,  # type: ignore[arg-type]
-        person_ref_resolver=lambda pid: f"pref_{pid}",
-    )
+    inbox = _make_inbox(tmp_path, storage, protocol1_work=p1_work)
 
     async def _fake_resolve_person_ref(person_id: str, **_kwargs: Any) -> str:
         return f"pref_{person_id}"
@@ -1224,30 +1160,20 @@ async def test_c25_crash_between_record_decision_and_outbox_commit_redelivers_id
         env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now
     )
     await env["access_requests"].handle_access_request(
-        _make_delivery(
-            kind="access.request",
-            body={
+        _lead_request_delivery(
+            {
                 "request_id": "cr_c25_crash",
                 "task_id": "root-1",
                 "what": {"type": "change_review", "case_id": case.case_id, "question": "Stop or continue?"},
             },
             now=now,
-            issuer_runtime="rt_lead",
-            issuer_agent="lead-1",
-            cert_roles=("lead_host",),
-            session=SimpleNamespace(role="lead", agent_type="TeamLead"),
-            authority=_make_agent_authority(root_task_id="root-1", person_ref="pref_alice"),
         )
     )
     env["js"].published.clear()
 
-    delivery = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_c25_crash", "decision_id": "dec_stop_c25", "choice": "stop_request"},
+    delivery = _gw_resolved_delivery(
+        {"request_id": "cr_c25_crash", "decision_id": "dec_stop_c25", "choice": "stop_request"},
         now=now + timedelta(seconds=40),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_c25_crash", person_ref="pref_alice"),
     )
     svc = env["change_reviews"]
     orig_commit = svc._commit_decision
@@ -1286,13 +1212,9 @@ async def test_c25_crash_between_record_decision_and_outbox_commit_redelivers_id
 
     # A DIFFERENT second decision_id still gets refused as request_closed!
     env["js"].published.clear()
-    other_delivery = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_c25_crash", "decision_id": "dec_other_c25", "choice": "keep_current"},
+    other_delivery = _gw_resolved_delivery(
+        {"request_id": "cr_c25_crash", "decision_id": "dec_other_c25", "choice": "keep_current"},
         now=now + timedelta(seconds=45),
-        issuer_runtime="edge_main",
-        cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_c25_crash", person_ref="pref_alice"),
     )
     await env["access_decisions"].handle_access_resolved(other_delivery)
     other_frames = env["js"].decoded_frames()
@@ -1316,17 +1238,13 @@ async def test_c25_expiry_outbox_unavailable_and_agent_side_withdrawal_notified_
         record_key="users/alice/exp_c25.md", record_label="exp_c25.md", now=now,
     )
     await env["access_requests"].handle_access_request(
-        _make_delivery(
-            kind="access.request",
-            body={
+        _lead_request_delivery(
+            {
                 "request_id": "cr_c25_exp",
                 "task_id": "root-1",
                 "what": {"type": "change_review", "case_id": c_exp.case_id, "question": "Q?"},
             },
             now=now,
-            issuer_runtime="rt_lead",
-            issuer_agent="lead-1",
-            cert_roles=("lead_host",),
             session=lead_session,
             authority=lead_auth,
         )
@@ -1356,17 +1274,13 @@ async def test_c25_expiry_outbox_unavailable_and_agent_side_withdrawal_notified_
         record_key="users/alice/agent_w.md", record_label="agent_w.md", now=now,
     )
     await env["access_requests"].handle_access_request(
-        _make_delivery(
-            kind="access.request",
-            body={
+        _lead_request_delivery(
+            {
                 "request_id": "cr_c25_agent_w",
                 "task_id": "root-1",
                 "what": {"type": "change_review", "case_id": c_agent_w.case_id, "question": "Q2?"},
             },
             now=now,
-            issuer_runtime="rt_lead",
-            issuer_agent="lead-1",
-            cert_roles=("lead_host",),
             session=lead_session,
             authority=lead_auth,
         )
@@ -1400,7 +1314,7 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
     now = env["clock_box"][0]
     # Add a delegated subtask under root-1 holding an open change review!
     env["custody_repo"].record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_custody_request(
             team_id=TEAM,
             task_id="sub-c26",
             root_task_id="root-1",
@@ -1410,13 +1324,9 @@ async def test_c26_team_services_tasks_steer_withdraws_open_change_reviews_on_ro
             origin="delegation",
             requester_id="lead-1",
             requester_target="agent",
-            target_kind="agent",
             target_id="worker-1",
             dispatch_message_id=_uuid7_like(),
-            authority_token=None,
             person_ref="pref_alice",
-            schedule_id=None,
-            objective_id=None,
             delivery_ref=DELIVERY_REF,
             conversation_id="conv-alice-1",
             copy_expires_at=now + timedelta(days=7),
@@ -1551,19 +1461,16 @@ async def test_c27_gateway_queued_outbox_entry_keeps_claim_and_returns_sending(t
     case = _seed_conflict_case(
         storage, request_id="work-c27", root_task_id="root-c27", person_id="user-alice", now=now
     )
-    ChangeCaseStore(storage).open_review(
-        team_id=TEAM,
-        case_id=case.case_id,
-        review_request_id="cr_c27_1",
+    _open_case_review(
+        ChangeCaseStore(storage),
+        case.case_id,
+        "cr_c27_1",
         question="Changed while offline?",
-        expires_at=now + timedelta(days=2),
+        now=now,
         task_id="root-c27",
-        requester_agent_id="lead-1",
-        requester_agent_type="TeamLead",
         schedule_id="",
         conversation_id="conv-c27",
         delivery_ref=DELIVERY_REF,
-        now=now,
     )
 
     class _QueuedProtocol1Work:
@@ -1581,24 +1488,7 @@ async def test_c27_gateway_queued_outbox_entry_keeps_claim_and_returns_sending(t
             )
 
     p1 = _QueuedProtocol1Work()
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM,
-            instance_name="inst-c27",
-            lead_agent_type="TeamLead",
-            inbox_url="http://localhost:8080/webchat",
-            instance_root=tmp_path,
-            storage_settings=storage,
-            cedar_binary=None,
-            authorization_enabled=False,
-        ),
-        memberships=MembershipRoles(_StubIdentity()),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
-        proactive_session=lambda: None,
-        emit_delivery_event=AsyncMock(),
-        protocol1_work=p1,  # type: ignore[arg-type]
-        person_ref_resolver=lambda pid: f"pref_{pid}",
-    )
+    inbox = _make_inbox(tmp_path, storage, instance_name="inst-c27", protocol1_work=p1)
 
     # First decision queues cleanly -> returns status="sending", can_decide=False, NO exception!
     view = await inbox.decide("user-alice", "cr_c27_1", "use_change", "Queue while offline")
@@ -1693,25 +1583,18 @@ async def test_f4_change_review_view_renders_real_code_written_brief_fields(tmp_
         assert conflict.value.review is not None
         save_review(conn, SQLITE, conflict.value.review)
         conn.commit()
-    opened, _ = cases.open_review(
-        team_id=TEAM, case_id=conflict.value.review.case_id, review_request_id="cr_f4_1",
-        question="Which edit should I use?", expires_at=now + timedelta(days=2),
-        task_id="task_f4", requester_agent_id="lead", requester_agent_type="TeamLead", now=now + timedelta(seconds=3),
+    opened, _ = _open_case_review(
+        cases,
+        conflict.value.review.case_id,
+        "cr_f4_1",
+        question="Which edit should I use?",
+        now=now + timedelta(seconds=3),
+        expires_at=now + timedelta(days=2),
+        task_id="task_f4",
+        requester_agent_id="lead",
     )
     assert opened is not None
-    inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM, instance_name="inst-f4", lead_agent_type="TeamLead",
-            inbox_url="http://localhost:8080/webchat", instance_root=tmp_path,
-            storage_settings=storage, cedar_binary=None, authorization_enabled=False,
-        ),
-        memberships=MembershipRoles(_StubIdentity()),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
-        proactive_session=lambda: None,
-        emit_delivery_event=AsyncMock(),
-        protocol1_work=None,
-        person_ref_resolver=lambda pid: f"pref_{pid}",
-    )
+    inbox = _make_inbox(tmp_path, storage, instance_name="inst-f4")
     view = inbox.change_review_view(opened, viewer_id="user-alice")
     effects_joined = "\n".join(view["effect"])
     assert "What changed:" in effects_joined
@@ -1729,7 +1612,6 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
 
     import asyncio
 
-    from assistant_gateway.access_inbox import GatewayAccessInbox
     from custom_agents import change_review_runtime
     from custom_agents.change_review_runtime import (
         handle_change_review_decision,
@@ -1749,7 +1631,6 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     from custom_messages.enums import MessageMetaType, ProgressState, RequesterType
     from custom_agents.protocol1_control_work import DecodedAccessDecision
-    from storage.team_custody_repository import NewTaskCustodyRequest
 
     env = _build_team_services_stack(tmp_path)
     now = env["clock_box"][0]
@@ -1758,49 +1639,44 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     )
     # Also seed a sibling delegated task under the same root request.
     custody = env["change_reviews"]._custody_repository
-    custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM, task_id="sibling-1", root_task_id="root-1", parent_task_id="root-1",
-            request_id="work-req-1", task_number=2, origin="delegation", requester_id="lead-1",
-            requester_target="agent", target_kind="agent", target_id="worker-1",
-            dispatch_message_id="msg-sib-1", authority_token=None, person_ref="pref_alice",
-            schedule_id=None, objective_id=None, copy_expires_at=None, now=now,
-        )
-    )
-    custody.process_claim(
-        team_id=TEAM, task_id="sibling-1", claimant_agent_id="worker-1",
-        claimant_runtime_id="rt_worker", claimant_agent_type="Researcher",
-        claimant_roles=frozenset({"worker_host"}), claimant_agent_types=frozenset({"Researcher"}),
-        claimant_session_role="worker", custody_window={"renewed_by": "host_record", "seconds": 300}, now=now,
+    seed_custody_task(
+        custody,
+        team_id=TEAM,
+        task_id="sibling-1",
+        root_task_id="root-1",
+        parent_task_id="root-1",
+        request_id="work-req-1",
+        task_number=2,
+        origin="delegation",
+        requester_id="lead-1",
+        requester_target="agent",
+        holder_agent_id="worker-1",
+        dispatch_message_id="msg-sib-1",
+        person_ref="pref_alice",
+        copy_expires_hours=None,
+        claimant_runtime_id="rt_worker",
+        claimant_agent_type="Researcher",
+        claimant_roles=frozenset({"worker_host"}),
+        claimant_session_role="worker",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=now,
     )
     lead_session = SimpleNamespace(role="lead", agent_type="TeamLead")
     lead_auth = _make_agent_authority(root_task_id="root-1", person_ref="pref_alice")
 
     # Gateway Inbox reads the shared change_cases store and handles wire access.review events.
-    gw_inbox = GatewayAccessInbox(
-        settings=GatewayAccessInboxSettings(
-            team_id=TEAM, instance_name="inst-c34", lead_agent_type="TeamLead",
-            inbox_url="http://localhost:8080/webchat", instance_root=tmp_path,
-            storage_settings=env["storage"], cedar_binary=None, authorization_enabled=False,
-        ),
-        memberships=MembershipRoles(_StubIdentity()),
-        session_repository=SimpleNamespace(get_session_by_conversation_id=lambda _c: None),
-        proactive_session=lambda: None,
-        emit_delivery_event=AsyncMock(),
-        protocol1_work=None,
-        person_ref_resolver=lambda pid: f"pref_{pid}",
-    )
+    gw_inbox = _make_inbox(tmp_path, env["storage"], instance_name="inst-c34")
 
     # 1. First ask opens cr_f5_first -> waiting + gateway card open.
-    d1 = _make_delivery(
-        kind="access.request",
-        body={
+    d1 = _lead_request_delivery(
+        {
             "request_id": "cr_f5_first",
             "task_id": "root-1",
             "what": {"type": "change_review", "case_id": case.case_id, "question": "First ask?"},
         },
-        now=now, issuer_runtime="rt_lead", issuer_agent="lead-1", cert_roles=("lead_host",),
-        session=lead_session, authority=lead_auth,
+        now=now,
+        session=lead_session,
+        authority=lead_auth,
     )
     await env["access_requests"].handle_access_request(d1)
     idx = len(env["js"].published)
@@ -1813,15 +1689,15 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     # 2. Same task asks again with NEW request_id cr_f5_second (simulating send timeout / crash before wait staged):
     #    MUST supersede cr_f5_first -> enqueue access.review(closed, withdrawn) for cr_f5_first,
     #    access.review(open) for cr_f5_second, and access.decision(waiting) for cr_f5_second!
-    d2 = _make_delivery(
-        kind="access.request",
-        body={
+    d2 = _lead_request_delivery(
+        {
             "request_id": "cr_f5_second",
             "task_id": "root-1",
             "what": {"type": "change_review", "case_id": case.case_id, "question": "Retried ask?"},
         },
-        now=now + timedelta(seconds=1), issuer_runtime="rt_lead", issuer_agent="lead-1", cert_roles=("lead_host",),
-        session=lead_session, authority=lead_auth,
+        now=now + timedelta(seconds=1),
+        session=lead_session,
+        authority=lead_auth,
     )
     await env["access_requests"].handle_access_request(d2)
     published_2 = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[idx:]]
@@ -1874,11 +1750,9 @@ async def test_f5_c34_same_task_supersedes_and_resumes_remote_while_sibling_task
     assert "cr_f5_second" in sib_dec["status"]["message"]
 
     # 4. Person decides cr_f5_second -> remote agent with NO local ChangeCaseStore resumes cleanly!
-    res_del = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_f5_second", "decision_id": "dec_c34_2", "choice": "use_change", "note": "Proceed"},
-        now=now + timedelta(seconds=5), issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_f5_second", person_ref="pref_alice"),
+    res_del = _gw_resolved_delivery(
+        {"request_id": "cr_f5_second", "decision_id": "dec_c34_2", "choice": "use_change", "note": "Proceed"},
+        now=now + timedelta(seconds=5),
     )
     await env["access_decisions"].handle_access_resolved(res_del)
     published_res = [json.loads(p.decode("utf-8")) for _, p in env["js"].published[idx:]]
@@ -1986,11 +1860,8 @@ async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
     case = _seed_conflict_case(
         env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
     )
-    env["case_store"].open_review(
-        team_id=TEAM, case_id=case.case_id, review_request_id="cr_f11_1", question="Stop?",
-        expires_at=now + timedelta(days=2), task_id="root-1",
-        requester_agent_id="lead-1", requester_agent_type="TeamLead",
-        delivery_ref="dr_alice_chat_0000000001", now=now,
+    _open_case_review(
+        env["case_store"], case.case_id, "cr_f11_1", question="Stop?", now=now, delivery_ref="dr_alice_chat_0000000001"
     )
 
     attempts = [0]
@@ -2002,11 +1873,9 @@ async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
 
     env["change_reviews"]._stopper = SimpleNamespace(stop_root_tree=_flaky_stop)
 
-    res_del = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_f11_1", "decision_id": "dec_f11_1", "choice": "stop_request", "note": "Abort"},
-        now=now + timedelta(seconds=1), issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_f11_1", person_ref="pref_alice"),
+    res_del = _gw_resolved_delivery(
+        {"request_id": "cr_f11_1", "decision_id": "dec_f11_1", "choice": "stop_request", "note": "Abort"},
+        now=now + timedelta(seconds=1),
     )
     await env["access_decisions"].handle_access_resolved(res_del)
     assert attempts[0] == 1
@@ -2028,33 +1897,39 @@ async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
 
     # C37: Persistent stopper failure gives up after max_stop_retry_attempts, marks notified,
     # logs event=team_change_review_stop_gave_up, and enqueues person.notify(code="work_stuck")!
-    from storage.team_custody_repository import NewTaskCustodyRequest
 
     t2 = env["clock_box"][0]
     custody = env["change_reviews"]._custody_repository
-    custody.record_task_request_copy(
-        NewTaskCustodyRequest(
-            team_id=TEAM, task_id="root-2", root_task_id="root-2", parent_task_id=None,
-            request_id="work-req-2", task_number=1, origin="person_request", requester_id="edge_main",
-            requester_target="edge", target_kind="agent", target_id="lead-1",
-            dispatch_message_id="msg-root-2", authority_token=None, person_ref="pref_alice",
-            schedule_id=None, objective_id=None, copy_expires_at=None, now=t2,
-        )
-    )
-    custody.process_claim(
-        team_id=TEAM, task_id="root-2", claimant_agent_id="lead-1",
-        claimant_runtime_id="rt_lead", claimant_agent_type="TeamLead",
-        claimant_roles=frozenset({"lead_host"}), claimant_agent_types=frozenset({"TeamLead"}),
-        claimant_session_role="lead", custody_window={"renewed_by": "host_record", "seconds": 300}, now=t2,
+    seed_custody_task(
+        custody,
+        team_id=TEAM,
+        task_id="root-2",
+        root_task_id="root-2",
+        request_id="work-req-2",
+        origin="person_request",
+        requester_id="edge_main",
+        requester_target="edge",
+        holder_agent_id="lead-1",
+        dispatch_message_id="msg-root-2",
+        person_ref="pref_alice",
+        copy_expires_hours=None,
+        claimant_runtime_id="rt_lead",
+        claimant_agent_type="TeamLead",
+        claimant_session_role="lead",
+        custody_window={"renewed_by": "host_record", "seconds": 300},
+        now=t2,
     )
     case2 = _seed_conflict_case(
         env["storage"], request_id="work-req-2", root_task_id="root-2", person_id="user-alice", now=t2,
     )
-    env["case_store"].open_review(
-        team_id=TEAM, case_id=case2.case_id, review_request_id="cr_c37_perm", question="Stop perm?",
-        expires_at=env["clock_box"][0] + timedelta(days=2), task_id="root-2",
-        requester_agent_id="lead-1", requester_agent_type="TeamLead",
-        delivery_ref="dr_alice_chat_0000000001", now=env["clock_box"][0],
+    _open_case_review(
+        env["case_store"],
+        case2.case_id,
+        "cr_c37_perm",
+        question="Stop perm?",
+        now=env["clock_box"][0],
+        task_id="root-2",
+        delivery_ref="dr_alice_chat_0000000001",
     )
     perm_attempts = [0]
 
@@ -2064,11 +1939,9 @@ async def test_f11_c37_stop_request_spaced_retry_and_bounded_give_up_notice(
 
     env["change_reviews"]._stopper = SimpleNamespace(stop_root_tree=_always_fail_stop)
     env["change_reviews"]._max_stop_retry_attempts = 3
-    res_del_2 = _make_delivery(
-        kind="access.resolved",
-        body={"request_id": "cr_c37_perm", "decision_id": "dec_c37_1", "choice": "stop_request", "note": "Abort"},
-        now=env["clock_box"][0], issuer_runtime="edge_main", issuer_agent=None, cert_roles=("gateway",),
-        authority=_make_gateway_authority(request_id="cr_c37_perm", person_ref="pref_alice"),
+    res_del_2 = _gw_resolved_delivery(
+        {"request_id": "cr_c37_perm", "decision_id": "dec_c37_1", "choice": "stop_request", "note": "Abort"},
+        now=env["clock_box"][0],
     )
     await env["access_decisions"].handle_access_resolved(res_del_2)
     assert perm_attempts[0] == 1
@@ -2110,11 +1983,7 @@ async def test_f14_withdraw_lost_race_reports_actual_terminal_state(tmp_path: Pa
     case = _seed_conflict_case(
         env["storage"], request_id="work-req-1", root_task_id="root-1", person_id="user-alice", now=now,
     )
-    env["case_store"].open_review(
-        team_id=TEAM, case_id=case.case_id, review_request_id="cr_f14_1", question="Q?",
-        expires_at=now + timedelta(days=2), task_id="root-1",
-        requester_agent_id="lead-1", requester_agent_type="TeamLead", now=now,
-    )
+    _open_case_review(env["case_store"], case.case_id, "cr_f14_1", question="Q?", now=now)
     orig_record = env["case_store"].record_decision
 
     def _race_record(**kwargs: Any) -> Any:

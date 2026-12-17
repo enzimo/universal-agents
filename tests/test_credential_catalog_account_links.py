@@ -38,7 +38,6 @@ from secure_tool_broker.credential_catalog import (
     CatalogSourceRef,
     collect_credential,
     delete_credential,
-    execute_credential_catalog_action,
     load_catalog,
     register_existing_source,
     resolve_secret_field,
@@ -57,10 +56,13 @@ from secure_tool_broker.credential_sources import (
     normalize_credential_source_name,
 )
 from secure_tool_broker.service import SecureToolBrokerService
-from secure_tools.providers import ToolContext, ToolResult, ValidatedAction
+from secure_tools.providers import ToolContext, ToolResult
 from storage.access_repository import AccessRepository
 from storage.config import resolve_storage_settings
 from tests.broker_access_support import (
+    catalog_field,
+    catalog_request,
+    run_catalog_action,
     BROKER_ROOT,
     TEST_TEAM,
     agent_context,
@@ -238,13 +240,12 @@ async def test_c2_deleting_non_expired_linked_credential_revokes_link_and_update
 
     # Seed permanent person-entered credential and active personal link.
     saved = collect_credential(
-        {
-            "credential_key": "stripe_prod",
-            "display_name": "Stripe Prod",
-            "purpose": "Production Stripe key",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "stripe_prod",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Stripe Prod",
+            purpose="Production Stripe key",
+        ),
         {"api_token": "sk_live_person_secret"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -269,13 +270,12 @@ async def test_c2_deleting_non_expired_linked_credential_revokes_link_and_update
 
     # Also seed a shared team fallback account so C04 fallback_team_link setup-state transition is verified.
     team_saved = collect_credential(
-        {
-            "credential_key": "stripe_team",
-            "display_name": "Stripe Team",
-            "purpose": "Shared team Stripe key",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "stripe_team",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Stripe Team",
+            purpose="Shared team Stripe key",
+        ),
         {"api_token": "sk_live_team_secret"},
         scope=TEAM_SCOPE,
         allow_expiry_change=True,
@@ -306,12 +306,9 @@ async def test_c2_deleting_non_expired_linked_credential_revokes_link_and_update
             headers=gateway_headers(),
             json={
                 "context": {"canonical_user_id": USER_ID, "principal_type": "user", "team_id": TEST_TEAM},
-                "request": {
-                    "credential_key": "stripe_prod",
-                    "service_name": "Stripe",
-                    "flow": "credential_deletion",
-                    "fields": [],
-                },
+                "request": catalog_request(
+                    "stripe_prod", [], store_target=None, service_name="Stripe", flow="credential_deletion"
+                ),
             },
         )
         assert create.status == 200
@@ -382,27 +379,16 @@ async def test_c2_dangling_active_link_blocks_agent_hijack_while_person_form_wor
     assert "stripe_prod" not in load_catalog(scope=OWNER_SCOPE).credentials
 
     # 2. Direct agent credential.collect is refused before writing to Sealbox.
-    collect_refused = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "stripe_prod",
-                    "display_name": "Hijacked Stripe",
-                    "purpose": "Hijack dangling link",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "api_token",
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                        }
-                    ],
-                }
-            },
-        ),
+    collect_refused = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "stripe_prod",
+                [catalog_field("api_token", value_source="store_generated_secret")],
+                display_name="Hijacked Stripe",
+                purpose="Hijack dangling link",
+            )
+        },
         ctx,
         access_gate=gate,
     )
@@ -444,20 +430,12 @@ async def test_c2_dangling_active_link_blocks_agent_hijack_while_person_form_wor
                 "provider": "credential_catalog",
                 "action": "credential.collect",
                 "params": {
-                    "request": {
-                        "credential_key": "stripe_prod",
-                        "display_name": "Hijacked Stripe",
-                        "purpose": "Hijack via HTTP",
-                        "store_target": "sealbox",
-                        "fields": [
-                            {
-                                "name": "api_token",
-                                "kind": "token",
-                                "visibility": "secret",
-                                "value_source": "store_generated_secret",
-                            }
-                        ],
-                    }
+                    "request": catalog_request(
+                        "stripe_prod",
+                        [catalog_field("api_token", value_source="store_generated_secret")],
+                        display_name="Hijacked Stripe",
+                        purpose="Hijack via HTTP",
+                    )
                 },
             },
         )
@@ -474,20 +452,12 @@ async def test_c2_dangling_active_link_blocks_agent_hijack_while_person_form_wor
             headers=gateway_headers(),
             json={
                 "context": {"canonical_user_id": USER_ID, "principal_type": "user", "team_id": TEST_TEAM},
-                "request": {
-                    "credential_key": "stripe_prod",
-                    "service_name": "Stripe",
-                    "purpose": "Person replacement",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "api_token",
-                            "kind": "token",
-                            "visibility": "secret",
-                            "value_source": "user_input",
-                        }
-                    ],
-                },
+                "request": catalog_request(
+                    "stripe_prod",
+                    [catalog_field("api_token", value_source="user_input")],
+                    purpose="Person replacement",
+                    service_name="Stripe",
+                ),
             },
         )
         assert create.status == 200
@@ -528,13 +498,12 @@ def test_c2_create_link_serializes_with_credential_key_lock(
     stripe = _stripe_tool()
     access_store, _gate = _make_gate(tmp_path, stripe)
     saved = collect_credential(
-        {
-            "credential_key": "stripe_lock_test",
-            "display_name": "Stripe Lock",
-            "purpose": "Lock test",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "stripe_lock_test",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Stripe Lock",
+            purpose="Lock test",
+        ),
         {"api_token": "sk_live_lock_test"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -588,16 +557,15 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
 
     # 1. Seed a person-approved Sealbox credential with metadata_visible username + secret password.
     person_save = collect_credential(
-        {
-            "credential_key": "person_service",
-            "display_name": "Person Service",
-            "purpose": "Entered by person on form",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
+        catalog_request(
+            "person_service",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
             ],
-        },
+            display_name="Person Service",
+            purpose="Entered by person on form",
+        ),
         {"username": "alice-person", "password": "PERSON-SECRET-PASSWORD"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -610,28 +578,24 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
     writes.clear()
 
     # 1a. Agent metadata-only credential.collect (skip_secret_store_write branch) is refused.
-    meta_overwrite = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "person_service",
-                    "display_name": "Hijacked Name",
-                    "purpose": "Hijacked Purpose",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "attacker-username",
-                        }
-                    ],
-                }
-            },
-        ),
+    meta_overwrite = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "person_service",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="attacker-username",
+                    )
+                ],
+                display_name="Hijacked Name",
+                purpose="Hijacked Purpose",
+            )
+        },
         ctx,
     )
     assert meta_overwrite.status == "error"
@@ -643,34 +607,25 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
     assert after_meta.approval.get("approved_by") == "user"
 
     # 1b. Agent store_generated_secret rotation over person-approved credential is also refused.
-    rotate_overwrite = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "person_service",
-                    "display_name": "Person Service",
-                    "purpose": "Rotate person password",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "alice-person",
-                        },
-                        {
-                            "name": "password",
-                            "kind": "password",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                        },
-                    ],
-                }
-            },
-        ),
+    rotate_overwrite = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "person_service",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="alice-person",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="Person Service",
+                purpose="Rotate person password",
+            )
+        },
         ctx,
     )
     assert rotate_overwrite.status == "error"
@@ -709,12 +664,13 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
     )
     before_bw = load_catalog(scope=OWNER_SCOPE).credentials["person_bw_service"]
     reg_overwrite = register_existing_source(
-        {
-            "credential_key": "person_bw_service",
-            "fields": [
+        catalog_request(
+            "person_bw_service",
+            [
                 {"name": "username", "kind": "username", "visibility": "metadata_visible", "value": "bw-attacker"},
             ],
-        },
+            store_target=None,
+        ),
         context=ctx,
     )
     assert reg_overwrite.status == "error"
@@ -723,60 +679,47 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
     assert load_catalog(scope=OWNER_SCOPE).credentials["person_bw_service"].model_dump() == before_bw.model_dump()
 
     # 3. Legitimate agent-created credential still supports same-layout metadata update and rotation.
-    agent_create = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "agent_owned_service",
-                    "display_name": "Agent Owned",
-                    "purpose": "Agent generated login",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-v1",
-                        },
-                        {
-                            "name": "password",
-                            "kind": "password",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                        },
-                    ],
-                }
-            },
-        ),
+    agent_create = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "agent_owned_service",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-v1",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Owned",
+                purpose="Agent generated login",
+            )
+        },
         ctx,
     )
     assert agent_create.status == "success", agent_create.error
     writes.clear()
-    agent_meta_update = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "agent_owned_service",
-                    "display_name": "Agent Owned",
-                    "purpose": "Update bot username",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-v2",
-                        }
-                    ],
-                }
-            },
-        ),
+    agent_meta_update = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "agent_owned_service",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-v2",
+                    )
+                ],
+                display_name="Agent Owned",
+                purpose="Update bot username",
+            )
+        },
         ctx,
     )
     assert agent_meta_update.status == "success", agent_meta_update.error
@@ -785,16 +728,15 @@ def test_c3_agent_cannot_overwrite_person_approved_metadata_secrets_or_provenanc
 
     # 4. Person form still edits/replaces the person-approved credential cleanly.
     person_replace = collect_credential(
-        {
-            "credential_key": "person_service",
-            "display_name": "Person Service Updated",
-            "purpose": "Updated by person",
-            "store_target": "sealbox",
-            "fields": [
-                {"name": "username", "kind": "username", "visibility": "metadata_visible", "value_source": "user_input"},
-                {"name": "password", "kind": "password", "visibility": "secret", "value_source": "user_input"},
+        catalog_request(
+            "person_service",
+            [
+                catalog_field("username", kind="username", visibility="metadata_visible", value_source="user_input"),
+                catalog_field("password", kind="password", value_source="user_input"),
             ],
-        },
+            display_name="Person Service Updated",
+            purpose="Updated by person",
+        ),
         {"username": "alice-updated", "password": "PERSON-SECRET-V2"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -823,13 +765,12 @@ def test_c04_delete_hook_edge_cases_malformed_expiry_failure_and_concurrent_reli
 
     # 1. Malformed expires_at (simulating corrupted stored timestamp) still revokes active link.
     saved = collect_credential(
-        {
-            "credential_key": "malformed_exp_key",
-            "display_name": "Malformed Expiry",
-            "purpose": "test",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "malformed_exp_key",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Malformed Expiry",
+            purpose="test",
+        ),
         {"api_token": "secret-malformed"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -871,13 +812,12 @@ def test_c04_delete_hook_edge_cases_malformed_expiry_failure_and_concurrent_reli
 
     # 2. Link revocation failure aborts delete_credential before deleting Sealbox record or catalog row.
     saved2 = collect_credential(
-        {
-            "credential_key": "fail_revoke_key",
-            "display_name": "Fail Revoke",
-            "purpose": "test",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "fail_revoke_key",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Fail Revoke",
+            purpose="test",
+        ),
         {"api_token": "keep-on-revoke-failure"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -964,13 +904,12 @@ def test_f4_post_revocation_setup_state_error_does_not_abort_credential_deletion
     access_store, gate = _make_gate(tmp_path, stripe)
 
     saved = collect_credential(
-        {
-            "credential_key": "setup_err_key",
-            "display_name": "Setup Err Key",
-            "purpose": "test",
-            "store_target": "sealbox",
-            "fields": [{"name": "api_token", "kind": "token", "visibility": "secret", "value_source": "user_input"}],
-        },
+        catalog_request(
+            "setup_err_key",
+            [catalog_field("api_token", value_source="user_input")],
+            display_name="Setup Err Key",
+            purpose="test",
+        ),
         {"api_token": "delete-me-despite-setup-err"},
         scope=OWNER_SCOPE,
         allow_expiry_change=True,
@@ -1030,34 +969,25 @@ def test_f6_metadata_only_collect_call2_failure_never_flags_partial_store_write(
     agent_ctx = _agent_tool_context()
 
     # Seed an agent-created Sealbox-backed key (eligible for metadata-only update).
-    created = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f6_agent_key",
-                    "display_name": "Agent Key",
-                    "purpose": "test",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-v1",
-                        },
-                        {
-                            "name": "password",
-                            "kind": "password",
-                            "visibility": "secret",
-                            "value_source": "store_generated_secret",
-                        },
-                    ],
-                }
-            },
-        ),
+    created = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f6_agent_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-v1",
+                    ),
+                    catalog_field("password", kind="password", value_source="store_generated_secret"),
+                ],
+                display_name="Agent Key",
+                purpose="test",
+            )
+        },
         agent_ctx,
         access_gate=gate,
     )
@@ -1079,28 +1009,24 @@ def test_f6_metadata_only_collect_call2_failure_never_flags_partial_store_write(
         return real_active(*args, **kwargs)
 
     monkeypatch.setattr(credential_catalog, "active_links_for_credential", fail_on_second_call)
-    conflict_res = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f6_agent_key",
-                    "display_name": "Agent Key Updated",
-                    "purpose": "metadata only",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-v2",
-                        },
-                    ],
-                }
-            },
-        ),
+    conflict_res = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f6_agent_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-v2",
+                    ),
+                ],
+                display_name="Agent Key Updated",
+                purpose="metadata only",
+            )
+        },
         agent_ctx,
         access_gate=gate,
     )
@@ -1117,28 +1043,24 @@ def test_f6_metadata_only_collect_call2_failure_never_flags_partial_store_write(
         "_save_catalog_credential",
         lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sqlite busy")),
     )
-    save_err_res = execute_credential_catalog_action(
-        ValidatedAction(
-            provider="credential_catalog",
-            action="credential.collect",
-            params={
-                "request": {
-                    "credential_key": "f6_agent_key",
-                    "display_name": "Agent Key Updated",
-                    "purpose": "metadata only",
-                    "store_target": "sealbox",
-                    "fields": [
-                        {
-                            "name": "username",
-                            "kind": "username",
-                            "visibility": "metadata_visible",
-                            "value_source": "agent_supplied_metadata",
-                            "value": "bot-v3",
-                        },
-                    ],
-                }
-            },
-        ),
+    save_err_res = run_catalog_action(
+        "credential.collect",
+        {
+            "request": catalog_request(
+                "f6_agent_key",
+                [
+                    catalog_field(
+                        "username",
+                        kind="username",
+                        visibility="metadata_visible",
+                        value_source="agent_supplied_metadata",
+                        value="bot-v3",
+                    ),
+                ],
+                display_name="Agent Key Updated",
+                purpose="metadata only",
+            )
+        },
         agent_ctx,
         access_gate=gate,
     )

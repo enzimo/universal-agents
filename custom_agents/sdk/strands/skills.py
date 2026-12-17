@@ -4,7 +4,6 @@ Helpers for wiring Strands' official AgentSkills plugin into this runtime.
 
 from __future__ import annotations
 
-from custom_tools.runtime_context import bound_task_id
 import asyncio
 import logging
 import json
@@ -267,6 +266,8 @@ async def _record_objective_work_skill_activation(
 ) -> None:
     if runtime_agent is None:
         return
+    from custom_tools.runtime_context import bound_task_id
+
     task_manager = getattr(runtime_agent, "task_manager", None)
     task_id = str(
         bound_task_id() or ""

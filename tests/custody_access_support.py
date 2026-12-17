@@ -17,8 +17,9 @@ from custom_messages.contracts.routing_v1 import GatewayContext, MessageHeader, 
 from custom_messages.contracts.task_v1 import Task
 from custom_messages.enums import MessageMetaType
 from storage.config import resolve_storage_settings
-from storage.team_custody_repository import STATE_QUEUED, NewTaskCustodyRequest, TeamCustodyRepository
+from storage.team_custody_repository import STATE_QUEUED, TeamCustodyRepository
 from tests.broker_access_support import signed_task_token
+from tests.protocol1_custody_support import claim_custody_record, make_new_custody_request
 
 
 def make_custody_agent(
@@ -108,38 +109,27 @@ def seed_custody_row(
         storage = resolve_storage_settings({"backend": "sqlite", "sqlite": {"path": str(db_path)}})
         custody_repo = TeamCustodyRepository(storage)
     custody_repo.record_task_request_copy(
-        NewTaskCustodyRequest(
+        make_new_custody_request(
+            task_id,
             team_id=team_id,
-            task_id=task_id,
             root_task_id=task_id,
             parent_task_id=None,
             request_id=f"req_{task_id}",
-            task_number=1,
-            origin="delegation",
             requester_id="lead-1",
-            requester_target="agent",
-            target_kind="pool",
             target_id=agent_type,
             dispatch_message_id=str(uuid4()),
-            authority_token=None,
             person_ref=person_id,
-            schedule_id=None,
-            objective_id=None,
             copy_expires_at=now + timedelta(days=7),
             now=now,
         )
     )
     if holder_agent_id is not None:
-        claim = custody_repo.process_claim(
+        claim = claim_custody_record(
+            custody_repo,
+            task_id,
+            holder_agent_id,
             team_id=team_id,
-            task_id=task_id,
-            claimant_agent_id=holder_agent_id,
-            claimant_runtime_id="worker-host-1",
             claimant_agent_type=agent_type,
-            claimant_roles=frozenset({"worker_host"}),
-            claimant_agent_types=frozenset({agent_type}),
-            claimant_session_role="worker",
-            custody_window={"renewed_by": "host_record", "seconds": 300},
             now=now,
             claimant_session_id="s-worker-1",
         )
