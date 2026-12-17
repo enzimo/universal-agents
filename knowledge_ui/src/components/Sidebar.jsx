@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { cleanSearchSnippet } from "../workspace/askState.mjs";
 import { formatLocalTime } from "../workspace/preferences.mjs";
 
 const PAGE_SIZE = 20;
@@ -142,7 +143,7 @@ export function Sidebar({
               >
                 <span className="kb-dir-title">{item.title || item.page}</span>
                 <span className="kb-dir-meta">
-                  {item.snippet || item.summary || formatLocalTime(item.updated_at_utc)}
+                  {cleanSearchSnippet(item.snippet) || item.summary || formatLocalTime(item.updated_at_utc)}
                 </span>
               </button>
             );
