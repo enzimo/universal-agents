@@ -738,3 +738,111 @@ def test_access_proposal_status_is_scoped_to_the_same_person(
         assert "reason=same_person_proposal_required" in refused
         assert f"resource_type={RESOURCE_ACCESS_PROPOSAL}" in refused
         assert "resource_id=prop_1" in refused
+
+
+def test_knowledge_view_digest_is_additive_and_handback_fields_match_allowed_request_fields() -> None:
+    """A4 + C04 + C06: request_context_id and answer_context_id stay unchanged without knowledge_view and change with it."""
+
+    import hashlib
+    import json
+
+    import access_control.ownership as ownership_mod
+    from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX
+    from custom_messages.contracts.knowledge_view_v1 import (
+        KnowledgeView,
+        KnowledgeViewBlock,
+        KnowledgeViewSelection,
+    )
+    from custom_messages.contracts.worker_handback_v1 import HANDBACK_REQUEST_FIELDS
+
+    # C04: handback request fields stay locked to ownership._ALLOWED_REQUEST_FIELDS.
+    assert HANDBACK_REQUEST_FIELDS == ownership_mod._ALLOWED_REQUEST_FIELDS
+    assert "knowledge_view" in HANDBACK_REQUEST_FIELDS
+
+    base = _request([_file()], task_id="task_kv_1")
+    # Exact pre-1.4 payload shape without a knowledge_view key produces the identical digest.
+    expected_pre14_payload = {
+        "kind": "request",
+        "key": base.task_id,
+        "files": [ownership_mod._vouched_attachment_fields(a) for a in base.attachments],
+        "text": str(base.problem_statement or ""),
+        "replied_message": None,
+        "conversation_id": "conv_1",
+    }
+    expected_pre14 = (
+        f"{MESSAGE_CONTEXT_ID_PREFIX}_"
+        + hashlib.sha256(json.dumps(expected_pre14_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    )
+    assert request_context_id(base, conversation_id="conv_1") == expected_pre14
+
+    view = KnowledgeView(
+        page="team/release-process",
+        revision=7,
+        title="Release Process",
+        section_heading="Canary rollout",
+        section_slug="canary-rollout",
+        section_pinned=True,
+        blocks_in_view=[KnowledgeViewBlock(id="b-1", label="Start at 5%.")],
+        selection=KnowledgeViewSelection(text="5%", block_id="b-1", char_count=2, shortened=False),
+    )
+    variants = [
+        request_context_id(base, conversation_id="conv_1"),
+        request_context_id(base.model_copy(update={"knowledge_view": view}), conversation_id="conv_1"),
+        request_context_id(
+            base.model_copy(update={"knowledge_view": view.model_copy(update={"revision": 8})}),
+            conversation_id="conv_1",
+        ),
+        request_context_id(
+            base.model_copy(update={"knowledge_view": view.model_copy(update={"page": "personal/notes"})}),
+            conversation_id="conv_1",
+        ),
+        request_context_id(
+            base.model_copy(update={"knowledge_view": view.model_copy(update={"section_pinned": False})}),
+            conversation_id="conv_1",
+        ),
+        request_context_id(
+            base.model_copy(
+                update={
+                    "knowledge_view": view.model_copy(
+                        update={"selection": KnowledgeViewSelection(text="10%", block_id="b-1", char_count=3, shortened=False)}
+                    )
+                }
+            ),
+            conversation_id="conv_1",
+        ),
+    ]
+    assert len(set(variants)) == len(variants)
+
+    # Tampering with knowledge_view breaks task_request_access.
+    with_view = base.model_copy(update={"knowledge_view": view})
+    valid_ctx = _sent(
+        context_id=request_context_id(with_view, conversation_id="conv_1"),
+        issuer="gateway",
+        issuer_roles=("gateway",),
+        root_task_id=with_view.task_id,
+        conversation_id=None,
+    )
+    assert task_request_access(sender=valid_ctx, task=with_view, conversation_id="conv_1").allowed
+    tampered = with_view.model_copy(update={"knowledge_view": view.model_copy(update={"revision": 99})})
+    tampered_decision = task_request_access(sender=valid_ctx, task=tampered, conversation_id="conv_1")
+    assert (tampered_decision.allowed, tampered_decision.reason) == (False, "context_not_for_message")
+    stripped_decision = task_request_access(sender=valid_ctx, task=base, conversation_id="conv_1")
+    assert (stripped_decision.allowed, stripped_decision.reason) == (False, "context_not_for_message")
+
+    # C06: answer_context_id is unchanged without knowledge_view and changes when present or modified.
+    ans_base = _answer("q_kv_1", [_file()])
+    expected_ans_pre14_payload = {
+        "kind": "question_answer",
+        "key": ans_base.task_query_id,
+        "files": [ownership_mod._vouched_attachment_fields(a) for a in ans_base.attachments],
+    }
+    expected_ans_pre14 = (
+        f"{MESSAGE_CONTEXT_ID_PREFIX}_"
+        + hashlib.sha256(
+            json.dumps(expected_ans_pre14_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    )
+    assert answer_context_id(ans_base) == expected_ans_pre14
+    ans_with_view = ans_base.model_copy(update={"knowledge_view": view})
+    ans_other_rev = ans_base.model_copy(update={"knowledge_view": view.model_copy(update={"revision": 8})})
+    assert len({answer_context_id(ans_base), answer_context_id(ans_with_view), answer_context_id(ans_other_rev)}) == 3

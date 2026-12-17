@@ -92,6 +92,10 @@ from access_control.entities import AGENT_ROLE_SYSTEM
 from ua_kernel.person_roles import is_administrator, normalized_roles
 from custom_messages.contracts.access_v2 import MESSAGE_CONTEXT_ID_PREFIX, TaskContextV1
 from custom_messages.contracts.attachments_v1 import UserTaskAttachment
+from custom_messages.contracts.knowledge_view_v1 import (
+    KnowledgeView,
+    encode_knowledge_view,
+)
 from custom_messages.contracts.replied_message_v1 import (
     RepliedMessage,
     decode_replied_message,
@@ -154,6 +158,7 @@ _ALLOWED_REQUEST_FIELDS = frozenset(
         "problem_statement",
         "attachments",
         "replied_message",
+        "knowledge_view",
     }
 )
 REQUEST_RUNTIME_ONLY_FIELDS: tuple[str, ...] = tuple(
@@ -497,26 +502,38 @@ def _vouched_replied_message(replied: RepliedMessage | None) -> dict[str, Any] |
     return decoded.model_dump(mode="json") if decoded is not None else None
 
 
+def _vouched_knowledge_view(view: KnowledgeView | None) -> dict[str, Any] | None:
+    """Canonical JSON of ``view`` via ``encode_knowledge_view`` (raises on invalid input)."""
+
+    return encode_knowledge_view(view)
+
+
 def request_context_id(task: Task, *, conversation_id: str | None = None) -> str:
     """The id of the signed context the gateway issues for the new request ``task`` (``task_request_access``, ``sent_files_access``).
 
     Names the request by ``task.task_id`` and digests its text
     (``problem_statement``), canonical ``replied_message`` (via the shared wire
-    encode/decode pair), ``conversation_id`` (``work.conversation_id``), and
-    file records as the gateway sent them. A context reused on another task id
-    or conversation, or on the same task id with altered text, replied message,
-    or files, never matches.
+    encode/decode pair), optional canonical ``knowledge_view`` (included only when
+    present so requests without one keep the exact pre-1.4 digest),
+    ``conversation_id`` (``work.conversation_id``), and file records as the gateway
+    sent them. A context reused on another task id or conversation, or on the same
+    task id with altered text, replied message, knowledge view, or files, never
+    matches.
     """
 
+    extra: dict[str, Any] = {
+        "text": str(task.problem_statement or ""),
+        "replied_message": _vouched_replied_message(task.replied_message),
+        "conversation_id": _optional_id(conversation_id),
+    }
+    vouched_view = _vouched_knowledge_view(task.knowledge_view)
+    if vouched_view is not None:
+        extra["knowledge_view"] = vouched_view
     return _message_context_id(
         _REQUEST_MESSAGE,
         task.task_id,
         task.attachments,
-        extra={
-            "text": str(task.problem_statement or ""),
-            "replied_message": _vouched_replied_message(task.replied_message),
-            "conversation_id": _optional_id(conversation_id),
-        },
+        extra=extra,
     )
 
 
@@ -526,10 +543,13 @@ def answer_context_id(answer: TaskQuery) -> str:
     It names the message by the question it answers (``task_query_id``): the
     gateway sends at most one answer per question
     (``GatewayPendingQuestions.claim_answer``), and a resend of that answer
-    carries the same id and files.
+    carries the same id and files. Covers canonical ``knowledge_view`` only when
+    present so answers without one keep the exact pre-1.4 digest.
     """
 
-    return _message_context_id(_ANSWER_MESSAGE, answer.task_query_id, answer.attachments)
+    vouched_view = _vouched_knowledge_view(answer.knowledge_view)
+    extra = {"knowledge_view": vouched_view} if vouched_view is not None else None
+    return _message_context_id(_ANSWER_MESSAGE, answer.task_query_id, answer.attachments, extra=extra)
 
 
 _HEX_SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")

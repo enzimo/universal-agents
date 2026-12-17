@@ -3529,7 +3529,8 @@ RECEIVER_CHECKED = re.compile(r"/body/certificate/(signature|expires_at|body/[a-
                               r"|/body/work/delegation_limits(/allowed_agent_types)?"
                               r"|/body/work/nested_chain(/\d+/(agent_role|task_id|agent_id))?"
                               r"|/body/peer_edge(/(target_agent_type|finding_refs))?"
-                              r"|/body/can_answer|/body/purpose/type")
+                              r"|/body/can_answer|/body/purpose/type"
+                              r"|/body(/action)?/knowledge_view(/selection/char_count)?")
 ROTATION_PROOF_AT = "/body/application_key_rotation/proof"
 
 

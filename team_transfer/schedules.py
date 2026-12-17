@@ -943,7 +943,9 @@ class SchedulesSection:
     #     fixed_message_text, fixed_message_attachments, and fixed_message_edge_id.
     # 11: Phase S adds optional schedule kind defaults (ScheduleRecordKind.KIND_DEFAULT,
     #     ScheduleKindDefaultV1) carrying team-wide schedule_kind -> target_agent_type defaults.
-    schema_version: ClassVar[int] = 11
+    # 12: Protocol 1.4 adds optional Task.knowledge_view (custom_messages.contracts.knowledge_view_v1)
+    #     on ScheduledMessage's payload Task; v11 exports omit it and default to None.
+    schema_version: ClassVar[int] = 12
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = ScheduleTransferRecordV2
@@ -1120,8 +1122,9 @@ def _upgrade_schedules_to_v8(records: SectionRecords) -> SectionRecords:
 # GatewayContext, V9 added optional ManagerEscalationContext protocol 1 task.question reply
 # metadata, and V10 added optional MessageMeta root_request/decisions_ahead fields plus
 # ScheduledMessage fixed_message fields (action_type defaults to 'task' when omitted),
-# and V11 added optional ScheduleRecordKind.KIND_DEFAULT records for Phase S schedule kind defaults.
-for _previous_schedules_version in (3, 4, 5, 6, 7, 8, 9, 10):
+# and V11 added optional ScheduleRecordKind.KIND_DEFAULT records for Phase S schedule kind defaults,
+# and V12 added optional Task.knowledge_view (omitted in earlier exports and defaulting to None).
+for _previous_schedules_version in (3, 4, 5, 6, 7, 8, 9, 10, 11):
     SECTION_UPGRADES[
         (SchedulesSection.name, _previous_schedules_version, SchedulesSection.schema_version)
     ] = _upgrade_schedules_to_v8

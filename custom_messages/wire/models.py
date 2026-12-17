@@ -529,7 +529,7 @@ class KnowledgeViewBlock(WireModel):
     "One visible section block on the knowledge page the person is viewing."
 
     id: Annotated[str, StringConstraints(pattern='^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$')]
-    label: Annotated[str, StringConstraints(min_length=1, max_length=160)]
+    label: Annotated[str, StringConstraints(min_length=1, max_length=80)]
 
 
 class KnowledgeViewSelection(WireModel):

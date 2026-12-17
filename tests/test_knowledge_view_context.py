@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from pydantic import MISSING
 import pytest
 
 from custom_messages.contracts.knowledge_view_v1 import (
@@ -28,7 +29,9 @@ from custom_messages.contracts.knowledge_view_v1 import (
     encode_knowledge_view,
     parse_knowledge_view,
 )
-from custom_messages.wire import kinds
+from custom_messages.contracts.task_v1 import Task, TaskQuery, TaskSteering
+from custom_messages.enums import MessageMetaType, TaskSteeringType
+from custom_messages.wire import kinds, models
 from custom_messages.wire.frame import FrameRefused
 from knowledge_base.text import SLUG_MAX_CHARS
 from tests import message_contract_support as fixtures
@@ -81,7 +84,7 @@ def test_knowledge_view_python_limits_match_common_schema_and_slug_max_chars() -
     assert kv["blocks_in_view"]["maxItems"] == KNOWLEDGE_VIEW_MAX_BLOCKS
 
     assert block["id"]["pattern"] == KNOWLEDGE_VIEW_BLOCK_ID_PATTERN
-    assert block["label"]["maxLength"] == KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS
+    assert block["label"]["maxLength"] == KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS == 80
 
     assert sel["text"]["maxLength"] == KNOWLEDGE_VIEW_SELECTION_MAX_CHARS
     assert sel["block_id"]["pattern"] == KNOWLEDGE_VIEW_BLOCK_ID_PATTERN
@@ -140,6 +143,42 @@ def test_protocol_14_wire_refuses_invalid_knowledge_view_payloads() -> None:
     with pytest.raises(FrameRefused) as err3:
         fixtures.verify(fixtures.resign(bad_blocks), bad_blocks)
     assert (err3.value.code, err3.value.at) == ("invalid_body", "/body/knowledge_view/blocks_in_view")
+
+    bad_count = json.loads(json.dumps(req))
+    bad_count["body"]["knowledge_view"]["selection"]["char_count"] = 5
+    with pytest.raises(FrameRefused) as err4:
+        fixtures.verify(fixtures.resign(bad_count), bad_count)
+    assert (err4.value.code, err4.value.at) == ("invalid_body", "/body/knowledge_view/selection/char_count")
+
+
+def test_protocol_14_wire_enforces_knowledge_view_sender_and_origin_rules() -> None:
+    """C36: wire verification refuses knowledge_view on delegations, agent answers, and non-team_services steers."""
+
+    kv = {"page": "team/release-process", "revision": 7}
+
+    delegation = json.loads(json.dumps(fixtures.example_frame("task.request", "delegation")))
+    delegation["body"]["knowledge_view"] = kv
+    with pytest.raises(FrameRefused) as err_del:
+        fixtures.verify(fixtures.resign(delegation), delegation)
+    assert (err_del.value.code, err_del.value.at) == ("invalid_body", "/body/knowledge_view")
+
+    peer_answer = json.loads(json.dumps(fixtures.example_frame("task.answer", "peer")))
+    peer_answer["body"]["knowledge_view"] = kv
+    with pytest.raises(FrameRefused) as err_ans:
+        fixtures.verify(fixtures.resign(peer_answer), peer_answer)
+    assert (err_ans.value.code, err_ans.value.at) == ("invalid_body", "/body/knowledge_view")
+
+    lead_steer = json.loads(json.dumps(fixtures.example_frame("task.steer", "guidance")))
+    lead_steer["body"]["action"]["knowledge_view"] = kv
+    with pytest.raises(FrameRefused) as err_steer:
+        fixtures.verify(fixtures.resign(lead_steer), lead_steer)
+    assert (err_steer.value.code, err_steer.value.at) == ("invalid_body", "/body/action/knowledge_view")
+
+    svc_lead_source = json.loads(json.dumps(fixtures.example_frame("task.steer", "guidance-with-knowledge-view")))
+    svc_lead_source["body"]["action"]["source"] = "lead"
+    with pytest.raises(FrameRefused) as err_src:
+        fixtures.verify(fixtures.resign(svc_lead_source), svc_lead_source)
+    assert (err_src.value.code, err_src.value.at) == ("invalid_body", "/body/action/knowledge_view")
 
 
 def test_parse_encode_and_decode_knowledge_view_round_trip_and_canonicalization() -> None:
@@ -239,6 +278,98 @@ def test_parse_encode_and_decode_knowledge_view_round_trip_and_canonicalization(
             "true or false",
         ),
         (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "blocks_in_view": ["not-an-object"],
+            },
+            "Each visible block must be an object with id and label",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "selection": "not-an-object",
+            },
+            "Knowledge view selection must be an object",
+        ),
+        (
+            {"page": "team/ops", "revision": 1, "title": "   "},
+            "Knowledge page title cannot be empty",
+        ),
+        (
+            {"page": "team/ops", "revision": 1, "section_heading": "   "},
+            "Section heading cannot be empty",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "blocks_in_view": [{"id": "b-1", "label": "   "}],
+            },
+            "Block label cannot be empty",
+        ),
+        (
+            {"page": "team/ops", "revision": 1, "title": "Line 1\nLine 2"},
+            "cannot contain line breaks or control characters",
+        ),
+        (
+            {"page": "team/ops", "revision": 1, "section_heading": "Head\r\nBreak"},
+            "cannot contain line breaks or control characters",
+        ),
+        (
+            {"page": "team/ops", "revision": 1, "section_heading": "Head\u2028Break"},
+            "cannot contain line breaks or control characters",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "blocks_in_view": [{"id": "b-1", "label": "Two\nLines"}],
+            },
+            "cannot contain line breaks or control characters",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "blocks_in_view": [{"id": "b-1", "label": "x" * (KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS + 1)}],
+            },
+            "limit 80",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "selection": {"text": "a\x00b", "char_count": 3, "shortened": False},
+            },
+            "unsupported control characters",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "selection": {"text": "a\x1b[31mb", "char_count": 7, "shortened": False},
+            },
+            "unsupported control characters",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "selection": {"text": "a\x7fb", "char_count": 3, "shortened": False},
+            },
+            "unsupported control characters",
+        ),
+        (
+            {
+                "page": "team/ops",
+                "revision": 1,
+                "selection": {"text": "a\x85b", "char_count": 3, "shortened": False},
+            },
+            "unsupported control characters",
+        ),
+        (
             {"page": "team/ops", "revision": 1, "title": "Bad \ud800 surrogate"},
             "invalid character sequence",
         ),
@@ -253,15 +384,76 @@ def test_parse_encode_and_decode_knowledge_view_round_trip_and_canonicalization(
     ],
 )
 def test_parse_knowledge_view_refuses_invalid_inputs_plainly(raw: Any, expected_fragment: str) -> None:
-    with pytest.raises(KnowledgeViewValidationError, match=expected_fragment):
+    with pytest.raises(KnowledgeViewValidationError, match=expected_fragment) as exc_info:
         parse_knowledge_view(raw)
-    assert encode_knowledge_view(raw) is None
-    assert decode_knowledge_view(raw) is None
+    assert "KnowledgeViewBlock" not in str(exc_info.value)
+    assert "KnowledgeViewSelection" not in str(exc_info.value)
+    with pytest.raises(KnowledgeViewValidationError, match=expected_fragment):
+        encode_knowledge_view(raw)
+    with pytest.raises(KnowledgeViewValidationError, match=expected_fragment):
+        decode_knowledge_view(raw)
 
 
-def test_encode_and_decode_handle_none_cleanly() -> None:
+def test_selection_allows_tabs_and_newlines_only() -> None:
+    """C34: tabs, line feeds, and carriage returns are allowed inside selection text."""
+
+    view = parse_knowledge_view(
+        {
+            "page": "team/ops",
+            "revision": 3,
+            "selection": {
+                "text": "Line 1\n\tLine 2\r\nLine 3",
+                "char_count": 22,
+                "shortened": False,
+            },
+        }
+    )
+    assert view.selection is not None
+    assert view.selection.text == "Line 1\n\tLine 2\r\nLine 3"
+
+
+def test_encode_and_decode_accept_wire_models_and_never_silently_drop_errors() -> None:
+    """C33: decode_knowledge_view and encode_knowledge_view accept wire models and raise on bad input."""
+
     assert encode_knowledge_view(None) is None
     assert decode_knowledge_view(None) is None
+
+    # Wire model instances from VerifiedFrame.body decode identically to their mapping.
+    req = fixtures.example_frame("task.request", "for-person-with-knowledge-view")
+    verified = fixtures.verify(json.dumps(req).encode(), req)
+    assert verified.body is not None
+    wire_kv = verified.body.knowledge_view
+    assert isinstance(wire_kv, models.KnowledgeView)
+    from_wire = decode_knowledge_view(wire_kv)
+    from_mapping = decode_knowledge_view(req["body"]["knowledge_view"])
+    assert from_wire == from_mapping
+    assert encode_knowledge_view(wire_kv) == encode_knowledge_view(from_mapping)
+
+    # Minimal wire model with MISSING optional fields also decodes cleanly.
+    minimal_wire = models.KnowledgeView.model_validate({"page": "team/ops", "revision": 2})
+    assert decode_knowledge_view(minimal_wire) == KnowledgeView(page="team/ops", revision=2)
+    assert encode_knowledge_view(minimal_wire) == {"page": "team/ops", "revision": 2}
+
+    # Wire model with char_count < len(text) is refused at decode/encode, never dropped.
+    bad_wire = models.KnowledgeView.model_validate(
+        {
+            "page": "team/ops",
+            "revision": 2,
+            "selection": {"text": "longer than three", "char_count": 3, "shortened": False},
+        }
+    )
+    with pytest.raises(KnowledgeViewValidationError, match="cannot be smaller than the selected text"):
+        decode_knowledge_view(bad_wire)
+    with pytest.raises(KnowledgeViewValidationError, match="cannot be smaller than the selected text"):
+        encode_knowledge_view(bad_wire)
+
+    # Unsupported types including pydantic.MISSING raise instead of returning None.
+    for bad_input in ("team/x", 42, MISSING):
+        with pytest.raises(KnowledgeViewValidationError):
+            decode_knowledge_view(bad_input)
+        with pytest.raises(KnowledgeViewValidationError):
+            encode_knowledge_view(bad_input)
+
     model = KnowledgeView(
         page="team/ops",
         revision=2,
@@ -269,3 +461,51 @@ def test_encode_and_decode_handle_none_cleanly() -> None:
         selection=KnowledgeViewSelection(text="Intro", char_count=5, shortened=False),
     )
     assert decode_knowledge_view(encode_knowledge_view(model)) == model
+
+
+def test_task_query_and_steering_models_carry_optional_knowledge_view() -> None:
+    """Lead ruling Choice A: Task, TaskQuery, and TaskSteering accept optional knowledge_view."""
+
+    view = parse_knowledge_view(_valid_view_dict())
+
+    # Omitted knowledge_view defaults to None for older stored JSON.
+    old_task = Task.model_validate(
+        {"task_id": "t-old", "task_type": MessageMetaType.REQUEST, "problem_statement": "Old request"}
+    )
+    assert old_task.knowledge_view is None
+    old_query = TaskQuery.model_validate(
+        {"query_type": MessageMetaType.RESPONSE, "message": "Old answer"}
+    )
+    assert old_query.knowledge_view is None
+    old_steer = TaskSteering.model_validate(
+        {
+            "steering_type": TaskSteeringType.PROACTIVE_GUIDANCE,
+            "target_task_id": "t-old",
+            "guidance_text": "Old steer",
+        }
+    )
+    assert old_steer.knowledge_view is None
+
+    # Present knowledge_view round-trips cleanly through JSON.
+    task = Task(
+        task_id="t-1",
+        task_type=MessageMetaType.REQUEST,
+        problem_statement="Explain rollback",
+        knowledge_view=view,
+    )
+    assert Task.model_validate_json(task.model_dump_json()).knowledge_view == view
+
+    query = TaskQuery(
+        query_type=MessageMetaType.RESPONSE,
+        message="Update this section",
+        knowledge_view=view,
+    )
+    assert TaskQuery.model_validate_json(query.model_dump_json()).knowledge_view == view
+
+    steer = TaskSteering(
+        steering_type=TaskSteeringType.PROACTIVE_GUIDANCE,
+        target_task_id="t-1",
+        guidance_text="Check the threshold",
+        knowledge_view=view,
+    )
+    assert TaskSteering.model_validate_json(steer.model_dump_json()).knowledge_view == view

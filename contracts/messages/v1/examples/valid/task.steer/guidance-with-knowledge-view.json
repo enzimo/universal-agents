@@ -5,25 +5,23 @@
   "issuer": {
     "installation": "install_example",
     "team": "team_example",
-    "runtime": "lead-host-1",
-    "agent": "lead",
-    "session": "s-lead-1",
-    "membership_epoch": 3,
+    "runtime": "team-services-1",
+    "membership_epoch": 2,
     "revocation_epoch": 1,
-    "key_id": "test-lead-key-1"
+    "key_id": "test-services-key-1"
   },
   "audience": {
     "installation": "install_example",
     "team": "team_example",
     "target": "agent",
-    "id": "researcher-2"
+    "id": "lead"
   },
-  "subject": "ua.v1.team_example.lead-host-1.work.control.researcher-2",
+  "subject": "ua.v1.team_example.team-services-1.work.control.lead",
   "issued_at": "2026-10-22T04:30:00.000Z",
   "expires_at": "2026-10-23T04:30:00.000Z",
   "algorithm": "ed25519",
   "body": {
-    "task_id": "task_sub_1",
+    "task_id": "task_root_kb_1",
     "steer_id": "steer_kb_1",
     "person_steering_id": "psteer_kb_1",
     "action": {
@@ -45,7 +43,7 @@
       }
     }
   },
-  "idempotency_key": "task.steer:LLYSI2VP16cxX6tJYXkq9fRXmJSiJ-c5OO5A7hJFV_M",
-  "body_digest": "eGFSQsA5kPtmQHbELq8TZtlPw9hPBT-e7ffzlTtMZh8",
-  "signature": "CYedt9ZdFHkDg8FB3p7_XUqLJ5wFAT_GHiNiJMC6OP_hAWGZ-YkcPjUFBLi61sjxgfsOH3jfwXGMDXoujWK9AQ"
+  "idempotency_key": "task.steer:188uUErTo_xsu4OPkNru7i02QDiRePOrtXtzzuDBAvk",
+  "body_digest": "sBpgQkIxBVvSeyjK5YTp_xxDuMEtgIA0i8Dl5e-mlKA",
+  "signature": "kTLHTR-W7dv1td8Oap5RTNTsvXsJi3-yXiFopJa8sejETzNk9xX37mliUyUUv8i9fnI19yPuR3Eu72PYcRU4Cw"
 }

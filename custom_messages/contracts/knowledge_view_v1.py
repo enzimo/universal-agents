@@ -33,7 +33,7 @@ KNOWLEDGE_VIEW_SECTION_HEADING_MAX_CHARS = 240
 KNOWLEDGE_VIEW_SECTION_SLUG_MAX_CHARS = 128
 KNOWLEDGE_VIEW_MAX_BLOCKS = 20
 KNOWLEDGE_VIEW_BLOCK_ID_MAX_CHARS = 64
-KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS = 160
+KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS = 80
 KNOWLEDGE_VIEW_SELECTION_MAX_CHARS = 4000
 KNOWLEDGE_VIEW_SELECTION_CHAR_COUNT_MAX = 100_000
 
@@ -50,15 +50,36 @@ class KnowledgeViewValidationError(ValueError):
     """Raised when a caller supplies a malformed or out-of-bounds knowledge view."""
 
 
+_ALLOWED_SELECTION_CONTROLS = frozenset({"\t", "\n", "\r"})
+
+
 def _contains_unpaired_surrogate(text: str) -> bool:
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
 
 
-def _check_clean_str(value: Any, *, field_label: str) -> str:
+def _contains_disallowed_control(text: str, *, allow_multiline: bool) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code <= 0x1F:
+            if allow_multiline and ch in _ALLOWED_SELECTION_CONTROLS:
+                continue
+            return True
+        if 0x7F <= code <= 0x9F:
+            return True
+        if not allow_multiline and code in (0x2028, 0x2029):
+            return True
+    return False
+
+
+def _check_clean_str(value: Any, *, field_label: str, allow_multiline: bool = False) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field_label} must be text.")
     if _contains_unpaired_surrogate(value):
         raise ValueError(f"{field_label} contains an invalid character sequence.")
+    if _contains_disallowed_control(value, allow_multiline=allow_multiline):
+        if allow_multiline:
+            raise ValueError(f"{field_label} contains unsupported control characters.")
+        raise ValueError(f"{field_label} cannot contain line breaks or control characters.")
     return value
 
 
@@ -103,7 +124,7 @@ class KnowledgeViewBlock(BaseModel):
     @classmethod
     def _validate_label(cls, value: Any) -> str:
         text = _check_clean_str(value, field_label="Block label")
-        if not text:
+        if not text.strip():
             raise ValueError("Block label cannot be empty.")
         if len(text) > KNOWLEDGE_VIEW_BLOCK_LABEL_MAX_CHARS:
             raise ValueError(
@@ -140,7 +161,7 @@ class KnowledgeViewSelection(BaseModel):
     @field_validator("text", mode="before")
     @classmethod
     def _validate_text(cls, value: Any) -> str:
-        text = _check_clean_str(value, field_label="Selected text")
+        text = _check_clean_str(value, field_label="Selected text", allow_multiline=True)
         if not text:
             raise ValueError("Selected text cannot be empty.")
         if len(text) > KNOWLEDGE_VIEW_SELECTION_MAX_CHARS:
@@ -264,7 +285,7 @@ class KnowledgeView(BaseModel):
         if value is None:
             return None
         text = _check_clean_str(value, field_label="Knowledge page title")
-        if not text:
+        if not text.strip():
             raise ValueError("Knowledge page title cannot be empty.")
         if len(text) > KNOWLEDGE_VIEW_TITLE_MAX_CHARS:
             raise ValueError(
@@ -278,7 +299,7 @@ class KnowledgeView(BaseModel):
         if value is None:
             return None
         text = _check_clean_str(value, field_label="Section heading")
-        if not text:
+        if not text.strip():
             raise ValueError("Section heading cannot be empty.")
         if len(text) > KNOWLEDGE_VIEW_SECTION_HEADING_MAX_CHARS:
             raise ValueError(
@@ -312,6 +333,18 @@ class KnowledgeView(BaseModel):
             raise ValueError(
                 f"Too many visible blocks in knowledge view (limit {KNOWLEDGE_VIEW_MAX_BLOCKS})."
             )
+        for item in value:
+            if not isinstance(item, (Mapping, KnowledgeViewBlock)):
+                raise ValueError("Each visible block must be an object with id and label.")
+        return value
+
+    @field_validator("selection", mode="before")
+    @classmethod
+    def _validate_selection(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, (Mapping, KnowledgeViewSelection)):
+            raise ValueError("Knowledge view selection must be an object.")
         return value
 
 
@@ -338,46 +371,42 @@ def _format_validation_error(exc: ValidationError) -> str:
 def parse_knowledge_view(raw: Any) -> KnowledgeView:
     """Strictly parse and validate a raw ``knowledge_view`` payload with plain-language errors.
 
-    Shared by the gateway HTTP handler, thread guidance submission, and the
-    aesthetic preview server so every entry point enforces identical bounds.
+    Accepts a mapping or any Pydantic ``BaseModel`` (including generated wire
+    ``models.KnowledgeView`` instances via ``model_dump(mode="json", by_alias=True)``,
+    which leaves out unset wire sentinel fields without importing the wire package).
+    Shared by the gateway HTTP handler, thread guidance submission, wire decoders,
+    and the aesthetic preview server so every entry point enforces identical bounds.
     """
 
-    if isinstance(raw, KnowledgeView):
-        # Re-validate through a fresh dict to catch mutated instances or bad fields.
-        raw_dict: Any = encode_knowledge_view(raw)
-        if raw_dict is None:
-            raise KnowledgeViewValidationError("Knowledge view is invalid.")
-        raw = raw_dict
-    if not isinstance(raw, Mapping):
+    if isinstance(raw, BaseModel):
+        # Dump with mode="json" so generated WireModel instances drop MISSING sentinels
+        # and mutated KnowledgeView instances are re-validated from scratch.
+        raw_mapping: Any = raw.model_dump(mode="json", by_alias=True)
+    elif isinstance(raw, Mapping):
+        raw_mapping = dict(raw)
+    else:
         raise KnowledgeViewValidationError("Knowledge view must be a JSON object.")
     try:
-        return KnowledgeView.model_validate(dict(raw))
+        return KnowledgeView.model_validate(raw_mapping)
     except ValidationError as exc:
         raise KnowledgeViewValidationError(_format_validation_error(exc)) from exc
 
 
 def encode_knowledge_view(
-    view: KnowledgeView | Mapping[str, Any] | None,
+    view: KnowledgeView | BaseModel | Mapping[str, Any] | None,
 ) -> Optional[dict[str, Any]]:
     """Encode ``KnowledgeView`` into the canonical ``common.schema.json#/$defs/knowledge_view`` dict.
 
-    Returns ``None`` when ``view`` is missing or invalid. Shared by inline wire
-    frames, ``work.root_request`` blobs, top-level redispatch, and
-    ``access_control.ownership.request_context_id`` so sender and receiver always
-    digest the identical canonical structure.
+    Returns ``None`` only when ``view`` is ``None``. Raises
+    ``KnowledgeViewValidationError`` for any unsupported type or invalid value so
+    callers and request-digest computation never confuse an unreadable view with
+    an absent one. Shared by inline wire frames, ``work.root_request`` blobs,
+    top-level redispatch, and ``access_control.ownership.request_context_id``.
     """
 
     if view is None:
         return None
-    if isinstance(view, KnowledgeView):
-        parsed = view
-    elif isinstance(view, Mapping):
-        try:
-            parsed = KnowledgeView.model_validate(dict(view))
-        except ValidationError:
-            return None
-    else:
-        return None
+    parsed = parse_knowledge_view(view)
 
     encoded: dict[str, Any] = {
         "page": parsed.page,
@@ -409,12 +438,16 @@ def encode_knowledge_view(
 
 
 def decode_knowledge_view(raw: Any) -> Optional[KnowledgeView]:
-    """Decode a wire or blob ``knowledge_view`` payload into a canonical ``KnowledgeView``."""
+    """Decode a wire model, mapping, or blob ``knowledge_view`` into a canonical ``KnowledgeView``.
 
-    encoded = encode_knowledge_view(raw)
-    if encoded is None:
+    Returns ``None`` only for ``None``; raises ``KnowledgeViewValidationError``
+    for unsupported types or invalid payloads so receivers decide explicitly
+    whether to refuse the frame or log and drop the view.
+    """
+
+    if raw is None:
         return None
-    return KnowledgeView.model_validate(encoded)
+    return parse_knowledge_view(raw)
 
 
 __all__ = [
