@@ -428,7 +428,11 @@ much is older than 30, 90, 180 and 365 days.
   review** threads. For finished tasks: the tasks and the tasks delegated from
   them. Remembered facts are kept; you manage them under **Memories**.
 - **What is kept.** The conversation you are asking in, conversations with
-  work still running, and everything newer than the date you name. A
+  work still running, and everything newer than the date you name. Activity
+  dashboard records and redacted telemetry previews (turns, tool actions, and
+  metadata-only OTLP spans stored by `ua-telemetry`) follow the team's scheduled
+  row retention (`retention.activity_events_days`, default 45 days) rather than
+  per-person chat clean-up. A
   conversation that is only partly deleted keeps its newer messages, and in
   Web Chat it is then named after its earliest remaining message. A file sent
   with that earliest remaining message can be deleted with the older ones; if

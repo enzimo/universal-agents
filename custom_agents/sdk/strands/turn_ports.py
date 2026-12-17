@@ -389,6 +389,14 @@ async def _noop_refresh_shared_work_count(_meta: Any, _task_id: Optional[str] = 
     return None
 
 
+def _noop_telemetry_emit(_record: Dict[str, Any]) -> None:
+    return None
+
+
+def _noop_telemetry_context(**_kwargs: Any) -> Any:
+    return None
+
+
 class WaitForSteeringHoldBeforeCommitOperation(Protocol):
     async def __call__(
         self,
@@ -453,6 +461,9 @@ class TurnRuntimeEffects:
     refresh_shared_work_count: Callable[[Any, Optional[str]], Awaitable[Any]] = (
         _noop_refresh_shared_work_count
     )
+    emit_telemetry_turn: Callable[[Dict[str, Any]], None] = _noop_telemetry_emit
+    resolve_telemetry_context: Callable[..., Any] = _noop_telemetry_context
+    telemetry_capture_settings: Any = None
 
 
 class PublishTurnMessage(Protocol):

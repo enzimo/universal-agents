@@ -1,15 +1,24 @@
-from assistant_gateway.runtime_config import build_collector_runtime_settings
+"""End-to-end tests for the Rust activity collector (`ua-telemetry`) HTTP/SSE/progress parity."""
+
+from __future__ import annotations
+
+import asyncio
 from datetime import datetime, timedelta, timezone
-import logging
 
+import aiohttp
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
 
-from activity_collector.service import ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES
-from activity_collector.service import ActivityCollectorService
 from assistant_gateway.config import GatewayInstanceConfig
 from custom_messages.contracts.activity_v1 import TaskActivityEvent
 from custom_messages.enums import TaskActivityStage, TaskActivityType
+from storage.sqlite_connection import connect_sqlite
+from tests.telemetry_support import (
+    ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES,
+    RunningTelemetryCollector,
+    build_collector_env,
+    run_telemetry_command,
+    write_collector_manifest,
+)
 
 
 @pytest.fixture
@@ -23,9 +32,13 @@ def collector_config(tmp_path, monkeypatch):
         team_id="team_test",
         timezone="America/Los_Angeles",
     )
-    config.activity_collector.storage.sqlite.path = str(tmp_path / "instance" / "activity_collector.db")
+    config.activity_collector.storage.sqlite.path = str(
+        tmp_path / "instance" / "activity_collector.db"
+    )
     config.state.storage.sqlite.path = str(tmp_path / "instance" / "manager_state.db")
-    config.activity_collector.otel_trace_base_url = "https://otel.example/traces/{trace_id}"
+    config.activity_collector.otel_trace_base_url = (
+        "https://otel.example/traces/{trace_id}"
+    )
     return config
 
 
@@ -80,19 +93,21 @@ def test_activity_collector_requires_env_tokens(tmp_path, monkeypatch) -> None:
         team_id="team_test",
         timezone="America/Los_Angeles",
     )
+    manifest_path = write_collector_manifest(config)
+    env = build_collector_env(config, manifest_path=manifest_path)
 
-    with pytest.raises(ValueError, match="ACTIVITY_COLLECTOR_USER_TOKEN"):
-        ActivityCollectorService(build_collector_runtime_settings(config), logger=logging.getLogger("test.activity.collector.missing_tokens"))
+    result = run_telemetry_command(["serve"], env=env)
+    assert result.returncode != 0
+    assert "ACTIVITY_COLLECTOR_USER_TOKEN" in result.stderr
 
 
 @pytest.mark.asyncio
-async def test_activity_collector_user_and_admin_views(collector_config: GatewayInstanceConfig) -> None:
-    service = ActivityCollectorService(build_collector_runtime_settings(collector_config), logger=logging.getLogger("test.activity.collector"))
-
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    try:
+async def test_activity_collector_user_and_admin_views(
+    collector_config: GatewayInstanceConfig,
+) -> None:
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
         events = [
             _event(
                 event_id="evt-1",
@@ -172,7 +187,9 @@ async def test_activity_collector_user_and_admin_views(collector_config: Gateway
         assert response.status == 202
         assert payload["inserted"] == 4
 
-        user_summary = await client.get("/api/user/team-summary", headers={"Authorization": "Bearer user-token"})
+        user_summary = await client.get(
+            "/api/user/team-summary", headers={"Authorization": "Bearer user-token"}
+        )
         user_payload = await user_summary.json()
         assert user_summary.status == 200
         assert user_payload["team"]["manager_name"] == "Manager One"
@@ -180,7 +197,10 @@ async def test_activity_collector_user_and_admin_views(collector_config: Gateway
         assert user_payload["team"]["team_composition"]["WebResearchAgent"] == 1
         assert user_payload["objectives"][0]["objective_id"] == "objective_id_docs"
         assert user_payload["objectives"][0]["objective_title"] == "Research docs"
-        assert user_payload["tasks_in_progress"][0]["current_summary"] == "Clarification received; work resumed."
+        assert (
+            user_payload["tasks_in_progress"][0]["current_summary"]
+            == "Clarification received; work resumed."
+        )
         assert user_payload["tasks_in_progress"][0]["objective_id"] == "objective_id_docs"
         assert any(
             item["summary"] == "Subtask created and sent to WebResearchAgent."
@@ -196,25 +216,37 @@ async def test_activity_collector_user_and_admin_views(collector_config: Gateway
         assert "details" in user_notice
         assert user_notice["user_visible"] is True
 
-        admin_agents = await client.get("/api/admin/agents", headers={"Authorization": "Bearer admin-token"})
+        admin_agents = await client.get(
+            "/api/admin/agents", headers={"Authorization": "Bearer admin-token"}
+        )
         admin_agents_payload = await admin_agents.json()
         assert admin_agents.status == 200
-        assert {agent["agent_id"] for agent in admin_agents_payload["agents"]} == {"manager-1", "worker-1"}
+        assert {agent["agent_id"] for agent in admin_agents_payload["agents"]} == {
+            "manager-1",
+            "worker-1",
+        }
 
-        admin_tasks = await client.get("/api/admin/tasks", headers={"Authorization": "Bearer admin-token"})
+        admin_tasks = await client.get(
+            "/api/admin/tasks", headers={"Authorization": "Bearer admin-token"}
+        )
         admin_tasks_payload = await admin_tasks.json()
-        assert admin_tasks_payload["tasks"][0]["events"][-1]["trace_url"] == "https://otel.example/traces/trace-1234"
+        assert (
+            admin_tasks_payload["tasks"][0]["events"][-1]["trace_url"]
+            == "https://otel.example/traces/trace-1234"
+        )
 
-        admin_objectives = await client.get("/api/admin/objectives", headers={"Authorization": "Bearer admin-token"})
+        admin_objectives = await client.get(
+            "/api/admin/objectives", headers={"Authorization": "Bearer admin-token"}
+        )
         admin_objectives_payload = await admin_objectives.json()
         assert admin_objectives_payload["objectives"][0]["objective_id"] == "objective_id_docs"
 
-        admin_health = await client.get("/api/admin/health", headers={"Authorization": "Bearer admin-token"})
+        admin_health = await client.get(
+            "/api/admin/health", headers={"Authorization": "Bearer admin-token"}
+        )
         admin_health_payload = await admin_health.json()
         assert admin_health_payload["repository"]["total_events"] == 4
         assert admin_health_payload["collector"]["ingested_events"] == 4
-    finally:
-        await client.close()
 
 
 @pytest.mark.asyncio
@@ -222,12 +254,9 @@ async def test_activity_collector_rejects_oversized_ingest_batch(
     collector_config: GatewayInstanceConfig,
 ) -> None:
     collector_config.activity_collector.batch_max_events = 1
-    service = ActivityCollectorService(build_collector_runtime_settings(collector_config), logger=logging.getLogger("test.activity.collector.batch_cap"))
-
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    try:
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
         events = [
             _event(
                 event_id="evt-cap-1",
@@ -252,31 +281,35 @@ async def test_activity_collector_rejects_oversized_ingest_batch(
 
         assert response.status == 413
         assert "batch exceeds limit of 1" in await response.text()
-        assert service._repository.list_recent_events(team_id="team_test") == []
-    finally:
-        await client.close()
+        db_path = collector_config.activity_collector.storage.sqlite.path
+        assert db_path is not None
+        with connect_sqlite(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0] == 0
 
 
 @pytest.mark.asyncio
 async def test_activity_collector_rejects_oversized_http_body(
     collector_config: GatewayInstanceConfig,
 ) -> None:
-    service = ActivityCollectorService(build_collector_runtime_settings(collector_config), logger=logging.getLogger("test.activity.collector.body_cap"))
-
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    try:
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
         response = await client.post(
             "/api/activity/batch",
-            headers={"Authorization": "Bearer ingest-token", "Content-Type": "application/json"},
-            data='{"events":[],"padding":"' + ("x" * ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES) + '"}',
+            headers={
+                "Authorization": "Bearer ingest-token",
+                "Content-Type": "application/json",
+            },
+            data='{"events":[],"padding":"'
+            + ("x" * ACTIVITY_COLLECTOR_HTTP_MAX_BODY_BYTES)
+            + '"}',
         )
 
         assert response.status == 413
-        assert service._repository.list_recent_events(team_id="team_test") == []
-    finally:
-        await client.close()
+        db_path = collector_config.activity_collector.storage.sqlite.path
+        assert db_path is not None
+        with connect_sqlite(db_path) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM activity_events").fetchone()[0] == 0
 
 
 def _progress_event(
@@ -324,14 +357,9 @@ def _progress_event(
 async def test_thinking_events_excluded_from_team_wide_views_and_preserve_plan_progress_notices(
     collector_config: GatewayInstanceConfig,
 ) -> None:
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config),
-        logger=logging.getLogger("test.activity.collector.thinking_isolation"),
-    )
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    try:
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
         base = datetime.now(timezone.utc) - timedelta(minutes=2)
         events = [
             _progress_event(
@@ -344,7 +372,6 @@ async def test_thinking_events_excluded_from_team_wide_views_and_preserve_plan_p
                 details={"notice_type": "plan_progress"},
             )
         ]
-        # Stream 40 THINKING events (both user_visible=False and a hostile user_visible=True).
         for idx in range(40):
             events.append(
                 _progress_event(
@@ -361,51 +388,65 @@ async def test_thinking_events_excluded_from_team_wide_views_and_preserve_plan_p
             ingest = await client.post(
                 "/api/activity/batch",
                 headers={"Authorization": "Bearer ingest-token"},
-                json={"events": [event.model_dump(mode="json") for event in events[offset : offset + 20]]},
+                json={
+                    "events": [
+                        event.model_dump(mode="json")
+                        for event in events[offset : offset + 20]
+                    ]
+                },
             )
             assert ingest.status == 202
 
         team_summary = await (
-            await client.get("/api/user/team-summary", headers={"Authorization": "Bearer user-token"})
+            await client.get(
+                "/api/user/team-summary", headers={"Authorization": "Bearer user-token"}
+            )
         ).json()
         recent = await (
-            await client.get("/api/user/recent-activity", headers={"Authorization": "Bearer user-token"})
+            await client.get(
+                "/api/user/recent-activity",
+                headers={"Authorization": "Bearer user-token"},
+            )
         ).json()
         admin_activity = await (
-            await client.get("/api/admin/activity", headers={"Authorization": "Bearer admin-token"})
+            await client.get(
+                "/api/admin/activity", headers={"Authorization": "Bearer admin-token"}
+            )
         ).json()
         admin_agents = await (
-            await client.get("/api/admin/agents", headers={"Authorization": "Bearer admin-token"})
+            await client.get(
+                "/api/admin/agents", headers={"Authorization": "Bearer admin-token"}
+            )
         ).json()
 
         for item in recent["recent_activity"]:
             assert item["activity_type"] != TaskActivityType.THINKING.value
             assert "medical bill" not in item["summary"]
-        assert any(item["activity_event_id"] == "evt-plan-notice" for item in recent["recent_activity"])
-        assert team_summary["tasks_in_progress"][0]["current_summary"] == "Step 1 finished cleanly."
+        assert any(
+            item["activity_event_id"] == "evt-plan-notice"
+            for item in recent["recent_activity"]
+        )
+        assert (
+            team_summary["tasks_in_progress"][0]["current_summary"]
+            == "Step 1 finished cleanly."
+        )
         for item in admin_activity["activity"]:
             assert item["activity_type"] != TaskActivityType.THINKING.value
         for agent in admin_agents["agents"]:
             for item in agent["recent_activity"]:
                 assert item["activity_type"] != TaskActivityType.THINKING.value
-    finally:
-        await client.close()
 
 
 @pytest.mark.asyncio
 async def test_conversation_progress_auth_validation_lead_filter_and_delegation_progression(
     collector_config: GatewayInstanceConfig,
 ) -> None:
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config),
-        logger=logging.getLogger("test.activity.collector.conversation_progress"),
-    )
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    try:
-        # Auth & parameter validation.
-        unauth = await client.get("/api/user/conversation-progress?top_level_task_id=root-1")
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
+        unauth = await client.get(
+            "/api/user/conversation-progress?top_level_task_id=root-1"
+        )
         assert unauth.status == 401
         missing = await client.get(
             "/api/user/conversation-progress",
@@ -433,10 +474,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
                 user_visible=False,
             ),
         ]
-        # New active root with:
-        # - TeamLead thinking + tool phase + 3 direct delegations (DELEGATED has task_id=child, parent_task_id=root)
-        # - Worker internal tool phase + worker sub-delegation (parent_task_id=child-1)
-        # - Takeover lead step where agent_id != manager_agent_id
         batch_1 = [
             *older_root_events,
             _progress_event(
@@ -497,7 +534,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
                 parent_task_id="root-1",
                 details={"subtask_id": "child-3", "to_named_agent_type": "AnalystAgent"},
             ),
-            # Worker internal step (must be excluded from steps).
             _progress_event(
                 event_id="evt-worker-tool",
                 activity_type=TaskActivityType.TOOL_PHASE,
@@ -512,7 +548,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
                 agent_name="Worker One",
                 named_agent_type="WebResearchAgent",
             ),
-            # Worker sub-delegation (parent_task_id=child-1 != root-1; must be excluded from steps AND N).
             _progress_event(
                 event_id="evt-worker-subdel",
                 activity_type=TaskActivityType.DELEGATED,
@@ -528,7 +563,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
                 named_agent_type="WebResearchAgent",
                 details={"subtask_id": "grandchild-1"},
             ),
-            # Lead step after lead replacement/takeover (agent_id != manager_agent_id, task_id == root-1).
             _progress_event(
                 event_id="evt-lead-takeover",
                 activity_type=TaskActivityType.WAITING_ON_AGENT,
@@ -548,7 +582,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
             json={"events": [event.model_dump(mode="json") for event in batch_1]},
         )
 
-        # Stage 0/3.
         resp0 = await client.get(
             "/api/user/conversation-progress?top_level_task_id=root-1",
             headers={"Authorization": "Bearer user-token"},
@@ -568,7 +601,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
         assert "evt-worker-subdel" not in step_ids
         assert "evt-old-root" not in step_ids
 
-        # Stage 1/3 (including duplicate terminal events for child-1 from worker and lead).
         batch_2 = [
             _progress_event(
                 event_id="evt-child-1-done-worker",
@@ -609,7 +641,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
         assert data1["delegated_total"] == 3
         assert data1["delegated_responded"] == 1
 
-        # Stage 3/3 (failed + cancelled also count as responded; grandchild completion does not change N).
         batch_3 = [
             _progress_event(
                 event_id="evt-grandchild-done",
@@ -661,7 +692,6 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
         assert data3["delegated_total"] == 3
         assert data3["delegated_responded"] == 3
 
-        # conversation_id-only fallback resolves newest root (root-1, not root-old) and returns empty for another conversation.
         by_conv = await (
             await client.get(
                 "/api/user/conversation-progress?conversation_id=conv-alice",
@@ -682,243 +712,471 @@ async def test_conversation_progress_auth_validation_lead_filter_and_delegation_
         assert other_conv["top_level_task_id"] is None
         assert other_conv["steps"] == []
         assert other_conv["delegated_total"] == 0
-    finally:
-        await client.close()
+
+
+async def _read_next_sse_data_line(
+    resp: aiohttp.ClientResponse, *, timeout: float
+) -> str | None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return None
+        try:
+            raw = await asyncio.wait_for(resp.content.readline(), timeout=remaining)
+        except TimeoutError:
+            return None
+        if not raw:
+            return None
+        line = raw.decode("utf-8", errors="replace").strip()
+        if line.startswith("data:"):
+            return line[5:].strip()
 
 
 @pytest.mark.asyncio
 async def test_conversation_progress_survives_hundreds_of_worker_events_and_skips_thinking_sse_refresh(
     collector_config: GatewayInstanceConfig,
 ) -> None:
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config),
-        logger=logging.getLogger("test.activity.collector.worker_flood"),
-    )
-    server = TestServer(service.build_app())
-    client = TestClient(server)
-    await client.start_server()
-    user_queue = service._broadcaster.subscribe("user")
-    admin_queue = service._broadcaster.subscribe("admin")
-    try:
-        base = datetime.now(timezone.utc) - timedelta(minutes=5)
-        # Ingest THINKING-only event: must NOT broadcast SSE refresh to dashboards (C13).
-        think_only = _progress_event(
-            event_id="evt-flood-think",
-            activity_type=TaskActivityType.THINKING,
-            stage=TaskActivityStage.RUNNING,
-            summary="Planning parallel work for three specialists.",
-            created_at=base.isoformat(),
-            sequence=1,
-            top_level_task_id="root-flood",
-            task_id="root-flood",
-            conversation_id="conv-flood",
-            user_visible=False,
-        )
-        r_think = await client.post(
-            "/api/activity/events",
-            headers={"Authorization": "Bearer ingest-token"},
-            json=think_only.model_dump(mode="json"),
-        )
-        assert r_think.status == 202
-        assert user_queue.empty()
-        assert admin_queue.empty()
+    collector_config.activity_collector.batch_max_events = 500
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
+        async with (
+            client.get(
+                "/api/stream/user", headers={"Authorization": "Bearer user-token"}
+            ) as user_sse,
+            client.get(
+                "/api/stream/admin", headers={"Authorization": "Bearer admin-token"}
+            ) as admin_sse,
+        ):
+            assert user_sse.status == 200
+            assert admin_sse.status == 200
+            assert await _read_next_sse_data_line(user_sse, timeout=2.0) == '{"type":"ready"}'
+            assert await _read_next_sse_data_line(admin_sse, timeout=2.0) == '{"type":"ready"}'
 
-        # Ingest THINKING-only batch via /api/activity/batch: must ALSO skip SSE refresh (C13, F7).
-        think_batch_item = _progress_event(
-            event_id="evt-flood-think-batch",
-            activity_type=TaskActivityType.THINKING,
-            stage=TaskActivityStage.RUNNING,
-            summary="Confirming worker assignments before delegating.",
-            created_at=(base + timedelta(milliseconds=500)).isoformat(),
-            sequence=2,
-            top_level_task_id="root-flood",
-            task_id="root-flood",
-            conversation_id="conv-flood",
-            user_visible=False,
-        )
-        r_think_batch = await client.post(
-            "/api/activity/batch",
-            headers={"Authorization": "Bearer ingest-token"},
-            json={"events": [think_batch_item.model_dump(mode="json")]},
-        )
-        assert r_think_batch.status == 202
-        assert user_queue.empty()
-        assert admin_queue.empty()
-
-        # Ingest 3 delegations, waiting_on_agent, 1 completed child -> triggers SSE refresh.
-        lead_and_children = [
-            _progress_event(
-                event_id=f"evt-flood-del-{idx}",
-                activity_type=TaskActivityType.DELEGATED,
-                stage=TaskActivityStage.DELEGATING,
-                summary=f"Subtask created and sent to Worker{idx}.",
-                created_at=(base + timedelta(seconds=idx + 1)).isoformat(),
-                sequence=idx + 2,
-                top_level_task_id="root-flood",
-                task_id=f"child-flood-{idx}",
-                parent_task_id="root-flood",
-                conversation_id="conv-flood",
-                details={"subtask_id": f"child-flood-{idx}"},
-            )
-            for idx in range(3)
-        ] + [
-            _progress_event(
-                event_id="evt-flood-wait",
-                activity_type=TaskActivityType.WAITING_ON_AGENT,
-                stage=TaskActivityStage.WAITING,
-                summary="Waiting for 3 specialists.",
-                created_at=(base + timedelta(seconds=5)).isoformat(),
-                sequence=5,
+            base = datetime.now(timezone.utc) - timedelta(minutes=5)
+            think_only = _progress_event(
+                event_id="evt-flood-think",
+                activity_type=TaskActivityType.THINKING,
+                stage=TaskActivityStage.RUNNING,
+                summary="Planning parallel work for three specialists.",
+                created_at=base.isoformat(),
+                sequence=1,
                 top_level_task_id="root-flood",
                 task_id="root-flood",
                 conversation_id="conv-flood",
-            ),
-            _progress_event(
-                event_id="evt-flood-child0-done",
-                activity_type=TaskActivityType.COMPLETED,
-                stage=TaskActivityStage.COMPLETED,
-                summary="Task completed.",
-                created_at=(base + timedelta(seconds=6)).isoformat(),
-                sequence=6,
-                top_level_task_id="root-flood",
-                task_id="child-flood-0",
-                parent_task_id="root-flood",
-                conversation_id="conv-flood",
-                agent_id="worker-0",
-                named_agent_type="WebResearchAgent",
-            ),
-        ]
-        r_lead = await client.post(
-            "/api/activity/batch",
-            headers={"Authorization": "Bearer ingest-token"},
-            json={"events": [event.model_dump(mode="json") for event in lead_and_children]},
-        )
-        assert r_lead.status == 202
-        assert not user_queue.empty()
-        assert not admin_queue.empty()
-
-        # Flood with 420 worker TOOL_PHASE events across children (C12).
-        worker_flood = [
-            _progress_event(
-                event_id=f"evt-worker-flood-{idx}",
-                activity_type=TaskActivityType.TOOL_PHASE,
-                stage=TaskActivityStage.RUNNING,
-                summary=f"Worker tool phase {idx}.",
-                created_at=(base + timedelta(seconds=10 + idx * 0.1)).isoformat(),
-                sequence=10 + idx,
-                top_level_task_id="root-flood",
-                task_id="child-flood-1",
-                parent_task_id="root-flood",
-                conversation_id="conv-flood",
-                agent_id="worker-1",
-                named_agent_type="WebResearchAgent",
+                user_visible=False,
             )
-            for idx in range(420)
-        ]
-        service._repository.upsert_events(worker_flood)
+            r_think = await client.post(
+                "/api/activity/events",
+                headers={"Authorization": "Bearer ingest-token"},
+                json=think_only.model_dump(mode="json"),
+            )
+            assert r_think.status == 202
+            assert await _read_next_sse_data_line(user_sse, timeout=0.15) is None
+            assert await _read_next_sse_data_line(admin_sse, timeout=0.15) is None
 
-        resp = await client.get(
-            "/api/user/conversation-progress?top_level_task_id=root-flood",
-            headers={"Authorization": "Bearer user-token"},
-        )
-        assert resp.status == 200
-        payload = await resp.json()
-        assert payload["delegated_total"] == 3
-        assert payload["delegated_responded"] == 1
-        step_ids = [step["id"] for step in payload["steps"]]
-        assert "evt-flood-think" in step_ids
-        assert "evt-flood-del-0" in step_ids
-        assert "evt-flood-del-1" in step_ids
-        assert "evt-flood-del-2" in step_ids
-        assert "evt-flood-wait" in step_ids
-        assert all(not sid.startswith("evt-worker-flood-") for sid in step_ids)
-    finally:
-        service._broadcaster.unsubscribe("user", user_queue)
-        service._broadcaster.unsubscribe("admin", admin_queue)
-        await client.close()
+            think_batch_item = _progress_event(
+                event_id="evt-flood-think-batch",
+                activity_type=TaskActivityType.THINKING,
+                stage=TaskActivityStage.RUNNING,
+                summary="Confirming worker assignments before delegating.",
+                created_at=(base + timedelta(milliseconds=500)).isoformat(),
+                sequence=2,
+                top_level_task_id="root-flood",
+                task_id="root-flood",
+                conversation_id="conv-flood",
+                user_visible=False,
+            )
+            r_think_batch = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer ingest-token"},
+                json={"events": [think_batch_item.model_dump(mode="json")]},
+            )
+            assert r_think_batch.status == 202
+            assert await _read_next_sse_data_line(user_sse, timeout=0.15) is None
+            assert await _read_next_sse_data_line(admin_sse, timeout=0.15) is None
+
+            lead_and_children = [
+                _progress_event(
+                    event_id=f"evt-flood-del-{idx}",
+                    activity_type=TaskActivityType.DELEGATED,
+                    stage=TaskActivityStage.DELEGATING,
+                    summary=f"Subtask created and sent to Worker{idx}.",
+                    created_at=(base + timedelta(seconds=idx + 1)).isoformat(),
+                    sequence=idx + 2,
+                    top_level_task_id="root-flood",
+                    task_id=f"child-flood-{idx}",
+                    parent_task_id="root-flood",
+                    conversation_id="conv-flood",
+                    details={"subtask_id": f"child-flood-{idx}"},
+                )
+                for idx in range(3)
+            ] + [
+                _progress_event(
+                    event_id="evt-flood-wait",
+                    activity_type=TaskActivityType.WAITING_ON_AGENT,
+                    stage=TaskActivityStage.WAITING,
+                    summary="Waiting for 3 specialists.",
+                    created_at=(base + timedelta(seconds=5)).isoformat(),
+                    sequence=5,
+                    top_level_task_id="root-flood",
+                    task_id="root-flood",
+                    conversation_id="conv-flood",
+                ),
+                _progress_event(
+                    event_id="evt-flood-child0-done",
+                    activity_type=TaskActivityType.COMPLETED,
+                    stage=TaskActivityStage.COMPLETED,
+                    summary="Task completed.",
+                    created_at=(base + timedelta(seconds=6)).isoformat(),
+                    sequence=6,
+                    top_level_task_id="root-flood",
+                    task_id="child-flood-0",
+                    parent_task_id="root-flood",
+                    conversation_id="conv-flood",
+                    agent_id="worker-0",
+                    named_agent_type="WebResearchAgent",
+                ),
+            ]
+            r_lead = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer ingest-token"},
+                json={"events": [event.model_dump(mode="json") for event in lead_and_children]},
+            )
+            assert r_lead.status == 202
+            user_refresh = await _read_next_sse_data_line(user_sse, timeout=2.0)
+            admin_refresh = await _read_next_sse_data_line(admin_sse, timeout=2.0)
+            assert user_refresh is not None and '"type":"refresh"' in user_refresh
+            assert admin_refresh is not None and '"type":"refresh"' in admin_refresh
+
+            worker_flood = [
+                _progress_event(
+                    event_id=f"evt-worker-flood-{idx}",
+                    activity_type=TaskActivityType.TOOL_PHASE,
+                    stage=TaskActivityStage.RUNNING,
+                    summary=f"Worker tool phase {idx}.",
+                    created_at=(base + timedelta(seconds=10 + idx * 0.1)).isoformat(),
+                    sequence=10 + idx,
+                    top_level_task_id="root-flood",
+                    task_id="child-flood-1",
+                    parent_task_id="root-flood",
+                    conversation_id="conv-flood",
+                    agent_id="worker-1",
+                    named_agent_type="WebResearchAgent",
+                )
+                for idx in range(420)
+            ]
+            r_flood = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer ingest-token"},
+                json={"events": [event.model_dump(mode="json") for event in worker_flood]},
+            )
+            assert r_flood.status == 202
+
+            resp = await client.get(
+                "/api/user/conversation-progress?top_level_task_id=root-flood",
+                headers={"Authorization": "Bearer user-token"},
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+            assert payload["delegated_total"] == 3
+            assert payload["delegated_responded"] == 1
+            step_ids = [step["id"] for step in payload["steps"]]
+            assert "evt-flood-think" in step_ids
+            assert "evt-flood-del-0" in step_ids
+            assert "evt-flood-del-1" in step_ids
+            assert "evt-flood-del-2" in step_ids
+            assert "evt-flood-wait" in step_ids
+            assert all(not sid.startswith("evt-worker-flood-") for sid in step_ids)
 
 
 @pytest.mark.asyncio
 async def test_conversation_progress_collapses_consecutive_waiting_on_agent_preserving_earliest_timestamp(
-    collector_config,
+    collector_config: GatewayInstanceConfig,
 ) -> None:
-    """Feature 4(d): consecutive waiting_on_agent duplicates collapse to the earliest step & timestamp."""
+    """Consecutive waiting_on_agent duplicates collapse to the earliest step & timestamp."""
 
-    service = ActivityCollectorService(
-        build_collector_runtime_settings(collector_config),
-        logger=logging.getLogger("test.activity.collector.wait_dedup"),
-    )
-    base = datetime(2026, 12, 13, 4, 0, 0, tzinfo=timezone.utc)
-    events = [
-        _progress_event(
-            event_id="evt-dedup-del",
-            activity_type=TaskActivityType.DELEGATED,
-            stage=TaskActivityStage.DELEGATING,
-            summary="Delegated task to specialist.",
-            created_at=base.isoformat(),
-            sequence=1,
-            top_level_task_id="root-dedup",
-            task_id="child-dedup-1",
-            parent_task_id="root-dedup",
-            conversation_id="conv-dedup",
-        ),
-        _progress_event(
-            event_id="evt-dedup-wait-1",
-            activity_type=TaskActivityType.WAITING_ON_AGENT,
-            stage=TaskActivityStage.WAITING,
-            summary="Waiting on delegated work to complete.",
-            created_at=(base + timedelta(seconds=2)).isoformat(),
-            sequence=2,
-            top_level_task_id="root-dedup",
-            task_id="root-dedup",
-            conversation_id="conv-dedup",
-        ),
-        _progress_event(
-            event_id="evt-dedup-wait-2",
-            activity_type=TaskActivityType.WAITING_ON_AGENT,
-            stage=TaskActivityStage.WAITING,
-            summary="Waiting on delegated work to complete.",
-            created_at=(base + timedelta(seconds=9)).isoformat(),
-            sequence=3,
-            top_level_task_id="root-dedup",
-            task_id="root-dedup",
-            conversation_id="conv-dedup",
-        ),
-        _progress_event(
-            event_id="evt-dedup-resumed",
-            activity_type=TaskActivityType.RESUMED,
-            stage=TaskActivityStage.RUNNING,
-            summary="Task resumed after a blocking wait.",
-            created_at=(base + timedelta(seconds=30)).isoformat(),
-            sequence=4,
-            top_level_task_id="root-dedup",
-            task_id="root-dedup",
-            conversation_id="conv-dedup",
-        ),
-        _progress_event(
-            event_id="evt-dedup-wait-3",
-            activity_type=TaskActivityType.WAITING_ON_AGENT,
-            stage=TaskActivityStage.WAITING,
-            summary="Waiting on delegated work to complete.",
-            created_at=(base + timedelta(seconds=45)).isoformat(),
-            sequence=5,
-            top_level_task_id="root-dedup",
-            task_id="root-dedup",
-            conversation_id="conv-dedup",
-        ),
-    ]
-    service._repository.upsert_events(events)
+    async with RunningTelemetryCollector(collector_config) as collector:
+        client = collector.client
+        assert client is not None
+        base = datetime(2026, 12, 13, 4, 0, 0, tzinfo=timezone.utc)
+        events = [
+            _progress_event(
+                event_id="evt-dedup-del",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="Delegated task to specialist.",
+                created_at=base.isoformat(),
+                sequence=1,
+                top_level_task_id="root-dedup",
+                task_id="child-dedup-1",
+                parent_task_id="root-dedup",
+                conversation_id="conv-dedup",
+            ),
+            _progress_event(
+                event_id="evt-dedup-wait-1",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting on delegated work to complete.",
+                created_at=(base + timedelta(seconds=2)).isoformat(),
+                sequence=2,
+                top_level_task_id="root-dedup",
+                task_id="root-dedup",
+                conversation_id="conv-dedup",
+            ),
+            _progress_event(
+                event_id="evt-dedup-wait-2",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting on delegated work to complete.",
+                created_at=(base + timedelta(seconds=9)).isoformat(),
+                sequence=3,
+                top_level_task_id="root-dedup",
+                task_id="root-dedup",
+                conversation_id="conv-dedup",
+            ),
+            _progress_event(
+                event_id="evt-dedup-resumed",
+                activity_type=TaskActivityType.RESUMED,
+                stage=TaskActivityStage.RUNNING,
+                summary="Task resumed after a blocking wait.",
+                created_at=(base + timedelta(seconds=30)).isoformat(),
+                sequence=4,
+                top_level_task_id="root-dedup",
+                task_id="root-dedup",
+                conversation_id="conv-dedup",
+            ),
+            _progress_event(
+                event_id="evt-dedup-wait-3",
+                activity_type=TaskActivityType.WAITING_ON_AGENT,
+                stage=TaskActivityStage.WAITING,
+                summary="Waiting on delegated work to complete.",
+                created_at=(base + timedelta(seconds=45)).isoformat(),
+                sequence=5,
+                top_level_task_id="root-dedup",
+                task_id="root-dedup",
+                conversation_id="conv-dedup",
+            ),
+        ]
+        r = await client.post(
+            "/api/activity/batch",
+            headers={"Authorization": "Bearer ingest-token"},
+            json={"events": [event.model_dump(mode="json") for event in events]},
+        )
+        assert r.status == 202
 
-    progress = service._build_conversation_progress(
-        conversation_id="conv-dedup",
-        top_level_task_id="root-dedup",
-        limit=30,
+        progress = await (
+            await client.get(
+                "/api/user/conversation-progress?conversation_id=conv-dedup&top_level_task_id=root-dedup&limit=30",
+                headers={"Authorization": "Bearer user-token"},
+            )
+        ).json()
+        assert [step["id"] for step in progress["steps"]] == [
+            "evt-dedup-del",
+            "evt-dedup-wait-1",
+            "evt-dedup-resumed",
+            "evt-dedup-wait-3",
+        ]
+        assert progress["steps"][1]["created_at"] == (base + timedelta(seconds=2)).isoformat()
+        assert progress["steps"][3]["created_at"] == (base + timedelta(seconds=45)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_assistant_cli_run_activity_collector_stops_cleanly_on_sigterm(
+    collector_config: GatewayInstanceConfig, tmp_path
+) -> None:
+    """C69: Sending SIGTERM to `assistant_cli run-activity-collector` terminates ua-telemetry and frees its port."""
+
+    import os
+    import signal
+    import socket
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+    from tests.telemetry_support import (
+        pick_free_loopback_port,
+        resolve_test_telemetry_binary,
     )
-    assert [step["id"] for step in progress["steps"]] == [
-        "evt-dedup-del",
-        "evt-dedup-wait-1",
-        "evt-dedup-resumed",
-        "evt-dedup-wait-3",
-    ]
-    assert progress["steps"][1]["created_at"] == (base + timedelta(seconds=2)).isoformat()
-    assert progress["steps"][3]["created_at"] == (base + timedelta(seconds=45)).isoformat()
+
+    binary = resolve_test_telemetry_binary()
+    port = pick_free_loopback_port()
+    collector_config.activity_collector.bind_host = "127.0.0.1"
+    collector_config.activity_collector.bind_port = port
+    cfg_path = tmp_path / "instance" / "instance_config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    collector_config.save(cfg_path)
+
+    env = dict(os.environ)
+    env["UA_TELEMETRY_BIN"] = str(binary)
+    repo_root = Path(__file__).resolve().parents[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(repo_root / "assistant_cli.py"),
+            "run-activity-collector",
+            "--config",
+            str(cfg_path),
+        ],
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        async with aiohttp.ClientSession(base_url=f"http://127.0.0.1:{port}") as session:
+            deadline = time.monotonic() + 10.0
+            ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    raise AssertionError(
+                        f"assistant_cli run-activity-collector exited early ({proc.returncode}):\n{err}\n{out}"
+                    )
+                try:
+                    async with session.get("/healthz", timeout=aiohttp.ClientTimeout(total=0.5)) as resp:
+                        if resp.status == 200:
+                            ready = True
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.05)
+            assert ready, "collector did not become ready on /healthz"
+
+        proc.send_signal(signal.SIGTERM)
+        rc = await asyncio.to_thread(proc.wait, 5.0)
+        assert rc == 0, f"expected clean exit 0 on SIGTERM after execve, got {rc}"
+
+        # Port must be immediately free for rebinding (no orphaned ua-telemetry process).
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind(("127.0.0.1", port))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout:
+            proc.stdout.close()
+        if proc.stderr:
+            proc.stderr.close()
+
+
+@pytest.mark.live
+@pytest.mark.postgres
+@pytest.mark.asyncio
+async def test_activity_collector_postgres_binary_end_to_end_and_dedicated_dsn(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C09(4) / C65: Real ua-telemetry binary runs end-to-end on PostgreSQL with DSN only in instance_config.yaml."""
+
+    import json
+    import os
+    from uuid import uuid4
+    from psycopg.conninfo import make_conninfo
+    from storage.postgres_connection import connect_postgres
+    from tests.telemetry_support import run_telemetry_retention
+
+    base_dsn = str(
+        os.environ.get("LIVE_TEST_POSTGRES_DSN")
+        or os.environ.get("UA_TEST_POSTGRES_DSN")
+        or os.environ.get("TEST_POSTGRES_DSN")
+        or os.environ.get("POSTGRES_DSN")
+        or ""
+    ).strip()
+    if not base_dsn:
+        pytest.skip(
+            "Set LIVE_TEST_POSTGRES_DSN (or UA_TEST_POSTGRES_DSN) to run postgres-marked collector tests."
+        )
+
+    schema = f"ua_py_pg_{uuid4().hex[:10]}"
+    with connect_postgres(base_dsn) as conn:
+        conn.execute(f"CREATE SCHEMA {schema}")
+        conn.commit()
+
+    # Keep POSTGRES_DSN and ACTIVITY_COLLECTOR_POSTGRES_DSN absent from the process env so the test
+    # proves C02: a DSN stored only in instance_config.yaml reaches ua-telemetry via
+    # inject_collector_postgres_dsn and ActivityCollectorRuntimeManifestV1.
+    monkeypatch.delenv("POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN", raising=False)
+    monkeypatch.delenv("ACTIVITY_COLLECTOR_POSTGRES_DSN_FILE", raising=False)
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_USER_TOKEN", "pg-user-token")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_ADMIN_TOKEN", "pg-admin-token")
+    monkeypatch.setenv("ACTIVITY_COLLECTOR_INGEST_TOKEN", "pg-ingest-token")
+
+    schema_dsn = make_conninfo(base_dsn, options=f"-c search_path={schema}")
+
+    config = GatewayInstanceConfig.create(
+        instance_name="collector-pg-e2e",
+        instance_root=str(tmp_path / "instance"),
+        team_id="team_pg_e2e",
+        timezone="UTC",
+    )
+    config.activity_collector.storage.backend = "postgres"
+    config.activity_collector.storage.postgres.dsn = schema_dsn
+
+    try:
+        async with RunningTelemetryCollector(config) as collector:
+            client = collector.client
+            assert client is not None
+            ev = _event(
+                event_id="evt-pg-bin-1",
+                activity_type=TaskActivityType.DELEGATED,
+                stage=TaskActivityStage.DELEGATING,
+                summary="PostgreSQL binary ingest works.",
+                created_at="2026-04-22T12:00:00+00:00",
+                sequence=1,
+            )
+            ev.team_id = "team_pg_e2e"
+            r = await client.post(
+                "/api/activity/batch",
+                headers={"Authorization": "Bearer pg-ingest-token"},
+                json={"events": [ev.model_dump(mode="json")]},
+            )
+            assert r.status == 202
+            assert (await r.json())["inserted"] == 1
+
+            summary_resp = await client.get(
+                "/api/user/team-summary",
+                headers={"Authorization": "Bearer pg-user-token"},
+            )
+            assert summary_resp.status == 200
+            summary = await summary_resp.json()
+            assert summary["team"]["team_id"] == "team_pg_e2e"
+            assert any(
+                item["activity_event_id"] == "evt-pg-bin-1"
+                for item in summary["recent_activity"]
+            )
+
+            health_resp = await client.get(
+                "/api/admin/health",
+                headers={"Authorization": "Bearer pg-admin-token"},
+            )
+            assert health_resp.status == 200
+            health = await health_resp.json()
+            assert health["repository"]["total_events"] == 1
+            assert health["collector"]["ingested_events"] == 1
+
+        ret_proc = run_telemetry_retention(config, dry_run=True)
+        assert ret_proc.returncode == 0, ret_proc.stderr
+        ret_payload = json.loads(ret_proc.stdout)
+        assert ret_payload["succeeded"] is True
+        assert ret_payload["dry_run"] is True
+    finally:
+        with connect_postgres(base_dsn) as conn:
+            conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            conn.commit()
+
+
+def test_resolve_cargo_target_directory_honors_cargo_target_dir(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C75: Test binary helper queries cargo metadata so CARGO_TARGET_DIR is always respected."""
+
+    from tests.telemetry_support import resolve_cargo_target_directory
+
+    custom_target = tmp_path / "custom-cargo-target"
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(custom_target))
+    assert resolve_cargo_target_directory() == custom_target.resolve()

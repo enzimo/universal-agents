@@ -37,16 +37,22 @@ def nats_image_args(config):
     ]
 
 
-def start(service, config=None):
-    job_id = os.environ["UA_CI_ID"]
-    name = os.environ[
-        "NATS_DOCKER_CONTAINER" if service == "nats" else "UA_CI_POSTGRES"
-    ]
-    container_port = 4222 if service == "nats" else 5432
-    image_args = (
-        nats_image_args(config)
-        if service == "nats"
-        else [
+def postgres_image_args(ssl_dir=None):
+    """Build Postgres 16 container args, optionally enabling TLS via a read-only SSL mount."""
+    args = []
+    if ssl_dir is not None:
+        resolved = Path(ssl_dir).resolve()
+        init_script = resolved / "00-enable-ssl.sh"
+        args.extend(
+            [
+                "--volume",
+                f"{resolved}:/etc/ua-pg-ssl:ro",
+                "--volume",
+                f"{init_script}:/docker-entrypoint-initdb.d/00-enable-ssl.sh:ro",
+            ]
+        )
+    args.extend(
+        [
             "--env",
             "POSTGRES_DB=ua_live_tests",
             "--env",
@@ -55,6 +61,20 @@ def start(service, config=None):
             "POSTGRES_USER=postgres",
             "postgres:18-alpine",
         ]
+    )
+    return args
+
+
+def start(service, config=None, ssl_dir=None):
+    job_id = os.environ["UA_CI_ID"]
+    name = os.environ[
+        "NATS_DOCKER_CONTAINER" if service == "nats" else "UA_CI_POSTGRES"
+    ]
+    container_port = 4222 if service == "nats" else 5432
+    image_args = (
+        nats_image_args(config)
+        if service == "nats"
+        else postgres_image_args(ssl_dir)
     )
     (Path(os.environ["UA_CI_CACHE"]) / "docker-used").touch()
     for attempt in range(5):
@@ -116,8 +136,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("service", choices=("nats", "postgres"))
     parser.add_argument("--config", help="A NATS server configuration file to start with (nats only).")
+    parser.add_argument("--ssl-dir", help="Directory containing server.crt, server.key, and 00-enable-ssl.sh (postgres only).")
     args = parser.parse_args()
     if args.config and args.service != "nats":
         parser.error("--config is for the nats service")
+    if args.ssl_dir and args.service != "postgres":
+        parser.error("--ssl-dir is for the postgres service")
     logging.basicConfig(level=logging.INFO)
-    start(args.service, args.config)
+    start(args.service, args.config, args.ssl_dir)

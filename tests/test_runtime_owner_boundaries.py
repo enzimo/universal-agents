@@ -105,6 +105,9 @@ def build_turn_owner(
         build_lead_steering_context=_no_turn_context,
         build_worker_intent_context=_no_turn_context,
         refresh_shared_work_count=_no_shared_work_refresh,
+        emit_telemetry_turn=lambda _record: None,
+        resolve_telemetry_context=lambda **_kw: None,
+        telemetry_capture_settings=None,
     )
     tasks = {item.name: unexpected(item.name) for item in fields(TurnTaskOperations)}
     tasks.update(

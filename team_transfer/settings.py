@@ -162,7 +162,9 @@ class SettingsSection:
     # 29: agent.knowledge.limits.new_pages_per_work default rose from 10 to 20.
     # 30: agent.worker_pools.start_failure_backoff_seconds and start_failure_max_backoff_seconds joined it (main #236, 0.9.15).
     # 31: transport.tls (ca_cert_path, client_cert_path, client_key_path, check_hostname) joined it; not carried (_INSTALLATION_SETTINGS).
-    schema_version: ClassVar[int] = 31
+    # 32: activity_collector.preview_max_chars (default 512), debug_preview_enabled (default False),
+    #     debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True) joined it.
+    schema_version: ClassVar[int] = 32
     encrypted: ClassVar[bool] = False
     after_start: ClassVar[bool] = False
     record_model: ClassVar[type[BaseModel]] = SettingV1
@@ -902,10 +904,13 @@ __all__ = [
 # V31 added transport.tls (ca_cert_path, client_cert_path, client_key_path, check_hostname) for
 # external tls:// NATS connections; not carried (_INSTALLATION_SETTINGS), so older exports omit it
 # and the destination installation keeps its own TLS paths.
+# V32 added activity_collector.preview_max_chars (default 512), debug_preview_enabled (default
+# False), debug_preview_max_chars (default 4096), and otlp_ingest_enabled (default True); older
+# exports omit them and take their defaults while explicit choices travel unchanged.
 
 
 def _upgraded_settings(records: SectionRecords) -> SectionRecords:
-    """An older export's records as version 31 reads them: retired settings dropped, a replica count as a whole number."""
+    """An older export's records as version 32 reads them: retired settings dropped, a replica count as a whole number."""
 
     retired = {
         RETIRED_PRESENCE_SETTING,
@@ -924,6 +929,6 @@ def _upgraded_settings(records: SectionRecords) -> SectionRecords:
     return upgraded
 
 
-for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30):
+for _source in (5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31):
     SECTION_UPGRADES[(SettingsSection.name, _source, SettingsSection.schema_version)] = _upgraded_settings
 TEAM_ID_RENAMES[SettingsSection.name] = _renamed_team_settings

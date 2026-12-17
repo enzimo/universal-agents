@@ -55,7 +55,6 @@ from custom_messages.enums import (
     TaskHistoryType,
 )
 from custom_messages.records.objectives import ObjectiveEventRecord
-from storage.activity_collector_repository import create_activity_collector_repository
 from storage.config import resolve_storage_settings
 from storage.team_custody_repository import (
     STATE_CANCELLED,
@@ -942,29 +941,28 @@ def test_f9_terminal_activity_ids_are_lineage_scoped_across_agents(tmp_path: Pat
     settings = resolve_storage_settings(
         {"backend": "sqlite", "sqlite": {"path": str(tmp_path / "f9_activity.db")}}
     )
-    collector = create_activity_collector_repository(settings)
+    stored_by_id: dict[str, TaskActivityEvent] = {}
 
     def _wire_collector(mgr: TaskManager, agent_id: str) -> None:
         def _emit(**kwargs: Any) -> None:
             event_id = kwargs.get("activity_event_id")
             if not event_id:
                 return
-            collector.upsert_events(
-                [
-                    TaskActivityEvent(
-                        activity_event_id=event_id,
-                        team_id=TEAM,
-                        agent_id=agent_id,
-                        agent_name=agent_id,
-                        task_id=kwargs["task_id"],
-                        activity_type=kwargs["activity_type"],
-                        stage=kwargs["stage"],
-                        summary=kwargs["summary"],
-                        detail=kwargs.get("detail"),
-                        details=kwargs.get("details") or {},
-                        created_at=kwargs["created_at"],
-                    )
-                ]
+            stored_by_id.setdefault(
+                event_id,
+                TaskActivityEvent(
+                    activity_event_id=event_id,
+                    team_id=TEAM,
+                    agent_id=agent_id,
+                    agent_name=agent_id,
+                    task_id=kwargs["task_id"],
+                    activity_type=kwargs["activity_type"],
+                    stage=kwargs["stage"],
+                    summary=kwargs["summary"],
+                    detail=kwargs.get("detail"),
+                    details=kwargs.get("details") or {},
+                    created_at=kwargs["created_at"],
+                ),
             )
 
         mgr._emit_activity = _emit  # type: ignore[method-assign]
@@ -982,7 +980,7 @@ def test_f9_terminal_activity_ids_are_lineage_scoped_across_agents(tmp_path: Pat
     assert lead_mgr.cancel_task("shared-task", "stopped", _utc(0), review_objective=False) is True
     assert worker_mgr.cancel_task("shared-task", "stopped", _utc(1), review_objective=False) is True
 
-    # Repeat emit on worker lineage must still deduplicate via ON CONFLICT DO NOTHING.
+    # Repeat emit on worker lineage must still deduplicate by activity_event_id.
     dup_rec = TaskTerminalizationRecord(
         task_id="shared-task",
         terminal_state=ProgressState.CANCELLED,
@@ -993,9 +991,7 @@ def test_f9_terminal_activity_ids_are_lineage_scoped_across_agents(tmp_path: Pat
     worker_mgr._run_activity_effect(dup_rec)
 
     events = [
-        e
-        for e in collector.list_recent_events(team_id=TEAM, limit=20)
-        if e.task_id == "shared-task"
+        e for e in stored_by_id.values() if e.team_id == TEAM and e.task_id == "shared-task"
     ]
     assert len(events) == 2
     assert {e.agent_id for e in events} == {"lead-1", "worker-1"}

@@ -1770,6 +1770,26 @@ class ActivityCollectorDefaultValues:
         "Environment variable containing the activity collector ingest token.",
         onboarding_overridable=False,
     )
+    preview_max_chars: DefaultValue[int] = default_value(
+        512,
+        "Maximum character length for redacted tool input/output previews.",
+        onboarding_overridable=False,
+    )
+    debug_preview_enabled: DefaultValue[bool] = default_value(
+        False,
+        "Whether admin opt-in 4 KB secret-redacted debug previews are stored.",
+        onboarding_overridable=False,
+    )
+    debug_preview_max_chars: DefaultValue[int] = default_value(
+        4096,
+        "Maximum character length for admin opt-in debug previews.",
+        onboarding_overridable=False,
+    )
+    otlp_ingest_enabled: DefaultValue[bool] = default_value(
+        True,
+        "Whether the activity collector accepts local metadata-only OTLP/HTTP trace ingest at /v1/traces.",
+        onboarding_overridable=False,
+    )
 
 
 @dataclass(frozen=True)
