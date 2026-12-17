@@ -42,11 +42,11 @@ from custom_messages.contracts.chat_commands import MODEL_KEY_COMMAND
 from custom_agents.model_keys import (
     BrokerNotConfigured,
     BrokerUnreachable,
-    ModelKeyError,
     ModelKeyMissingError,
     process_model_keys,
     saved_team_endpoints,
 )
+from ua_kernel.provider_errors import ModelKeyError
 from custom_messages.contracts.model_keys_v1 import SavedEndpointV1
 from custom_messages.contracts.model_keys_v1 import KeySource
 from custom_messages.contracts.status_v1 import EnvironmentOverridesV1

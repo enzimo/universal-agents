@@ -89,6 +89,9 @@ class McpConnectionRecordProtocol(Protocol):
 class McpConnectionStoreProtocol(Protocol):
     """Minimal MCP connection store contract used by access-control proposal approval."""
 
+    def get(self, connection_id: str) -> McpConnectionRecordProtocol | None:
+        """Return the stored connection record if present, otherwise ``None``."""
+
     def require(self, connection_id: str) -> McpConnectionRecordProtocol:
         """Return the stored connection record or raise when missing."""
 
@@ -97,7 +100,7 @@ class McpConnectionStoreProtocol(Protocol):
         connection_id: str,
         *,
         lifecycle: MCPConnectionLifecycle,
-        approval: Any,
+        approval: McpApprovalRecordProtocol,
     ) -> McpConnectionRecordProtocol:
         """Persist a lifecycle transition and approval record for ``connection_id``."""
 

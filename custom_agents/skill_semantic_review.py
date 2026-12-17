@@ -45,9 +45,9 @@ from strands.types.exceptions import (
 )
 
 from custom_agents.governance.authorized_operations import canonical_json_sha256
-from custom_agents.model_key_errors import ModelKeyError
+from ua_kernel.provider_errors import ModelKeyError
 from custom_agents.pending_work_runtime import AgentStopping
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     is_provider_connectivity_error,
     is_provider_key_rejected_error,
     is_provider_overload_error,
@@ -386,7 +386,7 @@ def _matched_failure(reason: AssessmentReason, matched: BaseException) -> tuple[
 
     detail = ""
     if isinstance(matched, ModelKeyError):
-        # Written for the person, naming who fixes it; it never holds a key (model_key_errors).
+        # Written for the person, naming who fixes it; it never holds a key (ua_kernel.provider_errors).
         detail = str(matched)[:_DETAIL_LIMIT]
         if isinstance(matched, ModelKeyRejectedError):
             reason = AssessmentReason.MODEL_KEY_REJECTED

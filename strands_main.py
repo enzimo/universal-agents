@@ -1108,7 +1108,7 @@ def run_with_args(args: argparse.Namespace) -> None:
     }
 
     # Get LLM settings from config/env (can be overridden by CLI for the explicitly started agent)
-    from custom_agents.strands_model_factory import normalize_model_provider
+    from ua_kernel.model_request_options import normalize_model_provider
     from ua_kernel.model_request_options import resolve_xai_oauth_model_id
 
     configured_model_provider = normalize_model_provider(agent_runtime_settings['model_provider'])

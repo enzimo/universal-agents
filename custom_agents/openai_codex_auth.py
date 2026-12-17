@@ -20,10 +20,10 @@ from urllib.parse import urlencode
 from env_secrets import get_env_with_file_fallback
 from file_locking import FileLockUnavailable, exclusive_file_lock
 from ua_kernel.instance_layout import InstanceLayout
+from ua_kernel.model_request_options import OPENAI_CODEX_PROVIDER
 
 logger = logging.getLogger(__name__)
 
-OPENAI_CODEX_PROVIDER = "openai-codex"
 AUTH_STORE_LOCK_PURPOSE = "OpenAI Codex sign-in store"
 DEFAULT_OPENAI_CODEX_BASE_URL = "https://chatgpt.com/backend-api/codex"
 CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
@@ -94,27 +94,6 @@ def parse_bool_env_value(name: str, value: str) -> bool:
     if lowered in {"0", "false", "no", "off"}:
         return False
     raise ValueError(f"Invalid boolean environment value for {name}: {value!r}")
-
-
-def normalize_openai_codex_provider(value: Any) -> str:
-    normalized = str(value or "").strip().lower().replace("_", "-")
-    if normalized in {
-        "codex",
-        "openai-codex",
-        "openai codex",
-        "openai codex oauth",
-        "openai subscription",
-        "openai-subscription",
-        "openai subscription service",
-        "chatgpt",
-        "chatgpt codex",
-    }:
-        return OPENAI_CODEX_PROVIDER
-    return normalized
-
-
-def is_openai_codex_provider(value: Any) -> bool:
-    return normalize_openai_codex_provider(value) == OPENAI_CODEX_PROVIDER
 
 
 def resolve_openai_codex_settings(

@@ -18,9 +18,9 @@ from custom_agents.openai_codex_auth import (
     DEFAULT_OPENAI_CODEX_BASE_URL,
     OpenAICodexAuthError,
     codex_backend_headers,
-    is_openai_codex_provider,
     resolve_openai_codex_credentials,
 )
+from ua_kernel.model_request_options import is_openai_codex_provider
 from custom_agents.xai_oauth_auth import (
     DEFAULT_XAI_OAUTH_BASE_URL,
     XAIOAuthError,

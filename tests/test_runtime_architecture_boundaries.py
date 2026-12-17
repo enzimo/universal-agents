@@ -345,8 +345,8 @@ def test_resolved_runtime_import_cycles_cannot_return(
 # Ratchet 1: top-level module graph must stay strictly acyclic (0 SCCs), and
 # lazy-import module cycles (including nested */contracts/ packages) cannot grow.
 MAX_ALL_IMPORT_MODULE_SCCS = 1
-MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 83
-MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 83
+MAX_ALL_IMPORT_MODULE_SCC_TOTAL = 81
+MAX_ALL_IMPORT_MODULE_SCC_LARGEST = 81
 
 
 def _assert_shrink_only_counts(
@@ -2124,6 +2124,12 @@ _CANONICAL_MOVED_SYMBOL_OWNERS: dict[str, str] = {
     "REASON_CODE_SANDBOX_UNAVAILABLE": "runtime_settings.code_sandbox_contract",
     "wait_readable": "ua_kernel.fd_wait",
     "BrokerMCPConfig": "mcp_control.broker_config",
+    "display_host": "custom_messages.endpoints",
+    "normalize_model_provider": "ua_kernel.model_request_options",
+    "normalize_openai_codex_provider": "ua_kernel.model_request_options",
+    "is_openai_codex_provider": "ua_kernel.model_request_options",
+    "ModelKeyError": "ua_kernel.provider_errors",
+    "classify_provider_error": "ua_kernel.provider_errors",
     "atomic_write_bytes": "ua_kernel.atomic_io",
     "sha256_bytes": "ua_kernel.atomic_io",
     "TEAM_SERVICES_RUNTIME": "custom_transport.protocol1.host_runtime",
@@ -4178,6 +4184,7 @@ _STANDALONE_SCRIPT_MAIN_ALLOWLIST: dict[str, str] = {
     "scripts.capture_postgres_schema": "Schema snapshot helper; reaches no PortSlot.",
     "scripts.check_mcp_sdk_compat": "MCP SDK compatibility check; reaches no PortSlot.",
     "scripts.check_personal_details": "Repo personal-details linter; stdlib only.",
+    "scripts.check_port_types": "Strict mypy runner for ports and wiring; stdlib only.",
     "scripts.check_vendored_rust": "Rust vendor checksum check; stdlib only.",
     "scripts.export_access_record_schemas": "JSON schema exporter for contract models; reaches no PortSlot.",
     "scripts.export_adapter_host_contract": "Contract exporter; reaches no PortSlot.",

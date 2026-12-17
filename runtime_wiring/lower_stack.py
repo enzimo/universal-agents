@@ -9,6 +9,7 @@ from typing import Any
 
 from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
 from access_control._ports import MCP_RECORD_VALIDATION_PORT
+from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
 from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
 from runtime_settings._ports import (
@@ -309,6 +310,15 @@ class _CodeSandboxAdapter:
         )
 
 
+class _ModelRuntimeRefreshAdapter:
+    """Lazy-delegating DPc adapter for P34b ``ModelRuntimeRefreshPort``."""
+
+    def refresh_team_endpoint(self, agent: Any) -> bool:
+        from custom_agents.endpoint_refresh import refresh_team_endpoint
+
+        return refresh_team_endpoint(agent)
+
+
 # Stable process-lifetime singletons so repeated wire_*_ports() calls pass the identical
 # object to strict PortSlot.bind() (C10, C13).
 _AUTHORITY_VERIFIER_ADAPTER = _AuthorityVerifierAdapter()
@@ -324,6 +334,7 @@ _MCP_RECORD_VALIDATION_ADAPTER = _McpRecordValidationAdapter()
 _BROKER_CREDENTIAL_RESOLUTION_ADAPTER = _BrokerCredentialResolutionAdapter()
 _INSTALLED_CLI_RUNNER_ADAPTER = _InstalledCliRunnerAdapter()
 _CODE_SANDBOX_ADAPTER = _CodeSandboxAdapter()
+_MODEL_RUNTIME_REFRESH_ADAPTER = _ModelRuntimeRefreshAdapter()
 
 LOWER_STACK_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     AUTHORITY_VERIFIER_PORT,
@@ -339,6 +350,7 @@ LOWER_STACK_PORT_SLOTS: tuple[PortSlot[Any], ...] = (
     BROKER_CREDENTIAL_RESOLUTION_PORT,
     INSTALLED_CLI_RUNNER_PORT,
     CODE_SANDBOX_PORT,
+    MODEL_RUNTIME_REFRESH_PORT,
 )
 
 
@@ -357,3 +369,4 @@ def wire_lower_stack_ports() -> None:
     BROKER_CREDENTIAL_RESOLUTION_PORT.bind(_BROKER_CREDENTIAL_RESOLUTION_ADAPTER)
     INSTALLED_CLI_RUNNER_PORT.bind(_INSTALLED_CLI_RUNNER_ADAPTER)
     CODE_SANDBOX_PORT.bind(_CODE_SANDBOX_ADAPTER)
+    MODEL_RUNTIME_REFRESH_PORT.bind(_MODEL_RUNTIME_REFRESH_ADAPTER)

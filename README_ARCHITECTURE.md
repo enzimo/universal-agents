@@ -6623,7 +6623,7 @@ is never sent to another.
   and text, including through SDK wrappers. They never enter provider
   overload, connectivity, timeout, key-rejection or failover classification.
   Exception traversal also recognizes Strands' `original_exception` field;
-  the shared base type lives in the dependency-free `model_key_errors` module
+  the shared base type lives in the dependency-free `ua_kernel.provider_errors` module
   because model keys already import provider-error helpers.
 - **Why.** Keys used to come only from `team.env`: changing one meant a
   container restart, an expired key could only be fixed on the host, and a

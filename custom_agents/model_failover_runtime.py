@@ -19,10 +19,10 @@ from config_loader import (
     lookup_configured_model_capabilities,
     lookup_configured_model_request_constraints,
 )
-from custom_agents.endpoint_refresh import refresh_team_endpoint
+from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
 from custom_agents.model_keys import last_call_used_personal_key
 from custom_agents.person_model_runtime import person_model_active
-from custom_agents.provider_error_runtime import is_model_key_error, is_provider_failover_eligible_error
+from ua_kernel.provider_errors import is_model_key_error, is_provider_failover_eligible_error
 from custom_agents.runtime_paths import agent_layout
 from custom_tools.runtime_context import current_task_work
 from ua_kernel.model_request_options import (
@@ -642,7 +642,7 @@ def _activate_lease(
 
 def refresh_runtime_llm_selection(agent: Any) -> None:
     # A switched team endpoint applies here, between turns (custom_agents.endpoint_refresh).
-    refresh_team_endpoint(agent)
+    MODEL_RUNTIME_REFRESH_PORT.require().refresh_team_endpoint(agent)
     cfg = _config(agent)
     if not bool(cfg.get("enabled")):
         state_path = _state_path(agent, cfg)

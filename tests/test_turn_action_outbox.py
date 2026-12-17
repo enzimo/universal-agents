@@ -19,7 +19,7 @@ from custom_agents.agent_runtime_state import (
     AgentTurnExecutionState,
     AgentWorkerPoolState,
 )
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     PROVIDER_TIMEOUT_USER_MESSAGE,
     ProviderTimeoutError,
 )

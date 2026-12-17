@@ -27,7 +27,10 @@ from custom_agents.model_keys import (
     ModelKeyUnavailableError,
     bind_model_keys,
 )
-from custom_agents.provider_error_runtime import is_provider_failover_eligible_error, is_provider_key_rejected_error
+from ua_kernel.provider_errors import (
+    is_provider_failover_eligible_error,
+    is_provider_key_rejected_error,
+)
 from custom_agents.turn_failure_runtime import task_runtime_error_message
 from custom_messages.contracts.model_keys_v1 import (
     ConnectionPurposeV1,

@@ -1,0 +1,53 @@
+"""Single canonical strict-mypy check for all cross-layer ports, slots, wiring, and moved modules (A5, C22)."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+STRICT_PORT_MYPY_TARGETS: tuple[str, ...] = (
+    "ua_kernel/ports",
+    "ua_kernel/port_slot.py",
+    "ua_kernel/fd_wait.py",
+    "ua_kernel/mcp_contracts.py",
+    "ua_kernel/model_request_options.py",
+    "ua_kernel/provider_errors.py",
+    "ua_kernel/schedule_worker_defaults.py",
+    "ua_kernel/storage_backends.py",
+    "custom_messages/contracts/chat_commands.py",
+    "custom_messages/endpoints.py",
+    "storage/_ports.py",
+    "runtime_settings/_ports.py",
+    "runtime_settings/approval_cutover.py",
+    "runtime_settings/code_sandbox_contract.py",
+    "installation_authority/_ports.py",
+    "access_catalog/_ports.py",
+    "access_control/_ports.py",
+    "access_control/call_arg_rules",
+    "access_control/proposals.py",
+    "mcp_control/broker_config.py",
+    "runtime_hosting/_ports.py",
+    "secure_tools/_ports.py",
+    "secure_tool_broker/_ports.py",
+    "custom_agents/_ports.py",
+    "runtime_wiring",
+)
+
+
+def main() -> int:
+    mypy_exe = Path(sys.executable).with_name("mypy")
+    cmd = [
+        str(mypy_exe) if mypy_exe.is_file() else "mypy",
+        "--strict",
+        "--follow-imports=silent",
+        *STRICT_PORT_MYPY_TARGETS,
+    ]
+    completed = subprocess.run(cmd, cwd=REPO_ROOT, check=False)
+    return completed.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

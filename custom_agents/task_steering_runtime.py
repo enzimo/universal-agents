@@ -95,7 +95,10 @@ from custom_agents.requester_waits import (
     waits_on_requester,
 )
 from custom_agents.conversation_runtime import record_turn_attachments
-from custom_agents.provider_error_runtime import ProviderTimeoutError, is_provider_timeout_error
+from ua_kernel.provider_errors import (
+    ProviderTimeoutError,
+    is_provider_timeout_error,
+)
 from custom_agents.sdk.strands.paused_tool_calls import PausedToolCalls, call_paused
 from custom_agents.sdk.strands.turn import late_guidance_instruction
 from custom_agents.sdk.strands.turn_tool_stop import (

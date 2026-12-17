@@ -50,10 +50,11 @@ from custom_agents.task_terminalization_runtime import (
 )
 from custom_agents.conversation_runtime import finalize_conversation_turn
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
-from custom_agents.model_keys import ModelKeyError, tell_administrators_about_key_problem
+from custom_agents.model_keys import tell_administrators_about_key_problem
 from custom_agents.pending_work_runtime import schedule_pending_work
 from custom_agents.objective_work_completion import ObjectiveWorkCompletionError
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
+    ModelKeyError,
     ProviderConnectivityError,
     ProviderTimeoutError,
     iter_exception_chain,

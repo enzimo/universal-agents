@@ -36,7 +36,7 @@ from access_control.person_settings import PersonSettings
 from assistant_gateway.application.person_setup import PersonSettingsView, PersonSetupChoices
 from assistant_gateway.personal_setup import GatewayPersonalSetup, setup_summary
 from custom_messages.contracts.person_settings_v1 import PersonSettingsV1
-from model_providers.endpoints import display_host
+from custom_messages.endpoints import display_host
 from ua_kernel.instance_layout import (
     TEAM_DIRNAME,
     TEAM_SHARED_DIRNAME,

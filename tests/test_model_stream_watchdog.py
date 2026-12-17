@@ -26,7 +26,7 @@ from custom_agents.model_stream_watchdog import (
     ModelStreamLimits,
     watch_model_stream,
 )
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     ModelStreamTimeoutError,
     is_provider_failover_eligible_error,
     is_provider_timeout_error,

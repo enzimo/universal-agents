@@ -68,7 +68,7 @@ from custom_agents.litellm_compatibility import (
     uses_litellm_compatible_schema,
 )
 from custom_agents.otel_runtime import start_runtime_span
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     ProviderConnectivityError,
     ProviderTimeoutError,
     is_provider_connectivity_error,

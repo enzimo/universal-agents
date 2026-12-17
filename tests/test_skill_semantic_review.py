@@ -31,7 +31,7 @@ from custom_agents.model_keys import (
     own_model_needed_message,
     rejection_message,
 )
-from custom_agents.provider_error_runtime import ModelStreamTimeoutError
+from ua_kernel.provider_errors import ModelStreamTimeoutError
 from custom_agents.governance.authorized_operations import canonical_json_sha256, model_digest
 from custom_agents.skill_installation import SkillInstallationService, resolve_skill_installation_paths
 from custom_agents.skill_repository import build_skill_tree_manifest

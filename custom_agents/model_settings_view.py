@@ -71,7 +71,8 @@ def settings_table(agent_type: str, values: Mapping[str, Any]) -> str:
 def responses_suggestion(agent_type: str, values: Mapping[str, Any]) -> str | None:
     """Suggest the Responses API and reasoning summaries for an OpenAI reasoning model, or None."""
 
-    from custom_agents.strands_model_factory import is_openai_reasoning_model, normalize_model_provider
+    from custom_agents.strands_model_factory import is_openai_reasoning_model
+    from ua_kernel.model_request_options import normalize_model_provider
     from ua_kernel.model_request_options import (
         LITELLM_API_MODE_RESPONSES,
         normalize_litellm_api_mode,

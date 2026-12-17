@@ -54,8 +54,11 @@ from typing import Any, AsyncGenerator, Awaitable, Callable, Iterator, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from custom_agents.model_key_errors import ModelKeyError
-from custom_agents.provider_error_runtime import is_provider_key_rejected_error, provider_error_status_code
+from ua_kernel.provider_errors import ModelKeyError
+from ua_kernel.provider_errors import (
+    is_provider_key_rejected_error,
+    provider_error_status_code,
+)
 from ua_kernel.broker_defaults import MODEL_KEY_ENDPOINTS_ROUTE, MODEL_KEY_LOOKUP_ROUTE, MODEL_KEY_REPORT_ROUTE
 from custom_messages.contracts.model_keys_v1 import (
     ConnectionPurposeV1,

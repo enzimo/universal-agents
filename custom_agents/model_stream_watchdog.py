@@ -45,7 +45,7 @@ from typing import Any
 
 import httpx
 
-from custom_agents.provider_error_runtime import (
+from ua_kernel.provider_errors import (
     MODEL_STREAM_CALL_LIMIT,
     MODEL_STREAM_IDLE_LIMIT,
     MODEL_STREAM_READ_LIMIT,

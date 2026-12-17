@@ -86,9 +86,7 @@ from custom_messages.wire.authority_bindings import (
     SCHEDULER_ISSUER_ROLE,
 )
 from custom_agents.task_context_runtime import sign_system_escalation
-from custom_agents.provider_error_runtime import (
-    PROVIDER_TIMEOUT_USER_MESSAGE,
-)
+from ua_kernel.provider_errors import PROVIDER_TIMEOUT_USER_MESSAGE
 from custom_agents.task_manager import TaskInfo
 from custom_agents.task_admission_runtime import report_failed_admission
 from custom_agents.task_queue_notifications import check_queue_pressure

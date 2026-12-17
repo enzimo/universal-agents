@@ -38,6 +38,7 @@ from ua_kernel.ports.mcp_registry import (
     McpRecordPathsPort,
     McpRecordValidationPort,
 )
+from ua_kernel.ports.model_runtime import ModelRuntimeRefreshPort
 from ua_kernel.ports.sandbox import CodeSandboxPort, SandboxedCommandProtocol
 from ua_kernel.ports.team_transfer import (
     TeamImportGuardPort,
@@ -64,6 +65,7 @@ __all__ = [
     "McpCredentialInjectionProtocol",
     "McpRecordPathsPort",
     "McpRecordValidationPort",
+    "ModelRuntimeRefreshPort",
     "ProcessKind",
     "REFUSAL_BAD_AUTHORITY",
     "SandboxedCommandProtocol",

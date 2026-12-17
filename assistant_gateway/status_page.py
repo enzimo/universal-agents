@@ -130,11 +130,11 @@ from mcp_control.hosting import (
 )
 from custom_messages.endpoints import EndpointKind
 from model_providers.endpoints import (
-    display_host,
     embedding_endpoint,
     openai_compatible_endpoint,
     well_known_endpoint,
 )
+from custom_messages.endpoints import display_host
 from storage.access_repository import AccessRepository
 
 LOGGER = logging.getLogger(__name__)

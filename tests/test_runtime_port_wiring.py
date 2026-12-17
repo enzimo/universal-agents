@@ -153,6 +153,7 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
     # CP1c consumer slots also fail closed when cleared.
     from access_catalog._ports import MCP_ACTIVE_CONNECTIONS_PORT
     from access_control._ports import MCP_RECORD_VALIDATION_PORT
+    from custom_agents._ports import MODEL_RUNTIME_REFRESH_PORT
     from installation_authority._ports import INSTANCE_AGENT_CATALOG_PORT
     from runtime_hosting._ports import BROKER_CREDENTIAL_RESOLUTION_PORT
     from secure_tool_broker._ports import CODE_SANDBOX_PORT, TEAM_TRANSFER_BROKER_PORT
@@ -161,6 +162,7 @@ def test_clear_all_port_slots_fixture_fails_closed_on_lower_stack_ports(
     for slot, expected_name in (
         (MCP_ACTIVE_CONNECTIONS_PORT, "access_catalog.mcp_active_connections"),
         (MCP_RECORD_VALIDATION_PORT, "access_control.mcp_record_validation"),
+        (MODEL_RUNTIME_REFRESH_PORT, "custom_agents.model_runtime_refresh"),
         (INSTANCE_AGENT_CATALOG_PORT, "installation_authority.instance_agent_catalog"),
         (BROKER_CREDENTIAL_RESOLUTION_PORT, "runtime_hosting.broker_credential_resolution"),
         (INSTALLED_CLI_RUNNER_PORT, "secure_tools.installed_cli_runner"),
@@ -415,3 +417,21 @@ def test_script_reachability_guard_catches_transitive_helper_script_slot_leak(
     assert leaks == [
         "scripts.export_example transitively reaches PortSlot module(s): ['runtime_settings._ports']"
     ]
+
+
+def test_strict_port_mypy_target_list_covers_every_port_slot_and_wiring_module() -> None:
+    """scripts/check_port_types.py covers every ua_kernel/ports, */_ports.py, and runtime_wiring file (C22)."""
+    from scripts.check_port_types import STRICT_PORT_MYPY_TARGETS
+
+    targets = set(STRICT_PORT_MYPY_TARGETS)
+    assert "ua_kernel/ports" in targets
+    assert "runtime_wiring" in targets
+    assert "access_control/proposals.py" in targets
+    assert "access_control/call_arg_rules" in targets
+
+    # Every consumer _ports.py module in the repo must be listed in STRICT_PORT_MYPY_TARGETS.
+    for path in sorted(REPO_ROOT.rglob("_ports.py")):
+        if any(part in {".git", ".venv", "__pycache__", "target", "node_modules", "tests"} for part in path.parts):
+            continue
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        assert rel in targets, f"{rel} missing from scripts.check_port_types.STRICT_PORT_MYPY_TARGETS"

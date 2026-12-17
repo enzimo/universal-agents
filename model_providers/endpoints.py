@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from custom_messages.endpoints import (
     EndpointKind,
     InvalidEndpointAddress,
+    display_host,
     endpoint_address,
 )
 
@@ -105,12 +106,6 @@ class ModelEndpoint:
         return display_host(self.address)
 
 
-def display_host(address: str) -> str:
-    """The host (and port) people see for an address: ``bifrost.example.com``."""
-
-    return str(address or "").split("://", 1)[-1]
-
-
 def openai_compatible_endpoint(api_base: object) -> ModelEndpoint:
     """The team's OpenAI-compatible model endpoint (``llm.litellm_api_base``)."""
 
@@ -170,7 +165,6 @@ __all__ = [
     "WELL_KNOWN_PROVIDERS",
     "WellKnownProvider",
     "XAI_API_KEY_ENV",
-    "display_host",
     "embedding_endpoint",
     "openai_compatible_endpoint",
     "well_known_endpoint",

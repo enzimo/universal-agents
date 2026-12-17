@@ -31,7 +31,7 @@ from functools import partial
 from typing import Any, Optional
 
 from custom_agents.model_failover_runtime import ProviderFailoverRequeued
-from custom_agents.provider_error_runtime import provider_error_status_code
+from ua_kernel.provider_errors import provider_error_status_code
 from custom_messages.contracts.delegated_work_v1 import TaskFailureCategory, TaskFailureV1
 from custom_messages.contracts.task_v1 import entry_written_by_this_task
 from custom_messages.enums import (

@@ -172,7 +172,7 @@ def lookup_model_capability_candidates(
         return json.dumps(
             {"error": "model_id is required when no current agent model is available."}
         )
-    from custom_agents.strands_model_factory import normalize_model_provider
+    from ua_kernel.model_request_options import normalize_model_provider
 
     # The team's LiteLLM server knows only the litellm provider's models. Its
     # key stays in trusted code: the lookup puts it in a request header only.
@@ -205,9 +205,10 @@ def _endpoint_key(api_base: str) -> str | None:
 
     if not api_base:
         return None
-    from custom_agents.model_keys import ModelKeyError, process_model_keys
+    from custom_agents.model_keys import process_model_keys
     from custom_messages.endpoints import InvalidEndpointAddress
     from model_providers.endpoints import openai_compatible_endpoint
+    from ua_kernel.provider_errors import ModelKeyError
 
     try:
         return process_model_keys().resolve(openai_compatible_endpoint(api_base)).value or None

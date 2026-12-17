@@ -85,6 +85,21 @@ MODEL_TUNING_FIELDS = (
     "context_window_tokens",
 )
 
+OPENAI_CODEX_PROVIDER = "openai-codex"
+_OPENAI_CODEX_ALIASES = frozenset(
+    {
+        "codex",
+        "openai-codex",
+        "openai codex",
+        "openai codex oauth",
+        "openai subscription",
+        "openai-subscription",
+        "openai subscription service",
+        "chatgpt",
+        "chatgpt codex",
+    }
+)
+
 XAI_OAUTH_PROVIDER = "xai-oauth"
 DEFAULT_XAI_OAUTH_MODEL = "grok-4.5"
 _XAI_OAUTH_ALIASES = frozenset(
@@ -98,6 +113,19 @@ _XAI_OAUTH_ALIASES = frozenset(
 )
 
 
+def normalize_openai_codex_provider(value: Any) -> str:
+    """Normalize provider aliases to canonical ``openai-codex``."""
+
+    normalized = str(value or "").strip().lower().replace("_", "-")
+    return OPENAI_CODEX_PROVIDER if normalized in _OPENAI_CODEX_ALIASES else normalized
+
+
+def is_openai_codex_provider(value: Any) -> bool:
+    """Return whether ``value`` names the OpenAI Codex OAuth provider."""
+
+    return normalize_openai_codex_provider(value) == OPENAI_CODEX_PROVIDER
+
+
 def normalize_xai_oauth_provider(value: Any) -> str:
     """Normalize provider aliases to canonical ``xai-oauth``."""
 
@@ -109,6 +137,18 @@ def is_xai_oauth_provider(value: Any) -> bool:
     """Return whether ``value`` names the xAI OAuth provider."""
 
     return normalize_xai_oauth_provider(value) == XAI_OAUTH_PROVIDER
+
+
+def normalize_model_provider(provider: Any) -> str:
+    """Normalize any model provider name or OAuth alias to its canonical lower-case key."""
+
+    normalized = normalize_openai_codex_provider(provider)
+    if is_openai_codex_provider(normalized):
+        return OPENAI_CODEX_PROVIDER
+    normalized = normalize_xai_oauth_provider(normalized)
+    if is_xai_oauth_provider(normalized):
+        return XAI_OAUTH_PROVIDER
+    return str(normalized or "").strip().lower()
 
 
 def resolve_xai_oauth_model_id(
