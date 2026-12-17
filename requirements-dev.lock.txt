@@ -1299,7 +1299,7 @@ h2==4.4.1 \
     # via
     #   -c requirements.lock.txt
     #   httpx
-hf-xet==1.8.2 ; platform_machine == 'AMD64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' \
+hf-xet==1.8.2 ; platform_machine == 'AMD64' or platform_machine == 'ARM64' or platform_machine == 'aarch64' or platform_machine == 'amd64' or platform_machine == 'arm64' or platform_machine == 'x86_64' \
     --hash=sha256:30366e18f5d4e44ebaf229371014cb49e40dc96797671ee409ec8f2d9ce58dc3 \
     --hash=sha256:314b8ad7f03acfa754cbe42f4e3776da9b5f5e53ee833a5de529ed098cceaaa2 \
     --hash=sha256:37ca99065226ae1795d51108603d3b7822e2f95b6e643aa10a10ab59d0704802 \
@@ -1348,7 +1348,6 @@ httpx==0.28.1 \
     #   -c requirements.lock.txt
     #   -r requirements.txt
     #   google-genai
-    #   huggingface-hub
     #   litellm
     #   python-telegram-bot
     #   strands-agents
@@ -1359,6 +1358,7 @@ httpx2==2.18.1 \
     #   -c requirements.lock.txt
     #   -r requirements.txt
     #   anthropic
+    #   huggingface-hub
     #   mcp
     #   openai
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten' \
@@ -1367,9 +1367,9 @@ httpx2-jsfetch==1.0 ; sys_platform == 'emscripten' \
     # via
     #   -c requirements.lock.txt
     #   httpx2
-huggingface-hub==1.28.0 \
-    --hash=sha256:46a2e950c09234de54093d587d1675382f0d08dbd600d9fb599b5932f5b2c6cb \
-    --hash=sha256:58a8bacb03072edfc38067065e9dc24bbb34805410fcd36a1632de0b329660bb
+huggingface-hub==2.8.0 \
+    --hash=sha256:4c14389247457225fa4f2eddbf59d39ec7fa5dcaec3d5d3aa641df19f443fa3e \
+    --hash=sha256:e70940e7dda7b2c49d5bfe521d380501322ba9b96c33745318ffd902793c5ad6
     # via
     #   -c requirements.lock.txt
     #   -r requirements.txt
